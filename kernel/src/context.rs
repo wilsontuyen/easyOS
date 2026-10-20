@@ -1,0 +1,110 @@
+use core::arch::global_asm;
+
+/// Khung ngữ cảnh thanh ghi CPU của một tiến trình (lưu trên stack)
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CpuContext {
+    // Các thanh ghi mục đích chung (General Purpose Registers)
+    pub r15: u64,
+    pub r14: u64,
+    pub r13: u64,
+    pub r12: u64,
+    pub r11: u64,
+    pub r10: u64,
+    pub r9: u64,
+    pub r8: u64,
+    pub rbp: u64,
+    pub rdi: u64,
+    pub rsi: u64,
+    pub rdx: u64,
+    pub rcx: u64,
+    pub rbx: u64,
+    pub rax: u64,
+
+    // Khung ngắt IRETQ chuẩn của phần cứng x86_64
+    pub rip: u64,
+    pub cs: u64,
+    pub rflags: u64,
+    pub rsp: u64,
+    pub ss: u64,
+}
+
+impl CpuContext {
+    /// Tạo ngữ cảnh mới cho tiến trình chạy ở User Mode (Ring 3)
+    pub fn new_user(entry_point: u64, user_stack_top: u64, user_cs: u16, user_ss: u16) -> Self {
+        Self {
+            rflags: 0x202, // Bit 9 = IF: Cho phép ngắt, Bit 1 = Reserved
+            rip: entry_point,
+            cs: (user_cs | 3) as u64,
+            rsp: user_stack_top,
+            ss: (user_ss | 3) as u64,
+            ..Default::default()
+        }
+    }
+}
+
+// Biến lưu giữ con trỏ stack của kernel để có thể quay về khi User Mode thoát (SYS_EXIT)
+#[no_mangle]
+pub static mut KERNEL_RETURN_RSP: u64 = 0;
+
+// Các hàm Assembly phục vụ chuyển đổi ngữ cảnh
+global_asm!(
+    ".global context_switch",
+    "context_switch:",
+    // 1. Đẩy các callee-saved registers của System V AMD64 ABI vào stack hiện tại
+    "push rbp",
+    "push rbx",
+    "push r12",
+    "push r13",
+    "push r14",
+    "push r15",
+    // 2. Lưu giá trị RSP hiện tại vào con trỏ *old_rsp (RDI)
+    "mov [rdi], rsp",
+    // 3. Nạp giá trị RSP mới từ new_rsp (RSI)
+    "mov rsp, rsi",
+    // 4. Khôi phục các callee-saved registers từ stack mới
+    "pop r15",
+    "pop r14",
+    "pop r13",
+    "pop r12",
+    "pop rbx",
+    "pop rbp",
+    // 5. Quay về theo địa chỉ trả về (RIP) trên đỉnh stack mới
+    "ret",
+
+    ".global jump_to_user_mode",
+    "jump_to_user_mode:",
+    // RDI = user_rip, RSI = user_rsp, RDX = user_cs, RCX = user_ss
+    // Lưu các callee-saved registers của Kernel
+    "push rbp",
+    "push rbx",
+    "push r12",
+    "push r13",
+    "push r14",
+    "push r15",
+    // Lưu RSP của Kernel để SYS_EXIT có thể khôi phục và quay lại Kernel Mode
+    "mov [rip + KERNEL_RETURN_RSP], rsp",
+
+    // Nạp các thanh ghi đoạn dữ liệu với quyền User (RPL 3)
+    "mov ax, cx",
+    "mov ds, ax",
+    "mov es, ax",
+    "mov fs, ax",
+    "mov gs, ax",
+
+    // Dựng khung IRETQ: [SS] -> [RSP] -> [RFLAGS] -> [CS] -> [RIP]
+    "push rcx",           // user_ss
+    "push rsi",           // user_rsp
+    "push 0x2",           // RFLAGS (IF=0, Bit 1=1)
+    "push rdx",           // user_cs
+    "push rdi",           // user_rip
+    "iretq"
+);
+
+extern "C" {
+    /// Chuyển đổi ngữ cảnh giữa 2 tác vụ: lưu RSP hiện tại vào `*old_rsp` và chuyển sang `new_rsp`
+    pub fn context_switch(old_rsp: *mut u64, new_rsp: u64);
+
+    /// Chuyển ngữ cảnh sang User Mode (Ring 3) bằng lệnh IRETQ
+    pub fn jump_to_user_mode(user_rip: u64, user_rsp: u64, user_cs: u64, user_ss: u64);
+}
