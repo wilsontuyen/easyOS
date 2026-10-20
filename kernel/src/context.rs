@@ -108,3 +108,11 @@ extern "C" {
     /// Chuyển ngữ cảnh sang User Mode (Ring 3) bằng lệnh IRETQ
     pub fn jump_to_user_mode(user_rip: u64, user_rsp: u64, user_cs: u64, user_ss: u64);
 }
+
+/// Chuyển ngữ cảnh sang IA-32e Compatibility Mode (Ring 3 32-bit) bằng lệnh IRETQ
+#[inline]
+pub fn jump_to_compat_user_mode(user_eip: u32, user_esp: u32, user_cs: u64, user_ss: u64) {
+    unsafe {
+        jump_to_user_mode(user_eip as u64, user_esp as u64, user_cs, user_ss);
+    }
+}

@@ -1,0 +1,324 @@
+use core::arch::global_asm;
+use spin::Lazy;
+use x86_64::registers::control::Cr2;
+use x86_64::structures::idt::{InterruptDescriptorTable, InterruptStackFrame, PageFaultErrorCode};
+
+use crate::serial_println;
+
+extern "C" {
+    fn compat_int80_entry();
+}
+
+static IDT: Lazy<InterruptDescriptorTable> = Lazy::new(|| {
+    let mut idt = InterruptDescriptorTable::new();
+
+    // 1. Breakpoint (#BP, Exception 3)
+    idt.breakpoint.set_handler_fn(breakpoint_handler);
+
+    // 2. Double Fault (#DF, Exception 8) - gan IST stack rieng biet
+    unsafe {
+        idt.double_fault
+            .set_handler_fn(double_fault_handler)
+            .set_stack_index(crate::gdt::DOUBLE_FAULT_IST_INDEX);
+    }
+
+    // 3. General Protection Fault (#GP, Exception 13)
+    idt.general_protection_fault
+        .set_handler_fn(general_protection_fault_handler);
+
+    // 4. Page Fault (#PF, Exception 14)
+    idt.page_fault.set_handler_fn(page_fault_handler);
+
+    // 5. Cong ngat chan doan phan mem (int 0x80) cho phep goi tu Ring 3 (DPL = 3)
+    unsafe {
+        idt[0x80]
+            .set_handler_addr(x86_64::VirtAddr::new(
+                compat_int80_entry as *const () as usize as u64,
+            ))
+            .set_privilege_level(x86_64::PrivilegeLevel::Ring3);
+    }
+
+    idt
+});
+
+/// Khởi tạo và nạp bảng phân phối ngắt IDT vào CPU bằng lệnh lidt
+pub fn init() {
+    IDT.load();
+    serial_println!("[IDT] Da khoi tao IDT va dang ky cac Exception Handlers thanh cong (kem int 0x80 DPL=3)");
+}
+
+/// Handler xử lý Breakpoint Exception (#BP)
+/// Cho phép CPU ghi nhận thông tin chẩn đoán và tiếp tục thực thi câu lệnh kế tiếp.
+extern "x86-interrupt" fn breakpoint_handler(stack_frame: InterruptStackFrame) {
+    serial_println!("================ [EXCEPTION #BP: BREAKPOINT] ================");
+    serial_println!(
+        "  Instruction Pointer (RIP): 0x{:016X}",
+        stack_frame.instruction_pointer.as_u64()
+    );
+    serial_println!(
+        "  Code Segment (CS): 0x{:04X} | CPU Flags (RFLAGS): 0x{:016X}",
+        stack_frame.code_segment.0,
+        stack_frame.cpu_flags.bits()
+    );
+    serial_println!(
+        "  Stack Pointer (RSP): 0x{:016X} | Stack Segment (SS): 0x{:04X}",
+        stack_frame.stack_pointer.as_u64(),
+        stack_frame.stack_segment.0
+    );
+    serial_println!("  Trang thai: Da xu ly Breakpoint, tiep tuc thuc thi chuong trinh.");
+    serial_println!("=============================================================");
+}
+
+/// Handler xử lý Double Fault Exception (#DF)
+/// Sử dụng ngăn xếp riêng biệt (IST) được cấu hình trong TSS để đảm bảo an toàn kể cả khi tràn/hỏng kernel stack.
+extern "x86-interrupt" fn double_fault_handler(
+    stack_frame: InterruptStackFrame,
+    error_code: u64,
+) -> ! {
+    serial_println!("!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!");
+    serial_println!("!!!!!!!!!! [FATAL EXCEPTION #DF: DOUBLE FAULT] !!!!!!!!!!!!!!");
+    serial_println!("!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!");
+    serial_println!("  Error Code: {}", error_code);
+    serial_println!(
+        "  Instruction Pointer (RIP): 0x{:016X}",
+        stack_frame.instruction_pointer.as_u64()
+    );
+    serial_println!(
+        "  Code Segment (CS): 0x{:04X} | CPU Flags (RFLAGS): 0x{:016X}",
+        stack_frame.code_segment.0,
+        stack_frame.cpu_flags.bits()
+    );
+    serial_println!(
+        "  Stack Pointer (RSP): 0x{:016X} | Stack Segment (SS): 0x{:04X}",
+        stack_frame.stack_pointer.as_u64(),
+        stack_frame.stack_segment.0
+    );
+    serial_println!("  Ngan xep duoc su dung: IST (Interrupt Stack Table) rieng biet");
+    serial_println!("  He thong buoc phai dung lai (HALT) de phong ngua Triple Fault.");
+    serial_println!("!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!");
+    loop {
+        x86_64::instructions::hlt();
+    }
+}
+
+/// Handler xử lý General Protection Fault (#GP)
+extern "x86-interrupt" fn general_protection_fault_handler(
+    stack_frame: InterruptStackFrame,
+    error_code: u64,
+) {
+    serial_println!("-------------------------------------------------------------");
+    serial_println!("-------- [EXCEPTION #GP: GENERAL PROTECTION FAULT] ----------");
+    serial_println!("-------------------------------------------------------------");
+    serial_println!("  Error Code: 0x{:X} ({})", error_code, error_code);
+    serial_println!(
+        "  Instruction Pointer (RIP): 0x{:016X}",
+        stack_frame.instruction_pointer.as_u64()
+    );
+    serial_println!(
+        "  Code Segment (CS): 0x{:04X} | CPU Flags (RFLAGS): 0x{:016X}",
+        stack_frame.code_segment.0,
+        stack_frame.cpu_flags.bits()
+    );
+    serial_println!(
+        "  Stack Pointer (RSP): 0x{:016X} | Stack Segment (SS): 0x{:04X}",
+        stack_frame.stack_pointer.as_u64(),
+        stack_frame.stack_segment.0
+    );
+    serial_println!("  Loi nghiem trong khong the phuc hoi tu dong. Dung he thong.");
+    serial_println!("-------------------------------------------------------------");
+    loop {
+        x86_64::instructions::hlt();
+    }
+}
+
+/// Handler xử lý Page Fault (#PF)
+/// Đọc địa chỉ tuyến tính gây lỗi từ thanh ghi CR2 và phân tích mã cờ PageFaultErrorCode.
+extern "x86-interrupt" fn page_fault_handler(
+    stack_frame: InterruptStackFrame,
+    error_code: PageFaultErrorCode,
+) {
+    let fault_addr_raw = Cr2::read_raw();
+
+    serial_println!("-------------------------------------------------------------");
+    serial_println!("--------------- [EXCEPTION #PF: PAGE FAULT] -----------------");
+    serial_println!("-------------------------------------------------------------");
+    serial_println!("  Dia chi truy cap gay loi (CR2): 0x{:016X}", fault_addr_raw);
+    serial_println!("  Error Code Raw: 0x{:X}", error_code.bits());
+    serial_println!(
+        "    - Phan loai nguyen nhan : {}",
+        if error_code.contains(PageFaultErrorCode::PROTECTION_VIOLATION) {
+            "Protection Violation (Trang ton tai nhung sai quyen han)"
+        } else {
+            "Not Present (Trang chua duoc anh xa)"
+        }
+    );
+    serial_println!(
+        "    - Kieu thao tac         : {}",
+        if error_code.contains(PageFaultErrorCode::CAUSED_BY_WRITE) {
+            "Ghi (Write)"
+        } else {
+            "Doc (Read)"
+        }
+    );
+    serial_println!(
+        "    - Dac quyen CPU         : {}",
+        if error_code.contains(PageFaultErrorCode::USER_MODE) {
+            "User Mode (Ring 3)"
+        } else {
+            "Supervisor Mode (Ring 0)"
+        }
+    );
+    serial_println!(
+        "    - Chi lenh thuc thi     : {}",
+        if error_code.contains(PageFaultErrorCode::INSTRUCTION_FETCH) {
+            "Nap chi lenh (Instruction Fetch - NX violation)"
+        } else {
+            "Truy cap du lieu (Data Access)"
+        }
+    );
+    serial_println!(
+        "  Instruction Pointer (RIP): 0x{:016X}",
+        stack_frame.instruction_pointer.as_u64()
+    );
+    serial_println!(
+        "  Code Segment (CS): 0x{:04X} | CPU Flags (RFLAGS): 0x{:016X}",
+        stack_frame.code_segment.0,
+        stack_frame.cpu_flags.bits()
+    );
+    serial_println!(
+        "  Stack Pointer (RSP): 0x{:016X} | Stack Segment (SS): 0x{:04X}",
+        stack_frame.stack_pointer.as_u64(),
+        stack_frame.stack_segment.0
+    );
+    serial_println!("  Hien tai Easy OS chua co On-Demand Paging / Ring 3 Crash Recovery.");
+    serial_println!("  Dung he thong de bao toan trang thai bo nho.");
+    serial_println!("-------------------------------------------------------------");
+    loop {
+        x86_64::instructions::hlt();
+    }
+}
+
+// ============================================================================
+// XỬ LÝ CỔNG NGẮT CHẨN ĐOÁN INT 0x80 (IA-32e Compatibility Mode)
+// ============================================================================
+
+global_asm!(
+    ".global compat_int80_entry",
+    "compat_int80_entry:",
+    // CPU đã tự động đẩy [SS, RSP, RFLAGS, CS, RIP] vào RSP0 của TSS khi chuyển từ Ring 3
+    // Lưu các thanh ghi GPRs của 32-bit process
+    "push rbp",
+    "push rbx",
+    "push r12",
+    "push r13",
+    "push r14",
+    "push r15",
+    "push rdi",
+    "push rsi",
+    "push rdx",
+    "push rcx",
+    "push rax",
+
+    // System V ABI: rdi = stack_frame_ptr, rsi = rax, rdx = rbx
+    "lea rdi, [rsp + 11 * 8]",
+    "mov rsi, rax",
+    "mov rdx, rbx",
+    "call compat_int80_dispatcher",
+
+    // Kiểm tra giá trị trả về trong RAX:
+    // 0 = tiếp tục thực thi mã 32-bit (iretq)
+    // 1 = hoàn tất bài test, thoát về kernel 64-bit
+    "test rax, rax",
+    "jnz 1f",
+
+    // Trường hợp 0: Khôi phục toàn bộ GPRs và gọi iretq quay lại mã 32-bit
+    "pop rax",
+    "pop rcx",
+    "pop rdx",
+    "pop rsi",
+    "pop rdi",
+    "pop r15",
+    "pop r14",
+    "pop r13",
+    "pop r12",
+    "pop rbx",
+    "pop rbp",
+    "iretq",
+
+    // Trường hợp 1: Thoát bài test và quay lại Kernel Mode 64-bit
+    "1:",
+    "mov rsp, [rip + KERNEL_RETURN_RSP]",
+    "mov qword ptr [rip + KERNEL_RETURN_RSP], 0",
+    // Nạp lại các thanh ghi đoạn dữ liệu chuẩn của Kernel
+    "mov ax, 0x10", // Kernel Data selector
+    "mov ds, ax",
+    "mov es, ax",
+    "mov fs, ax",
+    "mov gs, ax",
+    "mov ss, ax",
+    // Khôi phục các callee-saved registers của Kernel đã lưu lúc jump_to_user_mode
+    "pop r15",
+    "pop r14",
+    "pop r13",
+    "pop r12",
+    "pop rbx",
+    "pop rbp",
+    "ret"
+);
+
+/// Bộ phân phối xử lý ngắt chẩn đoán `int 0x80` từ User Mode 32-bit
+#[no_mangle]
+pub extern "C" fn compat_int80_dispatcher(
+    stack_frame_ptr: *const x86_64::structures::idt::InterruptStackFrameValue,
+    eax: u64,
+    ebx: u64,
+) -> u64 {
+    let frame = unsafe { &*stack_frame_ptr };
+    let cs = frame.code_segment.0;
+    let ss = frame.stack_segment.0;
+    let eip = frame.instruction_pointer.as_u64() as u32;
+    let esp = frame.stack_pointer.as_u64() as u32;
+    let rflags = frame.cpu_flags.bits();
+
+    // Xác thực nguồn gốc: Phải xuất phát từ User Mode (RPL = 3)
+    if (cs & 3) != 3 {
+        serial_println!("[INT 0x80 CANH BAO] Tu choi xu ly: yeu cau khong phai tu Ring 3 (CS=0x{:X})", cs);
+        return 1;
+    }
+
+    match eax as u32 {
+        1 => {
+            // Yêu cầu 1: Diagnostic Ping từ 32-bit payload
+            serial_println!("================ [INT 0x80: COMPATIBILITY MODE PING] ================");
+            serial_println!("  Nguon phat            : IA-32e Compatibility Mode (Ring 3)");
+            serial_println!("  Ma lenh yeu cau (EAX) : 0x{:08X}", eax as u32);
+            serial_println!("  Du lieu truyen  (EBX) : 0x{:08X}", ebx as u32);
+            serial_println!("  Code Segment    (CS)  : 0x{:04X} (User Code 32-bit, DPL=3)", cs);
+            serial_println!("  Stack Segment   (SS)  : 0x{:04X} (User Data, DPL=3)", ss);
+            serial_println!("  Return EIP            : 0x{:08X}", eip);
+            serial_println!("  Return ESP            : 0x{:08X}", esp);
+            serial_println!("  RFLAGS                : 0x{:016X}", rflags);
+            serial_println!("  Hanh dong             : Ghi nhan su kien va thuc hien IRETQ tro ve ma 32-bit...");
+            serial_println!("======================================================================");
+            0 // Trả về 0 để iretq tiếp tục thực thi mã 32-bit
+        }
+        2 => {
+            // Yêu cầu 2: Diagnostic Exit sau khi thực thi lệnh 32-bit thành công
+            serial_println!("================ [INT 0x80: COMPATIBILITY MODE EXIT] ================");
+            serial_println!("  Ma lenh ket thuc (EAX): 0x{:08X}", eax as u32);
+            serial_println!("  Gia tri EBX nhan duoc : 0x{:08X}", ebx as u32);
+            if (ebx as u32) == 0x12345679 {
+                serial_println!("  Kiem tra lenh 32-bit  : HOP LE! Lenh 32-bit 'inc ebx' (opcode 0x43) da tang EBX tu 0x12345678 len 0x12345679.");
+            } else {
+                serial_println!("  Kiem tra lenh 32-bit  : KHONG KHOP! Gia tri EBX khong dung ket qua mong doi.");
+            }
+            serial_println!("  Hanh dong             : Hoan tat chu trinh 32-bit, tro ve an toan 64-bit Kernel!");
+            serial_println!("======================================================================");
+            1 // Trả về 1 để thoát về 64-bit kernel
+        }
+        _ => {
+            serial_println!("[INT 0x80] Ma lenh chẩn đoán khong xac dinh: EAX=0x{:X}", eax);
+            1
+        }
+    }
+}
