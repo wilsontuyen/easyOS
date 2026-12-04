@@ -6,6 +6,7 @@ use x86_64::structures::tss::TaskStateSegment;
 use x86_64::VirtAddr;
 
 use crate::serial_println;
+use crate::memory::HIGHER_HALF_BASE;
 
 pub const DOUBLE_FAULT_IST_INDEX: u16 = 0;
 
@@ -18,12 +19,6 @@ struct TssWrapper(UnsafeCell<TaskStateSegment>);
 unsafe impl Sync for TssWrapper {}
 
 static TSS: TssWrapper = TssWrapper(UnsafeCell::new(TaskStateSegment::new()));
-
-/// Ngăn xếp ngoại lệ đặc quyền (RSP0) cho Ring 3 -> Ring 0 (nằm trong vùng nhớ ghi được .bss)
-static KERNEL_STACK: KernelStack = KernelStack(UnsafeCell::new([0; 16 * 1024]));
-
-/// Ngăn xếp riêng biệt cho ngoại lệ Double Fault (IST0) (nằm trong vùng nhớ ghi được .bss)
-static DOUBLE_FAULT_STACK: KernelStack = KernelStack(UnsafeCell::new([0; 16 * 1024]));
 
 pub struct Selectors {
     pub kernel_code: SegmentSelector,
@@ -51,13 +46,15 @@ pub static GDT: Lazy<(GlobalDescriptorTable, Selectors)> = Lazy::new(|| {
     ));
 
     // Cấu hình TSS: Cung cấp RSP0 khi có ngắt hoặc chuyển từ Ring 3 về Ring 0
-    // và cung cấp ngăn xếp độc lập IST cho Double Fault
+    // Stack kernel được đặt ở đỉnh vùng đã map trong memory::init():
+    // hai trang liền kề HIGHER_HALF_BASE + 0xFFF000 (dưới) và HIGHER_HALF_BASE + 0x1000000 (trên).
+    // Stack top = end of top page - 16 (căn lề 16 byte).
+    let stack_top = VirtAddr::new(HIGHER_HALF_BASE + 0x1001000) - 16;
+    let df_stack_top = VirtAddr::new(HIGHER_HALF_BASE + 0x301000) - 16;
+
     let tss_ref = unsafe {
         let tss_ptr = TSS.0.get();
-        let stack_top = VirtAddr::from_ptr(KERNEL_STACK.0.get()) + (16 * 1024);
         (*tss_ptr).privilege_stack_table[0] = stack_top;
-
-        let df_stack_top = VirtAddr::from_ptr(DOUBLE_FAULT_STACK.0.get()) + (16 * 1024);
         (*tss_ptr).interrupt_stack_table[DOUBLE_FAULT_IST_INDEX as usize] = df_stack_top;
 
         &*tss_ptr

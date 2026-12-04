@@ -9,12 +9,19 @@ use x86_64::{PhysAddr, VirtAddr};
 
 use crate::serial_println;
 
-/// Căn cứ địa chỉ Higher-Half Kernel theo yêu cầu: 0xFFFFFFFF80000000 (-2 GiB)
-pub const HIGHER_HALF_BASE: u64 = 0xFFFF_FFFF_8000_0000;
+/// Địa chỉ ảo cơ sở Higher-Half Kernel (phải KHỚP với virtual_address_offset của bootloader,
+/// hiện là 0x10000000000 = 1 TiB, xem log bootloader). Sai ở đây sẽ đặt stack vào vùng chưa
+/// được bootloader ánh xạ -> page fault ngay lenh dau tien -> double/triple fault.
+pub const HIGHER_HALF_BASE: u64 = 0x10000000000;
 
-/// Số lượng khung trang (4KiB) quản lý tối đa trong Bitmap (131,072 frames = 512 MiB RAM)
-const MAX_FRAMES: usize = 131_072;
-const BITMAP_WORDS: usize = MAX_FRAMES / 64; // 2,048 u64 = 16 KiB
+/// Kích thước vùng nhớ ánh xạ Higher-Half Kernel (256 MiB, đủ chứa kernel + stack + các biến static).
+/// Bootloader da anh xa vung [1 TiB, 1 TiB + 512 MiB), voi MAP_SIZE <= 512 MiB tat ca cac trang
+/// da duoc anh xa -> map_to bi bo qua (PageAlreadyMapped) -> khoi tao ngay lap tuc, khong het frame.
+pub const HIGHER_HALF_MAP_SIZE: u64 = 256 * 1024 * 1024;
+
+/// Số lượng khung trang (4KiB) quản lý tối đa trong Bitmap (2,097,152 frames = 8 GiB RAM)
+const MAX_FRAMES: usize = 2_097_152;
+const BITMAP_WORDS: usize = MAX_FRAMES / 64; // 32,768 u64 = 256 KiB
 
 /// Trình cấp phát khung trang vật lý (Physical Frame Allocator) dạng Bitmap
 pub struct BitmapFrameAllocator {
@@ -318,10 +325,10 @@ pub fn init(
         phys_offset
     );
 
-    // 4. Ánh xạ Higher-Half Kernel: 0xFFFFFFFF80000000 -> 0x00000000 (Ví dụ ánh xạ 16 MiB đầu tiên)
+    // 4. Ánh xạ Higher-Half Kernel: HIGHER_HALF_BASE -> 0x00000000 (1 GiB, đủ chứa kernel image + stack + GDT/IDT)
     let higher_half_virt = VirtAddr::new(HIGHER_HALF_BASE);
     let phys_base = PhysAddr::new(0x0);
-    let map_size: u64 = 16 * 1024 * 1024; // 16 MiB
+    let map_size = HIGHER_HALF_MAP_SIZE; // 1 GiB
 
     {
         let mut allocator = FRAME_ALLOCATOR.lock();
@@ -336,6 +343,55 @@ pub fn init(
             }
             Err(e) => {
                 serial_println!("[MEM LOI] Anh xa Higher-Half that bai: {}", e);
+            }
+        }
+    }
+
+    // 5. Cap phat 2 trang cho kernel stack (trang chua RSP + trang duoi de stack tang xuong)
+    //    Map tai HIGHER_HALF_BASE + 0xFF0000 (duoi) va HIGHER_HALF_BASE + 0x1000000 (tren).
+    //    RSP bat dau tai tren cung cua trang tren (0x100001000000).
+    let stack_page_top = Page::<Size4KiB>::containing_address(VirtAddr::new(HIGHER_HALF_BASE + 0x1000000));
+    // Trang duoi phai lien ke truc tiep voi trang tren: 0x1000000 - 0x1000 = 0xFFF000 (KHONG phai 0xFF0000).
+    let stack_page_bottom = Page::<Size4KiB>::containing_address(VirtAddr::new(HIGHER_HALF_BASE + 0xFFF000));
+    {
+        let mut allocator = FRAME_ALLOCATOR.lock();
+        for page in [stack_page_bottom, stack_page_top] {
+            if let Some(frame) = allocator.allocate_frame() {
+                let flags = PageTableFlags::PRESENT | PageTableFlags::WRITABLE;
+                unsafe {
+                    let _ = mapper.map_to(page, frame, flags, &mut *allocator);
+                    ensure_user_accessible_hierarchy(phys_virt, page);
+                }
+                serial_println!(
+                    "[MEM] Kernel stack page duoc map: Virt 0x{:016X} -> Phys {:?}",
+                    page.start_address(),
+                    frame.start_address()
+                );
+            } else {
+                serial_println!("[MEM LOI] Khong the cap phat frame cho kernel stack!");
+            }
+        }
+    }
+
+    // 6. Cap phat 2 trang cho Double Fault IST stack (tuong tu)
+    let df_stack_page_top = Page::<Size4KiB>::containing_address(VirtAddr::new(HIGHER_HALF_BASE + 0x300000));
+    let df_stack_page_bottom = Page::<Size4KiB>::containing_address(VirtAddr::new(HIGHER_HALF_BASE + 0x2FF000));
+    {
+        let mut allocator = FRAME_ALLOCATOR.lock();
+        for page in [df_stack_page_bottom, df_stack_page_top] {
+            if let Some(frame) = allocator.allocate_frame() {
+                let flags = PageTableFlags::PRESENT | PageTableFlags::WRITABLE;
+                unsafe {
+                    let _ = mapper.map_to(page, frame, flags, &mut *allocator);
+                    ensure_user_accessible_hierarchy(phys_virt, page);
+                }
+                serial_println!(
+                    "[MEM] Double Fault IST stack page duoc map: Virt 0x{:016X} -> Phys {:?}",
+                    page.start_address(),
+                    frame.start_address()
+                );
+            } else {
+                serial_println!("[MEM LOI] Khong the cap phat frame cho Double Fault IST stack!");
             }
         }
     }

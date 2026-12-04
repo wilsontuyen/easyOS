@@ -1,0 +1,23 @@
+[2026-12-04 22:02:59] INFO : Framebuffer info: FrameBufferInfo { byte_len: 2764800, width: 1280, height: 720, pixel_format: Bgr, bytes_per_pixel: 3, stride: 1280 }
+[2026-12-04 22:02:59] INFO : 4th Stage
+[2026-12-04 22:02:59] INFO : BiosInfo { stage_4: Region { start: 130000, len: 24fe8 }, kernel: Region { start: 1000000, len: 191ac0 }, ramdisk: Region { start: 1192000, len: 0 }, config_file: Region { start: 1192000, len: 0 }, last_used_addr: 1191fff, framebuffer: BiosFramebufferInfo { region: Region { start: fd000000, len: 2a3000 }, width: 500, height: 2d0, bytes_per_pixel: 3, stride: 500, pixel_format: Bgr }, memory_map_addr: 1207c, memory_map_len: 7 }
+[2026-12-04 22:02:59] INFO : BIOS boot
+[2026-12-04 22:02:59] INFO : Elf file loaded at Pointer {
+[2026-12-04 22:02:59]     addr: 0x0000000001000000,
+[2026-12-04 22:02:59]     metadata: 1645248,
+[2026-12-04 22:02:59] }
+[2026-12-04 22:02:59] INFO : virtual_address_offset: 0x10000000000
+[2026-12-04 22:02:59] INFO : Handling Segment: Ph64(ProgramHeader64 { type_: Ok(Load), flags: Flags(4), offset: 0, virtual_addr: 0, physical_addr: 0, file_size: 13a14, mem_size: 13a14, align: 1000 })
+[2026-12-04 22:02:59] INFO : Handling Segment: Ph64(ProgramHeader64 { type_: Ok(Load), flags: Flags(5), offset: 13a20, virtual_addr: 14a20, physical_addr: 14a20, file_size: 2839f, mem_size: 2839f, align: 1000 })
+[2026-12-04 22:02:59] INFO : Handling Segment: Ph64(ProgramHeader64 { type_: Ok(Load), flags: Flags(6), offset: 3bdc0, virtual_addr: 3ddc0, physical_addr: 3ddc0, file_size: 9e58, mem_size: a240, align: 1000 })
+[2026-12-04 22:02:59] INFO : Mapping bss section
+[2026-12-04 22:02:59] INFO : Handling Segment: Ph64(ProgramHeader64 { type_: Ok(Load), flags: Flags(6), offset: 45c20, virtual_addr: 48c20, physical_addr: 48c20, file_size: 5120, mem_size: 7fa390, align: 1000 })
+[2026-12-04 22:02:59] INFO : Mapping bss section
+[2026-12-04 22:02:59] INFO : Entry point at: 0x1000002e190
+[2026-12-04 22:02:59] INFO : Creating GDT at PhysAddr(0x19c1000)
+[2026-12-04 22:02:59] INFO : Map framebuffer
+[2026-12-04 22:02:59] INFO : Map physical memory
+[2026-12-04 22:02:59] INFO : Allocate bootinfo
+[2026-12-04 22:02:59] INFO : Create Memory Map
+[2026-12-04 22:02:59] INFO : Create bootinfo
+[2026-12-04 22:02:59] INFO : Jumping to kernel entry point at VirtAddr(0x1000002e190)

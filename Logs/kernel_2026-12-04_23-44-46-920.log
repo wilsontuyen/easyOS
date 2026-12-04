@@ -1,0 +1,68 @@
+[2026-12-04 23:45:03] INFO : Framebuffer info: FrameBufferInfo { byte_len: 2764800, width: 1280, height: 720, pixel_format: Bgr, bytes_per_pixel: 3, stride: 1280 }
+[2026-12-04 23:45:03] INFO : 4th Stage
+[2026-12-04 23:45:03] INFO : BiosInfo { stage_4: Region { start: 130000, len: 24fe8 }, kernel: Region { start: 1000000, len: 1d43e8 }, ramdisk: Region { start: 11d5000, len: 0 }, config_file: Region { start: 11d5000, len: 0 }, last_used_addr: 11d4fff, framebuffer: BiosFramebufferInfo { region: Region { start: fd000000, len: 2a3000 }, width: 500, height: 2d0, bytes_per_pixel: 3, stride: 500, pixel_format: Bgr }, memory_map_addr: 1207c, memory_map_len: 7 }
+[2026-12-04 23:45:03] INFO : BIOS boot
+[2026-12-04 23:45:03] INFO : Elf file loaded at Pointer {
+[2026-12-04 23:45:03]     addr: 0x0000000001000000,
+[2026-12-04 23:45:03]     metadata: 1917928,
+[2026-12-04 23:45:03] }
+[2026-12-04 23:45:03] INFO : virtual_address_offset: 0x10000000000
+[2026-12-04 23:45:03] INFO : Handling Segment: Ph64(ProgramHeader64 { type_: Ok(Load), flags: Flags(4), offset: 0, virtual_addr: 0, physical_addr: 0, file_size: 13e24, mem_size: 13e24, align: 1000 })
+[2026-12-04 23:45:03] INFO : Handling Segment: Ph64(ProgramHeader64 { type_: Ok(Load), flags: Flags(5), offset: 13e30, virtual_addr: 14e30, physical_addr: 14e30, file_size: 290df, mem_size: 290df, align: 1000 })
+[2026-12-04 23:45:03] INFO : Handling Segment: Ph64(ProgramHeader64 { type_: Ok(Load), flags: Flags(6), offset: 3cf10, virtual_addr: 3ef10, physical_addr: 3ef10, file_size: 9e48, mem_size: a0f0, align: 1000 })
+[2026-12-04 23:45:03] INFO : Mapping bss section
+[2026-12-04 23:45:03] INFO : Handling Segment: Ph64(ProgramHeader64 { type_: Ok(Load), flags: Flags(6), offset: 46d60, virtual_addr: 49d60, physical_addr: 49d60, file_size: 41120, mem_size: 82e390, align: 1000 })
+[2026-12-04 23:45:03] INFO : Mapping bss section
+[2026-12-04 23:45:03] INFO : Entry point at: 0x1000002efc0
+[2026-12-04 23:45:03] INFO : Creating GDT at PhysAddr(0x19fd000)
+[2026-12-04 23:45:03] INFO : Map framebuffer
+[2026-12-04 23:45:03] INFO : Map physical memory
+[2026-12-04 23:45:03] INFO : Allocate bootinfo
+[2026-12-04 23:45:03] INFO : Create Memory Map
+[2026-12-04 23:45:03] INFO : Create bootinfo
+[2026-12-04 23:45:03] INFO : Jumping to kernel entry point at VirtAddr(0x1000002efc0)
+[2026-12-04 23:45:03] [OK] Khoi dong Kernel x86_64 MyRustOS...
+[2026-12-04 23:45:03] [GDT] Da khoi tao GDT & TSS: KCode=0x8, KData=0x10, UData=0x1B, UCode=0x23, UCode32=0x2B, TSS=0x30
+[2026-12-04 23:45:03] [DEBUG] GDT init xong
+[2026-12-04 23:45:03] [IDT] Da khoi tao IDT va dang ky cac Exception Handlers thanh cong (kem int 0x80 DPL=3)
+[2026-12-04 23:45:03] [DEBUG] IDT init xong
+[2026-12-04 23:45:03] [SYSCALL] Da thiet lap IA32_LSTAR=0x10000026AE8, IA32_STAR da kich hoat cho Ring 3!
+[2026-12-04 23:45:03] [DEBUG] Syscall init xong
+[2026-12-04 23:45:03] ========== [MEMORY MAP (bootloader_api)] ==========
+[2026-12-04 23:45:03]   [00] 0x0000000000 - 0x000009FC00 |    639 KiB | Usable (RAM Kha Dung)
+[2026-12-04 23:45:03]   [01] 0x000009FC00 - 0x00000A0000 |      1 KiB | Reserved (System / ACPI / MMIO)
+[2026-12-04 23:45:03]   [02] 0x00000F0000 - 0x0000100000 |     64 KiB | Reserved (System / ACPI / MMIO)
+[2026-12-04 23:45:03]   [03] 0x0000100000 - 0x0001000000 |  15360 KiB | Usable (RAM Kha Dung)
+[2026-12-04 23:45:03]   [04] 0x0001000000 - 0x00011D5000 |   1876 KiB | Reserved (Bootloader)
+[2026-12-04 23:45:03]   [05] 0x00011D5000 - 0x0001E0C000 |  12508 KiB | Reserved (Bootloader)
+[2026-12-04 23:45:03]   [06] 0x0001E0C000 - 0x001FFE0000 | 493392 KiB | Usable (RAM Kha Dung)
+[2026-12-04 23:45:03]   [07] 0x001FFE0000 - 0x0020000000 |    128 KiB | Reserved (System / ACPI / MMIO)
+[2026-12-04 23:45:03]   [08] 0x00FFFC0000 - 0x0100000000 |    256 KiB | Reserved (System / ACPI / MMIO)
+[2026-12-04 23:45:03]   [09] 0xFD00000000 - 0x10000000000 | 12582912 KiB | Reserved (System / ACPI / MMIO)
+[2026-12-04 23:45:03] [MEM] Tong Usable RAM: 497 MiB | Reserved/System: 12302 MiB
+[2026-12-04 23:45:03] ====================================================
+[2026-12-04 23:45:03] [MEM] Physical Frame Allocator (Bitmap) san sang: Usable = 127346 frames (509384 KiB), Free = 127346 frames
+[2026-12-04 23:45:03] [MEM] Bang phan trang 4 cap (PML4, PDPT, PD, PT) da duoc thiet lap tai PhysMemOffset: 0x0000028000000000
+[2026-12-04 23:45:03] [MEM] Anh xa Higher-Half thanh cong: Virt 0x0000010000000000 -> Phys 0x0000000000000000 (256 MiB)
+[2026-12-04 23:45:03] [MEM] Kernel stack page duoc map: Virt 0x0000010000FFF000 -> Phys PhysAddr(0x7c000)
+[2026-12-04 23:45:03] [MEM] Kernel stack page duoc map: Virt 0x0000010001000000 -> Phys PhysAddr(0x7d000)
+[2026-12-04 23:45:03] [MEM] Double Fault IST stack page duoc map: Virt 0x00000100002FF000 -> Phys PhysAddr(0x7e000)
+[2026-12-04 23:45:03] [MEM] Double Fault IST stack page duoc map: Virt 0x0000010000300000 -> Phys PhysAddr(0x7f000)
+[2026-12-04 23:45:03] [DEBUG] Memory init xong
+[2026-12-04 23:45:03] ====================================================
+[2026-12-04 23:45:03] [TASK 03B] Bat dau kiem thu IA-32e Compatibility Mode (Ring 3 32-bit)...
+[2026-12-04 23:45:03] -------------------------------------------------------------
+[2026-12-04 23:45:03] --------------- [EXCEPTION #PF: PAGE FAULT] -----------------
+[2026-12-04 23:45:03] -------------------------------------------------------------
+[2026-12-04 23:45:03]   Dia chi truy cap gay loi (CR2): 0x0000000000000008
+[2026-12-04 23:45:03]   Error Code Raw: 0x0
+[2026-12-04 23:45:03]     - Phan loai nguyen nhan : Not Present (Trang chua duoc anh xa)
+[2026-12-04 23:45:03]     - Kieu thao tac         : Doc (Read)
+[2026-12-04 23:45:03]     - Dac quyen CPU         : Supervisor Mode (Ring 0)
+[2026-12-04 23:45:03]     - Chi lenh thuc thi     : Truy cap du lieu (Data Access)
+[2026-12-04 23:45:03]   Instruction Pointer (RIP): 0x00000100000318E5
+[2026-12-04 23:45:03]   Code Segment (CS): 0x0008 | CPU Flags (RFLAGS): 0x0000000000010006
+[2026-12-04 23:45:03]   Stack Pointer (RSP): 0x0000010001000A50 | Stack Segment (SS): 0x0010
+[2026-12-04 23:45:03]   Hien tai Easy OS chua co On-Demand Paging / Ring 3 Crash Recovery.
+[2026-12-04 23:45:03]   Dung he thong de bao toan trang thai bo nho.
+[2026-12-04 23:45:03] -------------------------------------------------------------

@@ -1,6 +1,7 @@
 use crate::canvas::GuiCanvas;
 use crate::fs::{RamFileSystem, MAX_FILE_SIZE, MAX_NAME_LEN, MAX_NODES};
 use crate::ps2::{InputEvent, KeyEvent};
+use crate::serial_println;
 
 #[derive(PartialEq, Clone, Copy, Debug)]
 pub enum DesktopIcon {
@@ -48,12 +49,14 @@ fn format_file_size(size: usize, buf: &mut [u8; 16]) -> &str {
 
 // Vẽ nền Desktop và 2 Icon: My Computer & Easy Notepad
 pub fn draw_desktop_icons(canvas: &mut GuiCanvas, selected_icon: DesktopIcon) {
+    serial_println!("[GUI] draw_desktop_icons start");
     // 1. Icon 1: My Computer tại (20, 20)
     let (bg1, border1) = if selected_icon == DesktopIcon::MyComputer {
         ((0x1E, 0x3A, 0x5F), (0x38, 0xBD, 0xF8))
     } else {
         ((0x18, 0x28, 0x38), (0x18, 0x28, 0x38))
     };
+    serial_println!("[GUI] icon1 fill_rect");
     canvas.fill_rect(20, 20, 96, 84, bg1);
     if selected_icon == DesktopIcon::MyComputer {
         canvas.draw_border(20, 20, 96, 84, border1);
@@ -76,6 +79,7 @@ pub fn draw_desktop_icons(canvas: &mut GuiCanvas, selected_icon: DesktopIcon) {
     } else {
         ((0x18, 0x28, 0x38), (0x18, 0x28, 0x38))
     };
+    serial_println!("[GUI] icon2 fill_rect");
     canvas.fill_rect(20, 114, 96, 84, bg2);
     if selected_icon == DesktopIcon::EasyNotepad {
         canvas.draw_border(20, 114, 96, 84, border2);
@@ -94,6 +98,7 @@ pub fn draw_desktop_icons(canvas: &mut GuiCanvas, selected_icon: DesktopIcon) {
     canvas.fill_rect(77, 154, 4, 3, (0x1E, 0x29, 0x3B));
     // Tên Icon
     canvas.draw_text(24, 164, "Easy Notepad", (0xFF, 0xFF, 0xFF), bg2);
+    serial_println!("[GUI] draw_desktop_icons done");
 }
 
 // Vẽ nền Desktop và 2 Icon: My Computer & Easy Notepad
@@ -103,8 +108,11 @@ pub fn draw_desktop(
     screen_h: usize,
     selected_icon: DesktopIcon,
 ) {
+    serial_println!("[GUI] draw_desktop start");
     canvas.fill_rect(0, 0, screen_w, screen_h, (0x18, 0x28, 0x38));
+    serial_println!("[GUI] fill_rect done");
     draw_desktop_icons(canvas, selected_icon);
+    serial_println!("[GUI] draw_desktop_icons done");
 }
 
 // Vẽ riêng ô nhập text popup (Dirty-Rect)
@@ -1148,9 +1156,12 @@ impl EasyExplorer {
 
     // Vẽ toàn cảnh Desktop, các Icon và Cửa sổ hiện hành (Tối ưu Dirty-Rect siêu tốc)
     pub fn render_scene(&mut self, canvas: &mut GuiCanvas, fs: &RamFileSystem) -> (usize, usize, usize, usize) {
+        serial_println!("[GUI] render_scene start");
         if self.needs_full_redraw || !self.has_moved {
             // Vẽ toàn bộ màn hình Desktop khi vừa khởi động, đổi trạng thái hoặc đóng mở cửa sổ
+            serial_println!("[GUI] calling draw_desktop");
             draw_desktop(canvas, self.screen_w, self.screen_h, self.selected_desktop_icon);
+            serial_println!("[GUI] draw_desktop done");
             self.needs_full_redraw = false;
         } else {
             // KHI KÉO THẢ: CHỈ xóa đúng vùng cửa sổ cũ trước đó bằng màu nền Desktop (SIÊU TỐC!)

@@ -1,0 +1,29 @@
+[2026-12-04 21:58:34] Log items (comma separated):
+[2026-12-04 21:58:34] out_asm         show generated host assembly code for each compiled TB
+[2026-12-04 21:58:34] in_asm          show target assembly code for each compiled TB
+[2026-12-04 21:58:34] op              show micro ops for each compiled TB
+[2026-12-04 21:58:34] op_opt          show micro ops after optimization
+[2026-12-04 21:58:34] op_ind          show micro ops before indirect lowering
+[2026-12-04 21:58:34] op_plugin       show micro ops before plugin injection
+[2026-12-04 21:58:34] int             show interrupts/exceptions in short format
+[2026-12-04 21:58:34] exec            show trace before each executed TB (lots of logs)
+[2026-12-04 21:58:34] cpu             show CPU registers before entering a TB (lots of logs)
+[2026-12-04 21:58:34] fpu             include FPU registers in the 'cpu' logging
+[2026-12-04 21:58:34] mmu             log MMU-related activities
+[2026-12-04 21:58:34] pcall           x86 only: show protected mode far calls/returns/exceptions
+[2026-12-04 21:58:34] cpu_reset       show CPU state before CPU resets
+[2026-12-04 21:58:34] unimp           log unimplemented functionality
+[2026-12-04 21:58:34] guest_errors    log when the guest OS does something invalid (eg accessing a
+[2026-12-04 21:58:34] non-existent register)
+[2026-12-04 21:58:34] page            dump pages at beginning of user mode emulation
+[2026-12-04 21:58:34] nochain         do not chain compiled TBs so that "exec" and "cpu" show
+[2026-12-04 21:58:34] complete traces
+[2026-12-04 21:58:34] plugin          output from TCG plugins
+[2026-12-04 21:58:34] strace          log every user-mode syscall, its input, and its result
+[2026-12-04 21:58:34] tid             open a separate log file per thread; filename must contain '%d'
+[2026-12-04 21:58:34] vpu             include VPU registers in the 'cpu' logging
+[2026-12-04 21:58:34] invalid_mem     log invalid memory accesses
+[2026-12-04 21:58:34] trace:PATTERN   enable trace events
+
+[2026-12-04 21:58:34] Use "-d trace:help" to get a list of trace events.
+

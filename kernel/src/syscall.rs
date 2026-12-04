@@ -1,5 +1,6 @@
 use core::arch::global_asm;
 use crate::serial_println;
+use crate::trace;
 
 pub const SYS_PRINT: u64 = 1;
 pub const SYS_YIELD: u64 = 2;
@@ -102,8 +103,11 @@ global_asm!(
 
 /// Bộ điều phối System Call của Kernel
 #[no_mangle]
-pub extern "C" fn syscall_dispatcher(id: u64, arg1: u64, arg2: u64, _arg3: u64) -> u64 {
-    match id {
+pub extern "C" fn syscall_dispatcher(id: u64, arg1: u64, arg2: u64, arg3: u64) -> u64 {
+    // Ghi trace: syscall bắt đầu
+    trace::trace_syscall_enter(id, arg1, arg2, arg3);
+
+    let ret = match id {
         SYS_PRINT => {
             let str_ptr = arg1 as *const u8;
             let len = arg2 as usize;
@@ -123,6 +127,7 @@ pub extern "C" fn syscall_dispatcher(id: u64, arg1: u64, arg2: u64, _arg3: u64) 
         }
         SYS_EXIT => {
             serial_println!("[SYSCALL SYS_EXIT] Tien trinh Ring 3 ket thuc voi ma thoat: {}", arg1);
+            trace::trace_syscall_exit(arg1); // trace exit code before potentially noreturn
             unsafe {
                 if crate::context::KERNEL_RETURN_RSP != 0 {
                     let kernel_rsp = crate::context::KERNEL_RETURN_RSP;
@@ -157,7 +162,14 @@ pub extern "C" fn syscall_dispatcher(id: u64, arg1: u64, arg2: u64, _arg3: u64) 
             serial_println!("[SYSCALL] Yeu cau System Call khong xac dinh: ID={}", id);
             u64::MAX
         }
+    };
+
+    // Ghi trace: syscall kết quả trả về (trừ SYS_EXIT đã dùng noreturn)
+    if id != SYS_EXIT {
+        trace::trace_syscall_exit(ret);
     }
+
+    ret
 }
 
 /// Khởi tạo các thanh ghi MSR cho System Call (IA32_EFER, IA32_STAR, IA32_LSTAR, IA32_FMASK)

@@ -7,6 +7,8 @@ mod fs;
 mod canvas;
 mod ps2;
 mod explorer;
+mod trace;
+mod replayer;
 pub mod memory;
 pub mod gdt;
 pub mod interrupts;
@@ -24,6 +26,47 @@ use crate::fs::RamFileSystem;
 use crate::ps2::Ps2Controller;
 use crate::explorer::EasyExplorer;
 
+// RamFileSystem chua [FsNode; 64] voi moi FsNode co content: [u8; 512]
+// => Khoang luong ~37 KB neu tao tren stack. Khai bao static voi gia tri khoi tao const
+// (toan bo du lieu o data section, khong bo nho stack) de tranh tran stack nhien gay Double Fault.
+static mut RAM_FS: RamFileSystem = RamFileSystem {
+    nodes: [FsNode::empty(); MAX_NODES],
+};
+
+fn ram_fs() -> &'static mut RamFileSystem {
+    unsafe { &mut RAM_FS }
+}
+
+fn init_ram_fs() {
+    unsafe {
+        RAM_FS.nodes[0].used = true;
+        RAM_FS.nodes[0].is_dir = true;
+        RAM_FS.nodes[0].set_name("Root");
+        RAM_FS.nodes[0].parent = 0;
+        let sys_id = RAM_FS.create_folder(0, "System").unwrap_or(0);
+        RAM_FS.create_folder(sys_id, "Drivers");
+        RAM_FS.create_folder(sys_id, "Boot");
+        let doc_id = RAM_FS.create_folder(0, "Documents").unwrap_or(0);
+        RAM_FS.create_file(
+            doc_id,
+            "readme.txt",
+            b"Chao mung den voi MyRustOS!\nDay la trinh soan thao Easy Notepad.\nGo van ban va nhan Ctrl+S de luu lai.\nChuc ban co trai nghiem tuyet voi!",
+        );
+        RAM_FS.create_file(
+            doc_id,
+            "todo.txt",
+            b"- Nang cap GUI va Dirty-Rect\n- Them Easy Notepad\n- Ho tro phim tat Ctrl+S\n- Thu nghiem he thong file RAM",
+        );
+        RAM_FS.create_folder(0, "Projects");
+        RAM_FS.create_folder(0, "Games");
+        RAM_FS.create_file(
+            0,
+            "welcome.txt",
+            b"He dieu hanh MyRustOS (Rust Nightly no_std).\nNhan phim 'F' hoac click '+ File [F]' de tao file moi.\nNhan Enter de mo file vao Notepad!",
+        );
+    }
+}
+
 pub static BOOTLOADER_CONFIG: BootloaderConfig = {
     let mut config = BootloaderConfig::new_default();
     config.kernel_stack_size = 128 * 1024;
@@ -34,21 +77,31 @@ pub static BOOTLOADER_CONFIG: BootloaderConfig = {
 entry_point!(kernel_main, config = &BOOTLOADER_CONFIG);
 
 fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
+    // Su dung stack cua bootloader (RSP da duoc bootloader thiet lap hop luc nhay den kernel_main).
+    // Vung nay da duoc bootloader anh xa, nen su dung duoc toan bo thoi gian chay kernel.
+    // Khong chuyen RSP sau memory::init() vi do lam sai cac con tro den bien o stack cu
+    // (vi du: &mut mapper duoc toan bo tai vi tri cu, sau mov rsp thi dia chi sai).
+    // Stack duoc map trong memory::init() duoc TSS su dung (RSP0) khi co ngat / SYSRET.
+
     serial::init();
     serial_println!("[OK] Khoi dong Kernel x86_64 MyRustOS...");
 
     // 1. Khởi tạo GDT & TSS (Ring 0 & Ring 3 segments, Double Fault IST)
     gdt::init();
+    serial_println!("[DEBUG] GDT init xong");
 
     // 2. Khởi tạo IDT và đăng ký Exception Handlers (#BP, #DF, #GP, #PF)
     interrupts::init();
+    serial_println!("[DEBUG] IDT init xong");
 
     // 3. Thiết lập MSR cho cơ chế System Call (IA32_LSTAR, STAR, FMASK, EFER)
     syscall::init();
+    serial_println!("[DEBUG] Syscall init xong");
 
     // 4. Khởi tạo hệ thống bộ nhớ ảo, bảng phân trang 4 cấp, ánh xạ Higher-Half và Frame Allocator
     let phys_mem_offset = boot_info.physical_memory_offset.into_option();
     let mut mapper = memory::init(&boot_info.memory_regions, phys_mem_offset);
+    serial_println!("[DEBUG] Memory init xong");
 
     // 5. Khởi chạy thử nghiệm Task 03B: IA-32e Compatibility Mode (Ring 3 32-bit)
     if let Some(offset) = phys_mem_offset {
@@ -62,48 +115,106 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
         // test_ring3_page_fault(&mut mapper, phys_offset_virt);
 
         // 7. Thử nghiệm phân tích và nạp file thực thi PE 64-bit (.exe) vào bộ nhớ ảo
-        match pe_loader::load_pe_binary(pe_loader::SAMPLE_WINDOWS_EXE, &mut mapper, phys_offset_virt) {
-            Ok(loaded) => {
-                serial_println!(
-                    "[PE TEST] Da san sang thuc thi PE EntryPoint: 0x{:016X}",
-                    loaded.entry_point.as_u64()
-                );
-                // Khởi tạo stack cho tiến trình PE
-                let stack_base = x86_64::VirtAddr::new(0x0000_0000_6000_0000);
-                let stack_size: u64 = 16 * 1024;
-                let flags = x86_64::structures::paging::PageTableFlags::PRESENT
-                    | x86_64::structures::paging::PageTableFlags::WRITABLE
-                    | x86_64::structures::paging::PageTableFlags::USER_ACCESSIBLE;
+        //    Với hệ thống Binary Trace (.BIE): bật ghi trace trước khi chạy, sau đó replay lại.
+        {
+            // Bật ghi trace trước khi chạy chương trình
+            trace::TRACE_RECORDER.lock().enable();
 
-                {
-                    let mut allocator = memory::FRAME_ALLOCATOR.lock();
-                    for p in 0..(stack_size / 4096) {
-                        if let Some(frame) = allocator.allocate_frame() {
-                            let page = x86_64::structures::paging::Page::containing_address(stack_base + p * 4096);
-                            unsafe {
-                                let _ = mapper.map_to(page, frame, flags, &mut *allocator);
-                                memory::ensure_user_accessible_hierarchy(phys_offset_virt, page);
+            match pe_loader::load_pe_binary(pe_loader::SAMPLE_WINDOWS_EXE, &mut mapper, phys_offset_virt) {
+                Ok(loaded) => {
+                    serial_println!(
+                        "[PE TEST] Da san sang thuc thi PE EntryPoint: 0x{:016X}",
+                        loaded.entry_point.as_u64()
+                    );
+                    // Khởi tạo stack cho tiến trình PE
+                    let stack_base = x86_64::VirtAddr::new(0x0000_0000_6000_0000);
+                    let stack_size: u64 = 16 * 1024;
+                    let flags = x86_64::structures::paging::PageTableFlags::PRESENT
+                        | x86_64::structures::paging::PageTableFlags::WRITABLE
+                        | x86_64::structures::paging::PageTableFlags::USER_ACCESSIBLE;
+
+                    {
+                        let mut allocator = memory::FRAME_ALLOCATOR.lock();
+                        for p in 0..(stack_size / 4096) {
+                            if let Some(frame) = allocator.allocate_frame() {
+                                let page = x86_64::structures::paging::Page::containing_address(stack_base + p * 4096);
+                                unsafe {
+                                    let _ = mapper.map_to(page, frame, flags, &mut *allocator);
+                                    memory::ensure_user_accessible_hierarchy(phys_offset_virt, page);
+                                }
                             }
                         }
                     }
-                }
 
-                let user_stack_top = stack_base + stack_size - 16;
-                serial_println!("[PE TEST] Chuyen quyen xuong Ring 3 de chay file .EXE...");
-                unsafe {
-                    let user_cs = (gdt::GDT.1.user_code.0 | 3) as u64;
-                    let user_ss = (gdt::GDT.1.user_data.0 | 3) as u64;
-                    context::jump_to_user_mode(
-                        loaded.entry_point.as_u64(),
-                        user_stack_top.as_u64(),
-                        user_cs,
-                        user_ss,
-                    );
+                    let user_stack_top = stack_base + stack_size - 16;
+                    serial_println!("[PE TEST] Chuyen quyen xuong Ring 3 de chay file .EXE (co ghi trace)...");
+                    unsafe {
+                        let user_cs = (gdt::GDT.1.user_code.0 | 3) as u64;
+                        let user_ss = (gdt::GDT.1.user_data.0 | 3) as u64;
+                        context::jump_to_user_mode(
+                            loaded.entry_point.as_u64(),
+                            user_stack_top.as_u64(),
+                            user_cs,
+                            user_ss,
+                        );
+                    }
+                    serial_println!("[PE TEST] File .EXE da chay xong. Tat ghi trace.");
+
+                    // Tat ghi trace sau khi chuong trình ket thuc (SYS_EXIT)
+                    trace::TRACE_RECORDER.lock().disable();
+
+                    // --- LUU TRACE VAO FILE .BIE (RAM FileSystem) ---
+                    init_ram_fs();
+                    let fs = ram_fs();
+                    let sys_id = fs.nodes.iter().position(|n| n.used && n.get_name() == "System").unwrap_or(0);
+                    let mut file_id: usize = 0;
+                    if let Some(id) = trace::save_trace_to_fs(fs, sys_id, "sample.bie") {
+                        file_id = id;
+                        serial_println!("[BIE] Da dong goi trace thanh file 'System/sample.bie' (node #{}).", file_id);
+                    } else {
+                        serial_println!("[BIE LOI] Khong the luu trace vao file!");
+                    }
+
+                    // --- REPLAY TRACE (chay lai ma da ghi, khong can kernel goc) ---
+                    serial_println!("[BIE] Bat dau replay trace tu bo nho...");
+                    let rec = trace::TRACE_RECORDER.lock();
+                    let mut replayer = replayer::TraceReplayer::from_recorder(&rec);
+                    let result = replayer.replay();
+                    drop(rec);
+                    match result {
+                        replayer::ReplayResult::Success => {
+                            serial_println!("[BIE] Replay thanh cong! Chay lai ma nhi phan khong can kernel goc.");
+                        }
+                        replayer::ReplayResult::Error(e) => {
+                            serial_println!("[BIE LOI] Replay that bai: {}", e);
+                        }
+                    }
+
+                    // --- REPLAY LẠI TỪ FILE .BIE ĐÃ LƯU (giả lập tải từ đĩa) ---
+                    serial_println!("[BIE] Bat dau replay tu file 'System/sample.bie' da luu...");
+                    let loaded_rec = trace::load_trace_from_fs(fs, file_id);
+                    match loaded_rec {
+                        Ok(rec) => {
+                            let mut replayer = replayer::TraceReplayer::from_recorder(&rec);
+                            let result = replayer.replay();
+                            match result {
+                                replayer::ReplayResult::Success => {
+                                    serial_println!("[BIE] Replay tu file thanh cong!");
+                                }
+                                replayer::ReplayResult::Error(e) => {
+                                    serial_println!("[BIE LOI] Replay tu file that bai: {}", e);
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            serial_println!("[BIE LOI] Khong tai duoc trace tu file: {}", e);
+                        }
+                    }
                 }
-                serial_println!("[PE TEST] File .EXE da chay va thoat thanh cong!");
-            }
-            Err(e) => {
-                serial_println!("[PE LOI] Khong the nap file PE: {}", e);
+                Err(e) => {
+                    trace::TRACE_RECORDER.lock().disable();
+                    serial_println!("[PE LOI] Khong the nap file PE: {}", e);
+                }
             }
         }
     }
@@ -116,14 +227,14 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
 
     let back_buf = unsafe { &mut *core::ptr::addr_of_mut!(BACK_BUFFER) };
     let mut canvas = GuiCanvas::new(vram, back_buf, info);
-    let mut fs = RamFileSystem::new();
+    let fs = ram_fs();
 
     let screen_w = canvas.info.width;
     let screen_h = canvas.info.height;
     let mut explorer = EasyExplorer::new(screen_w, screen_h);
 
     // Vẽ toàn cảnh Desktop & Window lần đầu và đẩy lên toàn bộ VRAM
-    explorer.render_scene(&mut canvas, &fs);
+    explorer.render_scene(&mut canvas, fs);
     canvas.present_full();
 
     let mut ps2 = Ps2Controller::new(screen_w, screen_h);
@@ -137,7 +248,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
         while let Some(event) = ps2.poll() {
             explorer.handle_event(
                 event,
-                &mut fs,
+                fs,
                 &mut need_window_redraw,
                 &mut need_input_only_redraw,
                 &mut need_cursor_redraw,
@@ -147,7 +258,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
         // 2. Thực hiện Render thông minh theo từng mức độ (Dirty-Rect)
         if need_window_redraw {
             let old_cur = canvas.restore_cursor_bg();
-            let (dx, dy, dw, dh) = explorer.render_scene(&mut canvas, &fs);
+            let (dx, dy, dw, dh) = explorer.render_scene(&mut canvas, fs);
             canvas.draw_cursor(ps2.mouse_x, ps2.mouse_y);
 
             // Copy vùng thay đổi lên VRAM (Dirty-Rect)

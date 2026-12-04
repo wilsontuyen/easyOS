@@ -1,0 +1,109 @@
+[2026-12-05 00:12:02] INFO : Framebuffer info: FrameBufferInfo { byte_len: 2764800, width: 1280, height: 720, pixel_format: Bgr, bytes_per_pixel: 3, stride: 1280 }
+[2026-12-05 00:12:02] INFO : 4th Stage
+[2026-12-05 00:12:02] INFO : BiosInfo { stage_4: Region { start: 130000, len: 24fe8 }, kernel: Region { start: 1000000, len: 1de2b8 }, ramdisk: Region { start: 11df000, len: 0 }, config_file: Region { start: 11df000, len: 0 }, last_used_addr: 11defff, framebuffer: BiosFramebufferInfo { region: Region { start: fd000000, len: 2a3000 }, width: 500, height: 2d0, bytes_per_pixel: 3, stride: 500, pixel_format: Bgr }, memory_map_addr: 1207c, memory_map_len: 7 }
+[2026-12-05 00:12:02] INFO : BIOS boot
+[2026-12-05 00:12:02] INFO : Elf file loaded at Pointer {
+[2026-12-05 00:12:02]     addr: 0x0000000001000000,
+[2026-12-05 00:12:02]     metadata: 1958584,
+[2026-12-05 00:12:02] }
+[2026-12-05 00:12:02] INFO : virtual_address_offset: 0x10000000000
+[2026-12-05 00:12:02] INFO : Handling Segment: Ph64(ProgramHeader64 { type_: Ok(Load), flags: Flags(4), offset: 0, virtual_addr: 0, physical_addr: 0, file_size: 13ec4, mem_size: 13ec4, align: 1000 })
+[2026-12-05 00:12:02] INFO : Handling Segment: Ph64(ProgramHeader64 { type_: Ok(Load), flags: Flags(5), offset: 13ed0, virtual_addr: 14ed0, physical_addr: 14ed0, file_size: 292df, mem_size: 292df, align: 1000 })
+[2026-12-05 00:12:02] INFO : Handling Segment: Ph64(ProgramHeader64 { type_: Ok(Load), flags: Flags(6), offset: 3d1b0, virtual_addr: 3f1b0, physical_addr: 3f1b0, file_size: 9e78, mem_size: ae50, align: 1000 })
+[2026-12-05 00:12:02] INFO : Mapping bss section
+[2026-12-05 00:12:02] INFO : Handling Segment: Ph64(ProgramHeader64 { type_: Ok(Load), flags: Flags(6), offset: 47030, virtual_addr: 4a030, physical_addr: 4a030, file_size: 49f20, mem_size: 837190, align: 1000 })
+[2026-12-05 00:12:02] INFO : Mapping bss section
+[2026-12-05 00:12:02] INFO : Entry point at: 0x1000002f260
+[2026-12-05 00:12:02] INFO : Creating GDT at PhysAddr(0x1a07000)
+[2026-12-05 00:12:02] INFO : Map framebuffer
+[2026-12-05 00:12:02] INFO : Map physical memory
+[2026-12-05 00:12:02] INFO : Allocate bootinfo
+[2026-12-05 00:12:02] INFO : Create Memory Map
+[2026-12-05 00:12:02] INFO : Create bootinfo
+[2026-12-05 00:12:02] INFO : Jumping to kernel entry point at VirtAddr(0x1000002f260)
+[2026-12-05 00:12:02] [OK] Khoi dong Kernel x86_64 MyRustOS...
+[2026-12-05 00:12:02] [GDT] Da khoi tao GDT & TSS: KCode=0x8, KData=0x10, UData=0x1B, UCode=0x23, UCode32=0x2B, TSS=0x30
+[2026-12-05 00:12:02] [DEBUG] GDT init xong
+[2026-12-05 00:12:02] [IDT] Da khoi tao IDT va dang ky cac Exception Handlers thanh cong (kem int 0x80 DPL=3)
+[2026-12-05 00:12:02] [DEBUG] IDT init xong
+[2026-12-05 00:12:02] [SYSCALL] Da thiet lap IA32_LSTAR=0x10000026D48, IA32_STAR da kich hoat cho Ring 3!
+[2026-12-05 00:12:02] [DEBUG] Syscall init xong
+[2026-12-05 00:12:02] ========== [MEMORY MAP (bootloader_api)] ==========
+[2026-12-05 00:12:02]   [00] 0x0000000000 - 0x000009FC00 |    639 KiB | Usable (RAM Kha Dung)
+[2026-12-05 00:12:02]   [01] 0x000009FC00 - 0x00000A0000 |      1 KiB | Reserved (System / ACPI / MMIO)
+[2026-12-05 00:12:02]   [02] 0x00000F0000 - 0x0000100000 |     64 KiB | Reserved (System / ACPI / MMIO)
+[2026-12-05 00:12:02]   [03] 0x0000100000 - 0x0001000000 |  15360 KiB | Usable (RAM Kha Dung)
+[2026-12-05 00:12:02]   [04] 0x0001000000 - 0x00011DF000 |   1916 KiB | Reserved (Bootloader)
+[2026-12-05 00:12:02]   [05] 0x00011DF000 - 0x0001E16000 |  12508 KiB | Reserved (Bootloader)
+[2026-12-05 00:12:02]   [06] 0x0001E16000 - 0x001FFE0000 | 493352 KiB | Usable (RAM Kha Dung)
+[2026-12-05 00:12:02]   [07] 0x001FFE0000 - 0x0020000000 |    128 KiB | Reserved (System / ACPI / MMIO)
+[2026-12-05 00:12:02]   [08] 0x00FFFC0000 - 0x0100000000 |    256 KiB | Reserved (System / ACPI / MMIO)
+[2026-12-05 00:12:02]   [09] 0xFD00000000 - 0x10000000000 | 12582912 KiB | Reserved (System / ACPI / MMIO)
+[2026-12-05 00:12:02] [MEM] Tong Usable RAM: 497 MiB | Reserved/System: 12302 MiB
+[2026-12-05 00:12:02] ====================================================
+[2026-12-05 00:12:02] [MEM] Physical Frame Allocator (Bitmap) san sang: Usable = 127336 frames (509344 KiB), Free = 127336 frames
+[2026-12-05 00:12:02] [MEM] Bang phan trang 4 cap (PML4, PDPT, PD, PT) da duoc thiet lap tai PhysMemOffset: 0x0000028000000000
+[2026-12-05 00:12:02] [MEM] Anh xa Higher-Half thanh cong: Virt 0x0000010000000000 -> Phys 0x0000000000000000 (256 MiB)
+[2026-12-05 00:12:02] [MEM] Kernel stack page duoc map: Virt 0x0000010000FFF000 -> Phys PhysAddr(0x7c000)
+[2026-12-05 00:12:02] [MEM] Kernel stack page duoc map: Virt 0x0000010001000000 -> Phys PhysAddr(0x7d000)
+[2026-12-05 00:12:02] [MEM] Double Fault IST stack page duoc map: Virt 0x00000100002FF000 -> Phys PhysAddr(0x7e000)
+[2026-12-05 00:12:02] [MEM] Double Fault IST stack page duoc map: Virt 0x0000010000300000 -> Phys PhysAddr(0x7f000)
+[2026-12-05 00:12:02] [DEBUG] Memory init xong
+[2026-12-05 00:12:02] ====================================================
+[2026-12-05 00:12:02] [TASK 03B] Bat dau kiem thu IA-32e Compatibility Mode (Ring 3 32-bit)...
+[2026-12-05 00:12:02] [TASK 03B] Chuyen CPU sang Compatibility Mode: EIP=0x20000000, ESP=0x30000FF0, CS=0x002B, SS=0x001B...
+[2026-12-05 00:12:02] ================ [INT 0x80: COMPATIBILITY MODE PING] ================
+[2026-12-05 00:12:02]   Nguon phat            : IA-32e Compatibility Mode (Ring 3)
+[2026-12-05 00:12:02]   Ma lenh yeu cau (EAX) : 0x00000001
+[2026-12-05 00:12:02]   Du lieu truyen  (EBX) : 0x12345678
+[2026-12-05 00:12:02]   Code Segment    (CS)  : 0x002B (User Code 32-bit, DPL=3)
+[2026-12-05 00:12:02]   Stack Segment   (SS)  : 0x001B (User Data, DPL=3)
+[2026-12-05 00:12:02]   Return EIP            : 0x2000000C
+[2026-12-05 00:12:02]   Return ESP            : 0x30000FF0
+[2026-12-05 00:12:02]   RFLAGS                : 0x0000000000000002
+[2026-12-05 00:12:02]   Hanh dong             : Ghi nhan su kien va thuc hien IRETQ tro ve ma 32-bit...
+[2026-12-05 00:12:02] ======================================================================
+[2026-12-05 00:12:02] ================ [INT 0x80: COMPATIBILITY MODE EXIT] ================
+[2026-12-05 00:12:02]   Ma lenh ket thuc (EAX): 0x00000002
+[2026-12-05 00:12:02]   Gia tri EBX nhan duoc : 0x12345679
+[2026-12-05 00:12:02]   Kiem tra lenh 32-bit  : HOP LE! Lenh 32-bit 'inc ebx' (opcode 0x43) da tang EBX tu 0x12345678 len 0x12345679.
+[2026-12-05 00:12:02]   Hanh dong             : Hoan tat chu trinh 32-bit, tro ve an toan 64-bit Kernel!
+[2026-12-05 00:12:02] ======================================================================
+[2026-12-05 00:12:02] [TASK 03B] Kiem thu thanh cong! Da tro ve 64-bit Kernel an toan!
+[2026-12-05 00:12:02] ====================================================
+[2026-12-05 00:12:02] ====================================================
+[2026-12-05 00:12:02] [PROCESS] Dang tao va thiet lap tien trinh User Mode (Ring 3)...
+[2026-12-05 00:12:02] [PROCESS] Da nap 113 bytes ma nguoi dung vao Virt 0x0000000040000000 (Phys 0x0000000000084000)
+[2026-12-05 00:12:02] [PROCESS] Da khoi tao User Stack tai Virt 0x0000000050000000 -> Top 0x0000000050003FF0
+[2026-12-05 00:12:02] [PROCESS] Tien trinh #1 'sample_user_task' san sang. Chuyen quyen tu Ring 0 sang Ring 3 bang lenh IRETQ...
+[2026-12-05 00:12:02] ====================================================
+[2026-12-05 00:12:02] [SYSCALL SYS_PRINT] [USER MODE (Ring 3)] Goi Syscall sys_print thanh cong tu x86_64!
+[2026-12-05 00:12:02] [SYSCALL SYS_YIELD] Tien trinh yeu cau nhuong CPU.
+[2026-12-05 00:12:02] [SYSCALL SYS_EXIT] Tien trinh Ring 3 ket thuc voi ma thoat: 0
+[2026-12-05 00:12:02] ====================================================
+[2026-12-05 00:12:02] [PROCESS] Tien trinh Ring 3 da thoat sach se. Da chuyen quyen an toan ve Kernel (Ring 0)!
+[2026-12-05 00:12:02] ====================================================
+[2026-12-05 00:12:02] [TRACE] Recorder da bat ghi.
+[2026-12-05 00:12:02] ================ [PE BINARY LOADER] ================
+[2026-12-05 00:12:02] [PE] ImageBase: 0x0000000040000000 | EntryPoint RVA: 0x00001000 (Virt: 0x0000000040001000)
+[2026-12-05 00:12:02] [PE] SizeOfImage: 8 KiB | So luong Section: 1
+[2026-12-05 00:12:02]   [0] .text    | RVA 0x00001000 -> Virt 0x0000000040001000 | Size: 128 B (1 trang)
+[2026-12-05 00:12:02]   [PE] Da chep 107 bytes tu file offset 0x200 vao RAM Virt 0x0000000040001000
+[2026-12-05 00:12:02] ====================================================
+[2026-12-05 00:12:02] [PE] Nap thanh cong file PE 64-bit vao RAM! EntryPoint: 0x0000000040001000
+[2026-12-05 00:12:02] [PE TEST] Da san sang thuc thi PE EntryPoint: 0x0000000040001000
+[2026-12-05 00:12:02] [PE TEST] Chuyen quyen xuong Ring 3 de chay file .EXE (co ghi trace)...
+[2026-12-05 00:12:02] [SYSCALL SYS_PRINT] [PE LOADER (Ring 3)] Chay file .EXE 64-bit thanh cong!
+[2026-12-05 00:12:02] [SYSCALL SYS_EXIT] Tien trinh Ring 3 ket thuc voi ma thoat: 0
+[2026-12-05 00:12:02] [PE TEST] File .EXE da chay xong. Tat ghi trace.
+[2026-12-05 00:12:02] [TRACE] Recorder da tat.
+[2026-12-05 00:12:02] !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
+[2026-12-05 00:12:02] !!!!!!!!!! [FATAL EXCEPTION #DF: DOUBLE FAULT] !!!!!!!!!!!!!!
+[2026-12-05 00:12:02] !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
+[2026-12-05 00:12:02]   Error Code: 0
+[2026-12-05 00:12:02]   Instruction Pointer (RIP): 0x0000010000015C51
+[2026-12-05 00:12:02]   Code Segment (CS): 0x0008 | CPU Flags (RFLAGS): 0x0000000000000006
+[2026-12-05 00:12:02]   Stack Pointer (RSP): 0x0000018000000378 | Stack Segment (SS): 0x0010
+[2026-12-05 00:12:02]   Ngan xep duoc su dung: IST (Interrupt Stack Table) rieng biet
+[2026-12-05 00:12:02]   He thong buoc phai dung lai (HALT) de phong ngua Triple Fault.
+[2026-12-05 00:12:02] !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
