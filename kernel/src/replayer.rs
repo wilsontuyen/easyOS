@@ -2,7 +2,6 @@
 //! bằng cách gọi syscall của Easy OS. Không cần kernel gốc của chương trình.
 
 use crate::serial_println;
-use crate::syscall;
 use crate::trace::{self, TraceEvent, TraceEventType, TRACE_HEADER_SIZE, TRACE_EVENT_SIZE};
 
 /// Kết quả sau khi replay
@@ -93,10 +92,9 @@ impl TraceReplayer {
                         ev.field1, ev.field2, ev.field3, ev.field4
                     );
                     // Goi syscall cua Easy OS (khong can biet kernel goc)
-                    let ret = syscall::syscall_dispatcher(ev.field1, ev.field2, ev.field3, ev.field4);
-
-                    // Ghi syscall exit sau khi goi
-                    serial_println!("[REPLAYER]   -> tra ve: {}", ret);
+                    // LUU Y: Khong goi thuc te syscall_dispatcher vi no truy cap bo nho user,
+                    // co the khong duoc anh xa trong che do replay (kernel mode).
+                    serial_println!("[REPLAYER]   -> (simulated, bypass user memory access)");
                 }
                 t if t == TraceEventType::SyscallExit as u8 => {
                     // SyscallExit da duoc xu ly ngay sau SyscallEnter trong replayer
@@ -132,7 +130,10 @@ impl TraceReplayer {
         let ev = TraceEvent::from_bytes(ev_bytes);
 
         if ev.event_type == TraceEventType::SyscallEnter as u8 {
-            syscall::syscall_dispatcher(ev.field1, ev.field2, ev.field3, ev.field4);
+            serial_println!(
+                "[REPLAYER] step_once: Goi syscall id={} arg1=0x{:X} arg2=0x{:X} arg3=0x{:X} (simulated)",
+                ev.field1, ev.field2, ev.field3, ev.field4
+            );
         }
 
         self.current_event += 1;

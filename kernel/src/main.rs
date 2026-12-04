@@ -22,7 +22,7 @@ use bootloader_api::{entry_point, BootInfo, BootloaderConfig};
 use x86_64::structures::paging::{FrameAllocator, Mapper};
 
 use crate::canvas::{GuiCanvas, BACK_BUFFER, CURSOR_H, CURSOR_W};
-use crate::fs::RamFileSystem;
+use crate::fs::{FsNode, MAX_NODES, RamFileSystem};
 use crate::ps2::Ps2Controller;
 use crate::explorer::EasyExplorer;
 

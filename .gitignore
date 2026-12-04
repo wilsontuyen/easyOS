@@ -1,3 +1,6 @@
 /target
 *.img
 *.bin
+
+# Không commit thư mục log (ghi tạm thời, có timestamps)
+Logs/
