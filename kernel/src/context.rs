@@ -47,6 +47,20 @@ impl CpuContext {
 #[no_mangle]
 pub static mut KERNEL_RETURN_RSP: u64 = 0;
 
+// --- Static dùng cho cooperative yield (SYS_YIELD) ---
+/// Lưu user RIP khi vào syscall (được syscall_entry ghi trước khi gọi dispatcher)
+#[no_mangle]
+pub static mut SAVED_USER_RIP: u64 = 0;
+/// Lưu user RFLAGS khi vào syscall
+#[no_mangle]
+pub static mut SAVED_USER_RFLAGS: u64 = 0;
+/// Cờ yêu cầu yield (1 = có yield, 0 = không)
+#[no_mangle]
+pub static mut YIELD_REQUESTED: u64 = 0;
+/// Con trỏ đến CpuContext của thread mục tiêu sau khi yield
+#[no_mangle]
+pub static mut YIELD_TARGET_CTX: *const CpuContext = core::ptr::null();
+
 // Các hàm Assembly phục vụ chuyển đổi ngữ cảnh
 global_asm!(
     ".global context_switch",
@@ -98,6 +112,30 @@ global_asm!(
     "push 0x2",           // RFLAGS (IF=0, Bit 1=1)
     "push rdx",           // user_cs
     "push rdi",           // user_rip
+    "iretq",
+
+    ".global switch_to_user",
+    "switch_to_user:",
+    // RDI = *const CpuContext của thread mục tiêu
+    // Nạp các thanh ghi đoạn dữ liệu với quyền User (RPL 3)
+    "mov ax, [rdi + 152]",   // ss (offset 152, 16-bit)
+    "mov ds, ax",
+    "mov es, ax",
+    "mov fs, ax",
+    "mov gs, ax",
+
+    // Dựng khung IRETQ trên stack hiện tại: [SS] -> [RSP] -> [RFLAGS] -> [CS] -> [RIP]
+    // Dùng registrer trung gian vì inline asm không ho tro 'ptr' size specifier
+    "mov rax, [rdi + 152]",   // SS
+    "push rax",
+    "mov rax, [rdi + 144]",   // RSP
+    "push rax",
+    "mov rax, [rdi + 136]",   // RFLAGS
+    "push rax",
+    "mov rax, [rdi + 128]",   // CS
+    "push rax",
+    "mov rax, [rdi + 120]",   // RIP
+    "push rax",
     "iretq"
 );
 
@@ -107,6 +145,10 @@ extern "C" {
 
     /// Chuyển ngữ cảnh sang User Mode (Ring 3) bằng lệnh IRETQ
     pub fn jump_to_user_mode(user_rip: u64, user_rsp: u64, user_cs: u64, user_ss: u64);
+
+    /// Chuyển ngữ cảnh sang user mode theo CpuContext (noreturn, iretq).
+    /// Duoc khai bao trong global_asm! o tren.
+    pub fn switch_to_user(ctx: *const CpuContext) -> !;
 }
 
 /// Chuyển ngữ cảnh sang IA-32e Compatibility Mode (Ring 3 32-bit) bằng lệnh IRETQ

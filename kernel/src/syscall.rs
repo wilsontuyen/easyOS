@@ -1,11 +1,18 @@
 use core::arch::global_asm;
+use crate::context::{CpuContext, SAVED_USER_RIP, SAVED_USER_RFLAGS, YIELD_REQUESTED, YIELD_TARGET_CTX};
+use crate::gdt::GDT;
+use crate::log::{log_error, log_info};
 use crate::serial_println;
+use crate::scheduler::{add_thread, SCHEDULER};
+use crate::thread::Thread;
 use crate::trace;
 
 pub const SYS_PRINT: u64 = 1;
 pub const SYS_YIELD: u64 = 2;
 pub const SYS_EXIT: u64 = 3;
 pub const SYS_GETPID: u64 = 4;
+pub const SYS_THREAD_CREATE: u64 = 5;
+pub const SYS_THREAD_EXIT: u64 = 6;
 
 /// MSR constants cho kiến trúc x86_64
 const IA32_EFER: u32 = 0xC000_0080;
@@ -53,6 +60,11 @@ extern "C" {
     fn syscall_entry();
 }
 
+/// Assembly: chuyển ngữ cảnh sang user mode theo CpuContext (noreturn, iretq).
+extern "C" {
+    fn switch_to_user(ctx: *const CpuContext) -> !;
+}
+
 global_asm!(
     ".global syscall_entry",
     "syscall_entry:",
@@ -72,17 +84,30 @@ global_asm!(
     "push r14",
     "push r15",
 
+    // Lưu user RIP / RFLAGS vao static de syscall_dispatcher doc duoc
+    "mov [rip + SAVED_USER_RIP], rcx",
+    "mov [rip + SAVED_USER_RFLAGS], r11",
+
     // 4. Chuẩn bị đối số cho syscall_dispatcher:
     // System V ABI: rdi=id, rsi=arg1, rdx=arg2, rcx=arg3
-    // Lúc này: RAX=id, RDI=arg1, RSI=arg2, RDX=arg3
+    // Luc nay: RAX=id, RDI=arg1, RSI=arg2, RDX=arg3
     "mov rcx, rdx",       // arg3
     "mov rdx, rsi",       // arg2
     "mov rsi, rdi",       // arg1
     "mov rdi, rax",       // id
     "call syscall_dispatcher",
-    // Giá trị trả về của syscall nằm trong RAX
+    // Gia tri tra ve cua syscall nam trong RAX
 
-    // 5. Khôi phục các thanh ghi đã lưu
+    // Kiem tra co yeu cau yield (SYS_YIELD / SYS_THREAD_EXIT)
+    "cmp qword ptr [rip + YIELD_REQUESTED], 0",
+    "je .no_yield",
+
+    // Co yield: nap context thread moi va iretq ve user mode (noreturn)
+    "mov rdi, [rip + YIELD_TARGET_CTX]",
+    "call switch_to_user",
+
+    ".no_yield:",
+    // 5. Khoi phuc cac thanh ghi da luu
     "pop r15",
     "pop r14",
     "pop r13",
@@ -90,14 +115,14 @@ global_asm!(
     "pop rbx",
     "pop rbp",
 
-    // 6. Khôi phục R11 (User RFLAGS) và RCX (User RIP)
+    // 6. Khoi phuc R11 (User RFLAGS) va RCX (User RIP)
     "pop r11",
     "pop rcx",
 
-    // 7. Khôi phục User RSP
+    // 7. Khoi phuc User RSP
     "mov rsp, [rip + USER_RSP_SCRATCH]",
 
-    // 8. Trở về User Mode Ring 3 bằng lệnh sysretq
+    // 8. Tro ve User Mode Ring 3 bang lenh sysretq
     "sysretq"
 );
 
@@ -106,6 +131,13 @@ global_asm!(
 pub extern "C" fn syscall_dispatcher(id: u64, arg1: u64, arg2: u64, arg3: u64) -> u64 {
     // Ghi trace: syscall bắt đầu
     trace::trace_syscall_enter(id, arg1, arg2, arg3);
+
+    // Doc user context da luu boi syscall_entry truoc khi goi dispatcher
+    let user_rip = unsafe { SAVED_USER_RIP };
+    let user_rflags = unsafe { SAVED_USER_RFLAGS };
+    let user_rsp = unsafe { USER_RSP_SCRATCH };
+    let user_cs = (GDT.1.user_code.0 | 3) as u64;
+    let user_ss = (GDT.1.user_data.0 | 3) as u64;
 
     let ret = match id {
         SYS_PRINT => {
@@ -122,74 +154,135 @@ pub extern "C" fn syscall_dispatcher(id: u64, arg1: u64, arg2: u64, arg3: u64) -
             0
         }
         SYS_YIELD => {
-            serial_println!("[SYSCALL SYS_YIELD] Tien trinh yeu cau nhuong CPU.");
-            0
-        }
-        SYS_EXIT => {
-            serial_println!("[SYSCALL SYS_EXIT] Tien trinh Ring 3 ket thuc voi ma thoat: {}", arg1);
-            trace::trace_syscall_exit(arg1); // trace exit code before potentially noreturn
-            unsafe {
-                if crate::context::KERNEL_RETURN_RSP != 0 {
-                    let kernel_rsp = crate::context::KERNEL_RETURN_RSP;
-                    crate::context::KERNEL_RETURN_RSP = 0;
-                    let kdata = crate::gdt::GDT.1.kernel_data.0;
-                    core::arch::asm!(
-                        "mov ds, ax",
-                        "mov es, ax",
-                        "mov fs, ax",
-                        "mov gs, ax",
-                        "mov ss, ax",
-                        "mov rsp, {rsp}",
-                        "pop r15",
-                        "pop r14",
-                        "pop r13",
-                        "pop r12",
-                        "pop rbx",
-                        "pop rbp",
-                        "ret",
-                        in("ax") kdata,
-                        rsp = in(reg) kernel_rsp,
-                        options(noreturn)
-                    );
+            serial_println!("[SYSCALL SYS_YIELD] Thread yeu cau nhuong CPU.");
+            log_info("SYSCALL: SYS_YIELD");
+
+            // Toan bo luoc trinh trong mot lock de tranh deadlock (schedule_next cung lock SCHEDULER)
+            let ctx_ptr = {
+                let mut sched = SCHEDULER.lock();
+                // 1. Luu context thread hien tai (rip/rflags/rsp/cs/ss tu syscall_entry)
+                if let Some(cur_id) = sched.current_id() {
+                    if let Some(t) = sched.thread_by_id_mut(cur_id) {
+                        t.context.rip = user_rip;
+                        t.context.rflags = user_rflags;
+                        t.context.rsp = user_rsp;
+                        t.context.cs = user_cs;
+                        t.context.ss = user_ss;
+                    }
+                }
+                // 2. Chon thread tiep theo (co lock trong method)
+                unsafe { sched.schedule_next() }
+            };
+
+            if let Some(ctx_ptr) = ctx_ptr {
+                unsafe {
+                    YIELD_REQUESTED = 1;
+                    YIELD_TARGET_CTX = ctx_ptr;
                 }
             }
             0
         }
+        SYS_EXIT => {
+            serial_println!("[SYSCALL SYS_EXIT] Thread Ring 3 ket thuc voi ma thoat: {}", arg1);
+            trace::trace_syscall_exit(arg1);
+            log_info("SYSCALL: SYS_EXIT");
+
+            let ctx_ptr = {
+                let mut sched = SCHEDULER.lock();
+                sched.mark_current_terminated();
+                unsafe { sched.schedule_next() }
+            };
+
+            if let Some(ctx_ptr) = ctx_ptr {
+                unsafe {
+                    YIELD_REQUESTED = 1;
+                    YIELD_TARGET_CTX = ctx_ptr;
+                }
+                0
+            } else {
+                // Khong con thread nao de chay, bat ngat va khoi dong GUI (huong 2)
+                unsafe { x86_64::instructions::interrupts::enable(); }
+                if let Some(boot_info) = unsafe { crate::SAVED_BOOT_INFO.take() } {
+                    crate::run_gui(boot_info);
+                }
+                loop {
+                    x86_64::instructions::hlt();
+                }
+            }
+        }
         SYS_GETPID => {
             1
         }
+        SYS_THREAD_CREATE => {
+            // arg1 = entry_point, arg2 = user_stack_top
+            let entry_point = arg1;
+            let stack_top = arg2;
+            let thread = Thread::new(0, "user_thread", entry_point, stack_top, user_cs, user_ss);
+            let tid = add_thread(thread);
+            serial_println!("[SYSCALL SYS_THREAD_CREATE] Tao thread #{}", tid);
+            log_info("SYSCALL: SYS_THREAD_CREATE");
+            tid as u64
+        }
+        SYS_THREAD_EXIT => {
+            serial_println!("[SYSCALL SYS_THREAD_EXIT] Thread hien tai ket thuc.");
+            log_info("SYSCALL: SYS_THREAD_EXIT");
+
+            let ctx_ptr = {
+                let mut sched = SCHEDULER.lock();
+                sched.mark_current_terminated();
+                unsafe { sched.schedule_next() }
+            };
+
+            if let Some(ctx_ptr) = ctx_ptr {
+                unsafe {
+                    YIELD_REQUESTED = 1;
+                    YIELD_TARGET_CTX = ctx_ptr;
+                }
+                0
+            } else {
+                // Khong con thread nao de chay, bat ngat va khoi dong GUI (huong 2)
+                unsafe { x86_64::instructions::interrupts::enable(); }
+                if let Some(boot_info) = unsafe { crate::SAVED_BOOT_INFO.take() } {
+                    crate::run_gui(boot_info);
+                }
+                loop {
+                    x86_64::instructions::hlt();
+                }
+            }
+        }
         _ => {
             serial_println!("[SYSCALL] Yeu cau System Call khong xac dinh: ID={}", id);
+            log_error("SYSCALL: yeu cau khong xac dinh");
             u64::MAX
         }
     };
 
-    // Ghi trace: syscall kết quả trả về (trừ SYS_EXIT đã dùng noreturn)
-    if id != SYS_EXIT {
+    // Ghi trace: syscall ket qua tra ve (tru SYS_EXIT/SYS_THREAD_EXIT/SYS_YIELD da switch context)
+    if id != SYS_EXIT && id != SYS_THREAD_EXIT && id != SYS_YIELD {
         trace::trace_syscall_exit(ret);
     }
 
     ret
 }
 
-/// Khởi tạo các thanh ghi MSR cho System Call (IA32_EFER, IA32_STAR, IA32_LSTAR, IA32_FMASK)
+/// Khoi tao cac thanh ghi MSR cho System Call (IA32_EFER, IA32_STAR, IA32_LSTAR, IA32_FMASK)
 pub fn init() {
     unsafe {
-        // 1. Kích hoạt System Call Extensions (SCE, bit 0) trong IA32_EFER
+        // 1. Kich hoat System Call Extensions (SCE, bit 0) trong IA32_EFER
         let efer = read_msr(IA32_EFER);
         write_msr(IA32_EFER, efer | 1);
 
-        // 2. Cấu hình IA32_STAR:
+        // 2. Cau hinh IA32_STAR:
         // Bits [47:32] = Kernel CS/SS base selector: 0x0008 (Kernel CS = 0x08, Kernel SS = 0x10)
         // Bits [63:48] = User CS/SS base selector: 0x0010 (User SS = (0x10+8)|3 = 0x1B, User CS = (0x10+16)|3 = 0x23)
         let star_val = (0x0010u64 << 48) | (0x0008u64 << 32);
         write_msr(IA32_STAR, star_val);
 
-        // 3. Cấu hình IA32_LSTAR: Địa chỉ điểm vào hàm xử lý syscall_entry
+        // 3. Cau hinh IA32_LSTAR: Dia chi diem vao ham xu ly syscall_entry
         let lstar_val = syscall_entry as *const () as usize as u64;
         write_msr(IA32_LSTAR, lstar_val);
 
-        // 4. Cấu hình IA32_FMASK: Mask cờ ngắt (IF = 0x200) để vô hiệu hóa ngắt tạm thời khi mới vào syscall
+        // 4. Cau hinh IA32_FMASK: Mask co ngat (IF = 0x200) de vo hieu hoa ngat tam thoi khi moi vao syscall
         write_msr(IA32_FMASK, 0x200);
     }
 

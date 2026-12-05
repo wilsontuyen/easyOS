@@ -9,6 +9,10 @@ mod ps2;
 mod explorer;
 mod trace;
 mod replayer;
+mod timer;
+mod thread;
+mod scheduler;
+mod log;
 pub mod memory;
 pub mod gdt;
 pub mod interrupts;
@@ -20,6 +24,9 @@ pub mod pe_loader;
 use core::panic::PanicInfo;
 use bootloader_api::{entry_point, BootInfo, BootloaderConfig};
 use x86_64::structures::paging::{FrameAllocator, Mapper};
+use x86_64::instructions::interrupts as x86_interrupts;
+use crate::context::CpuContext;
+use crate::log::{log_error, log_info};
 
 use crate::canvas::{GuiCanvas, BACK_BUFFER, CURSOR_H, CURSOR_W};
 use crate::fs::{FsNode, MAX_NODES, RamFileSystem};
@@ -67,6 +74,9 @@ fn init_ram_fs() {
     }
 }
 
+/// Luu boot_info de co the khoi dong GUI sau khi het thread (huong 2)
+pub static mut SAVED_BOOT_INFO: Option<&'static mut BootInfo> = None;
+
 pub static BOOTLOADER_CONFIG: BootloaderConfig = {
     let mut config = BootloaderConfig::new_default();
     config.kernel_stack_size = 128 * 1024;
@@ -85,31 +95,194 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
 
     serial::init();
     serial_println!("[OK] Khoi dong Kernel x86_64 MyRustOS...");
+    log_info("Kernel x86_64 MyRustOS bat dau khoi dong");
 
     // 1. Khởi tạo GDT & TSS (Ring 0 & Ring 3 segments, Double Fault IST)
     gdt::init();
     serial_println!("[DEBUG] GDT init xong");
+    log_info("GDT & TSS da khoi tao");
 
-    // 2. Khởi tạo IDT và đăng ký Exception Handlers (#BP, #DF, #GP, #PF)
+    // 1b. Khởi tạo PIC + PIT timer (trước khi load IDT)
+    timer::init();
+    serial_println!("[DEBUG] Timer init xong");
+    log_info("PIC + PIT timer da khoi tao (100 Hz)");
+
+    // 2. Khởi tạo IDT và đăng ký Exception Handlers (#BP, #DF, #GP, #PF) + int 0x80
     interrupts::init();
+
+    // Đăng ký timer IRQ handler vào IDT entry 0x20 SAU KHI IDT đã được load,
+    // để tránh bị interrupts::init() ghi đè toàn bộ IDT (xóa sạch entry 0x20 đã đăng ký).
+    interrupts::set_handler(
+        timer::IDT_TIMER_IRQ as u8,
+        timer::timer_handler as *const () as usize as u64,
+    );
     serial_println!("[DEBUG] IDT init xong");
+    log_info("IDT da khoi tao (exception + int 0x80 + timer IRQ 0x20)");
+
+    // Bat ngat CPU (STI) de timer IRQ co the den CPU va bat dau preemptive scheduling
+    unsafe { x86_interrupts::enable(); }
+    serial_println!("[DEBUG] CPU interrupts enabled (STI)");
+    log_info("CPU ngat duoc bat (STI), timer co the ngat tien trinh");
 
     // 3. Thiết lập MSR cho cơ chế System Call (IA32_LSTAR, STAR, FMASK, EFER)
     syscall::init();
     serial_println!("[DEBUG] Syscall init xong");
+    log_info("MSR System Call (IA32_EFER/STAR/LSTAR/FMASK) da thiet lap");
 
     // 4. Khởi tạo hệ thống bộ nhớ ảo, bảng phân trang 4 cấp, ánh xạ Higher-Half và Frame Allocator
     let phys_mem_offset = boot_info.physical_memory_offset.into_option();
     let mut mapper = memory::init(&boot_info.memory_regions, phys_mem_offset);
     serial_println!("[DEBUG] Memory init xong");
+    log_info("He thong bo nhao ao + Frame Allocator da khoi tao");
 
     // 5. Khởi chạy thử nghiệm Task 03B: IA-32e Compatibility Mode (Ring 3 32-bit)
     if let Some(offset) = phys_mem_offset {
         let phys_offset_virt = x86_64::VirtAddr::new(offset);
         run_task_03b_compat_test(&mut mapper, phys_offset_virt);
 
-        // 6. Khởi chạy thử nghiệm tiến trình ở Ring 3 64-bit (User Mode) bằng IRETQ & gọi System Call
-        process::run_sample_user_process(&mut mapper, phys_offset_virt);
+        // 6. Khởi động đa luồng cooperative: tạo thread mẫu và lay dau tien qua switch_to_user
+        extern "C" {
+            fn user_sample_code_start();
+            fn user_sample_code_end();
+        }
+        let code_start = user_sample_code_start as *const () as usize as u64;
+        let code_len = (user_sample_code_end as *const () as usize) - (user_sample_code_start as *const () as usize);
+
+        // Copy ma user_sample_code vao trang co USER_ACCESSIBLE (giong run_sample_user_process)
+        let mut allocator = memory::FRAME_ALLOCATOR.lock();
+        let code_frame = allocator.allocate_frame().expect("Khong the cap phat frame cho thread code");
+        drop(allocator);
+        let code_page = x86_64::structures::paging::Page::<x86_64::structures::paging::Size4KiB>::containing_address(
+            x86_64::VirtAddr::new(crate::process::USER_CODE_VIRT_ADDR),
+        );
+        let flags = x86_64::structures::paging::PageTableFlags::PRESENT
+            | x86_64::structures::paging::PageTableFlags::WRITABLE
+            | x86_64::structures::paging::PageTableFlags::USER_ACCESSIBLE;
+        let mut allocator = memory::FRAME_ALLOCATOR.lock();
+        unsafe {
+            let _ = mapper.map_to(code_page, code_frame, flags, &mut *allocator);
+            crate::memory::ensure_user_accessible_hierarchy(phys_offset_virt, code_page);
+            let code_dst = (phys_offset_virt + code_frame.start_address().as_u64()).as_mut_ptr::<u8>();
+            let code_src = code_start as *const u8;
+            core::ptr::copy_nonoverlapping(code_src, code_dst, code_len);
+        }
+        drop(allocator);
+
+        // --- MỚI: Ánh xạ 4 trang stack user mode (16 KiB) tại USER_STACK_VIRT_ADDR ---
+        let stack_pages_count = crate::process::USER_STACK_SIZE / 4096;
+        let stack_base_virt = x86_64::VirtAddr::new(crate::process::USER_STACK_VIRT_ADDR);
+        let mut allocator = memory::FRAME_ALLOCATOR.lock();
+        for i in 0..stack_pages_count {
+            let stack_frame = allocator
+                .allocate_frame()
+                .expect("Khong the cap phat frame cho user stack!");
+            let stack_page = x86_64::structures::paging::Page::<
+                x86_64::structures::paging::Size4KiB,
+            >::containing_address(stack_base_virt + (i as u64) * 4096);
+            unsafe {
+                let _ = mapper.map_to(stack_page, stack_frame, flags, &mut *allocator);
+                crate::memory::ensure_user_accessible_hierarchy(phys_offset_virt, stack_page);
+            }
+        }
+        drop(allocator);
+
+        serial_println!(
+            "[THREAD] Da copy {} bytes ma user vao Virt 0x{:016X}",
+            code_len,
+            crate::process::USER_CODE_VIRT_ADDR
+        );
+        log_info("Da copy ma user_sample_code vao bo nho user");
+
+        let user_cs = (gdt::GDT.1.user_code.0 | 3) as u64;
+        let user_ss = (gdt::GDT.1.user_data.0 | 3) as u64;
+
+        // Tao thread 0 (thread dau tien) vao scheduler
+        let user_stack_top = crate::process::USER_STACK_VIRT_ADDR + (crate::process::USER_STACK_SIZE as u64) - 16;
+
+        let thread0 = thread::Thread::new(
+            0,
+            "user_sample_thread",
+            crate::process::USER_CODE_VIRT_ADDR,
+            user_stack_top,
+            user_cs,
+            user_ss,
+        );
+        scheduler::add_thread(thread0);
+        log_info("Tao thread 0 'user_sample_thread' vao scheduler");
+
+        // --- Tao thread 1 de kiem tra round-robin preemptive scheduling ---
+        let code_frame_1 = {
+            let mut allocator = memory::FRAME_ALLOCATOR.lock();
+            allocator.allocate_frame().expect("Khong the cap phat frame cho thread 1 code")
+        };
+        let code_page_1 = x86_64::structures::paging::Page::<
+            x86_64::structures::paging::Size4KiB,
+        >::containing_address(x86_64::VirtAddr::new(0x0000_0000_4000_2000));
+        let code_src_1 = code_start as *const u8;
+        let mut allocator = memory::FRAME_ALLOCATOR.lock();
+        unsafe {
+            let _ = mapper.map_to(code_page_1, code_frame_1, flags, &mut *allocator);
+            crate::memory::ensure_user_accessible_hierarchy(phys_offset_virt, code_page_1);
+            let code_dst_1 = (phys_offset_virt + code_frame_1.start_address().as_u64()).as_mut_ptr::<u8>();
+            core::ptr::copy_nonoverlapping(code_src_1, code_dst_1, code_len);
+        }
+        drop(allocator);
+
+        // Map stack cho thread 1 (4 trang tai 0x5000_2000)
+        let stack_base_virt_1 = x86_64::VirtAddr::new(0x0000_0000_5000_2000);
+        let mut allocator = memory::FRAME_ALLOCATOR.lock();
+        for i in 0..stack_pages_count {
+            let stack_frame = allocator
+                .allocate_frame()
+                .expect("Khong the cap phat frame cho user stack thread 1!");
+            let stack_page = x86_64::structures::paging::Page::<
+                x86_64::structures::paging::Size4KiB,
+            >::containing_address(stack_base_virt_1 + (i as u64) * 4096);
+            unsafe {
+                let _ = mapper.map_to(stack_page, stack_frame, flags, &mut *allocator);
+                crate::memory::ensure_user_accessible_hierarchy(phys_offset_virt, stack_page);
+            }
+        }
+        drop(allocator);
+
+        let user_stack_top_1 = 0x0000_0000_5000_2FF0u64;
+
+        let thread1 = thread::Thread::new(
+            1,
+            "user_sample_thread_1",
+            0x0000_0000_4000_2000,
+            user_stack_top_1,
+            user_cs,
+            user_ss,
+        );
+        scheduler::add_thread(thread1);
+        log_info("Tao thread 1 'user_sample_thread_1' vao scheduler");
+
+        // Lay con tro context cua thread 0 va switch_to_user (lan dau tien, khong co thread cu de luu)
+        let ctx_ptr = {
+            let sched = scheduler::SCHEDULER.lock();
+            // Thread 0 hien la Running, lay con tro den context
+            if let Some(t) = sched.thread_by_id(0) {
+                &t.context as *const CpuContext
+            } else {
+                core::ptr::null()
+            }
+        };
+
+        if !ctx_ptr.is_null() {
+            // Luu boot_info de GUI co the khoi dong sau khi het thread (huong 2)
+            unsafe { SAVED_BOOT_INFO = Some(boot_info); }
+
+            serial_println!("[THREAD] Bat dau chay thread 0 qua switch_to_user...");
+            log_info("Bat dau chuyen ngang den thread 0 (switch_to_user)");
+            // switch_to_user la noreturn, se khong quay lai day neu thanh cong
+            unsafe {
+                context::switch_to_user(ctx_ptr);
+            }
+        } else {
+            serial_println!("[THREAD LOI] Khong the lay context thread 0");
+            log_error("Khong the lay context thread 0 de switch_to_user");
+        }
 
         // Có thể kích hoạt khi cần kiểm thử Page Fault chẩn đoán từ Ring 3:
         // test_ring3_page_fault(&mut mapper, phys_offset_virt);
@@ -219,6 +392,25 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
         }
     }
 
+    // GUI duoc chay sau khi het thread (xem run_gui() duoc goi tu syscall_dispatcher).
+    // switch_to_user la noreturn, doan code o duoi khong bao cong duoc thuc thi.
+    unreachable!();
+}
+
+#[panic_handler]
+fn panic(info: &PanicInfo) -> ! {
+    serial_println!("\n[KERNEL PANIC]: {}", info);
+    loop {
+        x86_64::instructions::hlt();
+    }
+}
+
+/// Chạy Easy Explorer GUI sau khi hết thread (Hướng 2).
+/// Hàm này không bao giờ trả về (vòng lặp PS/2 vô hạn).
+pub fn run_gui(boot_info: &'static mut BootInfo) -> ! {
+    // Khoi tao RAM FS (chu khong duoc goi vi PE test block o duoi switch_to_user khong bao chay)
+    init_ram_fs();
+
     serial_println!("[OK] Khoi dong Easy Explorer GUI v1.4 (Desktop & Dragging)...");
 
     let fb = boot_info.framebuffer.as_mut().expect("Khong co Framebuffer!");
@@ -233,7 +425,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     let screen_h = canvas.info.height;
     let mut explorer = EasyExplorer::new(screen_w, screen_h);
 
-    // Vẽ toàn cảnh Desktop & Window lần đầu và đẩy lên toàn bộ VRAM
+    // Ve toan canh Desktop & Window lan dau va day len toan bo VRAM
     explorer.render_scene(&mut canvas, fs);
     canvas.present_full();
 
@@ -244,7 +436,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     let mut need_cursor_redraw = false;
 
     loop {
-        // 1. Đọc sạch toàn bộ hàng đợi sự kiện PS/2 trước khi vẽ (Event Batching)
+        // 1. Doc sach toan bo hang doi su kien PS/2 truoc khi ve (Event Batching)
         while let Some(event) = ps2.poll() {
             explorer.handle_event(
                 event,
@@ -255,13 +447,13 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
             );
         }
 
-        // 2. Thực hiện Render thông minh theo từng mức độ (Dirty-Rect)
+        // 2. Thuc hien Render thong minh theo tung muc do (Dirty-Rect)
         if need_window_redraw {
             let old_cur = canvas.restore_cursor_bg();
             let (dx, dy, dw, dh) = explorer.render_scene(&mut canvas, fs);
             canvas.draw_cursor(ps2.mouse_x, ps2.mouse_y);
 
-            // Copy vùng thay đổi lên VRAM (Dirty-Rect)
+            // Copy vung thay doi len VRAM (Dirty-Rect)
             canvas.present_rect(dx, dy, dw, dh);
             if let Some((ox, oy)) = old_cur {
                 canvas.present_rect(ox, oy, CURSOR_W, CURSOR_H);
@@ -272,7 +464,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
             need_input_only_redraw = false;
             need_cursor_redraw = false;
         } else if need_input_only_redraw {
-            // CHỈ vẽ lại đúng ô nhập chữ hoặc khung văn bản khi đang gõ phím!
+            // CHI ve lai dung o nhap chu hoac khung van ban khi dang go phim!
             let old_cur = canvas.restore_cursor_bg();
             let (bx, by, bw, bh) = explorer.render_dialog_input_only(&mut canvas);
             canvas.draw_cursor(ps2.mouse_x, ps2.mouse_y);
@@ -286,7 +478,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
             need_input_only_redraw = false;
             need_cursor_redraw = false;
         } else if need_cursor_redraw {
-            // CHỈ copy đúng 2 mảnh 12x19 pixel khi di chuột!
+            // CHI copy dung 2 mienh 12x19 pixel khi di chuot!
             let old_cur = canvas.restore_cursor_bg();
             canvas.draw_cursor(ps2.mouse_x, ps2.mouse_y);
             if let Some((ox, oy)) = old_cur {
@@ -295,14 +487,6 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
             canvas.present_rect(ps2.mouse_x, ps2.mouse_y, CURSOR_W, CURSOR_H);
             need_cursor_redraw = false;
         }
-    }
-}
-
-#[panic_handler]
-fn panic(info: &PanicInfo) -> ! {
-    serial_println!("\n[KERNEL PANIC]: {}", info);
-    loop {
-        x86_64::instructions::hlt();
     }
 }
 

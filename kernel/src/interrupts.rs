@@ -1,7 +1,8 @@
 use core::arch::global_asm;
-use spin::Lazy;
+use spin::Once;
 use x86_64::registers::control::Cr2;
 use x86_64::structures::idt::{InterruptDescriptorTable, InterruptStackFrame, PageFaultErrorCode};
+use x86_64::{PrivilegeLevel, VirtAddr};
 
 use crate::serial_println;
 
@@ -9,7 +10,15 @@ extern "C" {
     fn compat_int80_entry();
 }
 
-static IDT: Lazy<InterruptDescriptorTable> = Lazy::new(|| {
+/// IDT bang bang cong o che do pub de cac module khac (vd: timer) co the
+/// dang ky handler cho IRQ entry truoc khi IDT duoc load vao CPU.
+pub static mut IDT: InterruptDescriptorTable = InterruptDescriptorTable::new();
+
+static IDT_CONFIGURED: Once = Once::new();
+
+/// Cau hinh IDT (cac exception + int 0x80) chua vao bo nho, chua lenh lidt.
+/// Duoc goi mot lan duy nhất.
+fn configure_idt() {
     let mut idt = InterruptDescriptorTable::new();
 
     // 1. Breakpoint (#BP, Exception 3)
@@ -32,18 +41,34 @@ static IDT: Lazy<InterruptDescriptorTable> = Lazy::new(|| {
     // 5. Cong ngat chan doan phan mem (int 0x80) cho phep goi tu Ring 3 (DPL = 3)
     unsafe {
         idt[0x80]
-            .set_handler_addr(x86_64::VirtAddr::new(
+            .set_handler_addr(VirtAddr::new(
                 compat_int80_entry as *const () as usize as u64,
             ))
-            .set_privilege_level(x86_64::PrivilegeLevel::Ring3);
+            .set_privilege_level(PrivilegeLevel::Ring3);
     }
 
-    idt
-});
+    unsafe { IDT = idt; }
+}
 
-/// Khởi tạo và nạp bảng phân phối ngắt IDT vào CPU bằng lệnh lidt
+/// Dang ky handler cho mot IDT entry bat ky (trước khi load).
+/// `index` la so luong IDT (vd: 0x20 la IRQ0 sau khi remap PIC).
+/// `addr` la dia chi ham handler (phai co signature x86-interrupt).
+pub fn set_handler(index: u8, addr: u64) {
+    unsafe {
+        IDT[index].set_handler_addr(VirtAddr::new(addr));
+    }
+}
+
+/// Khoi tao va nap bang phan phoi ngat IDT vao CPU bang lenh lidt.
 pub fn init() {
-    IDT.load();
+    IDT_CONFIGURED.call_once(|| {
+        configure_idt();
+    });
+
+    unsafe {
+        IDT.load();
+    }
+
     serial_println!("[IDT] Da khoi tao IDT va dang ky cac Exception Handlers thanh cong (kem int 0x80 DPL=3)");
 }
 
