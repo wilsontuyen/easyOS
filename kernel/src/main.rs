@@ -140,7 +140,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
         let phys_offset_virt = x86_64::VirtAddr::new(offset);
         run_task_03b_compat_test(&mut mapper, phys_offset_virt);
 
-        // 6. Khởi động đa luồng cooperative: tạo thread mẫu và lay dau tien qua switch_to_user
+        // 6. Khởi động đa luồng preemptive: tạo các thread mẫu và bắt đầu qua switch_to_user
         extern "C" {
             fn user_sample_code_start();
             fn user_sample_code_end();
@@ -258,6 +258,49 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
         scheduler::add_thread(thread1);
         log_info("Tao thread 1 'user_sample_thread_1' vao scheduler");
 
+        // --- PE TEST: Map file PE vao bo nho va tao thread 2 chay EntryPoint qua scheduler ---
+        trace::TRACE_RECORDER.lock().enable();
+        match pe_loader::load_pe_binary(pe_loader::SAMPLE_WINDOWS_EXE, &mut mapper, phys_offset_virt) {
+            Ok(loaded) => {
+                serial_println!(
+                    "[PE TEST] Da san sang thuc thi PE EntryPoint: 0x{:016X}",
+                    loaded.entry_point.as_u64()
+                );
+                // Map stack cho thread PE (16 KiB tai 0x6000_0000)
+                let stack_base = x86_64::VirtAddr::new(0x0000_0000_6000_0000);
+                let stack_size: u64 = 16 * 1024;
+                let mut allocator = memory::FRAME_ALLOCATOR.lock();
+                for p in 0..(stack_size / 4096) {
+                    if let Some(frame) = allocator.allocate_frame() {
+                        let page = x86_64::structures::paging::Page::containing_address(stack_base + p * 4096);
+                        unsafe {
+                            let _ = mapper.map_to(page, frame, flags, &mut *allocator);
+                            memory::ensure_user_accessible_hierarchy(phys_offset_virt, page);
+                        }
+                    }
+                }
+                drop(allocator);
+
+                let pe_stack_top = stack_base + stack_size - 16;
+
+                let thread2 = thread::Thread::new(
+                    2,
+                    "pe_test_thread",
+                    loaded.entry_point.as_u64(),
+                    pe_stack_top.as_u64(),
+                    user_cs,
+                    user_ss,
+                );
+                scheduler::add_thread(thread2);
+                log_info("Tao thread 2 'pe_test_thread' (PE EntryPoint) vao scheduler");
+                serial_println!("[PE TEST] Thread 2 san sang chay PE .EXE qua scheduler");
+            }
+            Err(e) => {
+                trace::TRACE_RECORDER.lock().disable();
+                serial_println!("[PE LOI] Khong the nap file PE: {}", e);
+            }
+        }
+
         // Lay con tro context cua thread 0 va switch_to_user (lan dau tien, khong co thread cu de luu)
         let ctx_ptr = {
             let sched = scheduler::SCHEDULER.lock();
@@ -286,114 +329,10 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
 
         // Có thể kích hoạt khi cần kiểm thử Page Fault chẩn đoán từ Ring 3:
         // test_ring3_page_fault(&mut mapper, phys_offset_virt);
-
-        // 7. Thử nghiệm phân tích và nạp file thực thi PE 64-bit (.exe) vào bộ nhớ ảo
-        //    Với hệ thống Binary Trace (.BIE): bật ghi trace trước khi chạy, sau đó replay lại.
-        {
-            // Bật ghi trace trước khi chạy chương trình
-            trace::TRACE_RECORDER.lock().enable();
-
-            match pe_loader::load_pe_binary(pe_loader::SAMPLE_WINDOWS_EXE, &mut mapper, phys_offset_virt) {
-                Ok(loaded) => {
-                    serial_println!(
-                        "[PE TEST] Da san sang thuc thi PE EntryPoint: 0x{:016X}",
-                        loaded.entry_point.as_u64()
-                    );
-                    // Khởi tạo stack cho tiến trình PE
-                    let stack_base = x86_64::VirtAddr::new(0x0000_0000_6000_0000);
-                    let stack_size: u64 = 16 * 1024;
-                    let flags = x86_64::structures::paging::PageTableFlags::PRESENT
-                        | x86_64::structures::paging::PageTableFlags::WRITABLE
-                        | x86_64::structures::paging::PageTableFlags::USER_ACCESSIBLE;
-
-                    {
-                        let mut allocator = memory::FRAME_ALLOCATOR.lock();
-                        for p in 0..(stack_size / 4096) {
-                            if let Some(frame) = allocator.allocate_frame() {
-                                let page = x86_64::structures::paging::Page::containing_address(stack_base + p * 4096);
-                                unsafe {
-                                    let _ = mapper.map_to(page, frame, flags, &mut *allocator);
-                                    memory::ensure_user_accessible_hierarchy(phys_offset_virt, page);
-                                }
-                            }
-                        }
-                    }
-
-                    let user_stack_top = stack_base + stack_size - 16;
-                    serial_println!("[PE TEST] Chuyen quyen xuong Ring 3 de chay file .EXE (co ghi trace)...");
-                    unsafe {
-                        let user_cs = (gdt::GDT.1.user_code.0 | 3) as u64;
-                        let user_ss = (gdt::GDT.1.user_data.0 | 3) as u64;
-                        context::jump_to_user_mode(
-                            loaded.entry_point.as_u64(),
-                            user_stack_top.as_u64(),
-                            user_cs,
-                            user_ss,
-                        );
-                    }
-                    serial_println!("[PE TEST] File .EXE da chay xong. Tat ghi trace.");
-
-                    // Tat ghi trace sau khi chuong trình ket thuc (SYS_EXIT)
-                    trace::TRACE_RECORDER.lock().disable();
-
-                    // --- LUU TRACE VAO FILE .BIE (RAM FileSystem) ---
-                    init_ram_fs();
-                    let fs = ram_fs();
-                    let sys_id = fs.nodes.iter().position(|n| n.used && n.get_name() == "System").unwrap_or(0);
-                    let mut file_id: usize = 0;
-                    if let Some(id) = trace::save_trace_to_fs(fs, sys_id, "sample.bie") {
-                        file_id = id;
-                        serial_println!("[BIE] Da dong goi trace thanh file 'System/sample.bie' (node #{}).", file_id);
-                    } else {
-                        serial_println!("[BIE LOI] Khong the luu trace vao file!");
-                    }
-
-                    // --- REPLAY TRACE (chay lai ma da ghi, khong can kernel goc) ---
-                    serial_println!("[BIE] Bat dau replay trace tu bo nho...");
-                    let rec = trace::TRACE_RECORDER.lock();
-                    let mut replayer = replayer::TraceReplayer::from_recorder(&rec);
-                    let result = replayer.replay();
-                    drop(rec);
-                    match result {
-                        replayer::ReplayResult::Success => {
-                            serial_println!("[BIE] Replay thanh cong! Chay lai ma nhi phan khong can kernel goc.");
-                        }
-                        replayer::ReplayResult::Error(e) => {
-                            serial_println!("[BIE LOI] Replay that bai: {}", e);
-                        }
-                    }
-
-                    // --- REPLAY LẠI TỪ FILE .BIE ĐÃ LƯU (giả lập tải từ đĩa) ---
-                    serial_println!("[BIE] Bat dau replay tu file 'System/sample.bie' da luu...");
-                    let loaded_rec = trace::load_trace_from_fs(fs, file_id);
-                    match loaded_rec {
-                        Ok(rec) => {
-                            let mut replayer = replayer::TraceReplayer::from_recorder(&rec);
-                            let result = replayer.replay();
-                            match result {
-                                replayer::ReplayResult::Success => {
-                                    serial_println!("[BIE] Replay tu file thanh cong!");
-                                }
-                                replayer::ReplayResult::Error(e) => {
-                                    serial_println!("[BIE LOI] Replay tu file that bai: {}", e);
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            serial_println!("[BIE LOI] Khong tai duoc trace tu file: {}", e);
-                        }
-                    }
-                }
-                Err(e) => {
-                    trace::TRACE_RECORDER.lock().disable();
-                    serial_println!("[PE LOI] Khong the nap file PE: {}", e);
-                }
-            }
-        }
     }
 
     // GUI duoc chay sau khi het thread (xem run_gui() duoc goi tu syscall_dispatcher).
-    // switch_to_user la noreturn, doan code o duoi khong bao cong duoc thuc thi.
+    // switch_to_user la noreturn, se khong quay lai day neu thanh cong
     unreachable!();
 }
 

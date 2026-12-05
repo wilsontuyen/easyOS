@@ -117,8 +117,22 @@ global_asm!(
     ".global switch_to_user",
     "switch_to_user:",
     // RDI = *const CpuContext của thread mục tiêu
+    // Nạp các thanh ghi callee-saved từ CpuContext trước khi quay về user mode
+    "mov rax, [rdi + 64]",   // RBP
+    "mov rbp, rax",
+    "mov rax, [rdi + 104]",  // RBX
+    "mov rbx, rax",
+    "mov rax, [rdi + 24]",   // R12
+    "mov r12, rax",
+    "mov rax, [rdi + 16]",   // R13
+    "mov r13, rax",
+    "mov rax, [rdi + 8]",    // R14
+    "mov r14, rax",
+    "mov rax, [rdi + 0]",    // R15
+    "mov r15, rax",
+
     // Nạp các thanh ghi đoạn dữ liệu với quyền User (RPL 3)
-    "mov ax, [rdi + 152]",   // ss (offset 152, 16-bit)
+    "mov ax, [rdi + 152]",   // SS (offset 152, 16-bit)
     "mov ds, ax",
     "mov es, ax",
     "mov fs, ax",
@@ -157,4 +171,15 @@ pub fn jump_to_compat_user_mode(user_eip: u32, user_esp: u32, user_cs: u64, user
     unsafe {
         jump_to_user_mode(user_eip as u64, user_esp as u64, user_cs, user_ss);
     }
+}
+
+/// Ghi giá trị mới vào thanh ghi CR3 (reload PML4).
+/// Dùng khi chuyển process để đạt process isolation.
+#[inline]
+pub unsafe fn write_cr3(val: u64) {
+    core::arch::asm!(
+        "mov cr3, rax",
+        in("rax") val,
+        options(nostack, preserves_flags)
+    );
 }

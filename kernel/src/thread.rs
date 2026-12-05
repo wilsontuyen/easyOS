@@ -32,6 +32,9 @@ pub struct Thread {
     pub user_cs: u64,
     /// Data segment selector của user mode (đã OR với RPL=3)
     pub user_ss: u64,
+    /// Địa chỉ vật lý của PML4 (CR3) cho process chứa thread này.
+    /// Threads cùng process chia sẻ CR3; threads khác process có CR3 khác -> isolation.
+    pub cr3: u64,
 }
 
 impl Thread {
@@ -46,6 +49,9 @@ impl Thread {
     ) -> Self {
         let context = CpuContext::new_user(entry_point, user_stack_top, user_cs as u16, user_ss as u16);
 
+        // Mặc định dùng CR3 của kernel (không isolation giữa các thread đầu tiên)
+        let kernel_cr3 = unsafe { crate::memory::active_kernel_cr3() };
+
         Self {
             id,
             name,
@@ -55,6 +61,22 @@ impl Thread {
             user_stack_top,
             user_cs,
             user_ss,
+            cr3: kernel_cr3,
         }
+    }
+
+    /// Tạo luồng với CR3 riêng (dùng khi tạo process mới có không gian địa chỉ độc lập)
+    pub fn with_cr3(
+        id: ThreadId,
+        name: &'static str,
+        entry_point: u64,
+        user_stack_top: u64,
+        user_cs: u64,
+        user_ss: u64,
+        cr3: u64,
+    ) -> Self {
+        let mut t = Self::new(id, name, entry_point, user_stack_top, user_cs, user_ss);
+        t.cr3 = cr3;
+        t
     }
 }

@@ -1,4 +1,4 @@
-use crate::context;
+use crate::context::{self, write_cr3};
 use crate::log;
 use crate::scheduler;
 use crate::serial_println;
@@ -108,9 +108,34 @@ pub extern "x86-interrupt" fn timer_handler(stack_frame: InterruptStackFrame) {
     let rsp = stack_frame.stack_pointer.as_u64();
     let ss = stack_frame.stack_segment.0 as u64;
 
-    let ctx_ptr = {
+    // Doc cac thanh ghi callee-saved cua user thread (rbp, rbx, r12-r15)
+    let mut reg_rbp: u64 = 0;
+    let mut reg_rbx: u64 = 0;
+    let mut reg_r12: u64 = 0;
+    let mut reg_r13: u64 = 0;
+    let mut reg_r14: u64 = 0;
+    let mut reg_r15: u64 = 0;
+    unsafe {
+        core::arch::asm!(
+            "mov {0}, rbp",
+            "mov {1}, rbx",
+            "mov {2}, r12",
+            "mov {3}, r13",
+            "mov {4}, r14",
+            "mov {5}, r15",
+            out(reg) reg_rbp,
+            out(reg) reg_rbx,
+            out(reg) reg_r12,
+            out(reg) reg_r13,
+            out(reg) reg_r14,
+            out(reg) reg_r15,
+            options(nostack, preserves_flags)
+        );
+    }
+
+    let result = {
         let mut sched = scheduler::SCHEDULER.lock();
-        // 1. Luu context thread hien tai
+        // 1. Luu context thread hien tai (bao hat ca callee-saved registers)
         if let Some(cur_id) = sched.current_id() {
             if let Some(t) = sched.thread_by_id_mut(cur_id) {
                 t.context.rip = rip;
@@ -118,13 +143,26 @@ pub extern "x86-interrupt" fn timer_handler(stack_frame: InterruptStackFrame) {
                 t.context.rsp = rsp;
                 t.context.cs = cs;
                 t.context.ss = ss;
+                // Callee-saved registers (System V AMD64 ABI)
+                t.context.rbp = reg_rbp;
+                t.context.rbx = reg_rbx;
+                t.context.r12 = reg_r12;
+                t.context.r13 = reg_r13;
+                t.context.r14 = reg_r14;
+                t.context.r15 = reg_r15;
             }
         }
         // 2. Chon thread tiep theo (khong lock lai, da co lock o tren)
         unsafe { sched.schedule_next() }
     };
 
-    if let Some(ctx_ptr) = ctx_ptr {
+    if let Some((ctx_ptr, new_cr3)) = result {
+        // Neu CR3 thay doi (doi process), reload PML4 truoc khi switch_to_user
+        let old_cr3 = scheduler::current_cr3();
+        if new_cr3 != old_cr3 {
+            serial_println!("[TIMER] Reload CR3: 0x{:016X} -> 0x{:016X}", old_cr3, new_cr3);
+            unsafe { write_cr3(new_cr3) };
+        }
         // switch_to_user la noreturn: se iretq ve thread moi, khong quay lai day
         unsafe { context::switch_to_user(ctx_ptr) };
     }

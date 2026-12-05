@@ -1,9 +1,9 @@
 use core::arch::global_asm;
-use crate::context::{CpuContext, SAVED_USER_RIP, SAVED_USER_RFLAGS, YIELD_REQUESTED, YIELD_TARGET_CTX};
+use crate::context::{self, CpuContext, SAVED_USER_RIP, SAVED_USER_RFLAGS, YIELD_REQUESTED, YIELD_TARGET_CTX, write_cr3};
 use crate::gdt::GDT;
 use crate::log::{log_error, log_info};
 use crate::serial_println;
-use crate::scheduler::{add_thread, SCHEDULER};
+use crate::scheduler::{add_thread, current_cr3, SCHEDULER};
 use crate::thread::Thread;
 use crate::trace;
 
@@ -158,7 +158,7 @@ pub extern "C" fn syscall_dispatcher(id: u64, arg1: u64, arg2: u64, arg3: u64) -
             log_info("SYSCALL: SYS_YIELD");
 
             // Toan bo luoc trinh trong mot lock de tranh deadlock (schedule_next cung lock SCHEDULER)
-            let ctx_ptr = {
+            let result = {
                 let mut sched = SCHEDULER.lock();
                 // 1. Luu context thread hien tai (rip/rflags/rsp/cs/ss tu syscall_entry)
                 if let Some(cur_id) = sched.current_id() {
@@ -174,7 +174,12 @@ pub extern "C" fn syscall_dispatcher(id: u64, arg1: u64, arg2: u64, arg3: u64) -
                 unsafe { sched.schedule_next() }
             };
 
-            if let Some(ctx_ptr) = ctx_ptr {
+            if let Some((ctx_ptr, new_cr3)) = result {
+                // Neu CR3 thay doi (doi process), reload PML4
+                let old_cr3 = current_cr3();
+                if new_cr3 != old_cr3 {
+                    unsafe { write_cr3(new_cr3) };
+                }
                 unsafe {
                     YIELD_REQUESTED = 1;
                     YIELD_TARGET_CTX = ctx_ptr;
@@ -187,13 +192,18 @@ pub extern "C" fn syscall_dispatcher(id: u64, arg1: u64, arg2: u64, arg3: u64) -
             trace::trace_syscall_exit(arg1);
             log_info("SYSCALL: SYS_EXIT");
 
-            let ctx_ptr = {
+            let result = {
                 let mut sched = SCHEDULER.lock();
                 sched.mark_current_terminated();
                 unsafe { sched.schedule_next() }
             };
 
-            if let Some(ctx_ptr) = ctx_ptr {
+            if let Some((ctx_ptr, new_cr3)) = result {
+                // Neu CR3 thay doi (doi process), reload PML4
+                let old_cr3 = current_cr3();
+                if new_cr3 != old_cr3 {
+                    unsafe { write_cr3(new_cr3) };
+                }
                 unsafe {
                     YIELD_REQUESTED = 1;
                     YIELD_TARGET_CTX = ctx_ptr;
@@ -227,13 +237,18 @@ pub extern "C" fn syscall_dispatcher(id: u64, arg1: u64, arg2: u64, arg3: u64) -
             serial_println!("[SYSCALL SYS_THREAD_EXIT] Thread hien tai ket thuc.");
             log_info("SYSCALL: SYS_THREAD_EXIT");
 
-            let ctx_ptr = {
+            let result = {
                 let mut sched = SCHEDULER.lock();
                 sched.mark_current_terminated();
                 unsafe { sched.schedule_next() }
             };
 
-            if let Some(ctx_ptr) = ctx_ptr {
+            if let Some((ctx_ptr, new_cr3)) = result {
+                // Neu CR3 thay doi (doi process), reload PML4
+                let old_cr3 = current_cr3();
+                if new_cr3 != old_cr3 {
+                    unsafe { write_cr3(new_cr3) };
+                }
                 unsafe {
                     YIELD_REQUESTED = 1;
                     YIELD_TARGET_CTX = ctx_ptr;

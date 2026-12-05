@@ -14,6 +14,8 @@ pub struct Scheduler {
     ready_count: usize,
     current: Option<ThreadId>,
     next_id: ThreadId,
+    /// CR3 (địa chỉ PML4) của thread đang chạy hiện tại. Dùng để biết khi nào cần reload CR3.
+    current_cr3: u64,
 }
 
 impl Scheduler {
@@ -26,6 +28,7 @@ impl Scheduler {
             ready_count: 0,
             current: None,
             next_id: 0,
+            current_cr3: 0,
         }
     }
 
@@ -82,9 +85,9 @@ impl Scheduler {
     }
 
     /// Chọn thread tiếp theo từ ready queue.
-    /// Tra ve con tro den CpuContext cua thread moi (hoặc None neu khong co thread nao).
+    /// Tra ve tuple (con tro den CpuContext, CR3 cua thread moi).
     /// Con tro chi hop ly khi Scheduler chua duoc thay doi (dung ngay trong cung lan goi).
-    pub unsafe fn schedule_next(&mut self) -> Option<*mut CpuContext> {
+    pub unsafe fn schedule_next(&mut self) -> Option<(*mut CpuContext, u64)> {
         // Danh dau thread hien tai
         if let Some(cur_id) = self.current {
             if let Some(t) = self.thread_by_id_mut(cur_id) {
@@ -130,13 +133,16 @@ impl Scheduler {
                     t.state = ThreadState::Running;
                 }
                 self.current = Some(next_id);
+                let new_cr3 = self.thread_by_id(next_id).map(|t| t.cr3).unwrap_or(0);
+                self.current_cr3 = new_cr3;
                 serial_println!(
-                    "[SCHED] Chuyen den thread #{} '{}'",
+                    "[SCHED] Chuyen den thread #{} '{}' (CR3=0x{:016X})",
                     next_id,
-                    self.thread_by_id(next_id).map_or("<unknown>", |t| t.name)
+                    self.thread_by_id(next_id).map_or("<unknown>", |t| t.name),
+                    new_cr3
                 );
                 log_info("SCHED: chuyen den thread tiep theo");
-                return Some(ctx_ptr);
+                return Some((ctx_ptr, new_cr3));
             }
             // Neu thread khong phai Ready (da terminated), bo qua va chon tiep
         }
@@ -144,6 +150,10 @@ impl Scheduler {
 
     pub fn current_id(&self) -> Option<ThreadId> {
         self.current
+    }
+
+    pub fn current_cr3(&self) -> u64 {
+        self.current_cr3
     }
 
     pub fn mark_current_terminated(&mut self) {
@@ -165,12 +175,16 @@ pub fn add_thread(thread: Thread) -> ThreadId {
     SCHEDULER.lock().add_thread(thread)
 }
 
-pub unsafe fn schedule_next() -> Option<*mut CpuContext> {
+pub unsafe fn schedule_next() -> Option<(*mut CpuContext, u64)> {
     SCHEDULER.lock().schedule_next()
 }
 
 pub fn current_id() -> Option<ThreadId> {
     SCHEDULER.lock().current
+}
+
+pub fn current_cr3() -> u64 {
+    SCHEDULER.lock().current_cr3
 }
 
 pub fn mark_current_terminated() {

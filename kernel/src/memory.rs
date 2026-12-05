@@ -165,6 +165,14 @@ impl FrameDeallocator<Size4KiB> for BitmapFrameAllocator {
 /// Instance toàn cục cho BitmapFrameAllocator bảo vệ bởi Mutex
 pub static FRAME_ALLOCATOR: Mutex<BitmapFrameAllocator> = Mutex::new(BitmapFrameAllocator::new());
 
+/// Trả về giá trị CR3 (địa chỉ vật lý PML4) hiện đang kích hoạt trên CPU.
+/// Dùng để gán CR3 mặc định cho thread khi chưa có process isolation riêng.
+#[inline]
+pub fn active_kernel_cr3() -> u64 {
+    let (frame, _) = Cr3::read();
+    frame.start_address().as_u64()
+}
+
 /// Đọc và hiển thị thông tin Memory Map từ Bootloader ra cổng Serial COM1
 pub fn print_memory_map(regions: &MemoryRegions) {
     serial_println!("========== [MEMORY MAP (bootloader_api)] ==========");
