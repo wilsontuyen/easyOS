@@ -88,14 +88,33 @@ impl Scheduler {
     /// Tra ve tuple (con tro den CpuContext, CR3 cua thread moi).
     /// Con tro chi hop ly khi Scheduler chua duoc thay doi (dung ngay trong cung lan goi).
     pub unsafe fn schedule_next(&mut self) -> Option<(*mut CpuContext, u64)> {
-        // Danh dau thread hien tai
+        // Danh dau thread hien tai (duoc goi tu SYS_YIELD hoac SYS_EXIT)
+        // Dung index thay vì &mut reference de tranh double borrow voi self.ready_push().
         if let Some(cur_id) = self.current {
-            if let Some(t) = self.thread_by_id_mut(cur_id) {
+            let slot = self.threads.iter().position(|t| t.as_ref().map_or(false, |t| t.id == cur_id));
+            if let Some(slot) = slot {
+                let mut t = self.threads[slot].unwrap(); // Thread la Copy, borrow ket thúc ngay
                 match t.state {
                     ThreadState::Running => {
-                        t.state = ThreadState::Ready;
-                        self.ready_push(cur_id);
-                        serial_println!("[SCHED] Thread #{} chuyen sang Ready", cur_id);
+                        // Thread yeu cau nhang CPU (SYS_YIELD): giam so lan chay con lai.
+                        // Neu con lan chay, dua ve Ready queue; neu het, danh dau Terminated.
+                        if t.runs_left > 0 {
+                            t.runs_left -= 1;
+                            if t.runs_left > 0 {
+                                t.state = ThreadState::Ready;
+                                self.threads[slot] = Some(t);
+                                self.ready_push(cur_id);
+                                serial_println!("[SCHED] Thread #{} chuyen sang Ready (con {} lan)", cur_id, t.runs_left);
+                            } else {
+                                t.state = ThreadState::Terminated;
+                                self.threads[slot] = Some(t);
+                                serial_println!("[SCHED] Thread #{} het luot chay, ket thuc", cur_id);
+                            }
+                        } else {
+                            t.state = ThreadState::Terminated;
+                            self.threads[slot] = Some(t);
+                            serial_println!("[SCHED] Thread #{} da het luot, ket thuc", cur_id);
+                        }
                     }
                     ThreadState::Terminated => {
                         serial_println!("[SCHED] Thread #{} da ket thuc, bo qua", cur_id);
@@ -165,6 +184,49 @@ impl Scheduler {
             }
         }
     }
+
+    /// Dat thread hien tai (duoc goi truoc khi switch_to_user lan dau tu kernel_main)
+    pub fn set_current(&mut self, id: ThreadId) {
+        self.current = Some(id);
+        if let Some(t) = self.thread_by_id_mut(id) {
+            t.state = ThreadState::Running;
+            serial_println!("[SCHED] Dat thread hien tai #{} '{}'", id, t.name);
+        }
+    }
+
+    /// Danh dau thread hien tai da bi ngat timer preempt la Ready va dua vao ready queue.
+    /// TIEU HAO 1 runs_left: neu het luot, danh dau Terminated (de ket thuc va cho GUI khoi dong).
+    pub unsafe fn preempt_current(&mut self) {
+        if let Some(cur_id) = self.current {
+            let runs_left = {
+                if let Some(t) = self.thread_by_id_mut(cur_id) {
+                    if t.state == ThreadState::Running {
+                        if t.runs_left > 0 {
+                            t.runs_left -= 1;
+                        }
+                        t.runs_left
+                    } else {
+                        return;
+                    }
+                } else {
+                    return;
+                }
+            };
+
+            if runs_left == 0 {
+                if let Some(t) = self.thread_by_id_mut(cur_id) {
+                    t.state = ThreadState::Terminated;
+                }
+                serial_println!("[SCHED] Timer preempt thread #{} het luot, ket thuc", cur_id);
+            } else {
+                self.ready_push(cur_id);
+                serial_println!(
+                    "[SCHED] Timer preempt thread #{} -> Ready (con {} lan)",
+                    cur_id, runs_left
+                );
+            }
+        }
+    }
 }
 
 pub static SCHEDULER: Mutex<Scheduler> = Mutex::new(Scheduler::new());
@@ -189,4 +251,8 @@ pub fn current_cr3() -> u64 {
 
 pub fn mark_current_terminated() {
     SCHEDULER.lock().mark_current_terminated()
+}
+
+pub fn set_current(id: ThreadId) {
+    SCHEDULER.lock().set_current(id);
 }

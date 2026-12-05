@@ -1,27 +1,33 @@
 use core::arch::global_asm;
 
 /// Khung ngữ cảnh thanh ghi CPU của một tiến trình (lưu trên stack)
+///
+/// Bố cục GÁN VỚI bản lưu toàn bộ thanh ghi mà `timer_irq_entry` (timer.rs) xây dựng
+/// trên ngăn xếp ngắt, do đó con trỏ ảnh trực tiếp từ vùng lưu là một `CpuContext` hợp lệ:
+///   [+00]=rax [+08]=rcx [+10]=rdx [+18]=rbx [+20]=rbp [+28]=rsi [+30]=rdi
+///   [+38]=r8  [+40]=r9  [+48]=r10 [+50]=r11 [+58]=r12 [+60]=r13 [+68]=r14 [+70]=r15
+///   [+78]=rip [+80]=cs  [+88]=rflags [+90]=rsp(user) [+98]=ss(user)
+///
+/// Các thanh ghi caller-saved (rax, rcx, rdx, rsi, rdi, r8-r11) cũng được lưu/restore
+/// đầy đủ để chuyển ngữ cảnh không làm hỏng trạng thái của luồng user.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct CpuContext {
-    // Các thanh ghi mục đích chung (General Purpose Registers)
-    pub r15: u64,
-    pub r14: u64,
-    pub r13: u64,
-    pub r12: u64,
-    pub r11: u64,
-    pub r10: u64,
-    pub r9: u64,
-    pub r8: u64,
-    pub rbp: u64,
-    pub rdi: u64,
-    pub rsi: u64,
-    pub rdx: u64,
-    pub rcx: u64,
-    pub rbx: u64,
     pub rax: u64,
-
-    // Khung ngắt IRETQ chuẩn của phần cứng x86_64
+    pub rcx: u64,
+    pub rdx: u64,
+    pub rbx: u64,
+    pub rbp: u64,
+    pub rsi: u64,
+    pub rdi: u64,
+    pub r8: u64,
+    pub r9: u64,
+    pub r10: u64,
+    pub r11: u64,
+    pub r12: u64,
+    pub r13: u64,
+    pub r14: u64,
+    pub r15: u64,
     pub rip: u64,
     pub cs: u64,
     pub rflags: u64,
@@ -33,7 +39,7 @@ impl CpuContext {
     /// Tạo ngữ cảnh mới cho tiến trình chạy ở User Mode (Ring 3)
     pub fn new_user(entry_point: u64, user_stack_top: u64, user_cs: u16, user_ss: u16) -> Self {
         Self {
-            rflags: 0x202, // Bit 9 = IF: Cho phép ngắt, Bit 1 = Reserved
+            rflags: 0x202, // Bit 9 = IF: cho phép ngắt, Bit 1 = Reserved (luôn bằng 1)
             rip: entry_point,
             cs: (user_cs | 3) as u64,
             rsp: user_stack_top,
@@ -61,8 +67,13 @@ pub static mut YIELD_REQUESTED: u64 = 0;
 #[no_mangle]
 pub static mut YIELD_TARGET_CTX: *const CpuContext = core::ptr::null();
 
-// Các hàm Assembly phục vụ chuyển đổi ngữ cảnh
+// Các hàm Assembly phục vụ chuyển đổi ngữ cảnh.
+// (CTX_PTR_SAVE duoc dinh nghia trong block global_asm o duoi, section .data.)
+// Tat ca block duoc viet cu syntax Intel (.intel_syntax noprefix) vi toan bo toan bo
+// toan operands o day dung dang [rip + sym], [rdi + off] cua Intel.
 global_asm!(
+    ".intel_syntax noprefix",
+
     ".global context_switch",
     "context_switch:",
     // 1. Đẩy các callee-saved registers của System V AMD64 ABI vào stack hiện tại
@@ -89,7 +100,7 @@ global_asm!(
     ".global jump_to_user_mode",
     "jump_to_user_mode:",
     // RDI = user_rip, RSI = user_rsp, RDX = user_cs, RCX = user_ss
-    // Lưu các callee-saved registers của Kernel
+    // Lưu các thanh ghi callee-saved của Kernel
     "push rbp",
     "push rbx",
     "push r12",
@@ -117,51 +128,34 @@ global_asm!(
     ".global switch_to_user",
     "switch_to_user:",
     // RDI = *const CpuContext của thread mục tiêu
-    // Nạp các thanh ghi callee-saved từ CpuContext trước khi quay về user mode
-    "mov rax, [rdi + 64]",   // RBP
-    "mov rbp, rax",
-    "mov rax, [rdi + 104]",  // RBX
-    "mov rbx, rax",
-    "mov rax, [rdi + 24]",   // R12
-    "mov r12, rax",
-    "mov rax, [rdi + 16]",   // R13
-    "mov r13, rax",
-    "mov rax, [rdi + 8]",    // R14
-    "mov r14, rax",
-    "mov rax, [rdi + 0]",    // R15
-    "mov r15, rax",
-
-    // Nạp các thanh ghi đoạn dữ liệu với quyền User (RPL 3)
-    "mov ax, [rdi + 152]",   // SS (offset 152, 16-bit)
-    "mov ds, ax",
-    "mov es, ax",
-    "mov fs, ax",
-    "mov gs, ax",
-
-    // Dựng khung IRETQ trên stack hiện tại: [SS] -> [RSP] -> [RFLAGS] -> [CS] -> [RIP]
-    // Dùng registrer trung gian vì inline asm không ho tro 'ptr' size specifier
-    "mov rax, [rdi + 152]",   // SS
-    "push rax",
-    "mov rax, [rdi + 144]",   // RSP
-    "push rax",
-    "mov rax, [rdi + 136]",   // RFLAGS
-    "push rax",
-    "mov rax, [rdi + 128]",   // CS
-    "push rax",
+    // Dua khung IRETQ len stack hien tai: [SS] -> [RSP] -> [RFLAGS] -> [CS] -> [RIP]
+    // Tat ca 5 thanh dieu khien duoc doc tu *RDI (con tro CpuContext) truoc khi push,
+    // nen RDI khong can duoc luu tam. Ham nay noreturn: iretq ve user mode, khong quay lai.
     "mov rax, [rdi + 120]",   // RIP
-    "push rax",
-    "iretq"
+    "mov rcx, [rdi + 128]",   // CS
+    "mov rdx, [rdi + 136]",   // RFLAGS
+    "mov rbx, [rdi + 144]",   // user RSP
+    "mov rbp, [rdi + 152]",   // user SS
+    "push rbp",               // SS
+    "push rbx",               // user RSP
+    "push rdx",               // RFLAGS
+    "push rcx",               // CS
+    "push rax",               // RIP
+    "iretq",
 );
 
 extern "C" {
     /// Chuyển đổi ngữ cảnh giữa 2 tác vụ: lưu RSP hiện tại vào `*old_rsp` và chuyển sang `new_rsp`
+    #[link_name = "context_switch"]
     pub fn context_switch(old_rsp: *mut u64, new_rsp: u64);
 
     /// Chuyển ngữ cảnh sang User Mode (Ring 3) bằng lệnh IRETQ
+    #[link_name = "jump_to_user_mode"]
     pub fn jump_to_user_mode(user_rip: u64, user_rsp: u64, user_cs: u64, user_ss: u64);
 
     /// Chuyển ngữ cảnh sang user mode theo CpuContext (noreturn, iretq).
     /// Duoc khai bao trong global_asm! o tren.
+    #[link_name = "switch_to_user"]
     pub fn switch_to_user(ctx: *const CpuContext) -> !;
 }
 

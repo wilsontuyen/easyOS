@@ -35,6 +35,9 @@ pub struct Thread {
     /// Địa chỉ vật lý của PML4 (CR3) cho process chứa thread này.
     /// Threads cùng process chia sẻ CR3; threads khác process có CR3 khác -> isolation.
     pub cr3: u64,
+    /// Số lần còn lại được phép chạy (mỗi lần schedule_next chọn thread này thì giảm 1).
+    /// Khi về 0, thread không được đẩy lại ready_queue sau SYS_YIELD -> giúp het thread de vao GUI.
+    pub runs_left: u32,
 }
 
 impl Thread {
@@ -50,7 +53,7 @@ impl Thread {
         let context = CpuContext::new_user(entry_point, user_stack_top, user_cs as u16, user_ss as u16);
 
         // Mặc định dùng CR3 của kernel (không isolation giữa các thread đầu tiên)
-        let kernel_cr3 = unsafe { crate::memory::active_kernel_cr3() };
+        let kernel_cr3 = crate::memory::active_kernel_cr3();
 
         Self {
             id,
@@ -62,6 +65,7 @@ impl Thread {
             user_cs,
             user_ss,
             cr3: kernel_cr3,
+            runs_left: 3, // mặc định chạy 3 lan roi ket thuc
         }
     }
 
@@ -78,5 +82,11 @@ impl Thread {
         let mut t = Self::new(id, name, entry_point, user_stack_top, user_cs, user_ss);
         t.cr3 = cr3;
         t
+    }
+
+    /// Dat so lan chay con lai cho thread
+    pub fn with_runs_left(mut self, runs: u32) -> Self {
+        self.runs_left = runs;
+        self
     }
 }

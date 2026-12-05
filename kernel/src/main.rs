@@ -24,7 +24,6 @@ pub mod pe_loader;
 use core::panic::PanicInfo;
 use bootloader_api::{entry_point, BootInfo, BootloaderConfig};
 use x86_64::structures::paging::{FrameAllocator, Mapper};
-use x86_64::instructions::interrupts as x86_interrupts;
 use crate::context::CpuContext;
 use crate::log::{log_error, log_info};
 
@@ -110,19 +109,10 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     // 2. Khởi tạo IDT và đăng ký Exception Handlers (#BP, #DF, #GP, #PF) + int 0x80
     interrupts::init();
 
-    // Đăng ký timer IRQ handler vào IDT entry 0x20 SAU KHI IDT đã được load,
-    // để tránh bị interrupts::init() ghi đè toàn bộ IDT (xóa sạch entry 0x20 đã đăng ký).
-    interrupts::set_handler(
-        timer::IDT_TIMER_IRQ as u8,
-        timer::timer_handler as *const () as usize as u64,
-    );
-    serial_println!("[DEBUG] IDT init xong");
+    // Timer IRQ handler (IDT 0x20) da duoc dang ky trong interrupts::configure_idt()
+    // truoc khi IDT duoc load bo CPU, nen khong can goi them set_handler() o day.
+    serial_println!("[DEBUG] IDT init xong (bo ngoai le + int 0x80 + timer IRQ 0x20)");
     log_info("IDT da khoi tao (exception + int 0x80 + timer IRQ 0x20)");
-
-    // Bat ngat CPU (STI) de timer IRQ co the den CPU va bat dau preemptive scheduling
-    unsafe { x86_interrupts::enable(); }
-    serial_println!("[DEBUG] CPU interrupts enabled (STI)");
-    log_info("CPU ngat duoc bat (STI), timer co the ngat tien trinh");
 
     // 3. Thiết lập MSR cho cơ chế System Call (IA32_LSTAR, STAR, FMASK, EFER)
     syscall::init();
@@ -136,9 +126,15 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     log_info("He thong bo nhao ao + Frame Allocator da khoi tao");
 
     // 5. Khởi chạy thử nghiệm Task 03B: IA-32e Compatibility Mode (Ring 3 32-bit)
-    if let Some(offset) = phys_mem_offset {
-        let phys_offset_virt = x86_64::VirtAddr::new(offset);
-        run_task_03b_compat_test(&mut mapper, phys_offset_virt);
+    //    TAM THOI BO QUA de uu tien multitasking (ham nay la noreturn, chan tao thread).
+    //    Co the mo lai sau khi GUI o dinh.
+    let phys_offset_virt = match phys_mem_offset {
+        Some(offset) => x86_64::VirtAddr::new(offset),
+        None => {
+            serial_println!("[LOI] Khong co physical memory offset!");
+            loop { x86_64::instructions::hlt(); }
+        }
+    };
 
         // 6. Khởi động đa luồng preemptive: tạo các thread mẫu và bắt đầu qua switch_to_user
         extern "C" {
@@ -206,7 +202,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
             user_stack_top,
             user_cs,
             user_ss,
-        );
+        ).with_runs_left(2);
         scheduler::add_thread(thread0);
         log_info("Tao thread 0 'user_sample_thread' vao scheduler");
 
@@ -228,8 +224,8 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
         }
         drop(allocator);
 
-        // Map stack cho thread 1 (4 trang tai 0x5000_2000)
-        let stack_base_virt_1 = x86_64::VirtAddr::new(0x0000_0000_5000_2000);
+        // Map stack cho thread 1 (4 trang tai 0x7000_0000) - TRUNG GIAN voi stack thread 0 (0x5000_0000)
+        let stack_base_virt_1 = x86_64::VirtAddr::new(0x0000_0000_7000_0000);
         let mut allocator = memory::FRAME_ALLOCATOR.lock();
         for i in 0..stack_pages_count {
             let stack_frame = allocator
@@ -245,7 +241,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
         }
         drop(allocator);
 
-        let user_stack_top_1 = 0x0000_0000_5000_2FF0u64;
+        let user_stack_top_1 = 0x0000_0000_7000_3FF0u64;
 
         let thread1 = thread::Thread::new(
             1,
@@ -254,7 +250,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
             user_stack_top_1,
             user_cs,
             user_ss,
-        );
+        ).with_runs_left(2);
         scheduler::add_thread(thread1);
         log_info("Tao thread 1 'user_sample_thread_1' vao scheduler");
 
@@ -283,16 +279,30 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
 
                 let pe_stack_top = stack_base + stack_size - 16;
 
-                let thread2 = thread::Thread::new(
+                // Tao PML4 moi cho process PE (process isolation - CR3 rieng)
+                let pe_pml4 = {
+                    let mut allocator = memory::FRAME_ALLOCATOR.lock();
+                    unsafe {
+                        memory::create_process_pml4(phys_offset_virt, &mut *allocator)
+                    }
+                }.expect("Khong the tao PML4 cho process PE");
+
+                serial_println!(
+                    "[PE TEST] Tao PML4 moi tai 0x{:016X} cho process PE",
+                    pe_pml4.start_address().as_u64()
+                );
+
+                let thread2 = thread::Thread::with_cr3(
                     2,
                     "pe_test_thread",
                     loaded.entry_point.as_u64(),
                     pe_stack_top.as_u64(),
                     user_cs,
                     user_ss,
-                );
+                    pe_pml4.start_address().as_u64(),
+                ).with_runs_left(1);
                 scheduler::add_thread(thread2);
-                log_info("Tao thread 2 'pe_test_thread' (PE EntryPoint) vao scheduler");
+                log_info("Tao thread 2 'pe_test_thread' (PE EntryPoint, CR3 rieng) vao scheduler");
                 serial_println!("[PE TEST] Thread 2 san sang chay PE .EXE qua scheduler");
             }
             Err(e) => {
@@ -313,8 +323,18 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
         };
 
         if !ctx_ptr.is_null() {
+            // Dat thread 0 la hien tai truoc khi switch_to_user lan dau
+            scheduler::set_current(0);
+
             // Luu boot_info de GUI co the khoi dong sau khi het thread (huong 2)
             unsafe { SAVED_BOOT_INFO = Some(boot_info); }
+
+            // Bat ngat CPU (STI) LUON SAU khi GDT/IDT/timer/PIT/scheduler da khoi tao xong.
+            // Neu bat som, timer IRQ co the phat sinh trong khoang kernel_main chua san sang
+            // va lay luong ngay khoi dau -> he thong khoi dong khong dinh du.
+            unsafe { x86_64::instructions::interrupts::enable(); }
+            serial_println!("[DEBUG] CPU interrupts enabled (STI)");
+            log_info("CPU ngat duoc bat (STI), timer co the ngat tien trinh");
 
             serial_println!("[THREAD] Bat dau chay thread 0 qua switch_to_user...");
             log_info("Bat dau chuyen ngang den thread 0 (switch_to_user)");
@@ -329,7 +349,6 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
 
         // Có thể kích hoạt khi cần kiểm thử Page Fault chẩn đoán từ Ring 3:
         // test_ring3_page_fault(&mut mapper, phys_offset_virt);
-    }
 
     // GUI duoc chay sau khi het thread (xem run_gui() duoc goi tu syscall_dispatcher).
     // switch_to_user la noreturn, se khong quay lai day neu thanh cong
@@ -368,6 +387,7 @@ pub fn run_gui(boot_info: &'static mut BootInfo) -> ! {
     explorer.render_scene(&mut canvas, fs);
     canvas.present_full();
 
+    // Tao PS/2 controller sau khi render xong
     let mut ps2 = Ps2Controller::new(screen_w, screen_h);
 
     let mut need_window_redraw = false;
@@ -376,7 +396,9 @@ pub fn run_gui(boot_info: &'static mut BootInfo) -> ! {
 
     loop {
         // 1. Doc sach toan bo hang doi su kien PS/2 truoc khi ve (Event Batching)
+        let mut had_event = false;
         while let Some(event) = ps2.poll() {
+            had_event = true;
             explorer.handle_event(
                 event,
                 fs,
@@ -386,44 +408,59 @@ pub fn run_gui(boot_info: &'static mut BootInfo) -> ! {
             );
         }
 
+        // Neu khong co su kiens va khong can ve lai gi, ngu CPU cho den ngat tiep theo.
+        // PHAI bat ngat (STI) truoc hlt: neu IF = 0, timer IRQ (va tat ca ngat mat canh khac)
+        // khong the mo CPU tu trang thai halt, vong lap GUI se bi dung lan vinh vien
+        // => chuot/ban phim khong bao gi duoc doc lai.
+        if !had_event && !need_window_redraw && !need_input_only_redraw && !need_cursor_redraw {
+            unsafe { x86_64::instructions::interrupts::enable(); }
+            x86_64::instructions::hlt();
+            continue;
+        }
+
         // 2. Thuc hien Render thong minh theo tung muc do (Dirty-Rect)
+        // Dong bo voi timer interrupt de tranh artifact khi ve con tro chuot
         if need_window_redraw {
-            let old_cur = canvas.restore_cursor_bg();
-            let (dx, dy, dw, dh) = explorer.render_scene(&mut canvas, fs);
-            canvas.draw_cursor(ps2.mouse_x, ps2.mouse_y);
+            x86_64::instructions::interrupts::without_interrupts(|| {
+                let old_cur = canvas.restore_cursor_bg();
+                let (dx, dy, dw, dh) = explorer.render_scene(&mut canvas, fs);
+                canvas.draw_cursor(ps2.mouse_x, ps2.mouse_y);
 
-            // Copy vung thay doi len VRAM (Dirty-Rect)
-            canvas.present_rect(dx, dy, dw, dh);
-            if let Some((ox, oy)) = old_cur {
-                canvas.present_rect(ox, oy, CURSOR_W, CURSOR_H);
-            }
-            canvas.present_rect(ps2.mouse_x, ps2.mouse_y, CURSOR_W, CURSOR_H);
-
+                // Copy vung thay doi len VRAM (Dirty-Rect)
+                canvas.present_rect(dx, dy, dw, dh);
+                if let Some((ox, oy)) = old_cur {
+                    canvas.present_rect(ox, oy, CURSOR_W, CURSOR_H);
+                }
+                canvas.present_rect(ps2.mouse_x, ps2.mouse_y, CURSOR_W, CURSOR_H);
+            });
             need_window_redraw = false;
             need_input_only_redraw = false;
             need_cursor_redraw = false;
         } else if need_input_only_redraw {
             // CHI ve lai dung o nhap chu hoac khung van ban khi dang go phim!
-            let old_cur = canvas.restore_cursor_bg();
-            let (bx, by, bw, bh) = explorer.render_dialog_input_only(&mut canvas);
-            canvas.draw_cursor(ps2.mouse_x, ps2.mouse_y);
+            x86_64::instructions::interrupts::without_interrupts(|| {
+                let old_cur = canvas.restore_cursor_bg();
+                let (bx, by, bw, bh) = explorer.render_dialog_input_only(&mut canvas);
+                canvas.draw_cursor(ps2.mouse_x, ps2.mouse_y);
 
-            canvas.present_rect(bx, by, bw, bh);
-            if let Some((ox, oy)) = old_cur {
-                canvas.present_rect(ox, oy, CURSOR_W, CURSOR_H);
-            }
-            canvas.present_rect(ps2.mouse_x, ps2.mouse_y, CURSOR_W, CURSOR_H);
-
+                canvas.present_rect(bx, by, bw, bh);
+                if let Some((ox, oy)) = old_cur {
+                    canvas.present_rect(ox, oy, CURSOR_W, CURSOR_H);
+                }
+                canvas.present_rect(ps2.mouse_x, ps2.mouse_y, CURSOR_W, CURSOR_H);
+            });
             need_input_only_redraw = false;
             need_cursor_redraw = false;
         } else if need_cursor_redraw {
             // CHI copy dung 2 mienh 12x19 pixel khi di chuot!
-            let old_cur = canvas.restore_cursor_bg();
-            canvas.draw_cursor(ps2.mouse_x, ps2.mouse_y);
-            if let Some((ox, oy)) = old_cur {
-                canvas.present_rect(ox, oy, CURSOR_W, CURSOR_H);
-            }
-            canvas.present_rect(ps2.mouse_x, ps2.mouse_y, CURSOR_W, CURSOR_H);
+            x86_64::instructions::interrupts::without_interrupts(|| {
+                let old_cur = canvas.restore_cursor_bg();
+                canvas.draw_cursor(ps2.mouse_x, ps2.mouse_y);
+                if let Some((ox, oy)) = old_cur {
+                    canvas.present_rect(ox, oy, CURSOR_W, CURSOR_H);
+                }
+                canvas.present_rect(ps2.mouse_x, ps2.mouse_y, CURSOR_W, CURSOR_H);
+            });
             need_cursor_redraw = false;
         }
     }

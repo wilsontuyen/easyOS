@@ -18,7 +18,9 @@ fn main() {
         .arg("-serial")
         .arg("stdio")
         .arg("-m")
-        .arg("256M");
+        .arg("256M")
+        .arg("-vga")
+        .arg("std");
 
     let mut child = cmd.spawn().expect(
         "Khong tim thay qemu-system-x86_64. Hay dam bao ban da cai QEMU va them C:\\Program Files\\qemu vao PATH!"

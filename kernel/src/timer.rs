@@ -1,22 +1,18 @@
-use crate::context::{self, write_cr3};
-use crate::log;
-use crate::scheduler;
+use core::arch::global_asm;
+use crate::context::{write_cr3, CpuContext};
 use crate::serial_println;
+use crate::scheduler;
 use x86_64::instructions::port::Port;
-use x86_64::structures::idt::InterruptStackFrame;
 
-/// Port I/O cua PIC (Programmable Interrupt Controller)
 const PIC_CMD_MASTER: u16 = 0x20;
 const PIC_DATA_MASTER: u16 = 0x21;
 const PIC_CMD_SLAVE: u16 = 0xA0;
 const PIC_DATA_SLAVE: u16 = 0xA1;
-
-/// Port I/O cua PIT (Programmable Interval Timer)
 const PIT_CH0_DATA: u16 = 0x40;
 const PIT_CMD: u16 = 0x43;
 
 /// IDT entry cua timer IRQ (IRQ 0 sau khi remap PIC master -> 0x20).
-pub const IDT_TIMER_IRQ: usize = 0x20;
+pub const IDT_TIMER_IRQ: u8 = 0x20;
 
 /// Tan so ngat timer (Hz). 100 Hz = ngat moi 10 ms.
 pub const TIMER_FREQUENCY_HZ: u32 = 100;
@@ -53,12 +49,6 @@ unsafe fn remap_pic() {
     data2.write(mask2);
 }
 
-/// Gui lenh EOI (End Of Interrupt) den master PIC de cho phep ngoc tiep theo.
-unsafe fn pic_eoi_master() {
-    let mut cmd = Port::<u8>::new(PIC_CMD_MASTER);
-    cmd.write(0x20);
-}
-
 /// Khoi tao bo dieu khien ngat PIC va PIT timer.
 /// Timer se ngat voi tan so TIMER_FREQUENCY_HZ.
 /// Lưu ý: Hàm này KHÔNG đăng ký handler vào IDT — việc đó được thực hiện bởi
@@ -89,86 +79,130 @@ pub fn init() {
     }
 
     serial_println!(
-        "[TIMER] PIC remapped + PIT init at {} Hz (handler dang ky boi caller tai IDT 0x{:02X})",
+        "[TIMER] PIC remapped + PIT init at {} Hz (IDT 0x{:02X}, handler dang ky boi caller)",
         TIMER_FREQUENCY_HZ,
         IDT_TIMER_IRQ
     );
 }
 
-/// Timer IRQ handler (Bước 3: preemptive context switch).
-/// Khi ngat timer den, luu context thread hien tai vao CpuContext,
-/// chon thread tiep theo qua scheduler, sau đó switch_to_user (iretq ve thread moi).
-pub extern "x86-interrupt" fn timer_handler(stack_frame: InterruptStackFrame) {
-    unsafe { pic_eoi_master() };
+global_asm!(
+    ".intel_syntax noprefix",
+    ".global timer_irq_entry",
+    "timer_irq_entry:",
+    // Ket thuc ngat som de PIC co the chap nhan ngat tiep theo (IF van dang 0 o diem nay).
+    "mov al, 0x20",
+    "out 0x20, al",
 
-    // Lay gia tri user context tu InterruptStackFrame (CPU da luu khi ngat tu Ring 3)
-    let rip = stack_frame.instruction_pointer.as_u64();
-    let cs = stack_frame.code_segment.0 as u64;
-    let rflags = stack_frame.cpu_flags.bits();
-    let rsp = stack_frame.stack_pointer.as_u64();
-    let ss = stack_frame.stack_segment.0 as u64;
+    // Luu toan bo thanh ghi user GPRs len ngan sap ngat (RSP0).
+    // Sau 15 push (push r15 dau tien ... push rax cuoi cung):
+    //   [RSP]=rax [+8]=rcx [+16]=rdx [+24]=rbx [+32]=rbp [+40]=rsi [+48]=rdi
+    //   [+56]=r8  [+64]=r9  [+72]=r10 [+80]=r11 [+88]=r12 [+96]=r13 [+104]=r14 [+112]=r15
+    // Khung ngat cua CPU da o tren (RIP,CS,RFLAGS,RSP,SS) o [+120]..[+152].
+    // Vung [RSP .. RSP+159] chinh la mot CpuContext hoan toan (xem layout o context.rs).
+    "push r15",
+    "push r14",
+    "push r13",
+    "push r12",
+    "push r11",
+    "push r10",
+    "push r9",
+    "push r8",
+    "push rdi",
+    "push rsi",
+    "push rbp",
+    "push rbx",
+    "push rdx",
+    "push rcx",
+    "push rax",
 
-    // Doc cac thanh ghi callee-saved cua user thread (rbp, rbx, r12-r15)
-    let mut reg_rbp: u64 = 0;
-    let mut reg_rbx: u64 = 0;
-    let mut reg_r12: u64 = 0;
-    let mut reg_r13: u64 = 0;
-    let mut reg_r14: u64 = 0;
-    let mut reg_r15: u64 = 0;
+    "mov rdi, rsp",                   // RDI = con tro den CpuContext image luon stack
+    "call timer_rust_handler",        // tra ve RAX = con tro CpuContext luong tiep theo, hoac 0 neu khong can chuyen
+    "test rax, rax",
+    "jz .timer_irq_same",
+    "mov rdi, rax",
+    "call switch_to_user",            // noreturn: iretq ve luong moi, khong quay lai day
+
+".timer_irq_same:",
+    // Khong can chuyen luong: khoi phuc toan bo thanh ghi va iretq ve luong cu (trong suot trong thanh ghi)
+    "pop rax",
+    "pop rcx",
+    "pop rdx",
+    "pop rbx",
+    "pop rbp",
+    "pop rsi",
+    "pop rdi",
+    "pop r8",
+    "pop r9",
+    "pop r10",
+    "pop r11",
+    "pop r12",
+    "pop r13",
+    "pop r14",
+    "pop r15",
+    "iretq",
+);
+
+extern "C" {
+    /// Entry.asm cua timer IRQ, duoc dang ky vao IDT entry 0x20.
+    #[link_name = "timer_irq_entry"]
+    fn timer_irq_entry();
+}
+
+/// Dia chi cua timer_irq_entry (dung de dang ky vao IDT).
+/// (Dang thanh fn vi const khong duoc cast con tro sang so nguyen.)
+pub fn timer_irq_entry_addr() -> u64 {
+    timer_irq_entry as *const () as usize as u64
+}
+
+/// Duoc goi tu `timer_irq_entry` (asm) sau khi da luu toan bo thanh ghi cua luong bi ngat
+/// vao mot CpuContext image o `regs`.
+///
+/// Xu ly preemptive scheduling: luu ngữ cảnh luong hien tai, chon luong tiep theo,
+/// reload CR3 neu can, tra ve con tro CpuContext cua luong moi (hoac 0 neu giu nguyen luong cu).
+#[no_mangle]
+pub extern "C" fn timer_rust_handler(regs: *const u64) -> *mut CpuContext {
     unsafe {
-        core::arch::asm!(
-            "mov {0}, rbp",
-            "mov {1}, rbx",
-            "mov {2}, r12",
-            "mov {3}, r13",
-            "mov {4}, r14",
-            "mov {5}, r15",
-            out(reg) reg_rbp,
-            out(reg) reg_rbx,
-            out(reg) reg_r12,
-            out(reg) reg_r13,
-            out(reg) reg_r14,
-            out(reg) reg_r15,
-            options(nostack, preserves_flags)
-        );
-    }
+        // Toan bo anh xa luong dang ngat chinh la mot CpuContext (xem layout o context.rs).
+        let ctx = core::ptr::read(regs as *const CpuContext);
 
-    let result = {
-        let mut sched = scheduler::SCHEDULER.lock();
-        // 1. Luu context thread hien tai (bao hat ca callee-saved registers)
-        if let Some(cur_id) = sched.current_id() {
-            if let Some(t) = sched.thread_by_id_mut(cur_id) {
-                t.context.rip = rip;
-                t.context.rflags = rflags;
-                t.context.rsp = rsp;
-                t.context.cs = cs;
-                t.context.ss = ss;
-                // Callee-saved registers (System V AMD64 ABI)
-                t.context.rbp = reg_rbp;
-                t.context.rbx = reg_rbx;
-                t.context.r12 = reg_r12;
-                t.context.r13 = reg_r13;
-                t.context.r14 = reg_r14;
-                t.context.r15 = reg_r15;
+        let result = {
+            let mut sched = scheduler::SCHEDULER.lock();
+            if let Some(cur_id) = sched.current_id() {
+                if let Some(t) = sched.thread_by_id_mut(cur_id) {
+                    // Luu toan bo trang thai thanh ghi cua luong bi ngat timer
+                    t.context = ctx;
+                    // Timer preemptive: dua luong ve Ready queue (khong giam runs_left).
+                    sched.preempt_current();
+                }
+
+                // Chon luong tiep theo tu ready queue. Chi goi schedule_next khi co thread
+                // hien tai (trong giai doan da luong). O che do GUI (khong con thread), tra ve None
+                // de bo qua thong bao "Khong con thread san sang" o moi tick timer.
+                unsafe { sched.schedule_next() }
+            } else {
+                // Che do GUI: khong co thread nao, giu nguyen luong hien tai (trac nghiem).
+                None
+            }
+        };
+
+        match result {
+            Some((next_ctx_ptr, new_cr3)) => {
+                // Neu CR3 thay doi (doi process), reload PML4 TRUOC KHI switch_to_user
+                let old_cr3 = scheduler::current_cr3();
+                if new_cr3 != old_cr3 {
+                    serial_println!(
+                        "[TIMER] reload CR3 0x{:016X} -> 0x{:016X}",
+                        old_cr3,
+                        new_cr3
+                    );
+                    write_cr3(new_cr3);
+                }
+                next_ctx_ptr
+            }
+            None => {
+                // Khong con luong san sang nao: giu nguyen luong cu (xu ly tiep o .timer_irq_same)
+                core::ptr::null_mut()
             }
         }
-        // 2. Chon thread tiep theo (khong lock lai, da co lock o tren)
-        unsafe { sched.schedule_next() }
-    };
-
-    if let Some((ctx_ptr, new_cr3)) = result {
-        // Neu CR3 thay doi (doi process), reload PML4 truoc khi switch_to_user
-        let old_cr3 = scheduler::current_cr3();
-        if new_cr3 != old_cr3 {
-            serial_println!("[TIMER] Reload CR3: 0x{:016X} -> 0x{:016X}", old_cr3, new_cr3);
-            unsafe { write_cr3(new_cr3) };
-        }
-        // switch_to_user la noreturn: se iretq ve thread moi, khong quay lai day
-        unsafe { context::switch_to_user(ctx_ptr) };
     }
-
-    // Khong co thread moi de chuyen (chi co 1 hoac 0 thread), tro ve thread cu.
-    // x86-interrupt convention se tu dong iretq khi ham ket thuc.
-    serial_println!("[TIMER] tick (no reschedule)");
-    crate::log::log_info("TIMER: tick");
 }

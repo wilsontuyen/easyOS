@@ -173,6 +173,34 @@ pub fn active_kernel_cr3() -> u64 {
     frame.start_address().as_u64()
 }
 
+/// Tạo PML4 mới cho process bằng cách sao chép toàn bộ entries từ PML4 kernel.
+/// PML4 mới thừa hérit tất cả mapping của kernel (higher-half, GDT, IDT, stack,
+/// các trang user đã được map), do đó quá trình switch CR3 không gây page fault.
+/// Sau này có thể xóa/träge các entry kernel khỏi PML4 process để隔离 tốt hơn.
+///
+/// # Safety
+/// Caller phải đảm bảo `physical_memory_offset` hợp lệ và `frame_allocator` có thể cấp phát.
+pub unsafe fn create_process_pml4(
+    physical_memory_offset: VirtAddr,
+    frame_allocator: &mut impl FrameAllocator<Size4KiB>,
+) -> Result<PhysFrame<Size4KiB>, &'static str> {
+    let new_pml4_frame = frame_allocator
+        .allocate_frame()
+        .ok_or("Khong the cap phat frame cho PML4 moi")?;
+
+    let kernel_pml4 = active_level_4_table(physical_memory_offset);
+    let new_pml4_ptr = (physical_memory_offset + new_pml4_frame.start_address().as_u64())
+        .as_mut_ptr::<PageTable>();
+    let new_pml4 = &mut *new_pml4_ptr;
+
+    // Shallow copy: copy 512 entries tu PML4 kernel (PDPT/PD/PT duoc chia chung)
+    for i in 0..512 {
+        new_pml4[i] = kernel_pml4[i].clone();
+    }
+
+    Ok(new_pml4_frame)
+}
+
 /// Đọc và hiển thị thông tin Memory Map từ Bootloader ra cổng Serial COM1
 pub fn print_memory_map(regions: &MemoryRegions) {
     serial_println!("========== [MEMORY MAP (bootloader_api)] ==========");

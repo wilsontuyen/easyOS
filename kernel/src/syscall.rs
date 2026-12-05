@@ -1,5 +1,5 @@
 use core::arch::global_asm;
-use crate::context::{self, CpuContext, SAVED_USER_RIP, SAVED_USER_RFLAGS, YIELD_REQUESTED, YIELD_TARGET_CTX, write_cr3};
+use crate::context::{CpuContext, SAVED_USER_RIP, SAVED_USER_RFLAGS, YIELD_REQUESTED, YIELD_TARGET_CTX, write_cr3};
 use crate::gdt::GDT;
 use crate::log::{log_error, log_info};
 use crate::serial_println;
@@ -57,15 +57,24 @@ unsafe fn read_msr(msr: u32) -> u64 {
 }
 
 extern "C" {
+    #[link_name = "syscall_entry"]
     fn syscall_entry();
 }
 
 /// Assembly: chuyển ngữ cảnh sang user mode theo CpuContext (noreturn, iretq).
 extern "C" {
+    #[link_name = "switch_to_user"]
     fn switch_to_user(ctx: *const CpuContext) -> !;
 }
 
+/// Con tro den vung stack da luu toan bo thanh ghi user o `syscall_entry`
+/// (duoc gan ngay khi chuyen sang kernel syscall stack). Dung de sao luu cac
+/// thanh ghi callee-saved (rbx, rbp, r12-r15) cua thread hien tai khi SYS_YIELD.
+#[no_mangle]
+pub static mut SYSCALL_SAVE_SP: u64 = 0;
+
 global_asm!(
+    ".intel_syntax noprefix",
     ".global syscall_entry",
     "syscall_entry:",
     // 1. Lưu User RSP vào biến scratch và chuyển ngay sang Kernel Syscall Stack
@@ -83,6 +92,9 @@ global_asm!(
     "push r13",
     "push r14",
     "push r15",
+    // Lưu con trỏ vung luu thanh ghi (de syscall_dispatcher co the sao luu callee-saved cua thread).
+    // Sau 8 push: [RSP]=r15, [+8]=r14, [+16]=r13, [+24]=r12, [+32]=rbx, [+40]=rbp
+    "mov [rip + SYSCALL_SAVE_SP], rsp",
 
     // Lưu user RIP / RFLAGS vao static de syscall_dispatcher doc duoc
     "mov [rip + SAVED_USER_RIP], rcx",
@@ -168,6 +180,19 @@ pub extern "C" fn syscall_dispatcher(id: u64, arg1: u64, arg2: u64, arg3: u64) -
                         t.context.rsp = user_rsp;
                         t.context.cs = user_cs;
                         t.context.ss = user_ss;
+                        // Luu cac thanh ghi callee-saved (rbx, rbp, r12-r15) tu vung stack da luu o syscall_entry.
+                        // Layout vung luu (push rcx, r11, rbp, rbx, r12, r13, r14, r15):
+                        //   [+00]=r15 [+08]=r14 [+10]=r13 [+18]=r12 [+20]=rbx [+28]=rbp
+                        let save_sp = unsafe { SYSCALL_SAVE_SP };
+                        if save_sp != 0 {
+                            let regs = unsafe { &*(save_sp as *const [u64; 6]) };
+                            t.context.r15 = regs[0];
+                            t.context.r14 = regs[1];
+                            t.context.r13 = regs[2];
+                            t.context.r12 = regs[3];
+                            t.context.rbx = regs[4];
+                            t.context.rbp = regs[5];
+                        }
                     }
                 }
                 // 2. Chon thread tiep theo (co lock trong method)
@@ -212,8 +237,14 @@ pub extern "C" fn syscall_dispatcher(id: u64, arg1: u64, arg2: u64, arg3: u64) -
             } else {
                 // Khong con thread nao de chay, bat ngat va khoi dong GUI (huong 2)
                 unsafe { x86_64::instructions::interrupts::enable(); }
-                if let Some(boot_info) = unsafe { crate::SAVED_BOOT_INFO.take() } {
-                    crate::run_gui(boot_info);
+                match unsafe { crate::SAVED_BOOT_INFO.take() } {
+                    Some(boot_info) => {
+                        serial_println!("[GUI] SAVED_BOOT_INFO lay duoc, khoi dong run_gui()...");
+                        crate::run_gui(boot_info);
+                    }
+                    None => {
+                        serial_println!("[GUI LOI] SAVED_BOOT_INFO la None, khong the khoi dong GUI!");
+                    }
                 }
                 loop {
                     x86_64::instructions::hlt();
@@ -257,8 +288,14 @@ pub extern "C" fn syscall_dispatcher(id: u64, arg1: u64, arg2: u64, arg3: u64) -
             } else {
                 // Khong con thread nao de chay, bat ngat va khoi dong GUI (huong 2)
                 unsafe { x86_64::instructions::interrupts::enable(); }
-                if let Some(boot_info) = unsafe { crate::SAVED_BOOT_INFO.take() } {
-                    crate::run_gui(boot_info);
+                match unsafe { crate::SAVED_BOOT_INFO.take() } {
+                    Some(boot_info) => {
+                        serial_println!("[GUI] SAVED_BOOT_INFO lay duoc, khoi dong run_gui()...");
+                        crate::run_gui(boot_info);
+                    }
+                    None => {
+                        serial_println!("[GUI LOI] SAVED_BOOT_INFO la None, khong the khoi dong GUI!");
+                    }
                 }
                 loop {
                     x86_64::instructions::hlt();

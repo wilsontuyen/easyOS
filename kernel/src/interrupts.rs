@@ -1,12 +1,15 @@
 use core::arch::global_asm;
 use spin::Once;
+use x86_64::instructions::port::Port;
 use x86_64::registers::control::Cr2;
 use x86_64::structures::idt::{InterruptDescriptorTable, InterruptStackFrame, PageFaultErrorCode};
 use x86_64::{PrivilegeLevel, VirtAddr};
 
 use crate::serial_println;
+use crate::timer::{IDT_TIMER_IRQ, timer_irq_entry_addr};
 
 extern "C" {
+    #[link_name = "compat_int80_entry"]
     fn compat_int80_entry();
 }
 
@@ -45,6 +48,25 @@ fn configure_idt() {
                 compat_int80_entry as *const () as usize as u64,
             ))
             .set_privilege_level(PrivilegeLevel::Ring3);
+    }
+
+    // 6. Ngat timer IRQ (IDT 0x20). PHAI dang ky o day, TRUOC KHI IDT duoc load bo CPU bang lidt:
+    // configure_idt tao mot bang IDT moi, nen viec sua doi static `IDT` sau khi load khong co tac
+    // dung gi den bo ngat thuc te cu CPU. Neu bo qua, timer IRQ se gap gate chua co hanh vi
+    // (not-present) -> #GP -> Double Fault -> he thong treo ngay lap tuc sau STI.
+    unsafe {
+        idt[IDT_TIMER_IRQ]
+            .set_handler_addr(VirtAddr::new(timer_irq_entry_addr()));
+    }
+
+    // 7. Ngat ban phim PS/2 (IRQ1 -> IDT 0x21) va chuot PS/2 (IRQ12 -> IDT 0x2C).
+    // PHAI co handler, nguoc lai ngat PS/2 den se lay gate trong (not-present) -> #GP ->
+    // Double Fault (vi xay ra trong khoang xu ly ngat) -> he thong HALT.
+    // Handler chi can gui EOI den master PIC; du lieu PS/2 con duoc doc boi ps2.poll()
+    // o vong lap GUI, nen khong can doc o day.
+    unsafe {
+        idt[0x21u8].set_handler_fn(keyboard_irq_handler);
+        idt[0x2Cu8].set_handler_fn(mouse_irq_handler);
     }
 
     unsafe { IDT = idt; }
@@ -223,11 +245,33 @@ extern "x86-interrupt" fn page_fault_handler(
     }
 }
 
+/// Xu ly ngat ban phim PS/2 (IRQ1 sau khi remap PIC -> IDT 0x21).
+/// Chi gui EOI den master PIC de cho phep ngat tiep theo; du lieu ban phim con duoc
+/// doc boi `ps2.poll()` o vong lap GUI, nen khong can doc o day.
+extern "x86-interrupt" fn keyboard_irq_handler(_stack_frame: InterruptStackFrame) {
+    unsafe {
+        let mut cmd = Port::<u8>::new(0x20);
+        cmd.write(0x20); // EOI master PIC
+    }
+    serial_println!("[IRQ 0x21] Keyboard IRQ1");
+}
+
+/// Xu ly ngat chuot PS/2 (IRQ12 sau khi remap PIC -> IDT 0x2C).
+/// Chi gui EOI den master PIC (slave duoc cascade qua IRQ2 cua master, EOI master du dat).
+extern "x86-interrupt" fn mouse_irq_handler(_stack_frame: InterruptStackFrame) {
+    unsafe {
+        let mut cmd = Port::<u8>::new(0x20);
+        cmd.write(0x20); // EOI master PIC
+    }
+    serial_println!("[IRQ 0x2C] Mouse IRQ12");
+}
+
 // ============================================================================
 // XỬ LÝ CỔNG NGẮT CHẨN ĐOÁN INT 0x80 (IA-32e Compatibility Mode)
 // ============================================================================
 
 global_asm!(
+    ".intel_syntax noprefix",
     ".global compat_int80_entry",
     "compat_int80_entry:",
     // CPU đã tự động đẩy [SS, RSP, RFLAGS, CS, RIP] vào RSP0 của TSS khi chuyển từ Ring 3
