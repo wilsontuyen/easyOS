@@ -1,6 +1,6 @@
 # ADR-001: Kiến trúc đa luồng, đa nhiệm cho Easy OS
 
-**Status:** Proposed (chưa triển khai code kernel)  
+**Status:** Partially implemented; accepted correction scope dated 2026-12-06 below. The full ADR is not complete.
 **Ngày:** 2026-12-05  
 **Người quyết định:** Tuyen + Claude (thiết kế kiến trúc)  
 **Áp dụng:** `kernel/` (process model, context switch, scheduler, syscall ABI, timer interrupt)
@@ -8,6 +8,9 @@
 ---
 
 ## 1. Context / Bối cảnh
+
+> Phần 1–8 ghi lại thiết kế/bối cảnh ban đầu. Phần 9 bên dưới ghi nhận audit,
+> phạm vi được người dùng đồng ý và bằng chứng của lần sửa 2026-12-06.
 
 Easy OS hiện tại (branch `main`, commit `603f8f6`) chỉ hỗ trợ **một luồng chạy duy nhất** trong một không gian địa chỉ kernel:
 
@@ -127,3 +130,212 @@ Theo `AI_RULES.md` §3.4 điểm 6: **chỉ triển khai sau khi phương án đ
 - `AI_RULES.md` §3.5 (Phân loại trạng thái kiến trúc)
 - `kernel/src/process.rs`, `kernel/src/context.rs`, `kernel/src/syscall.rs`, `kernel/src/interrupts.rs`, `kernel/src/gdt.rs`, `kernel/src/memory.rs` — mã hiện tại đã audit
 - `docs/ADR-002-pe32-support.md` (kế hoạch, chưa viết) — hỗ trợ PE32 sau khi ADR-001 ổn định
+
+## 9. Audit và phạm vi được thống nhất ngày 2026-12-06
+
+Người dùng đã đồng ý kiểm thử hai thread, cập nhật ADR và sửa việc khôi phục
+thanh ghi. Không coi sự đồng ý này là phê duyệt mọi phần chưa triển khai của ADR.
+
+### Hiện trạng và giới hạn
+
+- **EXISTING:** PIT/IRQ0, scheduler, thread, SYS_YIELD, SYS_THREAD_CREATE/EXIT,
+  CpuContext 160 byte và mẫu PE32+ tổng hợp đã có trong mã nguồn.
+- **RUNTIME-VERIFIED (demo):** log QEMU trước thay đổi có chạy mẫu PE32+ và vào
+  GUI. Điều đó chưa chứng minh bảo toàn thanh ghi giữa các thread.
+- `switch_to_user` chỉ dựng khung IRETQ, chưa nạp 15 GPR của thread đích.
+- Timer chưa phân biệt kernel/user; preempt_current chưa đổi trạng thái sang
+  Ready trước schedule_next, có thể giảm budget và enqueue thêm lần nữa.
+- Scheduler cập nhật current_cr3 trước khi caller so sánh, nên metadata đó
+  không phản ánh CR3 đang được CPU sử dụng.
+- SYS_YIELD cần giữ RBX/RBP/R12–R15/RSP và đặt RAX kết quả bằng 0. Caller-saved
+  không được bảo đảm qua syscall hiện tại; RCX/R11 mang RIP/RFLAGS do SYSCALL
+  ghi đè. Timer phải giữ toàn bộ 15 GPR, RSP và khung IRETQ.
+- runs_left vẫn là budget demo. Kiểm thử phải tự gọi SYS_EXIT trước hết budget.
+- Kiểm thử dùng một CPU. TSS RSP0 và syscall stack vẫn dùng chung; kernel không
+  bị preempt. Syscall/kernel chạy lâu có thể trì hoãn thread user khác.
+- PML4 sao chép nông vẫn chia sẻ bảng trang cấp dưới. CR3 khác nhau chưa chứng
+  minh cách ly bộ nhớ. PE32/Win32, priority, SMP, FPU/SIMD, TLS và phục hồi lỗi
+  ứng dụng nằm ngoài phạm vi sửa này.
+
+### Các phương án và quyết định
+
+| Phương án | Chi phí / rủi ro | Quyết định |
+|---|---|---|
+| Nạp đủ GPR từ CpuContext hiện có, giữ khung IRETQ và scheduler | Thay đổi assembly có giới hạn; giữ con trỏ context đến lần nạp RDI cuối cùng | Chọn |
+| Thiết kế kernel stack riêng cho từng thread và đổi định dạng context | Ảnh hưởng TSS/stack/syscall, cần quyết định riêng | Hoãn |
+| Cooperative-only hoặc thay execution backend | Không kiểm chứng được preemption và đổi mục tiêu kiến trúc | Không chọn trong task này |
+
+Timer chỉ lập lịch khi ngắt Ring 3; ngắt trong Ring 0 quay lại nguyên trạng.
+Enqueue thread bị preempt một lần. Đọc CR3 thực trên CPU khi quyết định reload.
+Xóa yêu cầu yield cũ để syscall sau có thể trả về bình thường. Không đổi số
+syscall, CPU mode, GDT/IDT hoặc mô hình paging.
+
+### Kiểm thử và tiêu chí chấp nhận
+
+Feature `context-self-test` chạy hai payload x86-64 tổng hợp với stack và mẫu
+thanh ghi khác nhau. Thread thứ hai dùng PML4 sao chép nông hiện có để kiểm
+tra reload CR3, không kiểm tra cách ly địa chỉ.
+
+1. Mỗi thread kiểm tra đủ 15 GPR và RSP ở lần vào đầu tiên và trong vòng lặp
+   qua ít nhất 16 lần PIT ngắt thực tế. Một lần gọi vector IRQ0 ở Ring 0 khi
+   đã chọn thread phải giữ nguyên context user và thread đang được chọn.
+2. Mỗi thread gọi SYS_YIELD 16 lần, kiểm tra RBX/RBP/R12–R15/RSP và RAX=0
+   sau khi tiếp tục. SYS_GETPID xen kẽ phải trả về bình thường.
+3. CR3 thực khớp thread đang chạy; cả hai thoát bằng SYS_EXIT với mã 0.
+4. Sau đó GUI và PS/2 vẫn hoạt động; build mặc định vẫn chạy demo hiện có.
+5. Lưu lỗi trước sửa và kết quả sau sửa trước khi nâng trạng thái phần sửa.
+
+### Bằng chứng
+
+**Trạng thái phần sửa: RUNTIME-VERIFIED trong QEMU, ngày 2026-12-06.**
+
+Môi trường: Windows host, rustc 1.101.0-nightly (07e526db9 2026-10-19), target
+`x86_64-unknown-none`, build dev opt-level=2, QEMU 11.1.90
+(`v11.2.0-rc0-12131-gc96bb3027c-dirty`), 256 MiB RAM, VGA std, image BIOS.
+
+- **Trước sửa:** `Logs/context_switch_smoke/before/serial.log` ghi kernel panic
+  `context test FAIL: tid=0`, check index=1 (RAX). Mã cũ cũng enqueue thread 0
+  thêm lần nữa và giảm budget hai lần trong cùng lần preempt.
+- **Sau sửa:** `Logs/context_switch_smoke/final/serial.log` ghi PASS Ring 0 IRQ;
+  thread 0 qua 18 PIT ticks, thread 1 qua 17 PIT ticks; mỗi thread hoàn tất 16
+  SYS_YIELD và SYS_EXIT(0). Hai root CR3 thực đều được kích hoạt. Script còn
+  xác nhận 32 lần preempt đầu luân phiên 0/1 và trừ budget đúng một lần.
+- **Build mặc định:** `Logs/context_switch_smoke/default/serial.log` xác nhận
+  mẫu PE32+ tổng hợp chạy và GUI/PS2 sẵn sàng.
+- **GUI:** bộ `tests/ps2_smoke.py` đạt 2732 byte scan code, gồm chọn/xóa/thay
+  thế văn bản, điều hướng, cuộn, lưu/mở lại và chuột. Chạy được sau boot thử
+  context (log lưu ở `Logs/context_switch_smoke/feature_gui/serial.log`) và
+  sau boot mặc định (`Logs/ps2_smoke/serial.log`).
+
+Lệnh tái lập (mỗi script tự build và lấy BIOS_IMAGE từ kết quả JSON của Cargo,
+kể cả build đã cache; không chọn image dựa trên thời gian sửa file):
+
+```powershell
+rtk proxy python tests/context_switch_smoke.py --label final
+rtk proxy python tests/context_switch_smoke.py --normal --label default
+rtk proxy python tests/ps2_smoke.py
+```
+
+Để chạy toàn bộ GUI suite sau context test, dùng
+`rtk proxy python tests/ps2_smoke.py --context-self-test`.
+QEMU dùng snapshot, các script chỉ kết thúc process QEMU do chúng tạo.
+
+Phần sửa này không hoàn tất ADR-001: chưa chứng minh process isolation,
+priority, khả năng chạy vô hạn không bị budget demo kết thúc, quản lý FPU/SIMD,
+phục hồi lỗi Ring 3 hoặc chạy ứng dụng Windows thật. Các mục đó cần task và
+tiêu chí chấp nhận riêng trước PE32/Win32.
+
+## 10. Nhiều cửa sổ native (2026-12-06)
+
+**RUNTIME-VERIFIED trong QEMU:** `window_manager.rs` quản lý tối đa 8 cửa sổ
+My Computer, Notepad và System Log. Mỗi cửa sổ giữ trạng thái riêng; bàn phím
+chỉ gửi tới cửa sổ có focus, chuột chọn cửa sổ trên cùng tại vị trí bấm.
+Có thứ tự chồng cửa sổ, kéo thanh tiêu đề và taskbar để chuyển cửa sổ.
+
+- `Ctrl+N`: mở thêm cửa sổ cùng loại; từ desktop mở My Computer.
+- `Alt+Tab`: chuyển lần lượt giữa các cửa sổ.
+- `Alt+F4` hoặc nút X: đóng riêng cửa sổ đang chọn.
+- Mở file từ My Computer tạo Notepad riêng. Mỗi Notepad có bộ đệm độc lập;
+  nếu cùng mở một file, lần lưu sau ghi nội dung sau. File bị xóa hoặc node
+  bị tái sử dụng sẽ bị chặn lưu để tránh ghi đè nhầm file khác.
+- File vẫn nằm trong RAM filesystem hiện có, mất khi khởi động lại.
+- My Computer tự quay về Root nếu thư mục đang mở bị xóa hoặc node bị tái
+  sử dụng từ cửa sổ khác; hộp thoại tạo/đổi tên cũ được hủy.
+
+Đây là quản lý cửa sổ trong vòng lặp GUI kernel hiện có. Mỗi cửa sổ chưa phải
+một process/thread Ring 3 riêng; kết quả này không nâng trạng thái các tiêu
+chí scheduler, cách ly bộ nhớ hoặc tương thích Win32 ở phần trên.
+
+Kiểm thử tự build image BIOS và chạy QEMU snapshot, 256 MiB RAM, VGA std:
+
+```powershell
+rtk proxy python tests/windows_smoke.py
+rtk proxy python tests/system_log_smoke.py --normal
+rtk proxy python tests/system_log_smoke.py
+```
+
+`windows_smoke.py` xác nhận thư mục và bộ đệm độc lập, chuyển focus bằng
+taskbar/phím tắt, kéo cửa sổ, lưu/mở lại file, đóng từng cửa sổ, giới hạn 8,
+tái sử dụng slot, chặn lưu vào file đã bị xóa/thay thế và quay về Root khi
+thư mục bị xóa/tái sử dụng. Ảnh và serial log
+ở `Logs/windows_smoke/`. Hai bài System Log xác nhận lọc, phân trang, theo
+dõi log mới và nội dung Notepad được giữ khi đóng cửa sổ log; bằng chứng ở
+`Logs/system_log_smoke/normal/` và `Logs/system_log_smoke/fixtures/`.
+
+## 11. Menu hệ thống, nguồn máy ảo và xuất ISO (2026-12-06)
+
+**RUNTIME-VERIFIED trong QEMU và VirtualBox 7.2.20:** nút Easy OS ở trái
+taskbar mở menu My Computer, Notepad, System Log, Restart và Shutdown.
+F10 hoặc phím Windows bật/tắt menu; Up/Down, Home/End, Enter và Esc dùng
+để điều hướng. Taskbar vẫn giữ danh sách và focus của từng cửa sổ.
+
+Restart/Shutdown có hộp xác nhận, mặc định chọn Hủy. Hộp này chặn nhập vào
+ứng dụng bên dưới và nhắc dữ liệu RAM sẽ mất; nếu còn Notepad sửa chưa lưu
+thì hiển thị thêm trạng thái đó. Hủy giữ nguyên các cửa sổ và nội dung.
+
+Phần nguồn đọc RSDP/RSDT/XSDT/FADT/DSDT qua physical map hiện có, kiểm tra
+chữ ký, độ dài và checksum; hỗ trợ `_S5_` dạng Name/Package với giá trị số
+trực tiếp. Shutdown ghi PM1 control; Restart ưu tiên ACPI reset I/O và có
+fallback 8042. Không thay CPU mode, paging, GDT/IDT hoặc syscall ABI.
+Đây chưa phải AML interpreter đầy đủ: `_PTS`, hardware-reduced ACPI,
+reset MMIO/PCI và xác nhận trên máy thật chưa được triển khai/kiểm chứng.
+Firmware không hỗ trợ sẽ trả lỗi về GUI thay vì giả lập tắt bằng vòng hlt.
+
+- QEMU BIOS ISO, 256 MiB, VGA std: menu chuột/phím, modal, giữ bộ đệm khi
+  hủy, khởi động lại thật và poweroff đều đạt. PM1a `0x604`, S5 type 0;
+  firmware này không có reset I/O nên dùng fallback 8042.
+- VirtualBox 7.2.20, ISO, Other_64, BIOS, PAE/NX, 256 MiB, VBoxVGA:
+  menu, ACPI Restart và Shutdown đều đạt. PM1a `0x4004`, S5 type 5,
+  reset I/O `0x4050`. RSDP trong vùng BIOS ROM bị bỏ khỏi E820 được đọc
+  từ physical map đã có. VM kiểm thử riêng không có ổ cứng và được gỡ
+  đăng ký sau khi chạy; không sửa VM người dùng đang mở.
+- Regression nhiều cửa sổ, System Log và 2732 byte scan code PS/2 đạt.
+  Bộ parser ACPI đạt 3 test về dữ liệu hợp lệ, checksum và dữ liệu cụt.
+- Bằng chứng: `Logs/system_menu_smoke/`, `Logs/virtualbox_power_smoke/`,
+  `Logs/windows_smoke/`, `Logs/system_log_smoke/normal/`, `Logs/ps2_smoke/`.
+
+`build.rs` tạo thêm ISO 9660/El Torito bằng Rust std, dùng GRUB4DOS chỉ
+để nạp CD và chainload image BIOS nguyên bản. Asset, license và source
+tương ứng đi kèm trong `tools/iso_boot`; ISO cũng chứa license/source.
+Build offline không cần Python, xorriso hoặc tải thêm công cụ.
+
+Mỗi build thường xuất `EasyOS v0.1.iso`, `EasyOS v0.2.iso`... vào
+`D:\SOFT\ISO\Easy OS`, kể cả kernel đã cache. So sánh phiên bản bằng số,
+`v0.9` tiếp theo là `v0.10`; dùng create_new để tránh ghi đè kể cả khi có
+nhiều build cùng xuất. Build lỗi nếu không ghi được thư mục đích.
+Quy tắc đầy đủ và biến môi trường cho kiểm thử nằm trong `AI_RULES.md`.
+ISO đã được đọc bằng pycdlib độc lập, xác nhận catalog boot và payload
+BIOS khớp từng byte. Test xuất file đồng thời 8 luồng giữ nguyên bản cũ;
+hai lần Cargo build thực tế xác nhận kernel cache vẫn xuất hai bản liên tiếp.
+
+```powershell
+rtk proxy cargo build
+rtk proxy cargo build --release
+rtk proxy python tests/system_menu_smoke.py
+rtk proxy python tests/virtualbox_power_smoke.py
+rtk proxy python tests/build_export_smoke.py
+```
+
+Các GUI test tạo ISO trong OUT_DIR và không xuất fixture vào thư mục ISO
+của người dùng. `build_export_smoke.py` mặc định kiểm tra trong Logs;
+`--destination` cho phép kiểm tra thư mục xuất cụ thể khi được yêu cầu.
+
+## 12. Minimize, Maximize và Restore (2026-12-06)
+
+**RUNTIME-VERIFIED trong QEMU:** cả ba loại cửa sổ có nút Minimize,
+Maximize/Restore và Close trên thanh tiêu đề. Minimize giữ nguyên instance
+và dữ liệu, ẩn khỏi desktop và chọn cửa sổ còn hiển thị gần nhất. Taskbar
+vẫn giữ nút của cửa sổ ẩn; bấm nút đó hoặc dùng Alt+Tab sẽ khôi phục focus.
+Đóng cửa sổ cuối đang hiển thị không gửi bàn phím tới cửa sổ đang thu nhỏ.
+
+Maximize dùng toàn bộ vùng desktop phía trên taskbar; Restore trả lại đúng
+vị trí và kích thước trước đó. Minimize khi đang maximized giữ trạng thái
+maximized khi mở lại. Notepad cập nhật vùng xuống dòng và vị trí cuộn/caret
+theo kích thước mới. Bóng cửa sổ không vẽ đè taskbar khi phóng to.
+
+`tests/window_controls_smoke.py` kiểm tra nút bằng chuột cho Explorer,
+Notepad, System Log; giữ nội dung và văn bản xuống dòng, geometry, focus, taskbar/Alt+Tab và
+taskbar khi ứng dụng vẽ lại. Bằng chứng ở `Logs/window_controls_smoke/`.
+Regression nhiều cửa sổ đạt; ISO mới cũng boot và hoàn tất menu/ACPI
+Restart/Shutdown trong VM VirtualBox kiểm thử riêng, ảnh ở
+`Logs/virtualbox_power_smoke/`.

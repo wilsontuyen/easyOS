@@ -1,0 +1,703 @@
+//! Multiple native GUI instances in one kernel GUI event loop. These windows
+//! are not user processes or a replacement for the Ring 3 scheduler.
+use crate::canvas::GuiCanvas;
+use crate::desktop_menu::{Command, DesktopMenu, STATUS_WIDTH, TASK_START};
+use crate::explorer::{draw_desktop, DesktopIcon, EasyExplorer, EasyNotepad};
+use crate::fs::RamFileSystem;
+use crate::power::Action;
+use crate::ps2::{InputEvent, KeyEvent};
+use crate::system_log::SystemLog;
+use core::fmt::{self, Write};
+
+pub const MAX_WINDOWS: usize = 8;
+const TASKBAR_HEIGHT: usize = 32;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Kind {
+    Explorer,
+    Notepad,
+    Log,
+}
+impl Kind {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Explorer => "My Computer",
+            Self::Notepad => "Notepad",
+            Self::Log => "System Log",
+        }
+    }
+}
+
+struct Window {
+    id: u64,
+    kind: Kind,
+    app: EasyExplorer,
+    minimized: bool,
+    restore_rect: Option<(usize, usize, usize, usize)>,
+}
+struct Label {
+    bytes: [u8; 112],
+    len: usize,
+}
+impl Label {
+    fn new() -> Self {
+        Self {
+            bytes: [0; 112],
+            len: 0,
+        }
+    }
+    fn text(&self) -> &str {
+        core::str::from_utf8(&self.bytes[..self.len]).unwrap_or("")
+    }
+}
+impl Write for Label {
+    fn write_str(&mut self, value: &str) -> fmt::Result {
+        if self.len + value.len() > self.bytes.len() {
+            return Err(fmt::Error);
+        }
+        self.bytes[self.len..self.len + value.len()].copy_from_slice(value.as_bytes());
+        self.len += value.len();
+        Ok(())
+    }
+}
+
+pub struct WindowManager {
+    windows: [Option<Window>; MAX_WINDOWS],
+    order: [usize; MAX_WINDOWS],
+    count: usize,
+    focused: Option<usize>,
+    dragging: Option<(usize, usize, usize)>,
+    selected_icon: DesktopIcon,
+    next_id: u64,
+    screen_w: usize,
+    screen_h: usize,
+    repaint_all: bool,
+    notice: &'static str,
+    menu: DesktopMenu,
+    power_request: Option<Action>,
+}
+
+impl WindowManager {
+    pub const fn empty() -> Self {
+        Self {
+            windows: [const { None }; MAX_WINDOWS],
+            order: [0; MAX_WINDOWS],
+            count: 0,
+            focused: None,
+            dragging: None,
+            selected_icon: DesktopIcon::None,
+            next_id: 1,
+            screen_w: 0,
+            screen_h: 0,
+            repaint_all: true,
+            notice: "",
+            menu: DesktopMenu::new(),
+            power_request: None,
+        }
+    }
+
+    pub fn init(&mut self, width: usize, height: usize, fs: &mut RamFileSystem) {
+        self.screen_w = width;
+        self.screen_h = height;
+        self.open(Kind::Explorer, None, fs);
+    }
+
+    fn open(&mut self, kind: Kind, source: Option<usize>, fs: &mut RamFileSystem) {
+        let Some(slot) = self.windows.iter().position(Option::is_none) else {
+            if let Some(source) = source {
+                self.windows[source].as_mut().unwrap().app.notepad = None;
+            }
+            self.notice = "Toi da 8 cua so. Hay dong bot.";
+            self.repaint_all = true;
+            crate::log::log_warn("WM: window limit reached (8)");
+            return;
+        };
+        let id = self.next_id;
+        let mut app = EasyExplorer::new(self.screen_w, self.screen_h);
+        match kind {
+            Kind::Explorer => {}
+            Kind::Log => app.system_log = Some(SystemLog::new()),
+            Kind::Notepad => {
+                app.notepad = if let Some(source) = source {
+                    self.windows[source].as_mut().unwrap().app.notepad.take()
+                } else {
+                    let mut name = Label::new();
+                    let _ = write!(name, "note{}.txt", id);
+                    let Some(file) = fs.create_file(0, name.text(), b"") else {
+                        self.notice = "Khong du cho tao file moi.";
+                        self.repaint_all = true;
+                        return;
+                    };
+                    Some(EasyNotepad::open(
+                        file, fs, app.win_x, app.win_y, app.win_w, app.win_h,
+                    ))
+                };
+            }
+        }
+        let cascade = ((id - 1) as usize % 6) * 24;
+        let x = (app.win_x + cascade).min(self.screen_w.saturating_sub(app.win_w));
+        let y =
+            (app.win_y + cascade).min(self.screen_h.saturating_sub(TASKBAR_HEIGHT + app.win_h + 8));
+        app.set_position(x, y);
+        self.windows[slot] = Some(Window {
+            id,
+            kind,
+            app,
+            minimized: false,
+            restore_rect: None,
+        });
+        self.order[self.count] = slot;
+        self.count += 1;
+        self.next_id += 1;
+        self.focused = Some(slot);
+        self.selected_icon = DesktopIcon::None;
+        self.repaint_all = true;
+        self.notice = "";
+        crate::serial_println!(
+            "[WM] opened id={} slot={} kind={} x={} y={} count={}",
+            id,
+            slot,
+            kind.name(),
+            x,
+            y,
+            self.count
+        );
+    }
+
+    fn focus(&mut self, slot: usize) {
+        let window = self.windows[slot].as_mut().unwrap();
+        if window.minimized {
+            window.minimized = false;
+            crate::serial_println!("[WM] unminimized id={}", window.id);
+        }
+        if self.focused == Some(slot) {
+            return;
+        }
+        if let Some(position) = self.order[..self.count]
+            .iter()
+            .position(|&value| value == slot)
+        {
+            self.order.copy_within(position + 1..self.count, position);
+            self.order[self.count - 1] = slot;
+            self.focused = Some(slot);
+            self.selected_icon = DesktopIcon::None;
+            self.repaint_all = true;
+            self.notice = "";
+            crate::serial_println!(
+                "[WM] focused id={}",
+                self.windows[slot].as_ref().unwrap().id
+            );
+        }
+    }
+
+    fn close(&mut self, slot: usize) {
+        let id = self.windows[slot].as_ref().unwrap().id;
+        self.windows[slot] = None;
+        let position = self.order[..self.count]
+            .iter()
+            .position(|&value| value == slot)
+            .unwrap();
+        self.order.copy_within(position + 1..self.count, position);
+        self.count -= 1;
+        self.focused = self.top_visible();
+        self.dragging = None;
+        self.selected_icon = DesktopIcon::None;
+        self.repaint_all = true;
+        self.notice = "";
+        crate::serial_println!("[WM] closed id={} count={}", id, self.count);
+        if let Some(focused) = self.focused {
+            crate::serial_println!(
+                "[WM] focused id={}",
+                self.windows[focused].as_ref().unwrap().id
+            );
+        }
+    }
+
+    fn top_visible(&self) -> Option<usize> {
+        self.order[..self.count]
+            .iter()
+            .rev()
+            .copied()
+            .find(|&slot| !self.windows[slot].as_ref().unwrap().minimized)
+    }
+
+    fn minimize(&mut self, slot: usize) {
+        let window = self.windows[slot].as_mut().unwrap();
+        window.minimized = true;
+        crate::serial_println!("[WM] minimized id={}", window.id);
+        self.focused = self.top_visible();
+        self.dragging = None;
+        self.selected_icon = DesktopIcon::None;
+        self.repaint_all = true;
+        if let Some(slot) = self.focused {
+            crate::serial_println!(
+                "[WM] focused id={}",
+                self.windows[slot].as_ref().unwrap().id
+            );
+        }
+    }
+
+    fn toggle_maximize(&mut self, slot: usize) {
+        let window = self.windows[slot].as_mut().unwrap();
+        let maximized = if let Some((x, y, w, h)) = window.restore_rect.take() {
+            window.app.set_rect(x, y, w, h);
+            false
+        } else {
+            window.restore_rect = Some((
+                window.app.win_x,
+                window.app.win_y,
+                window.app.win_w,
+                window.app.win_h,
+            ));
+            window.app.set_rect(
+                0,
+                0,
+                self.screen_w,
+                self.screen_h.saturating_sub(TASKBAR_HEIGHT),
+            );
+            true
+        };
+        self.dragging = None;
+        self.repaint_all = true;
+        crate::serial_println!(
+            "[WM] resized id={} maximized={} x={} y={} w={} h={}",
+            window.id,
+            maximized,
+            window.app.win_x,
+            window.app.win_y,
+            window.app.win_w,
+            window.app.win_h
+        );
+    }
+
+    fn launch_icon(&mut self, fs: &mut RamFileSystem) {
+        match self.selected_icon {
+            DesktopIcon::MyComputer => self.open(Kind::Explorer, None, fs),
+            DesktopIcon::EasyNotepad => self.open(Kind::Notepad, None, fs),
+            DesktopIcon::SystemLog => self.open(Kind::Log, None, fs),
+            DesktopIcon::None => {}
+        }
+    }
+
+    fn task_width(&self) -> usize {
+        (self.screen_w.saturating_sub(TASK_START + STATUS_WIDTH + 6) / self.count.max(1))
+            .clamp(1, 144)
+    }
+
+    pub fn handle_event(
+        &mut self,
+        event: InputEvent,
+        fs: &mut RamFileSystem,
+        full: &mut bool,
+        input: &mut bool,
+        cursor: &mut bool,
+    ) {
+        let (consumed, command) = self.menu.handle(event, self.screen_w, self.screen_h);
+        if consumed {
+            self.dragging = None;
+            self.repaint_all = true;
+            *full = true;
+            match command {
+                Some(Command::Computer) => self.open(Kind::Explorer, None, fs),
+                Some(Command::Notepad) => self.open(Kind::Notepad, None, fs),
+                Some(Command::Logs) => self.open(Kind::Log, None, fs),
+                Some(Command::Power(action)) => self.power_request = Some(action),
+                None => {}
+            }
+            return;
+        }
+        match event {
+            InputEvent::MouseMove(mx, my) => {
+                *cursor = true;
+                if let Some((slot, dx, dy)) = self.dragging {
+                    let app = &mut self.windows[slot].as_mut().unwrap().app;
+                    let x = mx
+                        .saturating_sub(dx)
+                        .min(self.screen_w.saturating_sub(app.win_w));
+                    let y = my
+                        .saturating_sub(dy)
+                        .min(self.screen_h.saturating_sub(TASKBAR_HEIGHT + app.win_h + 8));
+                    if x != app.win_x || y != app.win_y {
+                        app.set_position(x, y);
+                        self.repaint_all = true;
+                        *full = true;
+                    }
+                }
+                return;
+            }
+            InputEvent::MouseLeftUp(_, _) => {
+                if let Some((slot, _, _)) = self.dragging {
+                    let window = self.windows[slot].as_ref().unwrap();
+                    crate::serial_println!(
+                        "[WM] moved id={} x={} y={}",
+                        window.id,
+                        window.app.win_x,
+                        window.app.win_y
+                    );
+                }
+                self.dragging = None;
+                return;
+            }
+            InputEvent::MouseLeftClick(mx, my) => {
+                if my >= self.screen_h.saturating_sub(TASKBAR_HEIGHT) {
+                    let width = self.task_width();
+                    if mx >= TASK_START && mx < self.screen_w.saturating_sub(STATUS_WIDTH) {
+                        let button = (mx - TASK_START) / width;
+                        // Buttons use slot order, so taskbar positions remain stable while focusing.
+                        if let Some(slot) = self
+                            .windows
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, w)| w.is_some())
+                            .nth(button)
+                            .map(|(i, _)| i)
+                        {
+                            self.focus(slot);
+                            *full = true;
+                        }
+                    }
+                    return;
+                }
+                let hit = self.order[..self.count]
+                    .iter()
+                    .rev()
+                    .copied()
+                    .find(|&slot| {
+                        let window = self.windows[slot].as_ref().unwrap();
+                        let app = &window.app;
+                        !window.minimized
+                            && mx >= app.win_x
+                            && mx < app.win_x + app.win_w
+                            && my >= app.win_y
+                            && my < app.win_y + app.win_h
+                    });
+                if let Some(slot) = hit {
+                    self.focus(slot);
+                    let window = self.windows[slot].as_ref().unwrap();
+                    let app = &window.app;
+                    if my < app.win_y + 34 {
+                        let right = app.win_x + app.win_w;
+                        let buttons_y = (app.win_y + 4..app.win_y + 28).contains(&my);
+                        if buttons_y && (right - 28..right - 4).contains(&mx) {
+                            self.close(slot);
+                        } else if buttons_y && (right - 56..right - 32).contains(&mx) {
+                            self.toggle_maximize(slot);
+                        } else if buttons_y && (right - 84..right - 60).contains(&mx) {
+                            self.minimize(slot);
+                        } else if window.restore_rect.is_none() {
+                            self.dragging = Some((slot, mx - app.win_x, my - app.win_y));
+                        }
+                        *full = true;
+                        return;
+                    }
+                } else {
+                    self.focused = None;
+                    let icon = if (20..=116).contains(&mx) {
+                        match my {
+                            20..=104 => DesktopIcon::MyComputer,
+                            114..=198 => DesktopIcon::EasyNotepad,
+                            208..=292 => DesktopIcon::SystemLog,
+                            _ => DesktopIcon::None,
+                        }
+                    } else {
+                        DesktopIcon::None
+                    };
+                    let launch = icon != DesktopIcon::None && icon == self.selected_icon;
+                    self.selected_icon = icon;
+                    self.repaint_all = true;
+                    if launch {
+                        self.launch_icon(fs);
+                    }
+                    *full = true;
+                    return;
+                }
+            }
+            InputEvent::Key(KeyEvent::AltTab) => {
+                let start = self.focused.map_or(0, |slot| slot + 1);
+                for step in 0..MAX_WINDOWS {
+                    let slot = (start + step) % MAX_WINDOWS;
+                    if self.windows[slot].is_some() {
+                        self.focus(slot);
+                        break;
+                    }
+                }
+                *full = true;
+                return;
+            }
+            InputEvent::Key(KeyEvent::AltF4) => {
+                if let Some(slot) = self.focused {
+                    self.close(slot);
+                    *full = true;
+                }
+                return;
+            }
+            InputEvent::Key(KeyEvent::Ctrl('n')) => {
+                let kind = self.focused.map_or(Kind::Explorer, |slot| {
+                    self.windows[slot].as_ref().unwrap().kind
+                });
+                self.open(kind, None, fs);
+                *full = true;
+                return;
+            }
+            InputEvent::Key(KeyEvent::Enter) if self.focused.is_none() => {
+                self.launch_icon(fs);
+                *full = true;
+                return;
+            }
+            _ => {}
+        }
+        let Some(slot) = self.focused else {
+            return;
+        };
+        let window = self.windows[slot].as_mut().unwrap();
+        window.app.handle_event(event, fs, full, input, cursor);
+        let closed = match window.kind {
+            Kind::Notepad => window.app.notepad.is_none(),
+            Kind::Log => window.app.system_log.is_none(),
+            Kind::Explorer => !window.app.is_visible,
+        };
+        // Pass a source slot instead of copying the editor through this event frame.
+        // GUI runs on a 16 KiB syscall stack; multiple by-value editor temporaries overflow it.
+        let pending = window.kind == Kind::Explorer && window.app.notepad.is_some();
+        if closed {
+            self.close(slot);
+            *full = true;
+        }
+        if pending {
+            self.open(Kind::Notepad, Some(slot), fs);
+            *full = true;
+        }
+        if self.repaint_all {
+            *full = true;
+        }
+    }
+
+    pub fn poll_system_log(&mut self) -> bool {
+        let mut dirty = false;
+        for (slot, window) in self.windows.iter().enumerate() {
+            if window.as_ref().map_or(false, |window| {
+                !window.minimized && window.app.poll_system_log()
+            }) {
+                dirty = true;
+                if self.focused != Some(slot) {
+                    self.repaint_all = true;
+                }
+            }
+        }
+        dirty
+    }
+
+    pub fn take_power_request(&mut self) -> Option<Action> {
+        self.power_request.take()
+    }
+
+    pub fn power_failed(&mut self, message: &'static str) {
+        crate::log::log_error(message);
+        self.menu.power_failed(message);
+        self.repaint_all = true;
+    }
+
+    fn decorate(canvas: &mut GuiCanvas, window: &Window, focused: bool) {
+        let app = &window.app;
+        let background = if focused {
+            match window.kind {
+                Kind::Explorer => (0x2B, 0x57, 0x9A),
+                Kind::Notepad => (0x0F, 0x76, 0x6E),
+                Kind::Log => (0x33, 0x41, 0x55),
+            }
+        } else {
+            (0x64, 0x74, 0x8B)
+        };
+        canvas.fill_rect(app.win_x + 2, app.win_y + 2, app.win_w - 4, 30, background);
+        let mut title = Label::new();
+        let _ = write!(title, "{} #{}", window.kind.name(), window.id);
+        if let Some(note) = &app.notepad {
+            let name = core::str::from_utf8(&note.title[..note.title_len]).unwrap_or("note.txt");
+            let _ = write!(
+                title,
+                " - {}{}",
+                name,
+                if note.is_modified { " (*Chua luu)" } else { "" }
+            );
+        }
+        let text = title.text();
+        let end = text
+            .char_indices()
+            .nth(app.win_w.saturating_sub(112) / 8)
+            .map_or(text.len(), |(i, _)| i);
+        canvas.draw_text(
+            app.win_x + 14,
+            app.win_y + 9,
+            &text[..end],
+            (255, 255, 255),
+            background,
+        );
+        for (offset, control) in [(84, 0), (56, 1), (28, 2)] {
+            let x = app.win_x + app.win_w - offset;
+            let y = app.win_y + 4;
+            let bg = if control == 2 {
+                (0xB9, 0x1C, 0x1C)
+            } else {
+                background
+            };
+            let fg = (0xF1, 0xF5, 0xF9);
+            canvas.fill_rect(x, y, 24, 24, bg);
+            match control {
+                0 => canvas.fill_rect(x + 6, y + 16, 12, 2, fg),
+                1 if window.restore_rect.is_some() => {
+                    canvas.draw_border(x + 9, y + 5, 10, 10, fg);
+                    canvas.fill_rect(x + 5, y + 9, 10, 10, bg);
+                    canvas.draw_border(x + 5, y + 9, 10, 10, fg);
+                }
+                1 => {
+                    canvas.draw_border(x + 6, y + 6, 12, 12, fg);
+                    canvas.fill_rect(x + 6, y + 6, 12, 2, fg);
+                }
+                _ => canvas.draw_text(x + 8, y + 5, "X", fg, bg),
+            }
+        }
+        canvas.draw_border(
+            app.win_x,
+            app.win_y,
+            app.win_w,
+            app.win_h,
+            if focused {
+                (0x38, 0xBD, 0xF8)
+            } else {
+                (0x94, 0xA3, 0xB8)
+            },
+        );
+    }
+
+    fn taskbar(&self, canvas: &mut GuiCanvas) {
+        let y = self.screen_h.saturating_sub(TASKBAR_HEIGHT);
+        canvas.fill_rect(0, y, self.screen_w, TASKBAR_HEIGHT, (0x0F, 0x17, 0x2A));
+        self.menu.task_button(canvas, self.screen_h);
+        let width = self.task_width();
+        let mut button = 0;
+        for (slot, window) in self.windows.iter().enumerate() {
+            if let Some(window) = window {
+                let x = TASK_START + button * width;
+                let background = if self.focused == Some(slot) {
+                    (0x25, 0x63, 0xEB)
+                } else {
+                    (0x33, 0x41, 0x55)
+                };
+                canvas.fill_rect(x, y + 4, width.saturating_sub(4), 24, background);
+                let mut label = Label::new();
+                let name = match window.kind {
+                    Kind::Explorer => "Computer",
+                    Kind::Notepad => "Notepad",
+                    Kind::Log => "Logs",
+                };
+                let _ = write!(label, "#{} {}", window.id, name);
+                let text = label.text();
+                let end = text
+                    .char_indices()
+                    .nth(width.saturating_sub(16) / 8)
+                    .map_or(text.len(), |(i, _)| i);
+                canvas.draw_text(x + 5, y + 8, &text[..end], (255, 255, 255), background);
+                if window.minimized {
+                    canvas.fill_rect(
+                        x + 5,
+                        y + 25,
+                        width.saturating_sub(14),
+                        2,
+                        (0x94, 0xA3, 0xB8),
+                    );
+                }
+                button += 1;
+            }
+        }
+        let mut label = Label::new();
+        if self.notice.is_empty() {
+            let _ = write!(label, "{}/8 cua so | Ctrl+N: mo them", self.count);
+        } else {
+            let _ = write!(label, "{}", self.notice);
+        }
+        let text = label.text();
+        let end = text
+            .char_indices()
+            .nth((STATUS_WIDTH - 16) / 8)
+            .map_or(text.len(), |(i, _)| i);
+        canvas.draw_text(
+            self.screen_w.saturating_sub(STATUS_WIDTH - 6),
+            y + 9,
+            &text[..end],
+            if self.notice.is_empty() {
+                (0xCB, 0xD5, 0xE1)
+            } else {
+                (0xFB, 0xBF, 0x24)
+            },
+            (0x0F, 0x17, 0x2A),
+        );
+    }
+
+    pub fn render_scene(
+        &mut self,
+        canvas: &mut GuiCanvas,
+        fs: &RamFileSystem,
+    ) -> (usize, usize, usize, usize) {
+        if self.repaint_all || self.focused.is_none() || self.menu.visible() {
+            draw_desktop(canvas, self.screen_w, self.screen_h, self.selected_icon);
+            for &slot in &self.order[..self.count] {
+                let window = self.windows[slot].as_mut().unwrap();
+                if window.minimized {
+                    continue;
+                }
+                Self::paint_window(canvas, window, fs);
+                Self::decorate(canvas, window, self.focused == Some(slot));
+            }
+            self.taskbar(canvas);
+            let unsaved = self
+                .windows
+                .iter()
+                .flatten()
+                .any(|w| w.app.notepad.as_ref().map_or(false, |n| n.is_modified));
+            self.menu
+                .render(canvas, self.screen_w, self.screen_h, unsaved);
+            self.repaint_all = false;
+            (0, 0, self.screen_w, self.screen_h)
+        } else {
+            let window = self.windows[self.focused.unwrap()].as_mut().unwrap();
+            Self::paint_window(canvas, window, fs);
+            Self::decorate(canvas, window, true);
+            (
+                window.app.win_x,
+                window.app.win_y,
+                window.app.win_w + 8,
+                window.app.win_h + 8,
+            )
+        }
+    }
+
+    fn paint_window(canvas: &mut GuiCanvas, window: &mut Window, fs: &RamFileSystem) {
+        let app = &mut window.app;
+        if window.restore_rect.is_none() {
+            canvas.fill_rect(
+                app.win_x + 6,
+                app.win_y + 6,
+                app.win_w,
+                app.win_h,
+                (0x0A, 0x10, 0x18),
+            );
+        }
+        app.render_window(canvas, fs);
+    }
+
+    pub fn render_dialog_input_only(&self, canvas: &mut GuiCanvas) -> (usize, usize, usize, usize) {
+        if let Some(slot) = self.focused {
+            let window = self.windows[slot].as_ref().unwrap();
+            window.app.render_dialog_input_only(canvas);
+            Self::decorate(canvas, window, true);
+            (
+                window.app.win_x,
+                window.app.win_y,
+                window.app.win_w,
+                window.app.win_h,
+            )
+        } else {
+            (0, 0, 0, 0)
+        }
+    }
+}

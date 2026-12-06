@@ -35,6 +35,18 @@ pub struct CpuContext {
     pub ss: u64,
 }
 
+// Assembly below and timer.rs share this exact layout.
+const _: () = {
+    assert!(core::mem::size_of::<CpuContext>() == 160);
+    assert!(core::mem::offset_of!(CpuContext, rax) == 0);
+    assert!(core::mem::offset_of!(CpuContext, rsi) == 40);
+    assert!(core::mem::offset_of!(CpuContext, rdi) == 48);
+    assert!(core::mem::offset_of!(CpuContext, r8) == 56);
+    assert!(core::mem::offset_of!(CpuContext, r15) == 112);
+    assert!(core::mem::offset_of!(CpuContext, rip) == 120);
+    assert!(core::mem::offset_of!(CpuContext, ss) == 152);
+};
+
 impl CpuContext {
     /// Tạo ngữ cảnh mới cho tiến trình chạy ở User Mode (Ring 3)
     pub fn new_user(entry_point: u64, user_stack_top: u64, user_cs: u16, user_ss: u16) -> Self {
@@ -127,20 +139,29 @@ global_asm!(
 
     ".global switch_to_user",
     "switch_to_user:",
-    // RDI = *const CpuContext của thread mục tiêu
-    // Dua khung IRETQ len stack hien tai: [SS] -> [RSP] -> [RFLAGS] -> [CS] -> [RIP]
-    // Tat ca 5 thanh dieu khien duoc doc tu *RDI (con tro CpuContext) truoc khi push,
-    // nen RDI khong can duoc luu tam. Ham nay noreturn: iretq ve user mode, khong quay lai.
-    "mov rax, [rdi + 120]",   // RIP
-    "mov rcx, [rdi + 128]",   // CS
-    "mov rdx, [rdi + 136]",   // RFLAGS
-    "mov rbx, [rdi + 144]",   // user RSP
-    "mov rbp, [rdi + 152]",   // user SS
-    "push rbp",               // SS
-    "push rbx",               // user RSP
-    "push rdx",               // RFLAGS
-    "push rcx",               // CS
-    "push rax",               // RIP
+    // Keep the context pointer in RDI until its own value is restored last.
+    // IRETQ restores the destination IF only after all GPRs are ready.
+    "cli",
+    "push qword ptr [rdi + 152]", // SS
+    "push qword ptr [rdi + 144]", // RSP
+    "push qword ptr [rdi + 136]", // RFLAGS
+    "push qword ptr [rdi + 128]", // CS
+    "push qword ptr [rdi + 120]", // RIP
+    "mov rax, [rdi + 0]",
+    "mov rcx, [rdi + 8]",
+    "mov rdx, [rdi + 16]",
+    "mov rbx, [rdi + 24]",
+    "mov rbp, [rdi + 32]",
+    "mov rsi, [rdi + 40]",
+    "mov r8, [rdi + 56]",
+    "mov r9, [rdi + 64]",
+    "mov r10, [rdi + 72]",
+    "mov r11, [rdi + 80]",
+    "mov r12, [rdi + 88]",
+    "mov r13, [rdi + 96]",
+    "mov r14, [rdi + 104]",
+    "mov r15, [rdi + 112]",
+    "mov rdi, [rdi + 48]",
     "iretq",
 );
 
@@ -168,7 +189,7 @@ pub fn jump_to_compat_user_mode(user_eip: u32, user_esp: u32, user_cs: u64, user
 }
 
 /// Ghi giá trị mới vào thanh ghi CR3 (reload PML4).
-/// Dùng khi chuyển process để đạt process isolation.
+/// Activates a page-table root. Isolation also requires separate user mappings.
 #[inline]
 pub unsafe fn write_cr3(val: u64) {
     core::arch::asm!(

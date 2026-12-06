@@ -62,8 +62,7 @@ fn configure_idt() {
     // 7. Ngat ban phim PS/2 (IRQ1 -> IDT 0x21) va chuot PS/2 (IRQ12 -> IDT 0x2C).
     // PHAI co handler, nguoc lai ngat PS/2 den se lay gate trong (not-present) -> #GP ->
     // Double Fault (vi xay ra trong khoang xu ly ngat) -> he thong HALT.
-    // Handler chi can gui EOI den master PIC; du lieu PS/2 con duoc doc boi ps2.poll()
-    // o vong lap GUI, nen khong can doc o day.
+    // Handlers read PS/2 bytes into the queue consumed by the GUI's ps2.poll().
     unsafe {
         idt[0x21u8].set_handler_fn(keyboard_irq_handler);
         idt[0x2Cu8].set_handler_fn(mouse_irq_handler);
@@ -246,24 +245,40 @@ extern "x86-interrupt" fn page_fault_handler(
 }
 
 /// Xu ly ngat ban phim PS/2 (IRQ1 sau khi remap PIC -> IDT 0x21).
-/// Chi gui EOI den master PIC de cho phep ngat tiep theo; du lieu ban phim con duoc
-/// doc boi `ps2.poll()` o vong lap GUI, nen khong can doc o day.
+/// Doc byte tu cong 0x60 va day vao hang doi ps2 de `ps2.poll()` xu ly.
+/// Sau do gui EOI den master PIC de cho phep ngat tiep theo.
 extern "x86-interrupt" fn keyboard_irq_handler(_stack_frame: InterruptStackFrame) {
     unsafe {
+        queue_ps2_byte();
+
         let mut cmd = Port::<u8>::new(0x20);
         cmd.write(0x20); // EOI master PIC
     }
-    serial_println!("[IRQ 0x21] Keyboard IRQ1");
 }
 
 /// Xu ly ngat chuot PS/2 (IRQ12 sau khi remap PIC -> IDT 0x2C).
-/// Chi gui EOI den master PIC (slave duoc cascade qua IRQ2 cua master, EOI master du dat).
+/// Doc byte tu cong 0x60 va day vao hang doi ps2 de `ps2.poll()` xu ly.
+/// Sau do gui EOI den ca slave PIC va master PIC (cascade qua IRQ2).
 extern "x86-interrupt" fn mouse_irq_handler(_stack_frame: InterruptStackFrame) {
     unsafe {
-        let mut cmd = Port::<u8>::new(0x20);
-        cmd.write(0x20); // EOI master PIC
+        queue_ps2_byte();
+
+        // IRQ12 thuoc slave PIC: phai gui EOI cho ca slave PIC (0xA0) va master PIC (0x20)
+        let mut slave_cmd = Port::<u8>::new(0xA0);
+        slave_cmd.write(0x20);
+        let mut master_cmd = Port::<u8>::new(0x20);
+        master_cmd.write(0x20);
     }
-    serial_println!("[IRQ 0x2C] Mouse IRQ12");
+}
+
+/// Both devices share port 0x60. Check that data is ready and use the status
+/// register to identify its source, even if an older IRQ is still pending.
+unsafe fn queue_ps2_byte() {
+    let status = Port::<u8>::new(0x64).read();
+    if status & 0x01 != 0 {
+        let data = Port::<u8>::new(0x60).read();
+        crate::ps2::Ps2Controller::push_irq_byte(data, status & 0x20 != 0);
+    }
 }
 
 // ============================================================================

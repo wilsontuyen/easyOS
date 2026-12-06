@@ -2,12 +2,27 @@ use crate::canvas::GuiCanvas;
 use crate::fs::{RamFileSystem, MAX_FILE_SIZE, MAX_NAME_LEN, MAX_NODES};
 use crate::ps2::{InputEvent, KeyEvent};
 use crate::serial_println;
+use crate::text_navigation;
+use crate::system_log::SystemLog;
+
+const TEXT_CHAR_WIDTH: usize = 9;
+const TEXT_LINE_HEIGHT: usize = 20;
+
+fn explorer_page_rows(win_h: usize) -> usize {
+    (win_h.saturating_sub(176) / 28).max(1)
+}
+
+fn explorer_list_start(selected: usize, win_h: usize) -> usize {
+    let rows = explorer_page_rows(win_h);
+    selected / rows * rows
+}
 
 #[derive(PartialEq, Clone, Copy, Debug)]
 pub enum DesktopIcon {
     None,
     MyComputer,
     EasyNotepad,
+    SystemLog,
 }
 
 #[derive(PartialEq, Clone, Copy, Debug)]
@@ -47,7 +62,7 @@ fn format_file_size(size: usize, buf: &mut [u8; 16]) -> &str {
     core::str::from_utf8(&buf[..out_len]).unwrap_or("")
 }
 
-// Vẽ nền Desktop và 2 Icon: My Computer & Easy Notepad
+// Desktop applications.
 pub fn draw_desktop_icons(canvas: &mut GuiCanvas, selected_icon: DesktopIcon) {
     serial_println!("[GUI] draw_desktop_icons start");
     // 1. Icon 1: My Computer tại (20, 20)
@@ -98,6 +113,17 @@ pub fn draw_desktop_icons(canvas: &mut GuiCanvas, selected_icon: DesktopIcon) {
     canvas.fill_rect(77, 154, 4, 3, (0x1E, 0x29, 0x3B));
     // Tên Icon
     canvas.draw_text(24, 164, "Easy Notepad", (0xFF, 0xFF, 0xFF), bg2);
+    let selected = selected_icon == DesktopIcon::SystemLog;
+    let background = if selected { (0x1E, 0x3A, 0x5F) } else { (0x18, 0x28, 0x38) };
+    canvas.fill_rect(20, 208, 96, 84, background);
+    if selected { canvas.draw_border(20, 208, 96, 84, (0x38, 0xBD, 0xF8)); }
+    canvas.fill_rect(48, 216, 40, 36, (0x33, 0x41, 0x55));
+    canvas.draw_border(48, 216, 40, 36, (0x94, 0xA3, 0xB8));
+    for (row, color) in [(0, (0x38, 0xBD, 0xF8)), (1, (0xFB, 0xBF, 0x24)), (2, (0xF8, 0x71, 0x71))] {
+        canvas.fill_rect(53, 223 + row * 8, 5, 3, color);
+        canvas.fill_rect(62, 223 + row * 8, 20, 3, (0xCB, 0xD5, 0xE1));
+    }
+    canvas.draw_text(28, 264, "System Log", (0xFF, 0xFF, 0xFF), background);
     serial_println!("[GUI] draw_desktop_icons done");
 }
 
@@ -164,11 +190,15 @@ pub enum NotepadAction {
 
 pub struct EasyNotepad {
     pub file_idx: usize,
+    file_generation: u64,
     pub title: [u8; MAX_NAME_LEN],
     pub title_len: usize,
     pub buffer: [u8; MAX_FILE_SIZE],
     pub buffer_len: usize,
     pub cursor_pos: usize,
+    scroll_row: usize,
+    preferred_column: Option<usize>,
+    selection_anchor: Option<usize>,
     pub status_msg: &'static str,
     pub is_modified: bool,
     pub win_x: usize,
@@ -194,37 +224,130 @@ impl EasyNotepad {
         buffer.copy_from_slice(&node.content);
         let buffer_len = node.content_len.min(MAX_FILE_SIZE);
 
-        Self {
+        let mut editor = Self {
             file_idx,
+            file_generation: node.generation,
             title,
             title_len: node.name_len,
             buffer,
             buffer_len,
             cursor_pos: buffer_len,
+            scroll_row: 0,
+            preferred_column: None,
+            selection_anchor: None,
             status_msg: "San sang. Nhan Ctrl+S de luu, [Dong]/Esc de quay lai.",
             is_modified: false,
             win_x,
             win_y,
             win_w,
             win_h,
-        }
+        };
+        editor.ensure_cursor_visible();
+        editor
     }
 
     pub fn save(&mut self, fs: &mut RamFileSystem) {
+        let node = &fs.nodes[self.file_idx];
+        if !node.used || node.is_dir || node.generation != self.file_generation {
+            self.status_msg = "File da bi xoa/thay the. Noi dung chua duoc luu.";
+            return;
+        }
         fs.nodes[self.file_idx].set_content(&self.buffer[..self.buffer_len]);
         self.is_modified = false;
         self.status_msg = "Da luu file thanh cong! (Ctrl+S)";
     }
 
+    fn text_columns(&self) -> usize {
+        (self.win_w.saturating_sub(52) / TEXT_CHAR_WIDTH).max(1)
+    }
+
+    fn text_rows(&self) -> usize {
+        (self.win_h.saturating_sub(138) / TEXT_LINE_HEIGHT).max(1)
+    }
+
+    fn move_cursor_rows(&mut self, up: bool, rows: usize) {
+        let text = &self.buffer[..self.buffer_len];
+        let columns = self.text_columns();
+        let (row, column) = text_navigation::position(text, columns, self.cursor_pos);
+        let column = *self.preferred_column.get_or_insert(column);
+        self.cursor_pos = if up && rows > row {
+            0
+        } else {
+            let target = if up { row - rows } else { row.saturating_add(rows) };
+            text_navigation::index_at(text, columns, target, column)
+        };
+    }
+
+    fn ensure_cursor_visible(&mut self) {
+        let text = &self.buffer[..self.buffer_len];
+        let columns = self.text_columns();
+        let visible_rows = self.text_rows();
+        let row = text_navigation::position(text, columns, self.cursor_pos).0;
+        if row < self.scroll_row {
+            self.scroll_row = row;
+        } else if row >= self.scroll_row + visible_rows {
+            self.scroll_row = row + 1 - visible_rows;
+        }
+        let total_rows = text_navigation::position(text, columns, self.buffer_len).0 + 1;
+        self.scroll_row = self.scroll_row.min(total_rows.saturating_sub(visible_rows));
+    }
+
+    fn selection_range(&self) -> Option<(usize, usize)> {
+        self.selection_anchor.and_then(|anchor| {
+            if anchor == self.cursor_pos { None } else {
+                Some((anchor.min(self.cursor_pos), anchor.max(self.cursor_pos)))
+            }
+        })
+    }
+
+    fn delete_selection(&mut self) -> bool {
+        let range = self.selection_range();
+        self.selection_anchor = None;
+        if let Some((start, end)) = range {
+            self.buffer.copy_within(end..self.buffer_len, start);
+            self.buffer_len -= end - start;
+            self.cursor_pos = start;
+            self.is_modified = true;
+            self.status_msg = "Dang chinh sua...";
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn handle_key(&mut self, key: KeyEvent, fs: &mut RamFileSystem) -> NotepadAction {
-        match key {
+        let selection = self.selection_range();
+        if matches!(key, KeyEvent::Left | KeyEvent::Right | KeyEvent::Up | KeyEvent::Down
+            | KeyEvent::Home | KeyEvent::End | KeyEvent::CtrlHome | KeyEvent::CtrlEnd
+            | KeyEvent::PageUp | KeyEvent::PageDown) {
+            self.selection_anchor = None;
+        }
+        if !matches!(key, KeyEvent::Up | KeyEvent::Down | KeyEvent::PageUp | KeyEvent::PageDown) {
+            self.preferred_column = None;
+        }
+        let action = match key {
+            KeyEvent::Ctrl('a') => {
+                self.selection_anchor = if self.buffer_len > 0 { Some(0) } else { None };
+                self.cursor_pos = self.buffer_len;
+                NotepadAction::RedrawTextOnly
+            }
             KeyEvent::Ctrl('s') => {
                 self.save(fs);
                 NotepadAction::RedrawFullWindow
             }
-            KeyEvent::Esc => NotepadAction::Close,
+            KeyEvent::Esc => {
+                if selection.is_some() {
+                    self.selection_anchor = None;
+                    NotepadAction::RedrawTextOnly
+                } else {
+                    NotepadAction::Close
+                }
+            }
             KeyEvent::Left => {
-                if self.cursor_pos > 0 {
+                if let Some((start, _)) = selection {
+                    self.cursor_pos = start;
+                    NotepadAction::RedrawTextOnly
+                } else if self.cursor_pos > 0 {
                     self.cursor_pos -= 1;
                     NotepadAction::RedrawTextOnly
                 } else {
@@ -232,7 +355,10 @@ impl EasyNotepad {
                 }
             }
             KeyEvent::Right => {
-                if self.cursor_pos < self.buffer_len {
+                if let Some((_, end)) = selection {
+                    self.cursor_pos = end;
+                    NotepadAction::RedrawTextOnly
+                } else if self.cursor_pos < self.buffer_len {
                     self.cursor_pos += 1;
                     NotepadAction::RedrawTextOnly
                 } else {
@@ -240,52 +366,45 @@ impl EasyNotepad {
                 }
             }
             KeyEvent::Up => {
-                let curr_line_start = self.buffer[..self.cursor_pos]
-                    .iter()
-                    .rposition(|&b| b == b'\n')
-                    .map(|p| p + 1)
-                    .unwrap_or(0);
-                let col = self.cursor_pos - curr_line_start;
-                if curr_line_start > 0 {
-                    let prev_line_end = curr_line_start - 1;
-                    let prev_line_start = self.buffer[..prev_line_end]
-                        .iter()
-                        .rposition(|&b| b == b'\n')
-                        .map(|p| p + 1)
-                        .unwrap_or(0);
-                    let prev_line_len = prev_line_end - prev_line_start;
-                    self.cursor_pos = prev_line_start + col.min(prev_line_len);
-                    NotepadAction::RedrawTextOnly
-                } else {
-                    self.cursor_pos = 0;
-                    NotepadAction::RedrawTextOnly
-                }
+                self.move_cursor_rows(true, 1);
+                NotepadAction::RedrawTextOnly
             }
             KeyEvent::Down => {
-                let curr_line_start = self.buffer[..self.cursor_pos]
-                    .iter()
-                    .rposition(|&b| b == b'\n')
-                    .map(|p| p + 1)
-                    .unwrap_or(0);
-                let col = self.cursor_pos - curr_line_start;
-                if let Some(nl_pos) = self.buffer[self.cursor_pos..self.buffer_len]
-                    .iter()
-                    .position(|&b| b == b'\n')
-                {
-                    let next_line_start = self.cursor_pos + nl_pos + 1;
-                    let next_line_len = self.buffer[next_line_start..self.buffer_len]
-                        .iter()
-                        .position(|&b| b == b'\n')
-                        .unwrap_or(self.buffer_len - next_line_start);
-                    self.cursor_pos = next_line_start + col.min(next_line_len);
-                    NotepadAction::RedrawTextOnly
-                } else {
-                    self.cursor_pos = self.buffer_len;
-                    NotepadAction::RedrawTextOnly
-                }
+                self.move_cursor_rows(false, 1);
+                NotepadAction::RedrawTextOnly
+            }
+            KeyEvent::Home => {
+                self.cursor_pos = text_navigation::line_start(&self.buffer[..self.buffer_len], self.cursor_pos);
+                NotepadAction::RedrawTextOnly
+            }
+            KeyEvent::End => {
+                self.cursor_pos = text_navigation::line_end(&self.buffer[..self.buffer_len], self.cursor_pos);
+                NotepadAction::RedrawTextOnly
+            }
+            KeyEvent::CtrlHome => {
+                self.cursor_pos = 0;
+                NotepadAction::RedrawTextOnly
+            }
+            KeyEvent::CtrlEnd => {
+                self.cursor_pos = self.buffer_len;
+                NotepadAction::RedrawTextOnly
+            }
+            KeyEvent::PageUp => {
+                let rows = self.text_rows();
+                self.move_cursor_rows(true, rows);
+                self.scroll_row = self.scroll_row.saturating_sub(rows);
+                NotepadAction::RedrawTextOnly
+            }
+            KeyEvent::PageDown => {
+                let rows = self.text_rows();
+                self.move_cursor_rows(false, rows);
+                self.scroll_row = self.scroll_row.saturating_add(rows);
+                NotepadAction::RedrawTextOnly
             }
             KeyEvent::Backspace => {
-                if self.cursor_pos > 0 {
+                if self.delete_selection() {
+                    NotepadAction::RedrawTextOnly
+                } else if self.cursor_pos > 0 {
                     for i in self.cursor_pos..self.buffer_len {
                         self.buffer[i - 1] = self.buffer[i];
                     }
@@ -298,7 +417,21 @@ impl EasyNotepad {
                     NotepadAction::None
                 }
             }
+            KeyEvent::Delete => {
+                if self.delete_selection() {
+                    NotepadAction::RedrawTextOnly
+                } else if self.cursor_pos < self.buffer_len {
+                    self.buffer.copy_within(self.cursor_pos + 1..self.buffer_len, self.cursor_pos);
+                    self.buffer_len -= 1;
+                    self.is_modified = true;
+                    self.status_msg = "Dang chinh sua...";
+                    NotepadAction::RedrawTextOnly
+                } else {
+                    NotepadAction::None
+                }
+            }
             KeyEvent::Enter => {
+                self.delete_selection();
                 if self.buffer_len < MAX_FILE_SIZE {
                     for i in (self.cursor_pos..self.buffer_len).rev() {
                         self.buffer[i + 1] = self.buffer[i];
@@ -315,6 +448,7 @@ impl EasyNotepad {
                 }
             }
             KeyEvent::Char(c) => {
+                self.delete_selection();
                 if self.buffer_len < MAX_FILE_SIZE {
                     for i in (self.cursor_pos..self.buffer_len).rev() {
                         self.buffer[i + 1] = self.buffer[i];
@@ -331,7 +465,9 @@ impl EasyNotepad {
                 }
             }
             _ => NotepadAction::None,
-        }
+        };
+        self.ensure_cursor_visible();
+        action
     }
 
     pub fn handle_mouse_click(
@@ -423,41 +559,42 @@ impl EasyNotepad {
         canvas.fill_rect(box_x, box_y, box_w, box_h, (0xFF, 0xFF, 0xFF));
         canvas.draw_border(box_x, box_y, box_w, box_h, (0x94, 0xA3, 0xB8));
 
-        let pad_x = 12;
-        let pad_y = 12;
-        let line_height = 20;
-        let char_width = 9;
-        let mut cur_x = box_x + pad_x;
-        let mut cur_y = box_y + pad_y;
-        let max_text_x = box_x + box_w - pad_x - 12;
-        let max_text_y = box_y + box_h - pad_y - 16;
-
+        let columns = self.text_columns();
+        let visible_rows = self.text_rows();
+        let (mut row, mut column) = (0, 0);
+        let selection = self.selection_range();
         let mut char_str = [0u8; 4];
-
-        for i in 0..self.buffer_len {
-            if i == self.cursor_pos && cur_y <= max_text_y {
-                canvas.fill_rect(cur_x, cur_y + 1, 2, 16, (0x0F, 0x76, 0x6E));
-            }
-
-            let b = self.buffer[i];
-            if b == b'\n' {
-                cur_y += line_height;
-                cur_x = box_x + pad_x;
-            } else if cur_y <= max_text_y {
-                char_str[0] = b;
-                if let Ok(s) = core::str::from_utf8(&char_str[..1]) {
-                    canvas.draw_text(cur_x, cur_y, s, (0x0F, 0x17, 0x2A), (0xFF, 0xFF, 0xFF));
+        for i in 0..=self.buffer_len {
+            if row >= self.scroll_row && row < self.scroll_row + visible_rows {
+                let cur_x = box_x + 12 + column * TEXT_CHAR_WIDTH;
+                let cur_y = box_y + 12 + (row - self.scroll_row) * TEXT_LINE_HEIGHT;
+                let selected = selection.map_or(false, |(start, end)| i >= start && i < end);
+                let (foreground, background) = if selected {
+                    ((0xFF, 0xFF, 0xFF), (0x25, 0x63, 0xEB))
+                } else {
+                    ((0x0F, 0x17, 0x2A), (0xFF, 0xFF, 0xFF))
+                };
+                if selected {
+                    canvas.fill_rect(cur_x, cur_y, TEXT_CHAR_WIDTH, TEXT_LINE_HEIGHT, background);
                 }
-                cur_x += char_width;
-                if cur_x >= max_text_x {
-                    cur_y += line_height;
-                    cur_x = box_x + pad_x;
+                if i < self.buffer_len && self.buffer[i] != b'\n' {
+                    char_str[0] = self.buffer[i];
+                    if let Ok(s) = core::str::from_utf8(&char_str[..1]) {
+                        canvas.draw_text(cur_x, cur_y, s, foreground, background);
+                    }
+                }
+                if i == self.cursor_pos {
+                    canvas.fill_rect(cur_x, cur_y + 1, 2, 16, (0x0F, 0x76, 0x6E));
                 }
             }
-        }
-
-        if self.cursor_pos == self.buffer_len && cur_y <= max_text_y {
-            canvas.fill_rect(cur_x, cur_y + 1, 2, 16, (0x0F, 0x76, 0x6E));
+            if i < self.buffer_len {
+                if self.buffer[i] == b'\n' || column + 1 == columns {
+                    row += 1;
+                    column = 0;
+                } else {
+                    column += 1;
+                }
+            }
         }
 
         let status_y = win_y + win_h - 34;
@@ -560,10 +697,11 @@ pub fn render_easy_explorer(
         );
     } else {
         let mut sz_buf = [0u8; 16];
-        for i in 0..children_count.min(12) {
+        let start = explorer_list_start(selected_idx, win_h);
+        for i in start..children_count.min(start + explorer_page_rows(win_h)) {
             let node_id = children[i];
             let is_dir = fs.nodes[node_id].is_dir;
-            let row_y = list_y + 8 + i * 28;
+            let row_y = list_y + 8 + (i - start) * 28;
             let is_selected = i == selected_idx;
 
             let (row_bg, text_fg) = if is_selected {
@@ -641,6 +779,7 @@ pub fn render_easy_explorer(
 
 pub struct EasyExplorer {
     pub current_dir: usize,
+    current_dir_generation: u64,
     pub selected_idx: usize,
     pub mode: AppMode,
     pub input_buf: [u8; MAX_NAME_LEN],
@@ -651,17 +790,8 @@ pub struct EasyExplorer {
     pub win_w: usize,
     pub win_h: usize,
     pub is_visible: bool,
-    pub is_dragging: bool,
-    pub drag_offset_x: usize,
-    pub drag_offset_y: usize,
-    pub rendered_win_x: usize,
-    pub rendered_win_y: usize,
-    pub has_moved: bool,
-    pub needs_full_redraw: bool,
-    pub screen_w: usize,
-    pub screen_h: usize,
-    pub selected_desktop_icon: DesktopIcon,
     pub notepad: Option<EasyNotepad>,
+    pub(crate) system_log: Option<SystemLog>,
 }
 
 impl EasyExplorer {
@@ -673,6 +803,7 @@ impl EasyExplorer {
 
         Self {
             current_dir: 0,
+            current_dir_generation: 0,
             selected_idx: 0,
             mode: AppMode::Normal,
             input_buf: [0u8; MAX_NAME_LEN],
@@ -683,17 +814,8 @@ impl EasyExplorer {
             win_w,
             win_h,
             is_visible: true,
-            is_dragging: false,
-            drag_offset_x: 0,
-            drag_offset_y: 0,
-            rendered_win_x: win_x,
-            rendered_win_y: win_y,
-            has_moved: false,
-            needs_full_redraw: true,
-            screen_w,
-            screen_h,
-            selected_desktop_icon: DesktopIcon::None,
             notepad: None,
+            system_log: None,
         }
     }
 
@@ -702,28 +824,23 @@ impl EasyExplorer {
         (self.win_x, self.win_y, self.win_w, self.win_h)
     }
 
-    // Mở file vào Easy Notepad từ icon Desktop
-    pub fn open_notepad_from_desktop(&mut self, fs: &mut RamFileSystem) {
-        let mut target = None;
-        for i in 1..MAX_NODES {
-            if fs.nodes[i].used && !fs.nodes[i].is_dir && fs.nodes[i].parent == 0 {
-                target = Some(i);
-                break;
-            }
+    fn enter_directory(&mut self, directory: usize, fs: &RamFileSystem) {
+        self.current_dir = directory;
+        self.current_dir_generation = fs.nodes[directory].generation;
+        self.selected_idx = 0;
+    }
+
+    // Another Explorer can delete this folder and reuse its node before focus returns.
+    fn validate_directory(&mut self, fs: &RamFileSystem) -> bool {
+        let node = &fs.nodes[self.current_dir];
+        if node.used && node.is_dir && node.generation == self.current_dir_generation {
+            return false;
         }
-        let target_idx = match target {
-            Some(idx) => idx,
-            None => fs.create_file(0, "note.txt", b"").unwrap_or(0),
-        };
-        self.is_visible = true;
-        self.notepad = Some(EasyNotepad::open(
-            target_idx,
-            fs,
-            self.win_x,
-            self.win_y,
-            self.win_w,
-            self.win_h,
-        ));
+        self.enter_directory(0, fs);
+        self.mode = AppMode::Normal;
+        self.input_len = 0;
+        self.status_msg = "Thu muc da bi xoa/thay the. Da quay ve Root.";
+        true
     }
 
     pub fn handle_event(
@@ -732,57 +849,26 @@ impl EasyExplorer {
         fs: &mut RamFileSystem,
         need_window_redraw: &mut bool,
         need_input_only_redraw: &mut bool,
-        need_cursor_redraw: &mut bool,
+        _need_cursor_redraw: &mut bool,
     ) {
-        // Xử lý sự kiện kéo thả chuột (Mouse Dragging)
-        match event {
-            InputEvent::MouseMove(mx, my) => {
-                *need_cursor_redraw = true;
-                if self.is_dragging {
-                    let new_x = mx.saturating_sub(self.drag_offset_x).clamp(0, self.screen_w.saturating_sub(self.win_w));
-                    let new_y = my.saturating_sub(self.drag_offset_y).clamp(0, self.screen_h.saturating_sub(self.win_h));
-                    if new_x != self.win_x || new_y != self.win_y {
-                        self.win_x = new_x;
-                        self.win_y = new_y;
-                        self.has_moved = true;
-                        if let Some(ref mut notepad) = self.notepad {
-                            notepad.win_x = new_x;
-                            notepad.win_y = new_y;
-                        }
-                        *need_window_redraw = true;
-                    }
-                }
-                return;
-            }
-            InputEvent::MouseLeftUp(_mx, _my) => {
-                self.is_dragging = false;
-                return;
-            }
-            _ => {}
+        if self.validate_directory(fs) {
+            *need_window_redraw = true;
+        }
+        if let Some(ref mut viewer) = self.system_log {
+            let close = match event {
+                InputEvent::Key(key) => viewer.handle_key(key, self.win_w, self.win_h),
+                InputEvent::MouseLeftClick(mx, my) => viewer.handle_click(mx, my, self.win_x, self.win_y, self.win_w, self.win_h),
+                _ => false,
+            };
+            if close { self.system_log = None; }
+            *need_window_redraw = true;
+            return;
         }
 
         // 1. Nếu đang mở Easy Notepad: ủy quyền sự kiện cho Notepad
         if let Some(ref mut notepad) = self.notepad {
             match event {
                 InputEvent::MouseLeftClick(mx, my) => {
-                    // Kiểm tra nút [X] đóng Notepad
-                    let close_x = self.win_x + self.win_w - 28;
-                    let close_y = self.win_y + 5;
-                    if mx >= close_x && mx <= close_x + 22 && my >= close_y && my <= close_y + 22 {
-                        self.notepad = None;
-                        self.status_msg = "Da dong Easy Notepad.";
-                        *need_window_redraw = true;
-                        return;
-                    }
-
-                    // Nhấn giữ thanh tiêu đề để kéo Notepad
-                    if my >= self.win_y && my <= self.win_y + 34 && mx >= self.win_x && mx < close_x {
-                        self.is_dragging = true;
-                        self.drag_offset_x = mx.saturating_sub(self.win_x);
-                        self.drag_offset_y = my.saturating_sub(self.win_y);
-                        return;
-                    }
-
                     match notepad.handle_mouse_click(mx, my, fs) {
                         NotepadAction::Close => {
                             self.notepad = None;
@@ -836,24 +922,6 @@ impl EasyExplorer {
             InputEvent::MouseLeftClick(mx, my) => {
                 // A. Nếu cửa sổ Explorer đang mở: kiểm tra tương tác cửa sổ
                 if self.is_visible {
-                    let close_x = self.win_x + self.win_w - 28;
-                    let close_y = self.win_y + 5;
-                    // Bấm nút [X] đóng cửa sổ Explorer
-                    if mx >= close_x && mx <= close_x + 22 && my >= close_y && my <= close_y + 22 {
-                        self.is_visible = false;
-                        self.status_msg = "Da dong cua so Easy Explorer.";
-                        *need_window_redraw = true;
-                        return;
-                    }
-
-                    // Nhấn giữ thanh tiêu đề màu xanh để bắt đầu KÉO THẢ CỬA SỔ
-                    if my >= self.win_y && my <= self.win_y + 34 && mx >= self.win_x && mx < close_x {
-                        self.is_dragging = true;
-                        self.drag_offset_x = mx.saturating_sub(self.win_x);
-                        self.drag_offset_y = my.saturating_sub(self.win_y);
-                        return;
-                    }
-
                     // Tương tác thanh công cụ Explorer
                     if self.mode == AppMode::Normal {
                         let btn_y = self.win_y + 39;
@@ -905,8 +973,7 @@ impl EasyExplorer {
                                 if children_count > 0 {
                                     let target = children[self.selected_idx];
                                     if fs.nodes[target].is_dir {
-                                        self.current_dir = target;
-                                        self.selected_idx = 0;
+                                        self.enter_directory(target, fs);
                                         self.status_msg = "Da mo thu muc.";
                                     } else {
                                         self.notepad = Some(EasyNotepad::open(
@@ -925,8 +992,7 @@ impl EasyExplorer {
                             // < Lui [Bksp]
                             else if mx >= self.win_x + 529 && mx <= self.win_x + 654 {
                                 if self.current_dir != 0 {
-                                    self.current_dir = fs.nodes[self.current_dir].parent;
-                                    self.selected_idx = 0;
+                                    self.enter_directory(fs.nodes[self.current_dir].parent, fs);
                                     self.status_msg = "Da quay lai thu muc cha.";
                                     *need_window_redraw = true;
                                 }
@@ -939,13 +1005,13 @@ impl EasyExplorer {
                         let list_y = self.win_y + 112;
                         let list_w = self.win_w - 28;
                         if mx >= list_x && mx <= list_x + list_w && my >= list_y + 8 && my <= list_y + self.win_h - 160 {
-                            let clicked_row = (my - (list_y + 8)) / 28;
-                            if clicked_row < children_count.min(12) {
+                            let visible_row = (my - (list_y + 8)) / 28;
+                            let clicked_row = explorer_list_start(self.selected_idx, self.win_h) + visible_row;
+                            if visible_row < explorer_page_rows(self.win_h) && clicked_row < children_count {
                                 if self.selected_idx == clicked_row {
                                     let target = children[clicked_row];
                                     if fs.nodes[target].is_dir {
-                                        self.current_dir = target;
-                                        self.selected_idx = 0;
+                                        self.enter_directory(target, fs);
                                         self.status_msg = "Da mo thu muc (Click dup).";
                                     } else {
                                         self.notepad = Some(EasyNotepad::open(
@@ -973,58 +1039,27 @@ impl EasyExplorer {
                     }
                 }
 
-                // B. Kiểm tra click vào Icon ngoài màn hình Desktop
-                // Icon 1: My Computer tại (20, 20) -> w: 96, h: 84
-                if mx >= 20 && mx <= 116 && my >= 20 && my <= 104 {
-                    if self.selected_desktop_icon == DesktopIcon::MyComputer {
-                        // CLICK ĐÚP: Mở My Computer
-                        self.is_visible = true;
-                        self.current_dir = 0;
-                        self.selected_idx = 0;
-                        self.status_msg = "Da mo My Computer (Click dup Desktop Icon)!";
-                    } else {
-                        self.selected_desktop_icon = DesktopIcon::MyComputer;
-                    }
-                    *need_window_redraw = true;
-                    return;
-                }
-                // Icon 2: Easy Notepad tại (20, 114) -> w: 96, h: 84
-                else if mx >= 20 && mx <= 116 && my >= 114 && my <= 198 {
-                    if self.selected_desktop_icon == DesktopIcon::EasyNotepad {
-                        // CLICK ĐÚP: Mở Easy Notepad
-                        self.open_notepad_from_desktop(fs);
-                    } else {
-                        self.selected_desktop_icon = DesktopIcon::EasyNotepad;
-                    }
-                    *need_window_redraw = true;
-                    return;
-                }
-                // Click ra vùng trống Desktop: bỏ chọn icon
-                else if !self.is_visible || mx < self.win_x || mx > self.win_x + self.win_w || my < self.win_y || my > self.win_y + self.win_h {
-                    if self.selected_desktop_icon != DesktopIcon::None {
-                        self.selected_desktop_icon = DesktopIcon::None;
-                        *need_window_redraw = true;
-                    }
-                }
             }
             InputEvent::Key(key) => {
-                if !self.is_visible {
-                    if key == KeyEvent::Enter {
-                        if self.selected_desktop_icon == DesktopIcon::MyComputer {
-                            self.is_visible = true;
-                            self.current_dir = 0;
-                            self.selected_idx = 0;
-                            *need_window_redraw = true;
-                        } else if self.selected_desktop_icon == DesktopIcon::EasyNotepad {
-                            self.open_notepad_from_desktop(fs);
-                            *need_window_redraw = true;
-                        }
-                    }
-                    return;
-                }
-
                 match self.mode {
                     AppMode::Normal => match key {
+                        KeyEvent::Home | KeyEvent::CtrlHome => {
+                            self.selected_idx = 0;
+                            *need_window_redraw = true;
+                        }
+                        KeyEvent::End | KeyEvent::CtrlEnd => {
+                            self.selected_idx = children_count.saturating_sub(1);
+                            *need_window_redraw = true;
+                        }
+                        KeyEvent::PageUp => {
+                            self.selected_idx = self.selected_idx.saturating_sub(explorer_page_rows(self.win_h));
+                            *need_window_redraw = true;
+                        }
+                        KeyEvent::PageDown => {
+                            self.selected_idx = self.selected_idx.saturating_add(explorer_page_rows(self.win_h))
+                                .min(children_count.saturating_sub(1));
+                            *need_window_redraw = true;
+                        }
                         KeyEvent::Up => {
                             if self.selected_idx > 0 {
                                 self.selected_idx -= 1;
@@ -1041,8 +1076,7 @@ impl EasyExplorer {
                             if children_count > 0 {
                                 let target = children[self.selected_idx];
                                 if fs.nodes[target].is_dir {
-                                    self.current_dir = target;
-                                    self.selected_idx = 0;
+                                    self.enter_directory(target, fs);
                                     self.status_msg = "Da mo thu muc.";
                                 } else {
                                     self.notepad = Some(EasyNotepad::open(
@@ -1059,8 +1093,7 @@ impl EasyExplorer {
                         }
                         KeyEvent::Backspace => {
                             if self.current_dir != 0 {
-                                self.current_dir = fs.nodes[self.current_dir].parent;
-                                self.selected_idx = 0;
+                                self.enter_directory(fs.nodes[self.current_dir].parent, fs);
                                 self.status_msg = "Da quay lai thu muc cha.";
                                 *need_window_redraw = true;
                             }
@@ -1154,41 +1187,18 @@ impl EasyExplorer {
         }
     }
 
-    // Vẽ toàn cảnh Desktop, các Icon và Cửa sổ hiện hành (Tối ưu Dirty-Rect siêu tốc)
-    pub fn render_scene(&mut self, canvas: &mut GuiCanvas, fs: &RamFileSystem) -> (usize, usize, usize, usize) {
-        serial_println!("[GUI] render_scene start");
-        if self.needs_full_redraw || !self.has_moved {
-            // Vẽ toàn bộ màn hình Desktop khi vừa khởi động, đổi trạng thái hoặc đóng mở cửa sổ
-            serial_println!("[GUI] calling draw_desktop");
-            draw_desktop(canvas, self.screen_w, self.screen_h, self.selected_desktop_icon);
-            serial_println!("[GUI] draw_desktop done");
-            self.needs_full_redraw = false;
-        } else {
-            // KHI KÉO THẢ: CHỈ xóa đúng vùng cửa sổ cũ trước đó bằng màu nền Desktop (SIÊU TỐC!)
-            canvas.fill_rect(
-                self.rendered_win_x,
-                self.rendered_win_y,
-                self.win_w + 10,
-                self.win_h + 10,
-                (0x18, 0x28, 0x38),
-            );
-
-            // Nếu vùng cửa sổ cũ hoặc mới đè lên 2 icon Desktop (x <= 120, y <= 210), vẽ lại 2 icon
-            if (self.rendered_win_x <= 120 && self.rendered_win_y <= 210)
-                || (self.win_x <= 120 && self.win_y <= 210)
-            {
-                draw_desktop_icons(canvas, self.selected_desktop_icon);
-            }
-        }
-
+    /// Paint this window only; desktop composition belongs to WindowManager.
+    pub fn render_window(&mut self, canvas: &mut GuiCanvas, fs: &RamFileSystem) {
+        self.validate_directory(fs);
         // 2. Nếu Notepad đang mở
-        if let Some(ref notepad) = self.notepad {
-            canvas.fill_rect(self.win_x + 6, self.win_y + 6, self.win_w, self.win_h, (0x0A, 0x10, 0x18));
+        if let Some(ref mut viewer) = self.system_log {
+            viewer.render(canvas, self.win_x, self.win_y, self.win_w, self.win_h);
+        }
+        else if let Some(ref notepad) = self.notepad {
             notepad.render(canvas);
         }
         // 3. Nếu Easy Explorer đang hiển thị
         else if self.is_visible {
-            canvas.fill_rect(self.win_x + 6, self.win_y + 6, self.win_w, self.win_h, (0x0A, 0x10, 0x18));
 
             let mut children = [0usize; MAX_NODES];
             let mut children_count = 0;
@@ -1222,28 +1232,24 @@ impl EasyExplorer {
             );
         }
 
-        // 4. Tính toán vùng Dirty-Rect bao quanh vị trí cũ và mới
-        let dirty = if self.has_moved {
-            self.has_moved = false;
-            let mut x1 = self.rendered_win_x.min(self.win_x);
-            let mut y1 = self.rendered_win_y.min(self.win_y);
-            let x2 = (self.rendered_win_x.max(self.win_x) + self.win_w + 10).min(self.screen_w);
-            let y2 = (self.rendered_win_y.max(self.win_y) + self.win_h + 10).min(self.screen_h);
-            if (self.rendered_win_x <= 120 && self.rendered_win_y <= 210)
-                || (self.win_x <= 120 && self.win_y <= 210)
-            {
-                x1 = x1.min(20);
-                y1 = y1.min(20);
-            }
-            (x1, y1, x2.saturating_sub(x1), y2.saturating_sub(y1))
-        } else {
-            (0, 0, self.screen_w, self.screen_h)
-        };
+    }
 
-        self.rendered_win_x = self.win_x;
-        self.rendered_win_y = self.win_y;
+    pub fn set_position(&mut self, x: usize, y: usize) {
+        self.win_x = x;
+        self.win_y = y;
+        if let Some(ref mut note) = self.notepad { note.win_x = x; note.win_y = y; }
+    }
 
-        dirty
+    pub fn set_rect(&mut self, x: usize, y: usize, width: usize, height: usize) {
+        self.set_position(x, y);
+        self.win_w = width;
+        self.win_h = height;
+        if let Some(ref mut note) = self.notepad {
+            note.win_w = width;
+            note.win_h = height;
+            note.preferred_column = None;
+            note.ensure_cursor_visible();
+        }
     }
 
     pub fn render_dialog_input_only(&self, canvas: &mut GuiCanvas) -> (usize, usize, usize, usize) {
@@ -1260,5 +1266,9 @@ impl EasyExplorer {
             &self.input_buf,
             self.input_len,
         )
+    }
+
+    pub fn poll_system_log(&self) -> bool {
+        self.system_log.as_ref().map_or(false, |viewer| viewer.poll())
     }
 }

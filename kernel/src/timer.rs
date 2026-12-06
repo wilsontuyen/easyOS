@@ -72,10 +72,15 @@ pub fn init() {
         data_port.write(low);
         data_port.write(high);
 
-        // Bo che IRQ0 (bit 0) cua master PIC de phep ngat timer
-        let mut pic_data = Port::<u8>::new(PIC_DATA_MASTER);
-        let mask = pic_data.read();
-        pic_data.write(mask & !0x01);
+        // Bo che IRQ0 (timer), IRQ1 (keyboard), IRQ2 (cascade slave) tren master PIC
+        let mut pic_master = Port::<u8>::new(PIC_DATA_MASTER);
+        let mask_master = pic_master.read();
+        pic_master.write(mask_master & !0x07);
+
+        // Bo che IRQ12 (mouse - bit 4) tren slave PIC
+        let mut pic_slave = Port::<u8>::new(PIC_DATA_SLAVE);
+        let mask_slave = pic_slave.read();
+        pic_slave.write(mask_slave & !0x10);
     }
 
     serial_println!(
@@ -89,10 +94,6 @@ global_asm!(
     ".intel_syntax noprefix",
     ".global timer_irq_entry",
     "timer_irq_entry:",
-    // Ket thuc ngat som de PIC co the chap nhan ngat tiep theo (IF van dang 0 o diem nay).
-    "mov al, 0x20",
-    "out 0x20, al",
-
     // Luu toan bo thanh ghi user GPRs len ngan sap ngat (RSP0).
     // Sau 15 push (push r15 dau tien ... push rax cuoi cung):
     //   [RSP]=rax [+8]=rcx [+16]=rdx [+24]=rbx [+32]=rbp [+40]=rsi [+48]=rdi
@@ -114,6 +115,11 @@ global_asm!(
     "push rdx",
     "push rcx",
     "push rax",
+
+    // Save RAX before using AL for EOI. Otherwise each timer tick replaces
+    // the interrupted code's low byte with 0x20, corrupting arbitrary values.
+    "mov al, 0x20",
+    "out 0x20, al",
 
     "mov rdi, rsp",                   // RDI = con tro den CpuContext image luon stack
     "call timer_rust_handler",        // tra ve RAX = con tro CpuContext luong tiep theo, hoac 0 neu khong can chuyen
@@ -154,6 +160,20 @@ pub fn timer_irq_entry_addr() -> u64 {
     timer_irq_entry as *const () as usize as u64
 }
 
+/// Exercise the real IRQ entry before any user thread is scheduled. In
+/// particular, sending the PIC EOI must not overwrite the interrupted RAX.
+#[cfg(debug_assertions)]
+pub fn verify_irq_registers() {
+    for expected in [0u64, 1, 0x1234_5678_9ABC_DEF0, u64::MAX] {
+        let mut actual = expected;
+        unsafe {
+            core::arch::asm!("int 0x20", inout("rax") actual);
+        }
+        assert_eq!(actual, expected, "timer IRQ corrupted RAX");
+    }
+    serial_println!("[TIMER TEST] RAX preserved across IRQ entry");
+}
+
 /// Duoc goi tu `timer_irq_entry` (asm) sau khi da luu toan bo thanh ghi cua luong bi ngat
 /// vao mot CpuContext image o `regs`.
 ///
@@ -165,13 +185,21 @@ pub extern "C" fn timer_rust_handler(regs: *const u64) -> *mut CpuContext {
         // Toan bo anh xa luong dang ngat chinh la mot CpuContext (xem layout o context.rs).
         let ctx = core::ptr::read(regs as *const CpuContext);
 
+        // Kernel code (including boot, GUI and syscall critical sections) is
+        // not a schedulable user context. Never replace a thread with its frame.
+        if ctx.cs & 3 != 3 {
+            return core::ptr::null_mut();
+        }
+
         let result = {
             let mut sched = scheduler::SCHEDULER.lock();
             if let Some(cur_id) = sched.current_id() {
+                #[cfg(feature = "context-self-test")]
+                crate::context_self_test::on_timer(cur_id, &ctx);
                 if let Some(t) = sched.thread_by_id_mut(cur_id) {
                     // Luu toan bo trang thai thanh ghi cua luong bi ngat timer
                     t.context = ctx;
-                    // Timer preemptive: dua luong ve Ready queue (khong giam runs_left).
+                    // Preempt exactly once; the demo budget is charged here.
                     sched.preempt_current();
                 }
 
@@ -188,7 +216,7 @@ pub extern "C" fn timer_rust_handler(regs: *const u64) -> *mut CpuContext {
         match result {
             Some((next_ctx_ptr, new_cr3)) => {
                 // Neu CR3 thay doi (doi process), reload PML4 TRUOC KHI switch_to_user
-                let old_cr3 = scheduler::current_cr3();
+                let old_cr3 = x86_64::registers::control::Cr3::read().0.start_address().as_u64();
                 if new_cr3 != old_cr3 {
                     serial_println!(
                         "[TIMER] reload CR3 0x{:016X} -> 0x{:016X}",

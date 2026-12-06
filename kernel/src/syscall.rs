@@ -3,7 +3,7 @@ use crate::context::{CpuContext, SAVED_USER_RIP, SAVED_USER_RFLAGS, YIELD_REQUES
 use crate::gdt::GDT;
 use crate::log::{log_error, log_info};
 use crate::serial_println;
-use crate::scheduler::{add_thread, current_cr3, SCHEDULER};
+use crate::scheduler::{add_thread, SCHEDULER};
 use crate::thread::Thread;
 use crate::trace;
 
@@ -80,6 +80,9 @@ global_asm!(
     // 1. Lưu User RSP vào biến scratch và chuyển ngay sang Kernel Syscall Stack
     "mov [rip + USER_RSP_SCRATCH], rsp",
     "lea rsp, [rip + KERNEL_SYSCALL_STACK + 16384]",
+    // A completed yield must not redirect a later, ordinary syscall.
+    "mov qword ptr [rip + YIELD_REQUESTED], 0",
+    "mov qword ptr [rip + YIELD_TARGET_CTX], 0",
 
     // 2. Lưu RCX (User RIP) và R11 (User RFLAGS) do CPU tự động gán khi gọi SYSCALL
     "push rcx",
@@ -180,6 +183,9 @@ pub extern "C" fn syscall_dispatcher(id: u64, arg1: u64, arg2: u64, arg3: u64) -
                         t.context.rsp = user_rsp;
                         t.context.cs = user_cs;
                         t.context.ss = user_ss;
+                        t.context.rax = 0; // SYS_YIELD's return value.
+                        t.context.rcx = user_rip;
+                        t.context.r11 = user_rflags;
                         // Luu cac thanh ghi callee-saved (rbx, rbp, r12-r15) tu vung stack da luu o syscall_entry.
                         // Layout vung luu (push rcx, r11, rbp, rbx, r12, r13, r14, r15):
                         //   [+00]=r15 [+08]=r14 [+10]=r13 [+18]=r12 [+20]=rbx [+28]=rbp
@@ -201,7 +207,7 @@ pub extern "C" fn syscall_dispatcher(id: u64, arg1: u64, arg2: u64, arg3: u64) -
 
             if let Some((ctx_ptr, new_cr3)) = result {
                 // Neu CR3 thay doi (doi process), reload PML4
-                let old_cr3 = current_cr3();
+                let old_cr3 = x86_64::registers::control::Cr3::read().0.start_address().as_u64();
                 if new_cr3 != old_cr3 {
                     unsafe { write_cr3(new_cr3) };
                 }
@@ -213,6 +219,8 @@ pub extern "C" fn syscall_dispatcher(id: u64, arg1: u64, arg2: u64, arg3: u64) -
             0
         }
         SYS_EXIT => {
+            #[cfg(feature = "context-self-test")]
+            crate::context_self_test::on_exit(arg1);
             serial_println!("[SYSCALL SYS_EXIT] Thread Ring 3 ket thuc voi ma thoat: {}", arg1);
             trace::trace_syscall_exit(arg1);
             log_info("SYSCALL: SYS_EXIT");
@@ -225,7 +233,7 @@ pub extern "C" fn syscall_dispatcher(id: u64, arg1: u64, arg2: u64, arg3: u64) -
 
             if let Some((ctx_ptr, new_cr3)) = result {
                 // Neu CR3 thay doi (doi process), reload PML4
-                let old_cr3 = current_cr3();
+                let old_cr3 = x86_64::registers::control::Cr3::read().0.start_address().as_u64();
                 if new_cr3 != old_cr3 {
                     unsafe { write_cr3(new_cr3) };
                 }
@@ -235,6 +243,8 @@ pub extern "C" fn syscall_dispatcher(id: u64, arg1: u64, arg2: u64, arg3: u64) -
                 }
                 0
             } else {
+                #[cfg(feature = "context-self-test")]
+                crate::context_self_test::verify_complete();
                 // Khong con thread nao de chay, bat ngat va khoi dong GUI (huong 2)
                 unsafe { x86_64::instructions::interrupts::enable(); }
                 match unsafe { crate::SAVED_BOOT_INFO.take() } {
@@ -276,7 +286,7 @@ pub extern "C" fn syscall_dispatcher(id: u64, arg1: u64, arg2: u64, arg3: u64) -
 
             if let Some((ctx_ptr, new_cr3)) = result {
                 // Neu CR3 thay doi (doi process), reload PML4
-                let old_cr3 = current_cr3();
+                let old_cr3 = x86_64::registers::control::Cr3::read().0.start_address().as_u64();
                 if new_cr3 != old_cr3 {
                     unsafe { write_cr3(new_cr3) };
                 }

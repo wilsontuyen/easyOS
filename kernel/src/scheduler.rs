@@ -187,7 +187,17 @@ impl Scheduler {
 
     /// Dat thread hien tai (duoc goi truoc khi switch_to_user lan dau tu kernel_main)
     pub fn set_current(&mut self, id: ThreadId) {
+        // Initial dispatch must remove this thread's existing ready entry.
+        let queued = self.ready_count;
+        for _ in 0..queued {
+            if let Some(ready_id) = self.ready_pop() {
+                if ready_id != id {
+                    self.ready_push(ready_id);
+                }
+            }
+        }
         self.current = Some(id);
+        self.current_cr3 = self.thread_by_id(id).map_or(0, |t| t.cr3);
         if let Some(t) = self.thread_by_id_mut(id) {
             t.state = ThreadState::Running;
             serial_println!("[SCHED] Dat thread hien tai #{} '{}'", id, t.name);
@@ -219,6 +229,9 @@ impl Scheduler {
                 }
                 serial_println!("[SCHED] Timer preempt thread #{} het luot, ket thuc", cur_id);
             } else {
+                if let Some(t) = self.thread_by_id_mut(cur_id) {
+                    t.state = ThreadState::Ready;
+                }
                 self.ready_push(cur_id);
                 serial_println!(
                     "[SCHED] Timer preempt thread #{} -> Ready (con {} lan)",

@@ -1,4 +1,5 @@
 use x86_64::instructions::port::Port;
+use x86_64::instructions::interrupts as x86_interrupts;
 
 #[derive(PartialEq, Clone, Copy, Debug)]
 pub enum KeyEvent {
@@ -6,8 +7,18 @@ pub enum KeyEvent {
     Down,
     Left,
     Right,
+    Home,
+    End,
+    PageUp,
+    PageDown,
+    CtrlHome,
+    CtrlEnd,
+    AltTab,
+    AltF4,
+    SystemMenu,
     Enter,
     Backspace,
+    Delete,
     Esc,
     Char(char),
     Ctrl(char),
@@ -24,6 +35,9 @@ pub enum InputEvent {
 pub struct Ps2Controller {
     shift_pressed: bool,
     ctrl_pressed: bool,
+    alt_pressed: bool,
+    keyboard_extended: bool,
+    keyboard_pause_bytes: u8,
     mouse_cycle: u8,
     mouse_bytes: [u8; 3],
     pub mouse_x: usize,
@@ -33,11 +47,23 @@ pub struct Ps2Controller {
     prev_left_btn: bool,
 }
 
+/// Hàng đợi byte PS/2 đã được IRQ handler đọc sẵn.
+/// Mỗi phần tử: (data byte, co phai chuot khong).
+const PS2_QUEUE_SIZE: usize = 64;
+
+static mut PS2_QUEUE: [(u8, bool); PS2_QUEUE_SIZE] = [(0, false); PS2_QUEUE_SIZE];
+static mut PS2_QUEUE_HEAD: usize = 0;
+static mut PS2_QUEUE_TAIL: usize = 0;
+static mut PS2_QUEUE_COUNT: usize = 0;
+
 impl Ps2Controller {
     pub fn new(screen_w: usize, screen_h: usize) -> Self {
         let mut ctrl = Self {
             shift_pressed: false,
             ctrl_pressed: false,
+            alt_pressed: false,
+            keyboard_extended: false,
+            keyboard_pause_bytes: 0,
             mouse_cycle: 0,
             mouse_bytes: [0; 3],
             mouse_x: screen_w / 2,
@@ -46,7 +72,11 @@ impl Ps2Controller {
             screen_h,
             prev_left_btn: false,
         };
-        ctrl.init_mouse();
+        // Command replies must not be consumed by the IRQ handlers.
+        x86_interrupts::without_interrupts(|| {
+            ctrl.init_keyboard();
+            ctrl.init_mouse();
+        });
         ctrl
     }
 
@@ -58,6 +88,76 @@ impl Ps2Controller {
     #[allow(dead_code)]
     pub fn is_left_button_down(&self) -> bool {
         self.prev_left_btn
+    }
+
+    /// Use native scan code set 1, with the controller's set-2 translation off.
+    fn init_keyboard(&mut self) {
+        unsafe {
+            let mut cmd_port = Port::<u8>::new(0x64);
+            let mut data_port = Port::<u8>::new(0x60);
+
+            self.wait_write();
+            cmd_port.write(0xAD); // Disable keyboard while configuring the controller.
+            self.wait_write();
+            cmd_port.write(0xA7); // Disable mouse so replies cannot be mixed.
+            while (cmd_port.read() & 0x01) != 0 {
+                let _ = data_port.read();
+            }
+            PS2_QUEUE_HEAD = 0;
+            PS2_QUEUE_TAIL = 0;
+            PS2_QUEUE_COUNT = 0;
+
+            self.wait_write();
+            cmd_port.write(0x20); // Read controller configuration.
+            let config = self.read_data();
+            self.wait_write();
+            cmd_port.write(0x60);
+            self.wait_write();
+            data_port.write((config | 0x03) & !0x40); // Enable both IRQs, no translation.
+            self.wait_write();
+            cmd_port.write(0xAE); // Enable keyboard clock.
+
+            // Every byte of a keyboard command has its own ACK.
+            for command in [0xF0, 0x01, 0xF4] {
+                self.wait_write();
+                data_port.write(command);
+                let reply = self.read_data();
+                if reply != 0xFA {
+                    crate::serial_println!("[KBD] init failed: command=0x{:02X}, reply=0x{:02X}", command, reply);
+                    return;
+                }
+            }
+            crate::serial_println!("[KBD] ready: scan code set 1, translation off");
+        }
+    }
+
+    /// Đẩy byte nhận từ ngắt PS/2 vào hàng đợi (được gọi từ IRQ handler).
+    pub fn push_irq_byte(data: u8, is_mouse: bool) {
+        unsafe {
+            x86_interrupts::without_interrupts(|| {
+                if PS2_QUEUE_COUNT < PS2_QUEUE_SIZE {
+                    PS2_QUEUE[PS2_QUEUE_HEAD] = (data, is_mouse);
+                    PS2_QUEUE_HEAD = (PS2_QUEUE_HEAD + 1) % PS2_QUEUE_SIZE;
+                    PS2_QUEUE_COUNT += 1;
+                }
+                // Neu hang doi day, bo byte (co the nang cap sau neu can).
+            });
+        }
+    }
+
+    /// Lấy một byte từ hàng đợi ngắt PS/2.
+    fn pop_irq_byte() -> Option<(u8, bool)> {
+        unsafe {
+            x86_interrupts::without_interrupts(|| {
+                if PS2_QUEUE_COUNT == 0 {
+                    return None;
+                }
+                let item = PS2_QUEUE[PS2_QUEUE_TAIL];
+                PS2_QUEUE_TAIL = (PS2_QUEUE_TAIL + 1) % PS2_QUEUE_SIZE;
+                PS2_QUEUE_COUNT -= 1;
+                Some(item)
+            })
+        }
     }
 
     fn wait_write(&self) {
@@ -130,91 +230,147 @@ impl Ps2Controller {
         }
     }
 
-    pub fn poll(&mut self) -> Option<InputEvent> {
-        unsafe {
-            let mut status_port = Port::<u8>::new(0x64);
-            let status = status_port.read();
-
-            if (status & 0x01) == 0 {
-                return None;
-            }
-
-            let mut data_port = Port::<u8>::new(0x60);
-            let data = data_port.read();
-
-            if (status & 0x20) != 0 {
-                match self.mouse_cycle {
-                    0 => {
-                        if (data & 0x08) != 0 {
-                            self.mouse_bytes[0] = data;
-                            self.mouse_cycle = 1;
-                        }
+    /// Xử lý một byte PS/2 đã đọc (từ hàng đợi ngắt hoặc trực tiếp cổng).
+    /// `is_mouse` = true nếu byte đến từ cổng dữ liệu của chuột (bit 0x20 của status port).
+    fn process_byte(&mut self, data: u8, is_mouse: bool) -> Option<InputEvent> {
+        if is_mouse {
+            match self.mouse_cycle {
+                0 => {
+                    if (data & 0x08) != 0 {
+                        self.mouse_bytes[0] = data;
+                        self.mouse_cycle = 1;
                     }
-                    1 => {
-                        self.mouse_bytes[1] = data;
-                        self.mouse_cycle = 2;
-                    }
-                    2 => {
-                        self.mouse_bytes[2] = data;
-                        self.mouse_cycle = 0;
-
-                        let flags = self.mouse_bytes[0];
-                        if (flags & 0xC0) != 0 {
-                            return None;
-                        }
-
-                        let mut dx = self.mouse_bytes[1] as i16;
-                        let mut dy = self.mouse_bytes[2] as i16;
-                        if (flags & 0x10) != 0 {
-                            dx -= 256;
-                        }
-                        if (flags & 0x20) != 0 {
-                            dy -= 256;
-                        }
-
-                        let abs_dx = dx.abs() as isize;
-                        let abs_dy = dy.abs() as isize;
-
-                        let scale_x = if abs_dx <= 2 { 2 } else { 3 };
-                        let scale_y = if abs_dy <= 2 { 2 } else { 3 };
-
-                        let new_x = (self.mouse_x as isize + (dx as isize) * scale_x)
-                            .clamp(0, (self.screen_w.saturating_sub(1)) as isize);
-                        let new_y = (self.mouse_y as isize - (dy as isize) * scale_y)
-                            .clamp(0, (self.screen_h.saturating_sub(1)) as isize);
-
-                        let moved = new_x as usize != self.mouse_x || new_y as usize != self.mouse_y;
-                        self.mouse_x = new_x as usize;
-                        self.mouse_y = new_y as usize;
-
-                        let left_btn = (flags & 0x01) != 0;
-                        let clicked = left_btn && !self.prev_left_btn;
-                        let released = !left_btn && self.prev_left_btn;
-                        self.prev_left_btn = left_btn;
-
-                        if clicked {
-                            return Some(InputEvent::MouseLeftClick(self.mouse_x, self.mouse_y));
-                        } else if released {
-                            return Some(InputEvent::MouseLeftUp(self.mouse_x, self.mouse_y));
-                        } else if moved {
-                            return Some(InputEvent::MouseMove(self.mouse_x, self.mouse_y));
-                        }
-                    }
-                    _ => self.mouse_cycle = 0,
                 }
-                None
-            } else {
-                self.decode_key(data).map(InputEvent::Key)
+                1 => {
+                    self.mouse_bytes[1] = data;
+                    self.mouse_cycle = 2;
+                }
+                2 => {
+                    self.mouse_bytes[2] = data;
+                    self.mouse_cycle = 0;
+
+                    let flags = self.mouse_bytes[0];
+                    if (flags & 0xC0) != 0 {
+                        return None;
+                    }
+
+                    let mut dx = self.mouse_bytes[1] as i16;
+                    let mut dy = self.mouse_bytes[2] as i16;
+                    if (flags & 0x10) != 0 {
+                        dx -= 256;
+                    }
+                    if (flags & 0x20) != 0 {
+                        dy -= 256;
+                    }
+
+                    let abs_dx = dx.abs() as isize;
+                    let abs_dy = dy.abs() as isize;
+
+                    let scale_x = if abs_dx <= 2 { 2 } else { 3 };
+                    let scale_y = if abs_dy <= 2 { 2 } else { 3 };
+
+                    let new_x = (self.mouse_x as isize + (dx as isize) * scale_x)
+                        .clamp(0, (self.screen_w.saturating_sub(1)) as isize);
+                    let new_y = (self.mouse_y as isize - (dy as isize) * scale_y)
+                        .clamp(0, (self.screen_h.saturating_sub(1)) as isize);
+
+                    let moved = new_x as usize != self.mouse_x || new_y as usize != self.mouse_y;
+                    self.mouse_x = new_x as usize;
+                    self.mouse_y = new_y as usize;
+
+                    let left_btn = (flags & 0x01) != 0;
+                    let clicked = left_btn && !self.prev_left_btn;
+                    let released = !left_btn && self.prev_left_btn;
+                    self.prev_left_btn = left_btn;
+
+                    if clicked {
+                        return Some(InputEvent::MouseLeftClick(self.mouse_x, self.mouse_y));
+                    } else if released {
+                        return Some(InputEvent::MouseLeftUp(self.mouse_x, self.mouse_y));
+                    } else if moved {
+                        return Some(InputEvent::MouseMove(self.mouse_x, self.mouse_y));
+                    }
+                }
+                _ => self.mouse_cycle = 0,
             }
+            None
+        } else {
+            self.decode_key(data).map(InputEvent::Key)
         }
     }
 
+    pub fn poll(&mut self) -> Option<InputEvent> {
+        // Only IRQ handlers read port 0x60 after initialization. A concurrent
+        // polling read could steal a byte from an IRQ and reorder the stream.
+        while let Some((data, is_mouse)) = Self::pop_irq_byte() {
+            if let Some(event) = self.process_byte(data, is_mouse) {
+                return Some(event);
+            }
+        }
+        None
+    }
+
     fn decode_key(&mut self, scancode: u8) -> Option<KeyEvent> {
-        match scancode {
-            0x2A | 0x36 => { self.shift_pressed = true; None }
-            0xAA | 0xB6 => { self.shift_pressed = false; None }
-            0x1D => { self.ctrl_pressed = true; None }
-            0x9D => { self.ctrl_pressed = false; None }
+        crate::serial_println!("[KBD] scancode=0x{:02X}", scancode);
+        // Pause has a six-byte sequence containing apparent Ctrl/NumLock codes.
+        if self.keyboard_pause_bytes > 0 {
+            self.keyboard_pause_bytes -= 1;
+            return None;
+        }
+        if scancode == 0xE1 {
+            self.keyboard_pause_bytes = 5;
+            self.keyboard_extended = false;
+            return None;
+        }
+        if scancode == 0xE0 {
+            self.keyboard_extended = true;
+            return None;
+        }
+        let extended = self.keyboard_extended;
+        self.keyboard_extended = false;
+        // In set 1, bit 7 marks release (there is no 0xF0 break prefix).
+        let released = (scancode & 0x80) != 0;
+        let code = scancode & 0x7F;
+        if code == 0x1D {
+            self.ctrl_pressed = !released;
+            return None;
+        }
+        if code == 0x38 {
+            self.alt_pressed = !released;
+            return None;
+        }
+        if !extended && matches!(code, 0x2A | 0x36) {
+            self.shift_pressed = !released;
+            return None;
+        }
+        if released {
+            return None;
+        }
+        if self.alt_pressed && code == 0x0F { return Some(KeyEvent::AltTab); }
+        if self.alt_pressed && code == 0x3E { return Some(KeyEvent::AltF4); }
+        if (!extended && code == 0x44) || (extended && matches!(code, 0x5b | 0x5c)) {
+            return Some(KeyEvent::SystemMenu);
+        }
+        // Dedicated navigation keys (E0 prefix), or the matching keypad keys.
+        match code {
+            0x47 => return Some(if self.ctrl_pressed { KeyEvent::CtrlHome } else { KeyEvent::Home }),
+            0x4F => return Some(if self.ctrl_pressed { KeyEvent::CtrlEnd } else { KeyEvent::End }),
+            0x49 => return Some(KeyEvent::PageUp),
+            0x51 => return Some(KeyEvent::PageDown),
+            0x53 => return Some(KeyEvent::Delete),
+            _ => {}
+        }
+        if extended {
+            return match code {
+                0x48 => Some(KeyEvent::Up),
+                0x50 => Some(KeyEvent::Down),
+                0x4B => Some(KeyEvent::Left),
+                0x4D => Some(KeyEvent::Right),
+                0x1C => Some(KeyEvent::Enter),
+                _ => None,
+            };
+        }
+        match code {
             0x48 => Some(KeyEvent::Up),
             0x50 => Some(KeyEvent::Down),
             0x4B => Some(KeyEvent::Left),
@@ -222,7 +378,7 @@ impl Ps2Controller {
             0x1C => Some(KeyEvent::Enter),
             0x0E => Some(KeyEvent::Backspace),
             0x01 => Some(KeyEvent::Esc),
-            code if code < 0x80 => {
+            code => {
                 let ascii = match code {
                     0x02 => '1', 0x03 => '2', 0x04 => '3', 0x05 => '4', 0x06 => '5',
                     0x07 => '6', 0x08 => '7', 0x09 => '8', 0x0A => '9', 0x0B => '0',
@@ -256,7 +412,6 @@ impl Ps2Controller {
                     Some(KeyEvent::Char(final_char))
                 }
             }
-            _ => None,
         }
     }
 }

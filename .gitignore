@@ -4,3 +4,4 @@
 
 # Không commit thư mục log (ghi tạm thời, có timestamps)
 Logs/
+/tests/__pycache__/

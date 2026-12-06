@@ -7,16 +7,24 @@ mod fs;
 mod canvas;
 mod ps2;
 mod explorer;
+mod text_navigation;
 mod trace;
 mod replayer;
 mod timer;
 mod thread;
 mod scheduler;
 mod log;
+mod system_log;
+mod window_manager;
+mod acpi_power;
+mod power;
+mod desktop_menu;
 pub mod memory;
 pub mod gdt;
 pub mod interrupts;
 pub mod context;
+#[cfg(feature = "context-self-test")]
+mod context_self_test;
 pub mod syscall;
 pub mod process;
 pub mod pe_loader;
@@ -30,7 +38,10 @@ use crate::log::{log_error, log_info};
 use crate::canvas::{GuiCanvas, BACK_BUFFER, CURSOR_H, CURSOR_W};
 use crate::fs::{FsNode, MAX_NODES, RamFileSystem};
 use crate::ps2::Ps2Controller;
-use crate::explorer::EasyExplorer;
+use crate::window_manager::WindowManager;
+
+// Keep all window buffers off the shared 16 KiB syscall stack used by the GUI.
+static mut DESKTOP: WindowManager = WindowManager::empty();
 
 // RamFileSystem chua [FsNode; 64] voi moi FsNode co content: [u8; 512]
 // => Khoang luong ~37 KB neu tao tren stack. Khai bao static voi gia tri khoi tao const
@@ -109,6 +120,9 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     // 2. Khởi tạo IDT và đăng ký Exception Handlers (#BP, #DF, #GP, #PF) + int 0x80
     interrupts::init();
 
+    #[cfg(debug_assertions)]
+    timer::verify_irq_registers();
+
     // Timer IRQ handler (IDT 0x20) da duoc dang ky trong interrupts::configure_idt()
     // truoc khi IDT duoc load bo CPU, nen khong can goi them set_handler() o day.
     serial_println!("[DEBUG] IDT init xong (bo ngoai le + int 0x80 + timer IRQ 0x20)");
@@ -124,6 +138,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     let mut mapper = memory::init(&boot_info.memory_regions, phys_mem_offset);
     serial_println!("[DEBUG] Memory init xong");
     log_info("He thong bo nhao ao + Frame Allocator da khoi tao");
+    power::init(boot_info);
 
     // 5. Khởi chạy thử nghiệm Task 03B: IA-32e Compatibility Mode (Ring 3 32-bit)
     //    TAM THOI BO QUA de uu tien multitasking (ham nay la noreturn, chan tao thread).
@@ -135,6 +150,11 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
             loop { x86_64::instructions::hlt(); }
         }
     };
+
+    #[cfg(feature = "context-self-test")]
+    if cfg!(feature = "context-self-test") {
+        context_self_test::run(boot_info, &mut mapper, phys_offset_virt);
+    }
 
         // 6. Khởi động đa luồng preemptive: tạo các thread mẫu và bắt đầu qua switch_to_user
         extern "C" {
@@ -368,6 +388,8 @@ fn panic(info: &PanicInfo) -> ! {
 pub fn run_gui(boot_info: &'static mut BootInfo) -> ! {
     // Khoi tao RAM FS (chu khong duoc goi vi PE test block o duoi switch_to_user khong bao chay)
     init_ram_fs();
+    #[cfg(feature = "log-self-test")]
+    log::seed_viewer_test();
 
     serial_println!("[OK] Khoi dong Easy Explorer GUI v1.4 (Desktop & Dragging)...");
 
@@ -381,7 +403,8 @@ pub fn run_gui(boot_info: &'static mut BootInfo) -> ! {
 
     let screen_w = canvas.info.width;
     let screen_h = canvas.info.height;
-    let mut explorer = EasyExplorer::new(screen_w, screen_h);
+    let explorer = unsafe { &mut *core::ptr::addr_of_mut!(DESKTOP) };
+    explorer.init(screen_w, screen_h, fs);
 
     // Ve toan canh Desktop & Window lan dau va day len toan bo VRAM
     explorer.render_scene(&mut canvas, fs);
@@ -406,6 +429,10 @@ pub fn run_gui(boot_info: &'static mut BootInfo) -> ! {
                 &mut need_input_only_redraw,
                 &mut need_cursor_redraw,
             );
+        }
+
+        if explorer.poll_system_log() {
+            need_window_redraw = true;
         }
 
         // Neu khong co su kiens va khong can ve lai gi, ngu CPU cho den ngat tiep theo.
@@ -462,6 +489,12 @@ pub fn run_gui(boot_info: &'static mut BootInfo) -> ! {
                 canvas.present_rect(ps2.mouse_x, ps2.mouse_y, CURSOR_W, CURSOR_H);
             });
             need_cursor_redraw = false;
+        }
+        if let Some(action) = explorer.take_power_request() {
+            if let Err(message) = power::execute(action) {
+                explorer.power_failed(message);
+                need_window_redraw = true;
+            }
         }
     }
 }

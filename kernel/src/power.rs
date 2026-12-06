@@ -1,0 +1,202 @@
+//! VM-tested ACPI S5 / reset, with an 8042 reset fallback. No general AML execution.
+use crate::acpi_power::{self, Controls};
+use bootloader_api::BootInfo;
+use spin::Mutex;
+use x86_64::instructions::port::Port;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Action {
+    Shutdown,
+    Restart,
+}
+
+static CONTROLS: Mutex<Option<Controls>> = Mutex::new(None);
+
+struct Tables<'a> {
+    boot: &'a BootInfo,
+    offset: u64,
+}
+impl Tables<'_> {
+    fn bytes(&self, address: u64, len: usize) -> Option<&'static [u8]> {
+        let end = address.checked_add(len as u64)?;
+        // BIOS RSDP ROM is sometimes omitted from E820 (VirtualBox does this).
+        // The bootloader's physical map still covers this standard ROM window.
+        let bios_rom = address >= 0xe0000 && end <= 0x100000;
+        if address == 0
+            || (!bios_rom
+                && !self
+                    .boot
+                    .memory_regions
+                    .iter()
+                    .any(|r| address >= r.start && end <= r.end))
+        {
+            return None;
+        }
+        let virtual_address = self.offset.checked_add(address)?;
+        Some(unsafe { core::slice::from_raw_parts(virtual_address as *const u8, len) })
+    }
+    fn table(&self, address: u64, signature: &[u8; 4]) -> Option<&'static [u8]> {
+        let header = self.bytes(address, 36)?;
+        if header.get(..4)? != signature {
+            return None;
+        }
+        let len = acpi_power::u32_at(header, 4)? as usize;
+        if !(36..=1024 * 1024).contains(&len) {
+            return None;
+        }
+        let table = self.bytes(address, len)?;
+        acpi_power::checksum(table).then_some(table)
+    }
+    fn root(&self, address: u64) -> Option<(&'static [u8], usize)> {
+        let rsdp = self.bytes(address, 20)?;
+        if &rsdp[..8] != b"RSD PTR " || !acpi_power::checksum(rsdp) {
+            return None;
+        }
+        if rsdp[15] >= 2 {
+            if let Some(extended) = self.bytes(address, 36) {
+                let len = acpi_power::u32_at(extended, 20)? as usize;
+                if (36..=4096).contains(&len) && acpi_power::checksum(self.bytes(address, len)?) {
+                    if let Some(xsdt) = self.table(acpi_power::u64_at(extended, 24)?, b"XSDT") {
+                        return Some((xsdt, 8));
+                    }
+                }
+            }
+        }
+        Some((
+            self.table(acpi_power::u32_at(rsdp, 16)? as u64, b"RSDT")?,
+            4,
+        ))
+    }
+    fn discover(&self) -> Option<Controls> {
+        let mut root = self
+            .boot
+            .rsdp_addr
+            .into_option()
+            .and_then(|address| self.root(address));
+        if root.is_none() {
+            let ebda = self
+                .bytes(0x40e, 2)
+                .map(|b| u16::from_le_bytes([b[0], b[1]]) as u64 * 16)
+                .unwrap_or(0);
+            if (0x80000..0xa0000).contains(&ebda) {
+                root = (ebda..ebda + 1024)
+                    .step_by(16)
+                    .find_map(|address| self.root(address));
+            }
+        }
+        let (root, stride) = root.or_else(|| {
+            (0xe0000..0x100000)
+                .step_by(16)
+                .find_map(|address| self.root(address))
+        })?;
+        for entry in root[36..].chunks_exact(stride) {
+            let address = if stride == 8 {
+                acpi_power::u64_at(entry, 0)?
+            } else {
+                acpi_power::u32_at(entry, 0)? as u64
+            };
+            let Some(table) = self.table(address, b"FACP") else {
+                continue;
+            };
+            let (mut controls, dsdt_address) = acpi_power::fadt(table)?;
+            if let Some((a, b)) = self
+                .table(dsdt_address, b"DSDT")
+                .and_then(acpi_power::sleep_types)
+            {
+                controls.sleep_a = a;
+                controls.sleep_b = b;
+            } else {
+                controls.pm1a = 0;
+                controls.pm1b = 0;
+            }
+            return Some(controls);
+        }
+        None
+    }
+}
+
+pub fn init(boot: &BootInfo) {
+    let config = boot
+        .physical_memory_offset
+        .into_option()
+        .and_then(|offset| Tables { boot, offset }.discover());
+    if let Some(c) = config {
+        crate::serial_println!(
+            "[POWER] ACPI pm1a={:#x} pm1b={:#x} S5=({:#x},{:#x}) reset={:#x}",
+            c.pm1a,
+            c.pm1b,
+            c.sleep_a,
+            c.sleep_b,
+            c.reset_port
+        );
+    } else {
+        crate::log::log_warn("ACPI power controls unavailable");
+    }
+    *CONTROLS.lock() = config;
+}
+
+fn settle() {
+    // Bounded I/O delay; never leave the GUI in an infinite loop if firmware refuses.
+    for _ in 0..100_000 {
+        unsafe {
+            let _ = Port::<u8>::new(0x80).read();
+        }
+    }
+}
+
+pub fn execute(action: Action) -> Result<(), &'static str> {
+    crate::serial_println!("[POWER] {:?} requested", action);
+    crate::log::log_info(match action {
+        Action::Shutdown => "System shutdown requested",
+        Action::Restart => "System restart requested",
+    });
+    let config = *CONTROLS.lock();
+    match action {
+        Action::Shutdown => {
+            let Some(c) = config.filter(|c| c.pm1a != 0) else {
+                return Err("ACPI S5 chua duoc ho tro tren may nay.");
+            };
+            unsafe {
+                if Port::<u16>::new(c.pm1a).read() & 1 == 0 && c.smi_port != 0 && c.acpi_enable != 0
+                {
+                    Port::<u8>::new(c.smi_port).write(c.acpi_enable);
+                    for _ in 0..100_000 {
+                        if Port::<u16>::new(c.pm1a).read() & 1 != 0 {
+                            break;
+                        }
+                        core::hint::spin_loop();
+                    }
+                    if Port::<u16>::new(c.pm1a).read() & 1 == 0 {
+                        return Err("Firmware khong bat duoc ACPI.");
+                    }
+                }
+                let preserved = Port::<u16>::new(c.pm1a).read() & !((7 << 10) | (1 << 13));
+                Port::<u16>::new(c.pm1a).write(preserved | c.sleep_a | (1 << 13));
+                if c.pm1b != 0 {
+                    let preserved = Port::<u16>::new(c.pm1b).read() & !((7 << 10) | (1 << 13));
+                    Port::<u16>::new(c.pm1b).write(preserved | c.sleep_b | (1 << 13));
+                }
+            }
+            settle();
+            Err("Firmware khong thuc hien Shutdown.")
+        }
+        Action::Restart => {
+            if let Some(c) = config.filter(|c| c.reset_port != 0) {
+                unsafe {
+                    Port::<u8>::new(c.reset_port).write(c.reset_value);
+                }
+                settle();
+            }
+            for _ in 0..100_000 {
+                if unsafe { Port::<u8>::new(0x64).read() } & 2 == 0 {
+                    unsafe {
+                        Port::<u8>::new(0x64).write(0xfe);
+                    }
+                    settle();
+                    break;
+                }
+            }
+            Err("Firmware khong thuc hien Restart.")
+        }
+    }
+}

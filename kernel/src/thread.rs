@@ -33,10 +33,10 @@ pub struct Thread {
     /// Data segment selector của user mode (đã OR với RPL=3)
     pub user_ss: u64,
     /// Địa chỉ vật lý của PML4 (CR3) cho process chứa thread này.
-    /// Threads cùng process chia sẻ CR3; threads khác process có CR3 khác -> isolation.
+    /// Threads có thể dùng CR3 khác nhau; cách ly còn phụ thuộc các mapping user.
     pub cr3: u64,
-    /// Số lần còn lại được phép chạy (mỗi lần schedule_next chọn thread này thì giảm 1).
-    /// Khi về 0, thread không được đẩy lại ready_queue sau SYS_YIELD -> giúp het thread de vao GUI.
+    /// Budget demo: giảm một lần khi thread Running bị preempt hoặc SYS_YIELD.
+    /// Khi về 0, scheduler đánh dấu Terminated; đây chưa phải lifetime production.
     pub runs_left: u32,
 }
 
@@ -69,7 +69,7 @@ impl Thread {
         }
     }
 
-    /// Tạo luồng với CR3 riêng (dùng khi tạo process mới có không gian địa chỉ độc lập)
+    /// Tạo luồng với CR3 được chỉ định; hàm này không tạo mapping user độc lập.
     pub fn with_cr3(
         id: ThreadId,
         name: &'static str,

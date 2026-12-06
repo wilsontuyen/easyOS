@@ -11,6 +11,7 @@ pub struct FsNode {
     pub parent: usize,
     pub content: [u8; MAX_FILE_SIZE],
     pub content_len: usize,
+    pub generation: u64,
 }
 
 impl FsNode {
@@ -23,6 +24,7 @@ impl FsNode {
             parent: 0,
             content: [0; MAX_FILE_SIZE],
             content_len: 0,
+            generation: 0,
         }
     }
 
@@ -99,6 +101,7 @@ impl RamFileSystem {
         }
         for i in 1..MAX_NODES {
             if !self.nodes[i].used {
+                self.nodes[i].generation = self.nodes[i].generation.wrapping_add(1);
                 self.nodes[i].used = true;
                 self.nodes[i].is_dir = true;
                 self.nodes[i].parent = parent;
@@ -116,6 +119,7 @@ impl RamFileSystem {
         }
         for i in 1..MAX_NODES {
             if !self.nodes[i].used {
+                self.nodes[i].generation = self.nodes[i].generation.wrapping_add(1);
                 self.nodes[i].used = true;
                 self.nodes[i].is_dir = false;
                 self.nodes[i].parent = parent;

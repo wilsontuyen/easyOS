@@ -168,3 +168,21 @@ Easy OS aims to run real 32-bit Windows applications, including applications suc
 - Audit existing code before proposing architectural changes.
 - Implement one small, reviewable task at a time, with explicit acceptance criteria.
 - Do not modify unrelated subsystems without approval.
+
+## Build và xuất ISO Easy OS
+
+- Mỗi lần `cargo build` hoặc `cargo build --release` ở thư mục gốc phải tạo
+  cả `bios.img` và ISO boot Legacy BIOS chứa đúng image vừa build.
+- Tự động xuất ISO vào `D:\SOFT\ISO\Easy OS`, tên `EasyOS v0.1.iso`,
+  `EasyOS v0.2.iso`... Chọn phiên bản lớn nhất đang có rồi tăng phần sau dấu
+  chấm; sau `v0.9` là `v0.10`. Không ghi đè hoặc xóa ISO cũ.
+- Build đã cache vẫn xuất phiên bản ISO mới. Không chọn image dựa vào mtime;
+  lấy kernel artifact từ Cargo và dùng image của chính lần build đó.
+- Nếu xuất file thất bại, báo lỗi build rõ ràng. Có thể đổi thư mục bằng
+  `EASYOS_EXPORT_DIR`. Các bộ kiểm thử tự động đặt `EASYOS_EXPORT_ISO=0` để
+  giữ ISO trong OUT_DIR và tránh xuất bản image có fixture kiểm thử.
+- Giữ asset nạp CD, giấy phép và mã nguồn tương ứng trong `tools/iso_boot`;
+  build bình thường không phụ thuộc tải công cụ qua mạng.
+- Trước khi tuyên bố ISO chạy được trên một hypervisor, phải boot kiểm thử
+  trên hypervisor đó. VirtualBox dùng Other/Unknown (64-bit), Legacy BIOS,
+  bật Long Mode và PAE/NX.
