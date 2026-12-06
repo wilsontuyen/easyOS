@@ -40,7 +40,7 @@ fn record(name: &[u8], extent: u32, len: u32, directory: bool) -> Vec<u8> {
 
 pub fn create(image: &Path, assets: &Path, output: &Path) -> io::Result<()> {
     let menu = b"default 0\ntimeout 0\ntitle Easy OS\nfind --set-root /BIOS.IMG\nmap --mem --heads=64 --sectors-per-track=32 /BIOS.IMG (hd0)\nmap --hook\nrootnoverify (hd0)\nchainloader (hd0)+1\nboot\n";
-    let readme = b"Easy OS BIOS boot CD\r\n\r\nUse Legacy BIOS (UEFI off), x86-64 CPU with PAE/NX.\r\nVirtualBox: Other/Unknown (64-bit), Long Mode and PAE/NX enabled.\r\nThis demo uses a RAM filesystem; data is lost on shutdown/restart.\r\n\r\nBIOS.IMG is the unmodified Easy OS BIOS image.\r\nGRUB4DOS 0.4.6a 2020-08-09 loads it into RAM and chainloads it.\r\nGRUB4DOS is GPL v2: see COPYING.TXT and SOURCE.ZIP.\r\nMatching source: https://github.com/chenall/grub4dos/tree/0da21fe58ac4df19ecb84608a6aa81b14326a9fb\r\n";
+    let readme = b"Easy OS BIOS boot & installation CD\r\n\r\nUse Legacy BIOS (UEFI off), x86-64 CPU with PAE/NX.\r\nVirtualBox: Other/Unknown (64-bit), Long Mode and PAE/NX enabled.\r\nOpen 'Easy OS Setup' on the desktop or System Menu to partition and install Easy OS (FAT32) onto an IDE disk.\r\nDesktop Explorer currently uses a RAM filesystem; user files do not persist across reboots yet.\r\n\r\nBIOS.IMG embeds the Easy OS BIOS image and verified ESSETUP1 installer ramdisk.\r\nGRUB4DOS 0.4.6a 2020-08-09 loads it into RAM and chainloads it.\r\nGRUB4DOS is GPL v2: see COPYING.TXT and SOURCE.ZIP.\r\nMatching source: https://github.com/chenall/grub4dos/tree/0da21fe58ac4df19ecb84608a6aa81b14326a9fb\r\n";
     let files: Vec<(&[u8], Vec<u8>)> = vec![
         (b"GRLDR;1", fs::read(assets.join("grldr"))?),
         (b"BIOS.IMG;1", fs::read(image)?),

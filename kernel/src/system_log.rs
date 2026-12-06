@@ -31,7 +31,7 @@ impl SystemLog {
         Self { filter: None, offset: 0, follow: true, seen_revision: u64::MAX }
     }
 
-    fn columns(width: usize) -> usize { (width.saturating_sub(182) / 8).max(1) }
+    fn columns(width: usize) -> usize { (width.saturating_sub(326) / 9).max(1) }
     fn row_height(width: usize) -> usize {
         let columns = Self::columns(width);
         ((LOG_MSG_MAX - 1 + columns - 1) / columns) * 18 + 8
@@ -134,7 +134,13 @@ impl SystemLog {
         canvas.draw_text(x + 14, y + 78, summary.text(), ink, (0xF1, 0xF5, 0xF9));
         canvas.fill_rect(x + 14, y + 102, w - 28, h - 192, white);
         canvas.draw_border(x + 14, y + 102, w - 28, h - 192, (0xCB, 0xD5, 0xE1));
-        canvas.draw_text(x + 24, y + 108, "Sequence   Level    Message", (0x64, 0x74, 0x8B), white);
+        canvas.draw_text(
+            x + 22,
+            y + 108,
+            "Date / Time          Seq    Level   Message",
+            (0x64, 0x74, 0x8B),
+            white,
+        );
         if page.count == 0 {
             canvas.draw_text(x + 28, y + 150, "No matching log events.", (0x64, 0x74, 0x8B), white);
         }
@@ -142,21 +148,29 @@ impl SystemLog {
             let row_y = y + 132 + index * Self::row_height(w);
             let background = if index % 2 == 0 { (0xF8, 0xFA, 0xFC) } else { white };
             canvas.fill_rect(x + 18, row_y - 4, w - 36, Self::row_height(w), background);
+            let mut ts = Label::new();
+            let t = entry.timestamp;
+            let _ = write!(
+                ts,
+                "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+                t.year, t.month, t.day, t.hour, t.minute, t.second
+            );
+            canvas.draw_text(x + 22, row_y, ts.text(), (0x33, 0x41, 0x55), background);
             let mut sequence = Label::new();
             let _ = write!(sequence, "#{}", entry.seq);
-            canvas.draw_text(x + 24, row_y, sequence.text(), ink, background);
+            canvas.draw_text(x + 206, row_y, sequence.text(), ink, background);
             let color = match entry.level {
                 LogLevel::Info => (0x03, 0x69, 0xA1), LogLevel::Warn => (0xA1, 0x62, 0x07),
                 LogLevel::Error => (0xB9, 0x1C, 0x1C),
             };
-            canvas.draw_text(x + 108, row_y, entry.level.as_str(), color, background);
+            canvas.draw_text(x + 262, row_y, entry.level.as_str(), color, background);
             let mut message = Label::new();
             for ch in entry.message().chars() { let _ = write!(message, "{}", if ch.is_control() { ' ' } else { ch }); }
             let mut remaining = message.text();
             let mut line = 0;
             while !remaining.is_empty() {
                 let end = remaining.char_indices().nth(Self::columns(w)).map_or(remaining.len(), |(index, _)| index);
-                canvas.draw_text(x + 168, row_y + line * 18, &remaining[..end], ink, background);
+                canvas.draw_text(x + 314, row_y + line * 18, &remaining[..end], ink, background);
                 remaining = &remaining[end..];
                 line += 1;
             }

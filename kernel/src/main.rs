@@ -3,6 +3,7 @@
 #![feature(abi_x86_interrupt)]
 
 mod serial;
+mod rtc;
 mod fs;
 mod canvas;
 mod ps2;
@@ -19,6 +20,11 @@ mod window_manager;
 mod acpi_power;
 mod power;
 mod desktop_menu;
+mod context_menu;
+mod block;
+mod ata;
+mod install_disk;
+mod installer_gui;
 pub mod memory;
 pub mod gdt;
 pub mod interrupts;
@@ -390,6 +396,17 @@ pub fn run_gui(boot_info: &'static mut BootInfo) -> ! {
     init_ram_fs();
     #[cfg(feature = "log-self-test")]
     log::seed_viewer_test();
+
+    let installer_image = match boot_info.ramdisk_addr.into_option() {
+        Some(addr) if boot_info.ramdisk_len > 0 => {
+            let raw = unsafe {
+                core::slice::from_raw_parts(addr as *const u8, boot_info.ramdisk_len as usize)
+            };
+            install_disk::payload(raw)
+        }
+        _ => None,
+    };
+    installer_gui::set_installer_image(installer_image);
 
     serial_println!("[OK] Khoi dong Easy Explorer GUI v1.4 (Desktop & Dragging)...");
 

@@ -1,12 +1,14 @@
 //! Multiple native GUI instances in one kernel GUI event loop. These windows
 //! are not user processes or a replacement for the Ring 3 scheduler.
 use crate::canvas::GuiCanvas;
+use crate::context_menu::{ContextAction, ContextTarget, DesktopContextMenu};
 use crate::desktop_menu::{Command, DesktopMenu, STATUS_WIDTH, TASK_START};
 use crate::explorer::{draw_desktop, DesktopIcon, EasyExplorer, EasyNotepad};
 use crate::fs::RamFileSystem;
 use crate::power::Action;
 use crate::ps2::{InputEvent, KeyEvent};
 use crate::system_log::SystemLog;
+use crate::installer_gui;
 use core::fmt::{self, Write};
 
 pub const MAX_WINDOWS: usize = 8;
@@ -17,6 +19,7 @@ enum Kind {
     Explorer,
     Notepad,
     Log,
+    Setup,
 }
 impl Kind {
     fn name(self) -> &'static str {
@@ -24,6 +27,7 @@ impl Kind {
             Self::Explorer => "My Computer",
             Self::Notepad => "Notepad",
             Self::Log => "System Log",
+            Self::Setup => "Easy OS Setup",
         }
     }
 }
@@ -74,6 +78,7 @@ pub struct WindowManager {
     repaint_all: bool,
     notice: &'static str,
     menu: DesktopMenu,
+    ctx_menu: DesktopContextMenu,
     power_request: Option<Action>,
 }
 
@@ -92,6 +97,7 @@ impl WindowManager {
             repaint_all: true,
             notice: "",
             menu: DesktopMenu::new(),
+            ctx_menu: DesktopContextMenu::new(),
             power_request: None,
         }
     }
@@ -103,6 +109,19 @@ impl WindowManager {
     }
 
     fn open(&mut self, kind: Kind, source: Option<usize>, fs: &mut RamFileSystem) {
+        if kind == Kind::Setup {
+            if !installer_gui::is_setup_available() {
+                return;
+            }
+            if let Some(existing) = self
+                .windows
+                .iter()
+                .position(|w| w.as_ref().map_or(false, |w| w.kind == Kind::Setup))
+            {
+                self.focus(existing);
+                return;
+            }
+        }
         let Some(slot) = self.windows.iter().position(Option::is_none) else {
             if let Some(source) = source {
                 self.windows[source].as_mut().unwrap().app.notepad = None;
@@ -117,6 +136,10 @@ impl WindowManager {
         match kind {
             Kind::Explorer => {}
             Kind::Log => app.system_log = Some(SystemLog::new()),
+            Kind::Setup => {
+                installer_gui::open_singleton();
+                app.is_setup = true;
+            }
             Kind::Notepad => {
                 app.notepad = if let Some(source) = source {
                     self.windows[source].as_mut().unwrap().app.notepad.take()
@@ -191,6 +214,14 @@ impl WindowManager {
     }
 
     fn close(&mut self, slot: usize) {
+        if self.windows[slot]
+            .as_ref()
+            .map_or(false, |w| w.app.is_setup && installer_gui::singleton_ref().is_busy())
+        {
+            self.notice = "Dang ghi o dia, vui long cho...";
+            self.repaint_all = true;
+            return;
+        }
         let id = self.windows[slot].as_ref().unwrap().id;
         self.windows[slot] = None;
         let position = self.order[..self.count]
@@ -275,6 +306,7 @@ impl WindowManager {
             DesktopIcon::MyComputer => self.open(Kind::Explorer, None, fs),
             DesktopIcon::EasyNotepad => self.open(Kind::Notepad, None, fs),
             DesktopIcon::SystemLog => self.open(Kind::Log, None, fs),
+            DesktopIcon::InstallSetup => self.open(Kind::Setup, None, fs),
             DesktopIcon::None => {}
         }
     }
@@ -282,6 +314,36 @@ impl WindowManager {
     fn task_width(&self) -> usize {
         (self.screen_w.saturating_sub(TASK_START + STATUS_WIDTH + 6) / self.count.max(1))
             .clamp(1, 144)
+    }
+
+    fn icon_at(mx: usize, my: usize) -> DesktopIcon {
+        if (20..=116).contains(&mx) {
+            match my {
+                20..=104 => DesktopIcon::MyComputer,
+                114..=198 => DesktopIcon::EasyNotepad,
+                208..=292 => DesktopIcon::SystemLog,
+                302..=386 if installer_gui::is_setup_available() => DesktopIcon::InstallSetup,
+                _ => DesktopIcon::None,
+            }
+        } else {
+            DesktopIcon::None
+        }
+    }
+
+    fn hit_window(&self, mx: usize, my: usize) -> Option<usize> {
+        self.order[..self.count]
+            .iter()
+            .rev()
+            .copied()
+            .find(|&slot| {
+                let window = self.windows[slot].as_ref().unwrap();
+                let app = &window.app;
+                !window.minimized
+                    && mx >= app.win_x
+                    && mx < app.win_x + app.win_w
+                    && my >= app.win_y
+                    && my < app.win_y + app.win_h
+            })
     }
 
     pub fn handle_event(
@@ -292,8 +354,36 @@ impl WindowManager {
         input: &mut bool,
         cursor: &mut bool,
     ) {
+        let (ctx_consumed, ctx_redraw, ctx_action) =
+            self.ctx_menu.handle(event, self.screen_w, self.screen_h);
+        if ctx_redraw {
+            self.repaint_all = true;
+            *full = true;
+        }
+        if let Some(action) = ctx_action {
+            match action {
+                ContextAction::OpenIcon(icon) => {
+                    self.selected_icon = icon;
+                    self.launch_icon(fs);
+                }
+                ContextAction::ClearSelection => {
+                    self.selected_icon = DesktopIcon::None;
+                }
+                ContextAction::RefreshDesktop => {
+                    self.notice = "";
+                }
+            }
+            self.repaint_all = true;
+            *full = true;
+            return;
+        }
+        if ctx_consumed {
+            return;
+        }
+
         let (consumed, command) = self.menu.handle(event, self.screen_w, self.screen_h);
         if consumed {
+            self.ctx_menu.close();
             self.dragging = None;
             self.repaint_all = true;
             *full = true;
@@ -301,6 +391,7 @@ impl WindowManager {
                 Some(Command::Computer) => self.open(Kind::Explorer, None, fs),
                 Some(Command::Notepad) => self.open(Kind::Notepad, None, fs),
                 Some(Command::Logs) => self.open(Kind::Log, None, fs),
+                Some(Command::Setup) => self.open(Kind::Setup, None, fs),
                 Some(Command::Power(action)) => self.power_request = Some(action),
                 None => {}
             }
@@ -358,19 +449,7 @@ impl WindowManager {
                     }
                     return;
                 }
-                let hit = self.order[..self.count]
-                    .iter()
-                    .rev()
-                    .copied()
-                    .find(|&slot| {
-                        let window = self.windows[slot].as_ref().unwrap();
-                        let app = &window.app;
-                        !window.minimized
-                            && mx >= app.win_x
-                            && mx < app.win_x + app.win_w
-                            && my >= app.win_y
-                            && my < app.win_y + app.win_h
-                    });
+                let hit = self.hit_window(mx, my);
                 if let Some(slot) = hit {
                     self.focus(slot);
                     let window = self.windows[slot].as_ref().unwrap();
@@ -392,22 +471,37 @@ impl WindowManager {
                     }
                 } else {
                     self.focused = None;
-                    let icon = if (20..=116).contains(&mx) {
-                        match my {
-                            20..=104 => DesktopIcon::MyComputer,
-                            114..=198 => DesktopIcon::EasyNotepad,
-                            208..=292 => DesktopIcon::SystemLog,
-                            _ => DesktopIcon::None,
-                        }
-                    } else {
-                        DesktopIcon::None
-                    };
+                    let icon = Self::icon_at(mx, my);
                     let launch = icon != DesktopIcon::None && icon == self.selected_icon;
                     self.selected_icon = icon;
                     self.repaint_all = true;
                     if launch {
                         self.launch_icon(fs);
                     }
+                    *full = true;
+                    return;
+                }
+            }
+            InputEvent::MouseRightClick(mx, my) => {
+                if my >= self.screen_h.saturating_sub(TASKBAR_HEIGHT) {
+                    return;
+                }
+                if let Some(slot) = self.hit_window(mx, my) {
+                    self.focus(slot);
+                    *full = true;
+                    // Fall through so focused window (e.g. Explorer) can also receive right-click if needed.
+                } else {
+                    self.focused = None;
+                    let icon = Self::icon_at(mx, my);
+                    self.selected_icon = icon;
+                    let target = if icon != DesktopIcon::None {
+                        ContextTarget::Icon(icon)
+                    } else {
+                        ContextTarget::Desktop
+                    };
+                    self.ctx_menu
+                        .open_at(target, mx, my, self.screen_w, self.screen_h);
+                    self.repaint_all = true;
                     *full = true;
                     return;
                 }
@@ -451,9 +545,13 @@ impl WindowManager {
         };
         let window = self.windows[slot].as_mut().unwrap();
         window.app.handle_event(event, fs, full, input, cursor);
+        if let Some(action) = window.app.setup_power.take() {
+            self.power_request = Some(action);
+        }
         let closed = match window.kind {
             Kind::Notepad => window.app.notepad.is_none(),
             Kind::Log => window.app.system_log.is_none(),
+            Kind::Setup => !window.app.is_setup,
             Kind::Explorer => !window.app.is_visible,
         };
         // Pass a source slot instead of copying the editor through this event frame.
@@ -474,8 +572,8 @@ impl WindowManager {
 
     pub fn poll_system_log(&mut self) -> bool {
         let mut dirty = false;
-        for (slot, window) in self.windows.iter().enumerate() {
-            if window.as_ref().map_or(false, |window| {
+        for (slot, window) in self.windows.iter_mut().enumerate() {
+            if window.as_mut().map_or(false, |window| {
                 !window.minimized && window.app.poll_system_log()
             }) {
                 dirty = true;
@@ -504,6 +602,7 @@ impl WindowManager {
                 Kind::Explorer => (0x2B, 0x57, 0x9A),
                 Kind::Notepad => (0x0F, 0x76, 0x6E),
                 Kind::Log => (0x33, 0x41, 0x55),
+                Kind::Setup => (0x1D, 0x4E, 0xD8),
             }
         } else {
             (0x64, 0x74, 0x8B)
@@ -589,6 +688,7 @@ impl WindowManager {
                     Kind::Explorer => "Computer",
                     Kind::Notepad => "Notepad",
                     Kind::Log => "Logs",
+                    Kind::Setup => "Setup",
                 };
                 let _ = write!(label, "#{} {}", window.id, name);
                 let text = label.text();
@@ -638,7 +738,7 @@ impl WindowManager {
         canvas: &mut GuiCanvas,
         fs: &RamFileSystem,
     ) -> (usize, usize, usize, usize) {
-        if self.repaint_all || self.focused.is_none() || self.menu.visible() {
+        if self.repaint_all || self.focused.is_none() || self.menu.visible() || self.ctx_menu.visible() {
             draw_desktop(canvas, self.screen_w, self.screen_h, self.selected_icon);
             for &slot in &self.order[..self.count] {
                 let window = self.windows[slot].as_mut().unwrap();
@@ -656,6 +756,8 @@ impl WindowManager {
                 .any(|w| w.app.notepad.as_ref().map_or(false, |n| n.is_modified));
             self.menu
                 .render(canvas, self.screen_w, self.screen_h, unsaved);
+            self.ctx_menu
+                .render(canvas, self.screen_w, self.screen_h, fs);
             self.repaint_all = false;
             (0, 0, self.screen_w, self.screen_h)
         } else {

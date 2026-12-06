@@ -1,0 +1,1050 @@
+//! Windows Setup-style MBR/EBR partition planner, quick FAT32 formatter, and verified installer job.
+use crate::block::{BlockDevice, Sector};
+
+pub const SECTORS_PER_MIB: u32 = 2048;
+pub const MIN_FAT32_MIB: u32 = 36;
+pub const MIN_FAT32_SECTORS: u32 = MIN_FAT32_MIB * SECTORS_PER_MIB;
+pub const DEFAULT_BOOT_SECTORS: u32 = 8 * SECTORS_PER_MIB;
+pub const MAX_PARTITIONS: usize = 4;
+pub const MAX_ROWS: usize = 10;
+
+const SYSTEM_README: &[u8] = b"Easy OS installed successfully.\r\nThe small boot partition preserves the existing Rust BIOS bootloader.\r\nThis system partition is formatted as FAT32.\r\nDesktop Explorer currently uses a RAM filesystem; user files do not persist yet.\r\nRemove the installation ISO before booting from this disk.\r\n";
+const DATA_README: &[u8] = b"Easy OS FAT32 data partition.\r\nCreated by Easy OS Setup Partition Manager.\r\n";
+
+pub fn crc32(bytes: &[u8]) -> u32 {
+    let mut crc = !0u32;
+    for &byte in bytes {
+        crc ^= byte as u32;
+        for _ in 0..8 {
+            crc = (crc >> 1) ^ (0xedb8_8320 & 0u32.wrapping_sub(crc & 1));
+        }
+    }
+    !crc
+}
+
+fn get16(b: &[u8], o: usize) -> Option<u16> {
+    Some(u16::from_le_bytes(b.get(o..o + 2)?.try_into().ok()?))
+}
+fn get32(b: &[u8], o: usize) -> Option<u32> {
+    Some(u32::from_le_bytes(b.get(o..o + 4)?.try_into().ok()?))
+}
+fn put16(b: &mut [u8], o: usize, n: u16) {
+    b[o..o + 2].copy_from_slice(&n.to_le_bytes());
+}
+fn put32(b: &mut [u8], o: usize, n: u32) {
+    b[o..o + 4].copy_from_slice(&n.to_le_bytes());
+}
+
+fn write_mbr_entry(mbr: &mut [u8; 512], offset: usize, boot: u8, kind: u8, start: u32, sectors: u32) {
+    mbr[offset..offset + 16].fill(0);
+    if kind == 0 || sectors == 0 {
+        return;
+    }
+    mbr[offset] = boot;
+    mbr[offset + 1..offset + 4].copy_from_slice(&[0xfe, 0xff, 0xff]);
+    mbr[offset + 4] = kind;
+    mbr[offset + 5..offset + 8].copy_from_slice(&[0xfe, 0xff, 0xff]);
+    put32(mbr, offset + 8, start);
+    put32(mbr, offset + 12, sectors);
+}
+
+pub fn boot_reserved_sectors(image_len: usize) -> Result<u32, &'static str> {
+    let aligned = (image_len as u64 / 512).div_ceil(SECTORS_PER_MIB as u64) * SECTORS_PER_MIB as u64;
+    u32::try_from(aligned).map_err(|_| "Image cai dat qua lon.")
+}
+
+pub fn payload(data: &[u8]) -> Option<&[u8]> {
+    if data.get(..8)? != b"ESSETUP1" {
+        return None;
+    }
+    let len = get32(data, 8)? as usize;
+    let image = data.get(512..512usize.checked_add(len)?)?;
+    if len % 512 != 0 || len < 1024 || len > 64 * 1024 * 1024 || crc32(image) != get32(data, 12)? {
+        return None;
+    }
+    validate_image(image).ok()?;
+    Some(image)
+}
+
+pub fn validate_image(image: &[u8]) -> Result<(), &'static str> {
+    if image.len() < 1024
+        || image.len() % 512 != 0
+        || image.get(510..512) != Some(&[0x55, 0xaa])
+        || image[450] != 0x20
+    {
+        return Err("Image cai dat khong hop le.");
+    }
+    let a = get32(image, 454).ok_or("Image bi cut.")? as u64;
+    let an = get32(image, 458).ok_or("Image bi cut.")? as u64;
+    let b = get32(image, 470).ok_or("Image bi cut.")? as u64;
+    let bn = get32(image, 474).ok_or("Image bi cut.")? as u64;
+    if a != 1 || an == 0 || a + an > b || bn == 0 || (b + bn) * 512 > image.len() as u64 {
+        return Err("Phan vung image khong hop le.");
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FatLayout {
+    pub start: u32,
+    pub sectors: u32,
+    pub fat_sectors: u32,
+    pub cluster_sectors: u8,
+    pub clusters: u32,
+}
+
+impl FatLayout {
+    pub fn new(start: u32, sectors: u32) -> Result<Self, &'static str> {
+        if sectors < 66_600 {
+            return Err("Phan vung FAT32 can toi thieu 36 MiB.");
+        }
+        let cluster_sectors = if sectors < 1_048_576 {
+            1
+        } else if sectors < 16_777_216 {
+            8
+        } else {
+            64
+        };
+        let fat_sectors = ((sectors - 32) / cluster_sectors as u32 + 2).div_ceil(128);
+        let data_sectors = sectors
+            .checked_sub(32 + 2 * fat_sectors)
+            .ok_or("Phan vung qua nho cho bang FAT32.")?;
+        let clusters = data_sectors / cluster_sectors as u32;
+        if !(65_525..0x0fff_fff5).contains(&clusters) {
+            return Err("So cluster nam ngoai gioi han chuan FAT32.");
+        }
+        Ok(Self {
+            start,
+            sectors,
+            fat_sectors,
+            cluster_sectors,
+            clusters,
+        })
+    }
+
+    pub fn data_start(self) -> u64 {
+        self.start as u64 + 32 + 2 * self.fat_sectors as u64
+    }
+
+    pub fn boot(self, label: &[u8; 11], vol_id: u32) -> Sector {
+        let mut b = [0; 512];
+        b[..3].copy_from_slice(&[0xeb, 0x58, 0x90]);
+        b[3..11].copy_from_slice(b"MSWIN4.1");
+        put16(&mut b, 11, 512);
+        b[13] = self.cluster_sectors;
+        put16(&mut b, 14, 32);
+        b[16] = 2;
+        b[21] = 0xf8;
+        put16(&mut b, 24, 63);
+        put16(&mut b, 26, 255);
+        put32(&mut b, 28, self.start);
+        put32(&mut b, 32, self.sectors);
+        put32(&mut b, 36, self.fat_sectors);
+        put32(&mut b, 44, 2);
+        put16(&mut b, 48, 1);
+        put16(&mut b, 50, 6);
+        b[64] = 0x80;
+        b[66] = 0x29;
+        put32(&mut b, 67, vol_id);
+        b[71..82].copy_from_slice(label);
+        b[82..90].copy_from_slice(b"FAT32   ");
+        b[90..92].copy_from_slice(&[0xeb, 0xfe]);
+        b[510..].copy_from_slice(&[0x55, 0xaa]);
+        b
+    }
+
+    pub fn info(self) -> Sector {
+        let mut b = [0; 512];
+        put32(&mut b, 0, 0x4161_5252);
+        put32(&mut b, 484, 0x6141_7272);
+        put32(&mut b, 488, self.clusters - 2);
+        put32(&mut b, 492, 4);
+        put32(&mut b, 508, 0xaa55_0000);
+        b
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct UserPartition {
+    pub start: u32,
+    pub sectors: u32,
+    pub part_type: u8,
+    pub needs_format: bool,
+    pub existing_fat32: bool,
+    pub label: [u8; 11],
+}
+
+impl UserPartition {
+    pub const fn empty() -> Self {
+        Self {
+            start: 0,
+            sectors: 0,
+            part_type: 0,
+            needs_format: false,
+            existing_fat32: false,
+            label: *b"           ",
+        }
+    }
+
+    pub fn end(&self) -> u32 {
+        self.start.saturating_add(self.sectors)
+    }
+
+    pub fn size_mib(&self) -> u32 {
+        self.sectors / SECTORS_PER_MIB
+    }
+
+    pub fn label_text(&self) -> &str {
+        core::str::from_utf8(&self.label).unwrap_or("").trim()
+    }
+
+    pub fn is_fat32_type(&self) -> bool {
+        matches!(self.part_type, 0x0b | 0x0c)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum RowKind {
+    BootReserved { installed: bool, sectors: u32 },
+    Partition { index: usize },
+    Unallocated { start: u32, sectors: u32 },
+}
+
+#[derive(Clone, Copy)]
+pub struct PartitionPlan {
+    pub disk_sectors: u32,
+    pub boot_sectors: u32,
+    pub boot_installed: bool,
+    pub partitions: [UserPartition; MAX_PARTITIONS],
+    pub count: usize,
+}
+
+impl PartitionPlan {
+    pub const fn empty() -> Self {
+        Self {
+            disk_sectors: 0,
+            boot_sectors: DEFAULT_BOOT_SECTORS,
+            boot_installed: false,
+            partitions: [UserPartition::empty(); MAX_PARTITIONS],
+            count: 0,
+        }
+    }
+
+    pub fn read_from_disk(
+        disk: &mut impl BlockDevice,
+        image_len: Option<usize>,
+    ) -> Result<Self, &'static str> {
+        let total = disk.sectors();
+        if !(131_072..=0x1000_0000).contains(&total) {
+            return Err("Chi ho tro o IDE 64 MiB den 128 GiB (LBA28).");
+        }
+        let disk_sectors = total as u32;
+        let mut sector = [0u8; 512];
+        disk.read(0, &mut sector)?;
+
+        let mut boot_installed = false;
+        let mut detected_boot_end = DEFAULT_BOOT_SECTORS;
+        if sector[510..512] == [0x55, 0xaa] {
+            let t1 = sector[450];
+            let s1 = get32(&sector, 454).unwrap_or(0);
+            let n1 = get32(&sector, 458).unwrap_or(0);
+            let t2 = sector[466];
+            let s2 = get32(&sector, 470).unwrap_or(0);
+            let n2 = get32(&sector, 474).unwrap_or(0);
+            if t1 == 0x20 && s1 == 1 && n1 > 0 && t2 == 0x0c && s2 == s1.saturating_add(n1) && n2 > 0 {
+                let end = (s2 as u64 + n2 as u64).div_ceil(SECTORS_PER_MIB as u64) * SECTORS_PER_MIB as u64;
+                if end < total {
+                    boot_installed = true;
+                    detected_boot_end = end as u32;
+                }
+            }
+        }
+
+        let boot_sectors = match image_len {
+            Some(len) => boot_reserved_sectors(len)?.max(if boot_installed { detected_boot_end } else { 0 }),
+            None => detected_boot_end,
+        };
+        if disk_sectors <= boot_sectors + MIN_FAT32_SECTORS {
+            return Err("O dia qua nho cho vung Boot va FAT32.");
+        }
+
+        let mut plan = Self {
+            disk_sectors,
+            boot_sectors,
+            boot_installed,
+            partitions: [UserPartition::empty(); MAX_PARTITIONS],
+            count: 0,
+        };
+
+        if sector[510..512] != [0x55, 0xaa] {
+            return Ok(plan);
+        }
+
+        let first_slot = if boot_installed { 2 } else { 0 };
+        let mut primary_entries = [(0u8, 0u32, 0u32); 4];
+        for slot in first_slot..4 {
+            let off = 446 + slot * 16;
+            primary_entries[slot] = (
+                sector[off + 4],
+                get32(&sector, off + 8).unwrap_or(0),
+                get32(&sector, off + 12).unwrap_or(0),
+            );
+        }
+        for &(kind, start, len) in &primary_entries[first_slot..4] {
+            if kind == 0 || start == 0 || len == 0 {
+                continue;
+            }
+            if matches!(kind, 0x05 | 0x0f) {
+                let ext_base = start;
+                let ext_end = start.saturating_add(len).min(disk_sectors);
+                let mut cur_ebr = ext_base;
+                for _ in 0..MAX_PARTITIONS {
+                    if cur_ebr < 1 || cur_ebr >= ext_end || plan.count >= MAX_PARTITIONS {
+                        break;
+                    }
+                    if disk.read(cur_ebr as u64, &mut sector).is_err()
+                        || sector[510..512] != [0x55, 0xaa]
+                    {
+                        break;
+                    }
+                    let lk = sector[446 + 4];
+                    let ls = get32(&sector, 446 + 8).unwrap_or(0);
+                    let ln = get32(&sector, 446 + 12).unwrap_or(0);
+                    let nk = sector[462 + 4];
+                    let ns = get32(&sector, 462 + 8).unwrap_or(0);
+                    if lk != 0 && ls > 0 && ln > 0 {
+                        let abs_start = cur_ebr.saturating_add(ls);
+                        plan.try_insert_discovered(disk, abs_start, ln, lk, &mut sector);
+                    }
+                    if matches!(nk, 0x05 | 0x0f) && ns > 0 {
+                        let next_ebr = ext_base.saturating_add(ns);
+                        if next_ebr <= cur_ebr || next_ebr >= ext_end {
+                            break;
+                        }
+                        cur_ebr = next_ebr;
+                    } else {
+                        break;
+                    }
+                }
+            } else {
+                plan.try_insert_discovered(disk, start, len, kind, &mut sector);
+            }
+        }
+        Ok(plan)
+    }
+
+    fn try_insert_discovered(
+        &mut self,
+        disk: &mut impl BlockDevice,
+        start: u32,
+        sectors: u32,
+        part_type: u8,
+        buf: &mut Sector,
+    ) {
+        if self.count >= MAX_PARTITIONS || start == 0 || sectors == 0 {
+            return;
+        }
+        let end = match start.checked_add(sectors) {
+            Some(e) if e <= self.disk_sectors => e,
+            _ => return,
+        };
+        for existing in &self.partitions[..self.count] {
+            if start < existing.end() && end > existing.start {
+                return;
+            }
+        }
+        let mut existing_fat32 = false;
+        let mut label = *b"RAW PART   ";
+        if disk.read(start as u64, buf).is_ok()
+            && buf[510..512] == [0x55, 0xaa]
+            && &buf[82..90] == b"FAT32   "
+            && get16(buf, 11) == Some(512)
+        {
+            existing_fat32 = true;
+            label.copy_from_slice(&buf[71..82]);
+            for b in &mut label {
+                if !b.is_ascii_graphic() && *b != b' ' {
+                    *b = b' ';
+                }
+            }
+        }
+        let pos = self.partitions[..self.count]
+            .iter()
+            .position(|p| p.start > start)
+            .unwrap_or(self.count);
+        self.partitions.copy_within(pos..self.count, pos + 1);
+        self.partitions[pos] = UserPartition {
+            start,
+            sectors,
+            part_type,
+            needs_format: false,
+            existing_fat32,
+            label,
+        };
+        self.count += 1;
+    }
+
+    pub fn has_boot_conflict(&self) -> bool {
+        self.partitions[..self.count]
+            .iter()
+            .any(|p| p.start < self.boot_sectors)
+    }
+
+    pub fn rows(&self, out: &mut [RowKind; MAX_ROWS]) -> usize {
+        let mut len = 0;
+        let mut cursor = if self.has_boot_conflict() {
+            0
+        } else {
+            out[len] = RowKind::BootReserved {
+                installed: self.boot_installed,
+                sectors: self.boot_sectors,
+            };
+            len += 1;
+            self.boot_sectors
+        };
+
+        for idx in 0..self.count {
+            let p = &self.partitions[idx];
+            // When >2 user partitions exist, logical partitions (idx >= 1) keep a 1 MiB EBR header right before p.start.
+            let logical_meta = if self.count > 2 && idx >= 1 {
+                SECTORS_PER_MIB
+            } else {
+                0
+            };
+            let gap_end = p.start.saturating_sub(logical_meta);
+            if gap_end > cursor && gap_end - cursor >= SECTORS_PER_MIB && len < MAX_ROWS {
+                let aligned_start = cursor.div_ceil(SECTORS_PER_MIB) * SECTORS_PER_MIB;
+                if gap_end > aligned_start && gap_end - aligned_start >= SECTORS_PER_MIB {
+                    out[len] = RowKind::Unallocated {
+                        start: aligned_start,
+                        sectors: gap_end - aligned_start,
+                    };
+                    len += 1;
+                }
+            }
+            if len < MAX_ROWS {
+                out[len] = RowKind::Partition { index: idx };
+                len += 1;
+            }
+            cursor = cursor.max(p.end());
+        }
+
+        let aligned_tail = cursor.div_ceil(SECTORS_PER_MIB) * SECTORS_PER_MIB;
+        if self.disk_sectors > aligned_tail
+            && self.disk_sectors - aligned_tail >= SECTORS_PER_MIB
+            && len < MAX_ROWS
+        {
+            out[len] = RowKind::Unallocated {
+                start: aligned_tail,
+                sectors: self.disk_sectors - aligned_tail,
+            };
+            len += 1;
+        }
+        len
+    }
+
+    /// Returns maximum creatable partition size in MiB inside the given Unallocated region.
+    pub fn max_new_mib(&self, unalloc_start: u32, unalloc_sectors: u32) -> u32 {
+        if self.count >= MAX_PARTITIONS {
+            return 0;
+        }
+        let start = unalloc_start
+            .max(self.boot_sectors)
+            .div_ceil(SECTORS_PER_MIB)
+            * SECTORS_PER_MIB;
+        let end = unalloc_start.saturating_add(unalloc_sectors);
+        if end <= start {
+            return 0;
+        }
+        let new_count = self.count + 1;
+        let pos = self.partitions[..self.count]
+            .iter()
+            .position(|p| p.start >= end)
+            .unwrap_or(self.count);
+        let need_ebr_here = new_count > 2 && pos >= 1;
+        let prev_end = if pos == 0 {
+            self.boot_sectors
+        } else {
+            self.partitions[pos - 1].end()
+        };
+        let extra_gap = if need_ebr_here && start < prev_end.saturating_add(SECTORS_PER_MIB) {
+            SECTORS_PER_MIB
+        } else {
+            0
+        };
+        end.saturating_sub(start.saturating_add(extra_gap)) / SECTORS_PER_MIB
+    }
+
+    pub fn create_partition(
+        &mut self,
+        unalloc_start: u32,
+        unalloc_sectors: u32,
+        size_mib: u32,
+    ) -> Result<usize, &'static str> {
+        if self.count >= MAX_PARTITIONS {
+            return Err("Toi da 4 phan vung tren 1 o dia.");
+        }
+        if self.has_boot_conflict() {
+            return Err("Hay xoa phan vung cu de len vung Boot dau dia truoc.");
+        }
+        let max_mib = self.max_new_mib(unalloc_start, unalloc_sectors);
+        if max_mib < MIN_FAT32_MIB {
+            return Err("Vung trong khong du 36 MiB de tao phan vung FAT32.");
+        }
+        if size_mib < MIN_FAT32_MIB {
+            return Err("Dung luong phan vung FAT32 toi thieu la 36 MiB.");
+        }
+        let chosen_mib = size_mib.min(max_mib);
+        let region_end = unalloc_start.saturating_add(unalloc_sectors);
+        let pos = self.partitions[..self.count]
+            .iter()
+            .position(|p| p.start >= region_end)
+            .unwrap_or(self.count);
+
+        // Ensure all logical partitions (idx >= 1 when count + 1 > 2) have a 1 MiB EBR header slot before them.
+        if self.count + 1 > 2 {
+            // Check existing partitions that will end up at index >= 1.
+            for idx in 0..self.count {
+                let final_idx = if idx >= pos { idx + 1 } else { idx };
+                if final_idx >= 1 {
+                    let prev_end = if idx == 0 {
+                        // Partition 0 shifts to final_idx == 1 because pos == 0; new partition at 0 will end <= p[0].start.
+                        // Make sure new partition leaves 2048 sectors before p[0] if p[0] cannot shift.
+                        continue;
+                    } else {
+                        self.partitions[idx - 1].end()
+                    };
+                    if self.partitions[idx].start < prev_end.saturating_add(SECTORS_PER_MIB) {
+                        if self.partitions[idx].needs_format
+                            && self.partitions[idx].sectors >= MIN_FAT32_SECTORS + SECTORS_PER_MIB
+                        {
+                            self.partitions[idx].start += SECTORS_PER_MIB;
+                            self.partitions[idx].sectors -= SECTORS_PER_MIB;
+                        } else {
+                            return Err("Can xoa va tao lai phan vung 2 de chia tren 2 phan vung (MBR/EBR).");
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut start = unalloc_start
+            .max(self.boot_sectors)
+            .div_ceil(SECTORS_PER_MIB)
+            * SECTORS_PER_MIB;
+        let new_count = self.count + 1;
+        if new_count > 2 && pos >= 1 {
+            let prev_end = self.partitions[pos - 1].end();
+            if start < prev_end.saturating_add(SECTORS_PER_MIB) {
+                start = prev_end.saturating_add(SECTORS_PER_MIB);
+            }
+        }
+
+        let mut avail_end = region_end;
+        if new_count > 2 && pos == 0 && self.count > 0 {
+            let next_start = self.partitions[0].start;
+            if avail_end > next_start.saturating_sub(SECTORS_PER_MIB) {
+                if self.partitions[0].needs_format
+                    && self.partitions[0].sectors >= MIN_FAT32_SECTORS + SECTORS_PER_MIB
+                {
+                    self.partitions[0].start += SECTORS_PER_MIB;
+                    self.partitions[0].sectors -= SECTORS_PER_MIB;
+                } else {
+                    avail_end = next_start.saturating_sub(SECTORS_PER_MIB);
+                }
+            }
+        }
+
+        let avail_sectors = avail_end.checked_sub(start).ok_or("Khong du khong gian tao phan vung.")?;
+        let sectors = if size_mib >= max_mib {
+            (avail_sectors / SECTORS_PER_MIB) * SECTORS_PER_MIB
+        } else {
+            (chosen_mib * SECTORS_PER_MIB).min(avail_sectors)
+        };
+        FatLayout::new(start, sectors)?;
+
+        self.partitions.copy_within(pos..self.count, pos + 1);
+        let mut label = *b"EASY PART 1";
+        label[10] = b'1' + (pos as u8).min(8);
+        self.partitions[pos] = UserPartition {
+            start,
+            sectors,
+            part_type: 0x0c,
+            needs_format: true,
+            existing_fat32: false,
+            label,
+        };
+        self.count += 1;
+        Ok(pos)
+    }
+
+    pub fn delete_partition(&mut self, index: usize) -> Result<(), &'static str> {
+        if index >= self.count {
+            return Err("Phan vung khong ton tai.");
+        }
+        let was_extended = self.count > 2;
+        self.partitions.copy_within(index + 1..self.count, index);
+        self.count -= 1;
+        self.partitions[self.count] = UserPartition::empty();
+        // If dropping from >2 partitions back to 2 primary partitions, reclaim the 1 MiB EBR slot on draft partition 1.
+        if was_extended && self.count == 2 && self.partitions[1].needs_format {
+            let p0_end = self.partitions[0].end();
+            if self.partitions[1].start == p0_end.saturating_add(SECTORS_PER_MIB) {
+                self.partitions[1].start -= SECTORS_PER_MIB;
+                self.partitions[1].sectors += SECTORS_PER_MIB;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn format_partition(&mut self, index: usize) -> Result<(), &'static str> {
+        if index >= self.count {
+            return Err("Phan vung khong ton tai.");
+        }
+        if self.partitions[index].start < self.boot_sectors {
+            return Err("Phan vung nay chong len vung Boot. Hay Xoa [D] va Tao moi [N].");
+        }
+        FatLayout::new(self.partitions[index].start, self.partitions[index].sectors)?;
+        self.partitions[index].part_type = 0x0c;
+        self.partitions[index].needs_format = true;
+        Ok(())
+    }
+
+    pub fn prepare_install(&mut self, selected: RowKind) -> Result<usize, &'static str> {
+        if self.has_boot_conflict() {
+            return Err("Co phan vung cu chong len vung Boot dau dia. Hay Xoa [D] truoc.");
+        }
+        match selected {
+            RowKind::BootReserved { .. } => {
+                Err("Day la vung Boot BIOS. Hay chon Phan vung hoac Vung trong ben duoi.")
+            }
+            RowKind::Unallocated { start, sectors } => {
+                let max_mib = self.max_new_mib(start, sectors);
+                let idx = self.create_partition(start, sectors, max_mib)?;
+                self.partitions[idx].label = *b"EASY OS    ";
+                Ok(idx)
+            }
+            RowKind::Partition { index } => {
+                if index >= self.count {
+                    return Err("Phan vung da chon khong hop le.");
+                }
+                let p = &mut self.partitions[index];
+                if p.start < self.boot_sectors {
+                    return Err("Phan vung chon nam trong vung Boot dau dia.");
+                }
+                FatLayout::new(p.start, p.sectors)?;
+                if !p.existing_fat32 {
+                    p.needs_format = true;
+                }
+                p.part_type = 0x0c;
+                if p.needs_format {
+                    p.label = *b"EASY OS    ";
+                }
+                Ok(index)
+            }
+        }
+    }
+
+    pub fn validate_for_commit(&self) -> Result<(), &'static str> {
+        if self.count == 0 {
+            return Err("Chua co phan vung nao de cai dat.");
+        }
+        if self.has_boot_conflict() {
+            return Err("Phan vung chong len vung Boot BIOS.");
+        }
+        for i in 0..self.count {
+            let p = &self.partitions[i];
+            if p.sectors == 0 || p.end() > self.disk_sectors {
+                return Err("Phan vung vuot qua gioi han o dia.");
+            }
+            if i > 0 && p.start < self.partitions[i - 1].end() {
+                return Err("Cac phan vung bi chong lan nhau.");
+            }
+            if p.needs_format {
+                FatLayout::new(p.start, p.sectors)?;
+            }
+            if self.count > 2 && i >= 1 {
+                let prev_end = self.partitions[i - 1].end();
+                if p.start < prev_end.saturating_add(SECTORS_PER_MIB) {
+                    return Err("Thieu khoang EBR 1 MiB cho phan vung mo rong.");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn build_ebr(&self, index: usize) -> Sector {
+        let mut ebr = [0u8; 512];
+        let p = &self.partitions[index];
+        write_mbr_entry(&mut ebr, 446, 0, p.part_type, SECTORS_PER_MIB, p.sectors);
+        if index + 1 < self.count {
+            let ext_base = self.partitions[1].start - SECTORS_PER_MIB;
+            let next_p = &self.partitions[index + 1];
+            let next_ebr = next_p.start - SECTORS_PER_MIB;
+            write_mbr_entry(
+                &mut ebr,
+                462,
+                0,
+                0x05,
+                next_ebr - ext_base,
+                SECTORS_PER_MIB + next_p.sectors,
+            );
+        }
+        ebr[510..512].copy_from_slice(&[0x55, 0xaa]);
+        ebr
+    }
+
+    pub fn build_mbr(&self, image_mbr: &[u8]) -> Sector {
+        let mut mbr = [0u8; 512];
+        mbr.copy_from_slice(&image_mbr[..512]);
+        mbr[446] = 0;
+        mbr[462] = 0x80;
+        mbr[478..510].fill(0);
+        if self.count >= 1 {
+            let p0 = &self.partitions[0];
+            write_mbr_entry(&mut mbr, 478, 0, p0.part_type, p0.start, p0.sectors);
+        }
+        if self.count == 2 {
+            let p1 = &self.partitions[1];
+            write_mbr_entry(&mut mbr, 494, 0, p1.part_type, p1.start, p1.sectors);
+        } else if self.count > 2 {
+            let ext_base = self.partitions[1].start - SECTORS_PER_MIB;
+            let ext_end = self.partitions[self.count - 1].end();
+            write_mbr_entry(&mut mbr, 494, 0, 0x0f, ext_base, ext_end - ext_base);
+        }
+        mbr[510..512].copy_from_slice(&[0x55, 0xaa]);
+        mbr
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Phase {
+    Invalidate,
+    CopyBoot,
+    FormatReserved(usize),
+    FormatFats(usize),
+    FormatRoot(usize),
+    WriteEbr(usize),
+    WipeTail,
+    VerifyBoot,
+    VerifyPartition(usize),
+    VerifyEbr(usize),
+    CommitMbr,
+    Done,
+}
+
+pub struct Job {
+    pub plan: PartitionPlan,
+    pub target_index: usize,
+    image: &'static [u8],
+    pub phase: Phase,
+    cursor: u64,
+    completed: u64,
+    total: u64,
+    wipe_tail: bool,
+}
+
+impl Job {
+    pub fn new(
+        image: &'static [u8],
+        mut plan: PartitionPlan,
+        target_index: usize,
+    ) -> Result<Self, &'static str> {
+        validate_image(image)?;
+        let required_boot = boot_reserved_sectors(image.len())?;
+        if plan.boot_sectors < required_boot {
+            return Err("Vung Boot nho hon kich thuoc image cai dat.");
+        }
+        if target_index >= plan.count {
+            return Err("Phan vung cai dat khong hop le.");
+        }
+        plan.validate_for_commit()?;
+
+        let mut data_num = 1u8;
+        for i in 0..plan.count {
+            if plan.partitions[i].needs_format {
+                if i == target_index {
+                    plan.partitions[i].label = *b"EASY OS    ";
+                } else {
+                    let mut lbl = *b"EASY DATA 1";
+                    lbl[10] = b'0' + data_num.min(9);
+                    plan.partitions[i].label = lbl;
+                    data_num = data_num.saturating_add(1);
+                }
+            }
+        }
+
+        let tail_start = plan.disk_sectors.saturating_sub(33);
+        let wipe_tail = !plan.partitions[..plan.count]
+            .iter()
+            .any(|p| !p.needs_format && p.end() > tail_start);
+
+        let boot_copy_sectors = image.len() as u64 / 512 - 1;
+        let mut total = 1 + 2 * boot_copy_sectors + 1;
+        if wipe_tail {
+            total += 33;
+        }
+        if plan.count > 2 {
+            total += 2 * (plan.count as u64 - 1);
+        }
+        for i in 0..plan.count {
+            if plan.partitions[i].needs_format {
+                let layout = FatLayout::new(plan.partitions[i].start, plan.partitions[i].sectors)?;
+                total += 32 + 2 * layout.fat_sectors as u64 + 2 * layout.cluster_sectors as u64 + 6;
+            }
+        }
+
+        Ok(Self {
+            plan,
+            target_index,
+            image,
+            phase: Phase::Invalidate,
+            cursor: 0,
+            completed: 0,
+            total,
+            wipe_tail,
+        })
+    }
+
+    pub fn percent(&self) -> usize {
+        if self.phase == Phase::Done {
+            100
+        } else {
+            (self.completed * 99 / self.total.max(1)) as usize
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self.phase {
+            Phase::Invalidate | Phase::CopyBoot => "Dang chep Easy OS va bootloader BIOS...",
+            Phase::FormatReserved(_) | Phase::FormatFats(_) | Phase::FormatRoot(_) => {
+                "Dang dinh dang nhanh phan vung FAT32..."
+            }
+            Phase::WriteEbr(_) | Phase::WipeTail => "Dang cap nhat cau truc phan vung...",
+            Phase::VerifyBoot | Phase::VerifyPartition(_) | Phase::VerifyEbr(_) => {
+                "Dang doc kiem tra du lieu tren o dia..."
+            }
+            Phase::CommitMbr => "Dang ghi bang phan vung MBR va kich hoat boot...",
+            Phase::Done => "Cai dat hoan tat! Hay thao ISO va Restart.",
+        }
+    }
+
+    fn next(&mut self, phase: Phase) {
+        self.phase = phase;
+        self.cursor = 0;
+    }
+
+    fn next_format_from(&self, start_idx: usize) -> Phase {
+        for idx in start_idx..self.plan.count {
+            if self.plan.partitions[idx].needs_format {
+                return Phase::FormatReserved(idx);
+            }
+        }
+        if self.plan.count > 2 {
+            Phase::WriteEbr(1)
+        } else if self.wipe_tail {
+            Phase::WipeTail
+        } else {
+            Phase::VerifyBoot
+        }
+    }
+
+    fn next_verify_from(&self, start_idx: usize) -> Phase {
+        for idx in start_idx..self.plan.count {
+            if self.plan.partitions[idx].needs_format {
+                return Phase::VerifyPartition(idx);
+            }
+        }
+        if self.plan.count > 2 {
+            Phase::VerifyEbr(1)
+        } else {
+            Phase::CommitMbr
+        }
+    }
+
+    fn part_layout(&self, idx: usize) -> Result<(FatLayout, [u8; 11], u32), &'static str> {
+        let p = &self.plan.partitions[idx];
+        let layout = FatLayout::new(p.start, p.sectors)?;
+        let vol_id = 0x4541_5350u32.wrapping_add(idx as u32);
+        Ok((layout, p.label, vol_id))
+    }
+
+    pub fn step(&mut self, disk: &mut impl BlockDevice) -> Result<(), &'static str> {
+        if disk.sectors() != self.plan.disk_sectors as u64 {
+            return Err("Dung luong o dia da thay doi trong luc ghi.");
+        }
+        let mut buffer = [0u8; 512];
+        for _ in 0..128 {
+            let c = self.cursor;
+            match self.phase {
+                Phase::Invalidate => {
+                    disk.write(0, &buffer)?;
+                    disk.flush()?;
+                    self.next(Phase::CopyBoot);
+                }
+                Phase::CopyBoot => {
+                    let sector = c + 1;
+                    let src = &self.image[sector as usize * 512..(sector as usize + 1) * 512];
+                    buffer.copy_from_slice(src);
+                    disk.write(sector, &buffer)?;
+                    self.cursor += 1;
+                    if self.cursor + 1 >= self.image.len() as u64 / 512 {
+                        let next_phase = self.next_format_from(0);
+                        self.next(next_phase);
+                    }
+                }
+                Phase::FormatReserved(idx) => {
+                    let (layout, label, vol_id) = self.part_layout(idx)?;
+                    buffer = match c {
+                        0 | 6 => layout.boot(&label, vol_id),
+                        1 | 7 => layout.info(),
+                        _ => [0; 512],
+                    };
+                    disk.write(layout.start as u64 + c, &buffer)?;
+                    self.cursor += 1;
+                    if self.cursor == 32 {
+                        self.next(Phase::FormatFats(idx));
+                    }
+                }
+                Phase::FormatFats(idx) => {
+                    let (layout, _, _) = self.part_layout(idx)?;
+                    buffer.fill(0);
+                    if c % layout.fat_sectors as u64 == 0 {
+                        put32(&mut buffer, 0, 0x0fff_fff8);
+                        put32(&mut buffer, 4, 0xffff_ffff);
+                        put32(&mut buffer, 8, 0x0fff_ffff);
+                        put32(&mut buffer, 12, 0x0fff_ffff);
+                    }
+                    disk.write(layout.start as u64 + 32 + c, &buffer)?;
+                    self.cursor += 1;
+                    if self.cursor == 2 * layout.fat_sectors as u64 {
+                        self.next(Phase::FormatRoot(idx));
+                    }
+                }
+                Phase::FormatRoot(idx) => {
+                    let (layout, label, _) = self.part_layout(idx)?;
+                    let readme = if idx == self.target_index {
+                        SYSTEM_README
+                    } else {
+                        DATA_README
+                    };
+                    buffer.fill(0);
+                    if c == 0 {
+                        buffer[..11].copy_from_slice(&label);
+                        buffer[11] = 0x08;
+                        buffer[32..43].copy_from_slice(b"README  TXT");
+                        buffer[32 + 11] = 0x20;
+                        put16(&mut buffer, 32 + 26, 3);
+                        put32(&mut buffer, 32 + 28, readme.len() as u32);
+                    } else if c == layout.cluster_sectors as u64 {
+                        buffer[..readme.len()].copy_from_slice(readme);
+                    }
+                    disk.write(layout.data_start() + c, &buffer)?;
+                    self.cursor += 1;
+                    if self.cursor == 2 * layout.cluster_sectors as u64 {
+                        disk.flush()?;
+                        let next_phase = self.next_format_from(idx + 1);
+                        self.next(next_phase);
+                    }
+                }
+                Phase::WriteEbr(idx) => {
+                    let ebr = self.plan.build_ebr(idx);
+                    let lba = (self.plan.partitions[idx].start - SECTORS_PER_MIB) as u64;
+                    disk.write(lba, &ebr)?;
+                    disk.flush()?;
+                    if idx + 1 < self.plan.count {
+                        self.next(Phase::WriteEbr(idx + 1));
+                    } else if self.wipe_tail {
+                        self.next(Phase::WipeTail);
+                    } else {
+                        self.next(Phase::VerifyBoot);
+                    }
+                }
+                Phase::WipeTail => {
+                    buffer.fill(0);
+                    disk.write(self.plan.disk_sectors as u64 - 33 + c, &buffer)?;
+                    self.cursor += 1;
+                    if self.cursor == 33 {
+                        disk.flush()?;
+                        self.next(Phase::VerifyBoot);
+                    }
+                }
+                Phase::VerifyBoot => {
+                    let sector = c + 1;
+                    disk.read(sector, &mut buffer)?;
+                    if buffer != self.image[sector as usize * 512..(sector as usize + 1) * 512] {
+                        return Err("Du lieu vung Boot doc lai khong khop.");
+                    }
+                    self.cursor += 1;
+                    if self.cursor + 1 >= self.image.len() as u64 / 512 {
+                        let next_phase = self.next_verify_from(0);
+                        self.next(next_phase);
+                    }
+                }
+                Phase::VerifyPartition(idx) => {
+                    let (layout, label, vol_id) = self.part_layout(idx)?;
+                    let (lba, expected) = match c {
+                        0 => (layout.start as u64, layout.boot(&label, vol_id)),
+                        1 => (layout.start as u64 + 6, layout.boot(&label, vol_id)),
+                        2 => (layout.start as u64 + 1, layout.info()),
+                        3 => (layout.start as u64 + 7, layout.info()),
+                        _ => {
+                            let mut fat = [0u8; 512];
+                            put32(&mut fat, 0, 0x0fff_fff8);
+                            put32(&mut fat, 4, 0xffff_ffff);
+                            put32(&mut fat, 8, 0x0fff_ffff);
+                            put32(&mut fat, 12, 0x0fff_ffff);
+                            (
+                                layout.start as u64 + 32 + (c - 4) * layout.fat_sectors as u64,
+                                fat,
+                            )
+                        }
+                    };
+                    disk.read(lba, &mut buffer)?;
+                    if buffer != expected {
+                        return Err("Du lieu FAT32 doc kiem tra khong khop.");
+                    }
+                    self.cursor += 1;
+                    if self.cursor == 6 {
+                        let next_phase = self.next_verify_from(idx + 1);
+                        self.next(next_phase);
+                    }
+                }
+                Phase::VerifyEbr(idx) => {
+                    let expected = self.plan.build_ebr(idx);
+                    let lba = (self.plan.partitions[idx].start - SECTORS_PER_MIB) as u64;
+                    disk.read(lba, &mut buffer)?;
+                    if buffer != expected {
+                        return Err("Bang phan vung mo rong EBR doc lai khong khop.");
+                    }
+                    if idx + 1 < self.plan.count {
+                        self.next(Phase::VerifyEbr(idx + 1));
+                    } else {
+                        self.next(Phase::CommitMbr);
+                    }
+                }
+                Phase::CommitMbr => {
+                    let expected = self.plan.build_mbr(&self.image[..512]);
+                    disk.write(0, &expected)?;
+                    disk.flush()?;
+                    disk.read(0, &mut buffer)?;
+                    if buffer != expected {
+                        return Err("MBR doc kiem tra lai khong khop.");
+                    }
+                    self.plan.boot_installed = true;
+                    for i in 0..self.plan.count {
+                        if self.plan.partitions[i].needs_format {
+                            self.plan.partitions[i].needs_format = false;
+                            self.plan.partitions[i].existing_fat32 = true;
+                        }
+                    }
+                    self.next(Phase::Done);
+                    return Ok(());
+                }
+                Phase::Done => return Ok(()),
+            }
+            self.completed += 1;
+        }
+        Ok(())
+    }
+}

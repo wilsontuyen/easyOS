@@ -29,6 +29,7 @@ pub enum InputEvent {
     Key(KeyEvent),
     MouseMove(usize, usize),
     MouseLeftClick(usize, usize),
+    MouseRightClick(usize, usize),
     MouseLeftUp(usize, usize),
 }
 
@@ -45,6 +46,7 @@ pub struct Ps2Controller {
     screen_w: usize,
     screen_h: usize,
     prev_left_btn: bool,
+    prev_right_btn: bool,
 }
 
 /// Hàng đợi byte PS/2 đã được IRQ handler đọc sẵn.
@@ -71,6 +73,7 @@ impl Ps2Controller {
             screen_w,
             screen_h,
             prev_left_btn: false,
+            prev_right_btn: false,
         };
         // Command replies must not be consumed by the IRQ handlers.
         x86_interrupts::without_interrupts(|| {
@@ -279,12 +282,17 @@ impl Ps2Controller {
                     self.mouse_y = new_y as usize;
 
                     let left_btn = (flags & 0x01) != 0;
+                    let right_btn = (flags & 0x02) != 0;
                     let clicked = left_btn && !self.prev_left_btn;
+                    let right_clicked = right_btn && !self.prev_right_btn;
                     let released = !left_btn && self.prev_left_btn;
                     self.prev_left_btn = left_btn;
+                    self.prev_right_btn = right_btn;
 
                     if clicked {
                         return Some(InputEvent::MouseLeftClick(self.mouse_x, self.mouse_y));
+                    } else if right_clicked {
+                        return Some(InputEvent::MouseRightClick(self.mouse_x, self.mouse_y));
                     } else if released {
                         return Some(InputEvent::MouseLeftUp(self.mouse_x, self.mouse_y));
                     } else if moved {

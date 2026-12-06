@@ -23,10 +23,10 @@ const IA32_FMASK: u32 = 0xC000_0084;
 /// Bộ đệm stack riêng của Kernel khi xử lý System Call từ User Mode
 #[allow(dead_code)]
 #[repr(align(16))]
-struct SyscallStack([u8; 16 * 1024]);
+struct SyscallStack([u8; 64 * 1024]);
 
 #[no_mangle]
-static mut KERNEL_SYSCALL_STACK: SyscallStack = SyscallStack([0; 16 * 1024]);
+static mut KERNEL_SYSCALL_STACK: SyscallStack = SyscallStack([0; 64 * 1024]);
 
 #[no_mangle]
 static mut USER_RSP_SCRATCH: u64 = 0;
@@ -79,7 +79,7 @@ global_asm!(
     "syscall_entry:",
     // 1. Lưu User RSP vào biến scratch và chuyển ngay sang Kernel Syscall Stack
     "mov [rip + USER_RSP_SCRATCH], rsp",
-    "lea rsp, [rip + KERNEL_SYSCALL_STACK + 16384]",
+    "lea rsp, [rip + KERNEL_SYSCALL_STACK + 65536]",
     // A completed yield must not redirect a later, ordinary syscall.
     "mov qword ptr [rip + YIELD_REQUESTED], 0",
     "mov qword ptr [rip + YIELD_TARGET_CTX], 0",

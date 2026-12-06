@@ -12,12 +12,13 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class GuiSession:
-    def __init__(self, label, log_self_test=False, allow_reboot=False, cdrom=False):
+    def __init__(self, label, log_self_test=False, allow_reboot=False, cdrom=False, extra_args=()):
         self.out = ROOT / "Logs" / label
         self.out.mkdir(parents=True, exist_ok=True)
         self.image = build_image(log_self_test=log_self_test, build_log=self.out / "build.log")
         self.allow_reboot = allow_reboot
         self.cdrom = cdrom
+        self.extra_args = list(extra_args)
         if cdrom: self.image = self.image.parent / "easyos.iso"
         self.serial = self.out / "serial.log"
         self.serial.write_text("")
@@ -29,10 +30,12 @@ class GuiSession:
             reservation.bind(("127.0.0.1", 0))
             port = reservation.getsockname()[1]
         self.errors = (self.out / "qemu.log").open("wb")
-        media = ["-cdrom", str(self.image), "-boot", "d"] if self.cdrom else ["-drive", "format=raw,snapshot=on,file=" + str(self.image)]
+        media = (["-cdrom", str(self.image), "-boot", "d"] if self.cdrom
+                 else ([] if self.extra_args else ["-drive", "format=raw,snapshot=on,file=" + str(self.image)]))
         self.process = subprocess.Popen([
             str(ROOT / "qemu" / "qemu-system-x86_64.exe"),
             *media,
+            *self.extra_args,
             "-m", "256M", "-vga", "std", "-display", "none",
             *([] if self.allow_reboot else ["-no-reboot"]),
             "-serial", "file:" + str(self.serial), "-monitor", "none",
@@ -134,14 +137,19 @@ class GuiSession:
             self.move(delta(x - px), delta(y - py))
         raise AssertionError("Mouse did not reach target")
 
-    def button(self, down):
-        self.qmp("input-send-event", events=[{"type": "btn", "data": {"down": down, "button": "left"}}])
+    def button(self, down, name="left"):
+        self.qmp("input-send-event", events=[{"type": "btn", "data": {"down": down, "button": name}}])
         time.sleep(0.12)
 
     def click(self, x, y):
         self.point(x, y)
-        self.button(True)
-        self.button(False)
+        self.button(True, "left")
+        self.button(False, "left")
+
+    def right_click(self, x, y):
+        self.point(x, y)
+        self.button(True, "right")
+        self.button(False, "right")
 
     def shot(self, name):
         time.sleep(0.65)

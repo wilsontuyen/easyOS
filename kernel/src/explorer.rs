@@ -4,6 +4,8 @@ use crate::ps2::{InputEvent, KeyEvent};
 use crate::serial_println;
 use crate::text_navigation;
 use crate::system_log::SystemLog;
+use crate::installer_gui::{self, SetupOutcome};
+use crate::power::Action;
 
 const TEXT_CHAR_WIDTH: usize = 9;
 const TEXT_LINE_HEIGHT: usize = 20;
@@ -23,6 +25,7 @@ pub enum DesktopIcon {
     MyComputer,
     EasyNotepad,
     SystemLog,
+    InstallSetup,
 }
 
 #[derive(PartialEq, Clone, Copy, Debug)]
@@ -124,6 +127,22 @@ pub fn draw_desktop_icons(canvas: &mut GuiCanvas, selected_icon: DesktopIcon) {
         canvas.fill_rect(62, 223 + row * 8, 20, 3, (0xCB, 0xD5, 0xE1));
     }
     canvas.draw_text(28, 264, "System Log", (0xFF, 0xFF, 0xFF), background);
+
+    // 4. Icon 4: Easy Setup tại (20, 302) - chỉ hiển thị khi đang ở môi trường cài đặt (chưa cài lên ổ)
+    if installer_gui::is_setup_available() {
+        let selected_setup = selected_icon == DesktopIcon::InstallSetup;
+        let bg_setup = if selected_setup { (0x1E, 0x3A, 0x5F) } else { (0x18, 0x28, 0x38) };
+        canvas.fill_rect(20, 302, 96, 84, bg_setup);
+        if selected_setup { canvas.draw_border(20, 302, 96, 84, (0x38, 0xBD, 0xF8)); }
+        canvas.fill_rect(46, 310, 44, 34, (0x33, 0x41, 0x55));
+        canvas.draw_border(46, 310, 44, 34, (0x94, 0xA3, 0xB8));
+        canvas.fill_rect(50, 334, 36, 6, (0x0F, 0x17, 0x2A));
+        canvas.fill_rect(53, 336, 6, 2, (0x34, 0xD3, 0x99));
+        canvas.fill_rect(65, 315, 6, 10, (0x38, 0xBD, 0xF8));
+        canvas.fill_rect(61, 323, 14, 3, (0x38, 0xBD, 0xF8));
+        canvas.fill_rect(64, 326, 8, 3, (0x38, 0xBD, 0xF8));
+        canvas.draw_text(28, 358, "Easy Setup", (0xFF, 0xFF, 0xFF), bg_setup);
+    }
     serial_println!("[GUI] draw_desktop_icons done");
 }
 
@@ -792,6 +811,9 @@ pub struct EasyExplorer {
     pub is_visible: bool,
     pub notepad: Option<EasyNotepad>,
     pub(crate) system_log: Option<SystemLog>,
+    pub(crate) is_setup: bool,
+    pub(crate) setup_power: Option<Action>,
+    item_menu: Option<(usize, usize, bool, usize)>,
 }
 
 impl EasyExplorer {
@@ -816,6 +838,9 @@ impl EasyExplorer {
             is_visible: true,
             notepad: None,
             system_log: None,
+            is_setup: false,
+            setup_power: None,
+            item_menu: None,
         }
     }
 
@@ -853,6 +878,23 @@ impl EasyExplorer {
     ) {
         if self.validate_directory(fs) {
             *need_window_redraw = true;
+        }
+        if self.is_setup {
+            let setup = installer_gui::singleton_mut();
+            let outcome = match event {
+                InputEvent::Key(key) => setup.handle_key(key),
+                InputEvent::MouseLeftClick(mx, my) => {
+                    setup.handle_click(mx, my, self.win_x, self.win_y, self.win_w, self.win_h)
+                }
+                _ => SetupOutcome::Continue,
+            };
+            match outcome {
+                SetupOutcome::Continue => {}
+                SetupOutcome::Close => self.is_setup = false,
+                SetupOutcome::Power(action) => self.setup_power = Some(action),
+            }
+            *need_window_redraw = true;
+            return;
         }
         if let Some(ref mut viewer) = self.system_log {
             let close = match event {
@@ -918,7 +960,72 @@ impl EasyExplorer {
             self.selected_idx = children_count - 1;
         }
 
+        if let Some((menu_x, menu_y, has_item, selected_row)) = self.item_menu {
+            const EW: usize = 198;
+            const EH: usize = 148;
+            match event {
+                InputEvent::Key(KeyEvent::Esc) => {
+                    self.item_menu = None;
+                    *need_window_redraw = true;
+                    return;
+                }
+                InputEvent::Key(KeyEvent::Down) => {
+                    self.item_menu = Some((menu_x, menu_y, has_item, (selected_row + 1) % 4));
+                    *need_window_redraw = true;
+                    return;
+                }
+                InputEvent::Key(KeyEvent::Up) => {
+                    self.item_menu = Some((menu_x, menu_y, has_item, (selected_row + 3) % 4));
+                    *need_window_redraw = true;
+                    return;
+                }
+                InputEvent::MouseLeftClick(mx, my) => {
+                    self.item_menu = None;
+                    *need_window_redraw = true;
+                    if (menu_x..menu_x + EW).contains(&mx) && (menu_y + 8..menu_y + EH - 8).contains(&my) {
+                        let choice = (my - (menu_y + 8)) / 33;
+                        self.exec_item_menu_choice(choice, has_item, &children, children_count, fs);
+                    }
+                    return;
+                }
+                InputEvent::Key(KeyEvent::Enter) => {
+                    self.item_menu = None;
+                    *need_window_redraw = true;
+                    self.exec_item_menu_choice(selected_row, has_item, &children, children_count, fs);
+                    return;
+                }
+                InputEvent::MouseRightClick(_, _) => {
+                    self.item_menu = None;
+                    // Fall through to open at new position
+                }
+                _ => return,
+            }
+        }
+
         match event {
+            InputEvent::MouseRightClick(mx, my) => {
+                if self.is_visible && self.mode == AppMode::Normal {
+                    let list_x = self.win_x + 14;
+                    let list_y = self.win_y + 112;
+                    let list_w = self.win_w - 28;
+                    if mx >= list_x && mx <= list_x + list_w && my >= list_y && my <= list_y + self.win_h - 160 {
+                        let mut hit_item = false;
+                        if my >= list_y + 8 {
+                            let visible_row = (my - (list_y + 8)) / 28;
+                            let clicked_row = explorer_list_start(self.selected_idx, self.win_h) + visible_row;
+                            if visible_row < explorer_page_rows(self.win_h) && clicked_row < children_count {
+                                self.selected_idx = clicked_row;
+                                hit_item = true;
+                            }
+                        }
+                        let px = mx.min((self.win_x + self.win_w).saturating_sub(204));
+                        let py = my.min((self.win_y + self.win_h).saturating_sub(156));
+                        self.item_menu = Some((px, py, hit_item, 0));
+                        serial_println!("[CTX MENU] explorer hit_item={} x={} y={}", hit_item, px, py);
+                        *need_window_redraw = true;
+                    }
+                }
+            }
             InputEvent::MouseLeftClick(mx, my) => {
                 // A. Nếu cửa sổ Explorer đang mở: kiểm tra tương tác cửa sổ
                 if self.is_visible {
@@ -1190,8 +1297,13 @@ impl EasyExplorer {
     /// Paint this window only; desktop composition belongs to WindowManager.
     pub fn render_window(&mut self, canvas: &mut GuiCanvas, fs: &RamFileSystem) {
         self.validate_directory(fs);
-        // 2. Nếu Notepad đang mở
-        if let Some(ref mut viewer) = self.system_log {
+        // 2. Nếu Setup / Log / Notepad đang mở
+        if self.is_setup {
+            installer_gui::singleton_ref().render(
+                canvas, self.win_x, self.win_y, self.win_w, self.win_h,
+            );
+        }
+        else if let Some(ref mut viewer) = self.system_log {
             viewer.render(canvas, self.win_x, self.win_y, self.win_w, self.win_h);
         }
         else if let Some(ref notepad) = self.notepad {
@@ -1230,8 +1342,100 @@ impl EasyExplorer {
                 self.win_w,
                 self.win_h,
             );
+            if let Some((mx, my, has_item, sel_row)) = self.item_menu {
+                const EW: usize = 198;
+                const EH: usize = 148;
+                canvas.fill_rect(mx + 4, my + 4, EW, EH, (0x0A, 0x10, 0x18));
+                canvas.fill_rect(mx, my, EW, EH, (0xFF, 0xFF, 0xFF));
+                canvas.draw_border(mx, my, EW, EH, (0x25, 0x63, 0xEB));
+                let labels = if has_item {
+                    ["Mo [Enter]", "Doi ten [R]", "Xoa [D]", "+ Tao File [F]"]
+                } else {
+                    ["+ Thu muc [N]", "+ File moi [F]", "< Thu muc cha", "Lam moi"]
+                };
+                for (r, text) in labels.iter().enumerate() {
+                    let ry = my + 8 + r * 33;
+                    let (bg, fg) = if r == sel_row {
+                        ((0x25, 0x63, 0xEB), (0xFF, 0xFF, 0xFF))
+                    } else {
+                        ((0xFF, 0xFF, 0xFF), (0x0F, 0x17, 0x2A))
+                    };
+                    canvas.fill_rect(mx + 4, ry, EW - 8, 30, bg);
+                    canvas.draw_text(mx + 14, ry + 6, text, fg, bg);
+                }
+            }
         }
 
+    }
+
+    fn exec_item_menu_choice(
+        &mut self,
+        choice: usize,
+        has_item: bool,
+        children: &[usize; MAX_NODES],
+        children_count: usize,
+        fs: &mut RamFileSystem,
+    ) {
+        if has_item {
+            match choice {
+                0 if children_count > 0 => {
+                    let target = children[self.selected_idx];
+                    if fs.nodes[target].is_dir {
+                        self.enter_directory(target, fs);
+                        self.status_msg = "Da mo thu muc.";
+                    } else {
+                        self.notepad = Some(EasyNotepad::open(
+                            target, fs, self.win_x, self.win_y, self.win_w, self.win_h,
+                        ));
+                    }
+                }
+                1 if children_count > 0 => {
+                    self.mode = AppMode::Renaming;
+                    let target = children[self.selected_idx];
+                    self.input_buf = fs.nodes[target].name;
+                    self.input_len = fs.nodes[target].name_len;
+                    self.status_msg = "Dang doi ten...";
+                }
+                2 if children_count > 0 => {
+                    let target = children[self.selected_idx];
+                    fs.delete_node(target);
+                    self.status_msg = "Da xoa thanh cong!";
+                }
+                3 => {
+                    self.mode = AppMode::CreatingFile;
+                    self.input_buf = [0; MAX_NAME_LEN];
+                    let def_name = b"note.txt";
+                    self.input_buf[..def_name.len()].copy_from_slice(def_name);
+                    self.input_len = def_name.len();
+                    self.status_msg = "Dang nhap ten file van ban (.txt)...";
+                }
+                _ => {}
+            }
+        } else {
+            match choice {
+                0 => {
+                    self.mode = AppMode::CreatingFolder;
+                    self.input_buf = [0; MAX_NAME_LEN];
+                    self.input_len = 0;
+                    self.status_msg = "Dang nhap ten thu muc moi...";
+                }
+                1 => {
+                    self.mode = AppMode::CreatingFile;
+                    self.input_buf = [0; MAX_NAME_LEN];
+                    let def_name = b"note.txt";
+                    self.input_buf[..def_name.len()].copy_from_slice(def_name);
+                    self.input_len = def_name.len();
+                    self.status_msg = "Dang nhap ten file van ban (.txt)...";
+                }
+                2 if self.current_dir != 0 => {
+                    self.enter_directory(fs.nodes[self.current_dir].parent, fs);
+                    self.status_msg = "Da quay lai thu muc cha.";
+                }
+                _ => {
+                    self.status_msg = "Da lam moi danh sach.";
+                }
+            }
+        }
     }
 
     pub fn set_position(&mut self, x: usize, y: usize) {
@@ -1268,7 +1472,13 @@ impl EasyExplorer {
         )
     }
 
-    pub fn poll_system_log(&self) -> bool {
-        self.system_log.as_ref().map_or(false, |viewer| viewer.poll())
+    pub fn poll_system_log(&mut self) -> bool {
+        let log_dirty = self.system_log.as_ref().map_or(false, |viewer| viewer.poll());
+        let setup_dirty = if self.is_setup {
+            installer_gui::singleton_mut().poll()
+        } else {
+            false
+        };
+        log_dirty || setup_dirty
     }
 }

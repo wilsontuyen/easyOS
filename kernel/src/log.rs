@@ -1,3 +1,4 @@
+use crate::rtc::{self, DateTime};
 use crate::serial_println;
 use spin::Mutex;
 
@@ -27,6 +28,7 @@ impl LogLevel {
 #[derive(Debug, Clone, Copy)]
 pub struct LogEntry {
     pub seq: u64,               // Thu tu su kien (tang dan)
+    pub timestamp: DateTime,    // Ngay gio ghi nhan su kien (CMOS RTC)
     pub level: LogLevel,
     pub msg: [u8; LOG_MSG_MAX], // Noi dung diep dien (khong can alloc)
     pub msg_len: usize,         // Do dang su dung trong msg
@@ -39,6 +41,7 @@ impl LogEntry {
     pub const fn empty() -> Self {
         LogEntry {
             seq: 0,
+            timestamp: DateTime::empty(),
             level: LogLevel::Info,
             msg: [0; LOG_MSG_MAX],
             msg_len: 0,
@@ -95,6 +98,7 @@ impl Logger {
 
         let mut entry = LogEntry::empty();
         entry.seq = seq;
+        entry.timestamp = rtc::now();
         entry.level = level;
         entry.msg_len = copy_len;
         entry.msg[..copy_len].copy_from_slice(&msg_bytes[..copy_len]);
@@ -120,8 +124,15 @@ impl Logger {
             let idx = (self.head + i) % LOG_CAPACITY;
             let e = self.entries[idx];
             let msg = core::str::from_utf8(&e.msg[..e.msg_len]).unwrap_or("<invalid utf8>");
+            let t = e.timestamp;
             serial_println!(
-                "  [#{}] {}: {}",
+                "  [{:04}-{:02}-{:02} {:02}:{:02}:{:02}] [#{}] {}: {}",
+                t.year,
+                t.month,
+                t.day,
+                t.hour,
+                t.minute,
+                t.second,
                 e.seq,
                 e.level.as_str(),
                 msg
