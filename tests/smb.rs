@@ -4,8 +4,92 @@ mod discovery;
 mod netwire;
 #[path = "../kernel/src/smb.rs"]
 mod smb;
+#[path = "../kernel/src/timestamp.rs"]
+mod timestamp;
 
 use smb::*;
+
+fn security_field(message: &[u8], offset: usize) -> &[u8] {
+    let len = u16::from_le_bytes(message[offset..offset + 2].try_into().unwrap()) as usize;
+    let pos = u32::from_le_bytes(message[offset + 4..offset + 8].try_into().unwrap()) as usize;
+    &message[pos..pos + len]
+}
+
+#[test]
+fn unicode_ntlmv2_proof_and_mic_match_independent_windows_crypto_vector() {
+    let mut raw = [0u8; 64];
+    raw[..8].copy_from_slice(b"NTLMSSP\0");
+    raw[8..12].copy_from_slice(&2u32.to_le_bytes());
+    raw[20..24].copy_from_slice(&0xa0888205u32.to_le_bytes());
+    raw[24..32].copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+    raw[40..42].copy_from_slice(&16u16.to_le_bytes());
+    raw[44..48].copy_from_slice(&48u32.to_le_bytes());
+    raw[48..52].copy_from_slice(&[7, 0, 8, 0]);
+    raw[52..60].copy_from_slice(&123456789u64.to_le_bytes());
+    let challenge = parse_ntlm_challenge(&raw).unwrap();
+    let mut out = [0u8; 2100];
+    let (len, key) = build_spnego_ntlm_auth(
+        &challenge,
+        "Máy".as_bytes(),
+        "Tuyến".as_bytes(),
+        "MậtKhẩu!@".as_bytes(),
+        false,
+        [9; 8],
+        &mut out,
+    );
+    let start = out[..len]
+        .windows(8)
+        .position(|w| w == b"NTLMSSP\0")
+        .unwrap();
+    let message = &out[start..len];
+    let utf16 = |s: &str| {
+        s.encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(security_field(message, 28), utf16("Máy"));
+    assert_eq!(security_field(message, 36), utf16("Tuyến"));
+    // Derived independently using Windows CryptoAPI MD4, then Python HMAC-MD5.
+    let response_key = [
+        0xa8, 0xf7, 0xfc, 0x71, 0xfb, 0xdd, 0xdf, 0x85, 0xee, 0x38, 0x8d, 0x46, 0x68, 0xb4, 0x4f,
+        0xab,
+    ];
+    let response = security_field(message, 20);
+    let proof = hmac_md5_slices(&response_key, &[&raw[24..32], &response[16..]]);
+    assert_eq!(&response[..16], &proof);
+    assert_eq!(key, hmac_md5_slices(&response_key, &[&proof]));
+    let mut negotiate = [0; 96];
+    let n = build_spnego_ntlm_negotiate(&mut negotiate);
+    let pos = negotiate[..n]
+        .windows(8)
+        .position(|w| w == b"NTLMSSP\0")
+        .unwrap();
+    let mut zero = message.to_vec();
+    zero[72..88].fill(0);
+    assert_eq!(
+        &message[72..88],
+        &hmac_md5_slices(&key, &[&negotiate[pos..n], &raw, &zero])
+    );
+    for length in 0..64 {
+        assert!(parse_ntlm_challenge(&raw[..length]).is_none());
+    }
+    let mut malformed = raw;
+    malformed[50] = 255;
+    assert!(parse_ntlm_challenge(&malformed).is_none());
+}
+
+#[test]
+fn spnego_parser_excludes_fields_after_the_challenge_token() {
+    let mut raw = [0u8; 48];
+    raw[..8].copy_from_slice(b"NTLMSSP\0");
+    raw[8..12].copy_from_slice(&2u32.to_le_bytes());
+    let mut spnego = vec![0xa1, 60, 0x30, 58, 0xa2, 50, 0x04, 48];
+    spnego.extend_from_slice(&raw);
+    spnego.extend_from_slice(&[0xa3, 4, 4, 2, 1, 2]);
+    let challenge = parse_ntlm_challenge(&spnego).unwrap();
+    assert_eq!(challenge.raw_len, 48);
+    assert_eq!(&challenge.raw[..48], &raw);
+}
 
 #[test]
 fn crypto_vectors_md4_md5_hmac_sha256() {

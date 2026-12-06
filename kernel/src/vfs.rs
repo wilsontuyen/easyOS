@@ -69,6 +69,9 @@ pub struct Stat {
     pub size: u64,
     pub readonly: bool,
     pub parent: Inode,
+    pub created: u64,
+    pub accessed: u64,
+    pub modified: u64,
 }
 #[derive(Clone, Copy, Debug)]
 pub struct Metadata {
@@ -76,6 +79,9 @@ pub struct Metadata {
     pub is_dir: bool,
     pub size: u64,
     pub readonly: bool,
+    pub created: u64,
+    pub accessed: u64,
+    pub modified: u64,
 }
 #[derive(Clone, Copy, Debug)]
 pub struct DirEntry {
@@ -205,6 +211,10 @@ impl Vfs {
             .position(|m| m.active && m.key == Some((disk, start)))?;
         Some(self.id(slot, self.backend(slot).ok()?.root()))
     }
+    pub fn mount_key(&self, node: NodeId) -> Option<(Disk, u32)> {
+        let slot = self.validate(node).ok()?;
+        self.mounts[slot].key
+    }
     pub fn initialize(&mut self) {
         self.ram.initialize();
         self.mounts[0] = Mount {
@@ -290,6 +300,9 @@ impl Vfs {
             is_dir: stat.is_dir,
             size: stat.size,
             readonly: stat.readonly,
+            created: stat.created,
+            accessed: stat.accessed,
+            modified: stat.modified,
         })
     }
     pub fn parent(&self, node: NodeId) -> Result<NodeId> {
@@ -334,6 +347,9 @@ impl Vfs {
                         is_dir: stat.is_dir,
                         size: stat.size,
                         readonly: stat.readonly,
+                        created: stat.created,
+                        accessed: stat.accessed,
+                        modified: stat.modified,
                     },
                 })
             })
@@ -341,6 +357,34 @@ impl Vfs {
     pub fn load_directory(&mut self, node: NodeId) -> Result<()> {
         let m = self.validate(node)?;
         self.backend_mut(m)?.readdir(node.inode, &mut |_, _| Ok(()))
+    }
+
+    /// Bounded traversal for Properties; errors never turn into a misleading zero size.
+    pub fn subtree_summary(&mut self, node: NodeId) -> Result<(u64, usize, usize)> {
+        let meta = self.stat(node)?;
+        if !meta.is_dir { return Ok((meta.size, 1, 0)); }
+        let mut queue = [NodeId::ROOT; MAX_DIRECTORY_ENTRIES];
+        let mut children = [NodeId::ROOT; MAX_DIRECTORY_ENTRIES];
+        queue[0] = node;
+        let (mut at, mut end, mut bytes, mut files, mut folders) = (0, 1, 0u64, 0, 0);
+        while at < end {
+            let count = self.readdir(queue[at], &mut children)?;
+            at += 1;
+            for &child in &children[..count] {
+                let m = self.stat(child)?;
+                if m.is_dir {
+                    if queue[..end].contains(&child) { return Err("Thu muc co vong lap."); }
+                    if end == queue.len() { return Err("Qua nhieu thu muc de thong ke."); }
+                    queue[end] = child;
+                    end += 1;
+                    folders += 1;
+                } else {
+                    bytes = bytes.checked_add(m.size).ok_or("Dung luong bi tran.")?;
+                    files += 1;
+                }
+            }
+        }
+        Ok((bytes, files, folders))
     }
     pub fn open(&mut self, node: NodeId) -> Result<OpenFile<'_>> {
         let m = self.validate(node)?;

@@ -3,6 +3,8 @@
 macro_rules! serial_println {
     ($($args:tt)*) => {{}};
 }
+#[path = "../kernel/src/timestamp.rs"]
+mod timestamp;
 #[path = "../kernel/src/block.rs"]
 mod block;
 #[path = "../kernel/src/fat32.rs"]

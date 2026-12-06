@@ -2,25 +2,54 @@ import os
 import json
 import re
 import datetime
-from pathlib import Path
+import argparse
+import sys
 
-brain_dirs = [
+# ---------------------------------------------------------------------------
+# Mapping du'an -> thu muc luu chat log
+# ---------------------------------------------------------------------------
+PROJECT_DIRS = {
+    "my_rust_os": r"D:\Data\AI Code\my_rust_os\conversations",
+    "easy_os": r"D:\Data\AI Code\my_rust_os\conversations",
+    "easyos": r"D:\Data\AI Code\my_rust_os\conversations",
+    "remote_desktop": r"D:\Data\AI Code\remote_desktop\conversations",
+    "remotedesktop": r"D:\Data\AI Code\remote_desktop\conversations",
+    "rd": r"D:\Data\AI Code\remote_desktop\conversations",
+    "p2p_website": r"D:\Data\AI Code\p2p_website\conversations",
+    "p2pwebsite": r"D:\Data\AI Code\p2p_website\conversations",
+    "p2p": r"D:\Data\AI Code\p2p_website\conversations",
+}
+
+# Ten hien thi cho tung du'an
+PROJECT_LABELS = {
+    "my_rust_os": "Easy OS (my_rust_os)",
+    "easy_os": "Easy OS (my_rust_os)",
+    "easyos": "Easy OS (my_rust_os)",
+    "remote_desktop": "Remote Desktop",
+    "remotedesktop": "Remote Desktop",
+    "rd": "Remote Desktop",
+    "p2p_website": "P2P Website",
+    "p2pwebsite": "P2P Website",
+    "p2p": "P2P Website",
+}
+
+# Thu muc chua cac brain (nguon log)
+BRAIN_DIRS = [
     r"C:\Users\Tuyen\.gemini\antigravity-ide\brain",
     r"C:\Users\Tuyen\.gemini\antigravity\brain",
 ]
-output_dir = r"D:\Data\AI Code\my_rust_os\conversations"
 
-os.makedirs(output_dir, exist_ok=True)
-
+# ---------------------------------------------------------------------------
 def sanitize_filename(name):
     name = re.sub(r'[\\/*?:"<>|]', "", name).strip()
     return re.sub(r'\s+', "_", name)
+
 
 def get_readable_text(log_path, dest_path):
     try:
         with open(log_path, "r", encoding="utf-8") as f:
             lines = f.readlines()
-            
+
         with open(dest_path, "w", encoding="utf-8") as out:
             for line in lines:
                 try:
@@ -28,16 +57,15 @@ def get_readable_text(log_path, dest_path):
                     source = data.get("source", "")
                     content = data.get("content", "")
                     tool_calls = data.get("tool_calls", [])
-                    
+
                     if (source in ("USER_EXPLICIT", "USER") or data.get("type") == "USER_INPUT") and content:
-                        # try to extract only USER_REQUEST if possible
                         req_match = re.search(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", content, re.DOTALL | re.IGNORECASE)
                         if req_match:
                             user_text = req_match.group(1).strip()
                         else:
                             user_text = content.strip()
                         out.write(f"========== USER ==========\n{user_text}\n\n")
-                    
+
                     elif source == "MODEL":
                         if content:
                             out.write(f"========== MODEL ==========\n{content.strip()}\n\n")
@@ -63,6 +91,7 @@ def get_readable_text(log_path, dest_path):
     except Exception as e:
         print(f"Error formatting {log_path}: {e}")
 
+
 def find_log_file(brain_dir, conv_dir):
     logs_dir = os.path.join(brain_dir, conv_dir, ".system_generated", "logs")
     for fname in ("transcript_full.jsonl", "transcript.jsonl", "overview.txt"):
@@ -70,6 +99,7 @@ def find_log_file(brain_dir, conv_dir):
         if os.path.exists(candidate) and os.path.getsize(candidate) > 0:
             return candidate
     return None
+
 
 def parse_iso_datetime(created_at):
     if not created_at:
@@ -92,6 +122,7 @@ def parse_iso_datetime(created_at):
             return dt.strftime("%Y-%m-%d_%H%M%S")
         except Exception:
             return None
+
 
 def process_conversation(brain_dir, conv_dir):
     log_path = find_log_file(brain_dir, conv_dir)
@@ -118,43 +149,42 @@ def process_conversation(brain_dir, conv_dir):
     data = first_user_data or first_data
     if not data:
         return False
-        
+
     created_at = data.get("created_at", "") or (first_data.get("created_at", "") if first_data else "")
     content = data.get("content", "")
 
     date_str = parse_iso_datetime(created_at) or "UNKNOWN_DATE"
 
-    # Extract title
     match = re.search(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", content, re.IGNORECASE | re.DOTALL)
     raw_title = match.group(1).strip() if match else content.strip()
     lines = [ln.strip() for ln in raw_title.splitlines() if ln.strip()]
     title = lines[0] if lines else ""
-        
-    # truncate title
-    title = title[:40]
 
+    title = title[:40]
     title = sanitize_filename(title)
     if not title:
         title = conv_dir
-        
+
     filename = f"{date_str}_{title}.txt"
     dest_path = os.path.join(output_dir, filename)
 
     get_readable_text(log_path, dest_path)
     return True
 
+
 def update_readme():
     files = [f for f in os.listdir(output_dir) if f.endswith(".txt")]
     files.sort()
 
     readme_path = os.path.join(output_dir, "README.md")
+    project_label = PROJECT_LABELS.get(project_key, project_key)
     with open(readme_path, "w", encoding="utf-8") as out:
-        out.write("# Lịch sử trò chuyện - Dự án Easy OS (my_rust_os)\n\n")
-        out.write("Thư mục này chứa lịch sử tất cả các cuộc hội thoại giữa tôi và bạn từ trước đến nay, được xuất tự động dưới dạng tệp văn bản (`.txt`) để lưu trữ trong kho mã nguồn.\n\n")
-        out.write("## Danh sách các cuộc hội thoại\n\n")
-        out.write("| STT | Thời gian | Yêu cầu ban đầu | Tệp chi tiết |\n")
+        out.write(f"# Lich su tro chuong - Du an {project_label}\n\n")
+        out.write("Thu muc nay chua lich su tat ca cac cuoc hoi thoai giua toi va ban tu truoc den nay, duoc xuat tu dong dang tep van ban (`.txt`) de luu tru trong kho ma nguon.\n\n")
+        out.write("## Danh sach cac cuoc hoi thoai\n\n")
+        out.write("| STT | Thoi gian | Ye cau ban dau | Tep chi tiet |\n")
         out.write("| --- | --- | --- | --- |\n")
-        
+
         for idx, fname in enumerate(files, 1):
             fpath = os.path.join(output_dir, fname)
             m = re.match(r"^(\d{4}-\d{2}-\d{2})_(\d{2})(\d{2})(\d{2})_", fname)
@@ -162,7 +192,7 @@ def update_readme():
                 dt_str = f"{m.group(1)} {m.group(2)}:{m.group(3)}:{m.group(4)}"
             else:
                 dt_str = ""
-            
+
             initial_req = ""
             try:
                 with open(fpath, "r", encoding="utf-8", errors="ignore") as f:
@@ -181,24 +211,52 @@ def update_readme():
             out.write(f"| {idx} | {dt_str} | {initial_req} | [{fname}]({fname}) |\n")
     print(f"Updated {readme_path} with {len(files)} entries.")
 
+
+def detect_project(args):
+    """Xac dinh du'an dang lam viec.
+    Uu tien: --project > thu muc lam viec hien tai > bien truong duong an > mac dinh.
+    """
+    if args.project:
+        key = args.project.strip().lower()
+        if key in PROJECT_DIRS:
+            return key
+        print(f"Khong nhan duan '{args.project}'. Cac duan ho tro: {', '.join(PROJECT_DIRS.keys())}")
+        sys.exit(1)
+
+    cwd = os.getcwd().lower()
+    for key in PROJECT_DIRS:
+        if key in cwd:
+            return key
+
+    # Mac dinh neu khong xac dinh duoc: luu vao my_rust_os
+    return "my_rust_os"
+
+
 if __name__ == "__main__":
-    import sys
-    target_conv = sys.argv[1] if len(sys.argv) > 1 else None
+    parser = argparse.ArgumentParser(description="Xuat chat log tu brain ra tep txt theo du'an.")
+    parser.add_argument("target_conv", nargs="?", help="Ma cuoc hoi thoai can xuat (neu bo trong se xuat tat ca).")
+    parser.add_argument("--project", "-p", choices=list(PROJECT_DIRS.keys()),
+                        help="Chon du'an: my_rust_os, remote_desktop, p2p_website ...")
+    args = parser.parse_args()
+
+    project_key = detect_project(args)
+    output_dir = PROJECT_DIRS[project_key]
+    os.makedirs(output_dir, exist_ok=True)
 
     count = 0
-    if target_conv:
+    if args.target_conv:
         found = False
-        for b_dir in brain_dirs:
-            path = os.path.join(b_dir, target_conv)
+        for b_dir in BRAIN_DIRS:
+            path = os.path.join(b_dir, args.target_conv)
             if os.path.isdir(path):
-                if process_conversation(b_dir, target_conv):
+                if process_conversation(b_dir, args.target_conv):
                     count += 1
                     found = True
                     break
         if not found:
-            print(f"Conversation {target_conv} not found.")
+            print(f"Conversation {args.target_conv} not found.")
     else:
-        for b_dir in brain_dirs:
+        for b_dir in BRAIN_DIRS:
             if not os.path.exists(b_dir):
                 continue
             for item in os.listdir(b_dir):
@@ -206,6 +264,8 @@ if __name__ == "__main__":
                 if os.path.isdir(path):
                     if process_conversation(b_dir, item):
                         count += 1
-    
+
     update_readme()
+    print(f"Du'an: {PROJECT_LABELS.get(project_key, project_key)}")
+    print(f"Luu vao: {output_dir}")
     print(f"Done processing {count} conversations.")

@@ -4,6 +4,8 @@
 
 mod serial;
 mod rtc;
+mod timestamp;
+mod display;
 mod ramfs;
 mod vfs;
 mod fat32_fs;
@@ -154,6 +156,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     let mut mapper = memory::init(&boot_info.memory_regions, phys_mem_offset);
     serial_println!("[DEBUG] Memory init xong");
     log_info("He thong bo nhao ao + Frame Allocator da khoi tao");
+    display::init(boot_info, &mut mapper);
     power::init(boot_info);
     network::init(&mapper);
 
@@ -426,13 +429,15 @@ pub fn run_gui(boot_info: &'static mut BootInfo) -> ! {
     let fb = boot_info.framebuffer.as_mut().expect("Khong co Framebuffer!");
     let info = fb.info();
     let vram = fb.buffer_mut();
+    // display::init validated and mapped this contiguous VGA aperture at boot.
+    let vram = unsafe { core::slice::from_raw_parts_mut(vram.as_mut_ptr(), display::mapped_len(vram.len())) };
 
     let back_buf = unsafe { &mut *core::ptr::addr_of_mut!(BACK_BUFFER) };
     let mut canvas = GuiCanvas::new(vram, back_buf, info);
     let fs = vfs();
 
-    let screen_w = canvas.info.width;
-    let screen_h = canvas.info.height;
+    let mut screen_w = canvas.info.width;
+    let mut screen_h = canvas.info.height;
     let explorer = unsafe { &mut *core::ptr::addr_of_mut!(DESKTOP) };
     syscall::init_gui_stack_guard();
     explorer.init(screen_w, screen_h, fs);
@@ -463,6 +468,15 @@ pub fn run_gui(boot_info: &'static mut BootInfo) -> ! {
                 &mut need_input_only_redraw,
                 &mut need_cursor_redraw,
             );
+            if let Some((width, height)) = explorer.take_display_request() {
+                canvas.restore_cursor_bg();
+                let result = display::set_mode(&mut canvas, width, height);
+                explorer.finish_display_change(result, width, height);
+                screen_w = canvas.info.width;
+                screen_h = canvas.info.height;
+                ps2.set_screen_size(screen_w, screen_h);
+                need_window_redraw = true;
+            }
         }
 
         let clock_changed = explorer.poll_clock();
@@ -515,7 +529,7 @@ pub fn run_gui(boot_info: &'static mut BootInfo) -> ! {
                     .then(|| explorer.render_net_tray_only(&mut canvas));
                 canvas.draw_cursor(ps2.mouse_x, ps2.mouse_y);
 
-                // Copy vung thay doi len VRAM (Dirty-Rect)
+                // Present the scene's dirty rectangle; a mode change repaints it all.
                 canvas.present_rect(dx, dy, dw, dh);
                 if let Some((cx, cy, cw, ch)) = clock_rect {
                     canvas.present_rect(cx, cy, cw, ch);

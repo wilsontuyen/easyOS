@@ -197,6 +197,9 @@ impl FileSystem for Fat32Fs {
                 size: 0,
                 readonly: !self.writable,
                 parent: Inode::ROOT,
+                created: 0,
+                accessed: 0,
+                modified: 0,
             });
         }
         let e = self.get(inode)?;
@@ -206,6 +209,9 @@ impl FileSystem for Fat32Fs {
             size: e.size as u64,
             readonly: e.read_only || !self.writable,
             parent: self.parent_inode(e.parent)?,
+            created: e.created,
+            accessed: e.accessed,
+            modified: e.modified,
         })
     }
     fn readdir(

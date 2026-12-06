@@ -40,7 +40,7 @@ pub struct GuiCanvas {
 
 impl GuiCanvas {
     pub fn new(vram: &'static mut [u8], back_buf: &'static mut [u8], info: FrameBufferInfo) -> Self {
-        let active_len = vram.len().min(back_buf.len());
+        let active_len = vram.len().min(back_buf.len()).min(info.byte_len);
         Self {
             vram,
             back_buf,
@@ -157,6 +157,12 @@ impl GuiCanvas {
 
     pub fn text_width(text: &str) -> usize {
         text.chars().count() * get_raster_width(FontWeight::Regular, RasterHeight::Size16)
+    }
+
+    pub fn draw_text_clipped(&mut self, x: usize, y: usize, text: &str, fg: (u8,u8,u8), bg: (u8,u8,u8), width: usize) {
+        let cell = get_raster_width(FontWeight::Regular, RasterHeight::Size16);
+        let end = text.char_indices().nth(width / cell).map_or(text.len(), |(i, _)| i);
+        self.draw_text(x, y, &text[..end], fg, bg);
     }
 
     pub fn draw_text(&mut self, x: usize, y: usize, text: &str, fg: (u8, u8, u8), bg: (u8, u8, u8)) {

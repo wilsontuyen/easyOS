@@ -9,7 +9,7 @@ use crate::ps2::{InputEvent, KeyEvent};
 use crate::serial_println;
 
 const MENU_W: usize = 232;
-const MENU_H: usize = 186;
+const MENU_H: usize = 220;
 const PROP_W: usize = 448;
 const PROP_H: usize = 232;
 
@@ -50,6 +50,7 @@ pub enum ContextAction {
     ClearSelection,
     RefreshDesktop,
     RenameComputer,
+    DisplaySettings,
 }
 
 pub struct DesktopContextMenu {
@@ -135,6 +136,7 @@ impl DesktopContextMenu {
                 0 => Some(ContextAction::OpenIcon(DesktopIcon::MySystem)),
                 1 => Some(ContextAction::OpenIcon(DesktopIcon::EasyNote)),
                 2 => Some(ContextAction::OpenIcon(DesktopIcon::SystemLog)),
+                3 => Some(ContextAction::DisplaySettings),
                 _ => Some(ContextAction::RefreshDesktop),
             },
         }
@@ -184,11 +186,13 @@ impl DesktopContextMenu {
                 (true, true, None)
             }
             InputEvent::Key(KeyEvent::Down) => {
-                self.selected = (self.selected + 1) % 4;
+                let row_count = if is_icon { 4 } else { 5 };
+                self.selected = (self.selected + 1) % row_count;
                 (true, true, None)
             }
             InputEvent::Key(KeyEvent::Up) => {
-                self.selected = (self.selected + 3) % 4;
+                let row_count = if is_icon { 4 } else { 5 };
+                self.selected = (self.selected + row_count - 1) % row_count;
                 (true, true, None)
             }
             InputEvent::Key(KeyEvent::Home) => {
@@ -196,7 +200,8 @@ impl DesktopContextMenu {
                 (true, true, None)
             }
             InputEvent::Key(KeyEvent::End) => {
-                self.selected = 3;
+                let row_count = if is_icon { 4 } else { 5 };
+                self.selected = row_count - 1;
                 (true, true, None)
             }
             InputEvent::Key(KeyEvent::Enter) => {
@@ -207,7 +212,8 @@ impl DesktopContextMenu {
                 if (self.x..self.x + MENU_W).contains(&mx)
                     && (self.y..self.y + MENU_H).contains(&my)
                 {
-                    for row in 0..4 {
+                    let row_count = if is_icon { 4 } else { 5 };
+                    for row in 0..row_count {
                         let ry = Self::row_y(self.y, row, is_icon);
                         if (ry..ry + 30).contains(&my) && self.selected != row {
                             self.selected = row;
@@ -221,7 +227,8 @@ impl DesktopContextMenu {
                 if (self.x..self.x + MENU_W).contains(&mx)
                     && (self.y..self.y + MENU_H).contains(&my)
                 {
-                    for row in 0..4 {
+                    let row_count = if is_icon { 4 } else { 5 };
+                    for row in 0..row_count {
                         let ry = Self::row_y(self.y, row, is_icon);
                         if (ry..ry + 30).contains(&my) {
                             let action = self.activate(target, row);
@@ -277,23 +284,24 @@ impl DesktopContextMenu {
             canvas.fill_rect(self.x + 2, self.y + 2, MENU_W - 4, 30, (0x16, 0x2A, 0x47));
             canvas.draw_text(self.x + 14, self.y + 8, header, accent, (0x16, 0x2A, 0x47));
 
-            let items: [&str; 4] = match target {
-                ContextTarget::Icon(DesktopIcon::MySystem) => [
+            let items: &[&str] = match target {
+                ContextTarget::Icon(DesktopIcon::MySystem) => &[
                     "Mo (Open)",
                     "Mo cua so moi",
                     "Ten may",
                     "Thuoc tinh...",
                 ],
-                ContextTarget::Icon(_) => [
+                ContextTarget::Icon(_) => &[
                     "Mo (Open)",
                     "Mo cua so moi",
                     "Bo chon",
                     "Thuoc tinh...",
                 ],
-                ContextTarget::Desktop => [
+                ContextTarget::Desktop => &[
                     "Mo My System",
                     "Mo Easy Note",
                     "Mo System Log",
+                    "Cai dat man hinh...",
                     "Lam moi Desktop",
                 ],
             };

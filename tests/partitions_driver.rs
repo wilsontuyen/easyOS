@@ -1,4 +1,6 @@
 #![allow(dead_code)]
+#[path = "../kernel/src/timestamp.rs"]
+mod timestamp;
 #[path = "../kernel/src/block.rs"]
 mod block;
 #[path = "../kernel/src/fat32.rs"]
@@ -166,4 +168,34 @@ fn failed_format_never_publishes_a_partition() {
     })
     .unwrap();
     assert_eq!(count, 0);
+}
+
+#[test]
+fn volume_creation_timestamp_and_space_usage_are_persisted_and_read_only() {
+    let mut disk = Disk::new(128);
+    let p = partitions::create(&mut disk, 36, Code::parse("THICH1").unwrap()).unwrap();
+    let writes_before = disk.writes;
+    let created = partitions::read_created(&mut disk, p);
+    assert_ne!(created, 0, "newly created volume must record creation timestamp");
+    assert_eq!(disk.writes, writes_before, "reading volume creation timestamp must not write");
+
+    let vol = fat32::Volume::mount(&mut disk, p.start, p.sectors).unwrap();
+    let (total, used0, free0, cluster_bytes) = vol.space_usage(&mut disk).unwrap();
+    assert_eq!(disk.writes, writes_before, "space_usage must not modify disk");
+    assert_eq!(used0 + free0, total);
+    assert_eq!(used0, cluster_bytes as u64, "empty FAT32 volume uses 1 root cluster");
+
+    let mut f = vol.create(&mut disk, vol.root, "data.txt", false).unwrap();
+    vol.write_file(&mut disk, &mut f, &[b'X'; 600]).unwrap();
+    let writes_after_file = disk.writes;
+    let (total2, used1, free1, _) = vol.space_usage(&mut disk).unwrap();
+    assert_eq!(disk.writes, writes_after_file);
+    assert_eq!(total2, total);
+    assert_eq!(used1 + free1, total);
+    assert!(used1 > used0 && free1 < free0);
+
+    vol.remove(&mut disk, f).unwrap();
+    let (_, used2, free2, _) = vol.space_usage(&mut disk).unwrap();
+    assert_eq!(used2, used0);
+    assert_eq!(free2, free0);
 }

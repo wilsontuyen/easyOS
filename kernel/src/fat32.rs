@@ -87,9 +87,20 @@ pub struct Entry {
     pub parent: u32,
     pub slot: u32,
     pub lfn_slots: u8,
+    pub created: u64,
+    pub accessed: u64,
+    pub modified: u64,
     pub read_only: bool,
     short: [u8; 11],
 }
+fn fat_entry_timestamps(raw: &[u8; 32]) -> (u64, u64, u64) {
+    (
+        crate::timestamp::from_fat(u16_at(raw, 16), u16_at(raw, 14)),
+        crate::timestamp::from_fat(u16_at(raw, 18), 0),
+        crate::timestamp::from_fat(u16_at(raw, 24), u16_at(raw, 22)),
+    )
+}
+
 impl Entry {
     pub fn name(&self) -> &str {
         core::str::from_utf8(&self.name[..self.len]).unwrap_or("?")
@@ -166,6 +177,73 @@ impl Volume {
             return Err("Root FAT32 khong hop le.");
         }
         Ok(volume)
+    }
+
+    /// Read-only capacity query returning `(total_bytes, used_bytes, free_bytes, cluster_bytes)`.
+    pub fn space_usage(&self, disk: &mut impl BlockDevice) -> Result<(u64, u64, u64, u32)> {
+        let cluster_bytes = self.spc * 512;
+        let total_bytes = self.clusters as u64 * cluster_bytes as u64;
+        if self.fat_sectors > 2048 {
+            let mut b = [0; 512];
+            self.read(disk, 0, &mut b)?;
+            let info = u16_at(&b, 48) as u32;
+            if info > 0 && info < self.reserved {
+                self.read(disk, info, &mut b)?;
+                if u32_at(&b, 0) == 0x4161_5252 && u32_at(&b, 484) == 0x6141_7272 {
+                    let free = u32_at(&b, 488);
+                    if free <= self.clusters {
+                        let used = self.clusters - free;
+                        return Ok((
+                            total_bytes,
+                            used as u64 * cluster_bytes as u64,
+                            free as u64 * cluster_bytes as u64,
+                            cluster_bytes,
+                        ));
+                    }
+                }
+            }
+        }
+        let mut b = [0; 512];
+        let mut cached_sector = u32::MAX;
+        let mut free_clusters = 0u32;
+        for c in 2..self.clusters + 2 {
+            let sector = self.reserved + c / 128;
+            if cached_sector != sector {
+                self.read(disk, sector, &mut b)?;
+                cached_sector = sector;
+            }
+            if u32_at(&b, (c % 128 * 4) as usize) & 0x0fff_ffff == 0 {
+                free_clusters += 1;
+            }
+        }
+        let used_clusters = self.clusters.saturating_sub(free_clusters);
+        Ok((
+            total_bytes,
+            used_clusters as u64 * cluster_bytes as u64,
+            free_clusters as u64 * cluster_bytes as u64,
+            cluster_bytes,
+        ))
+    }
+
+    /// Read-only inspection of the FAT32 root directory's Volume Label entry (`attr & 0x08`)
+    /// creation/modification timestamp, or `0` if none is present.
+    pub fn volume_created(&self, disk: &mut impl BlockDevice) -> u64 {
+        for index in 0..64u32 {
+            let Ok(Some(raw)) = self.raw_entry(disk, self.root, index) else {
+                break;
+            };
+            if raw[0] == 0 {
+                break;
+            }
+            if raw[0] == 0xe5 || raw[11] == 0x0f {
+                continue;
+            }
+            if raw[11] & 0x08 != 0 {
+                let (cr, _, mo) = fat_entry_timestamps(&raw);
+                return if cr != 0 { cr } else { mo };
+            }
+        }
+        0
     }
 
     fn read(&self, disk: &mut impl BlockDevice, relative: u32, b: &mut Sector) -> Result<()> {
@@ -406,9 +484,16 @@ impl Volume {
                 parent: directory,
                 slot: index,
                 lfn_slots: 0,
+                created: 0,
+                accessed: 0,
+                modified: 0,
                 short: raw[..11].try_into().unwrap(),
                 read_only: raw[11] & 1 != 0,
             };
+            let (cr, ac, mo) = fat_entry_timestamps(&raw);
+            entry.created = cr;
+            entry.accessed = ac;
+            entry.modified = mo;
             if remaining == 0 && count != 0 && checksum(&entry.short) == sum {
                 entry.lfn_slots = count;
                 let mut fits = true;
@@ -586,11 +671,15 @@ impl Volume {
         put16(&mut raw, 20, (first >> 16) as u16);
         put16(&mut raw, 26, first as u16);
         put32(&mut raw, 28, size as u32);
+        let (date, time) = crate::timestamp::to_fat(crate::timestamp::now());
+        put16(&mut raw, 22, time);
+        put16(&mut raw, 24, date);
         self.write_entry(disk, entry.parent, entry.slot, &raw)?;
         disk.flush()?;
         let old = entry.cluster;
         entry.cluster = first;
         entry.size = size as u32;
+        entry.modified = crate::timestamp::from_fat(date, time);
         self.free_chain(disk, old)?;
         disk.flush()
     }
@@ -763,6 +852,12 @@ impl Volume {
         let mut raw = [0; 32];
         raw[..11].copy_from_slice(&short);
         raw[11] = if directory { 0x10 } else { 0x20 };
+        let (date, time) = crate::timestamp::to_fat(crate::timestamp::now());
+        put16(&mut raw, 14, time);
+        put16(&mut raw, 16, date);
+        put16(&mut raw, 18, date);
+        put16(&mut raw, 22, time);
+        put16(&mut raw, 24, date);
         put16(&mut raw, 20, (cluster >> 16) as u16);
         put16(&mut raw, 26, cluster as u16);
         self.write_entry(disk, parent, first + lfn_slots as u32, &raw)?;
@@ -776,6 +871,9 @@ impl Volume {
             parent,
             slot: first + lfn_slots as u32,
             lfn_slots,
+            created: crate::timestamp::from_fat(date, time),
+            accessed: crate::timestamp::from_fat(date, 0),
+            modified: crate::timestamp::from_fat(date, time),
             short,
             read_only: false,
         };
@@ -822,12 +920,15 @@ impl Volume {
         if entry.name() == name {
             return Ok(entry);
         }
+        let original = self.check_entry(disk, entry)?;
         let mut replacement = self.create(disk, entry.parent, name, entry.directory)?;
         let temporary = replacement.cluster;
         let mut raw = self.check_entry(disk, replacement)?;
         put16(&mut raw, 20, (entry.cluster >> 16) as u16);
         put16(&mut raw, 26, entry.cluster as u16);
         put32(&mut raw, 28, entry.size);
+        raw[13..20].copy_from_slice(&original[13..20]);
+        raw[22..26].copy_from_slice(&original[22..26]);
         self.write_entry(disk, replacement.parent, replacement.slot, &raw)?;
         disk.flush()?;
         self.unlink(disk, entry)?;
@@ -835,6 +936,9 @@ impl Volume {
         disk.flush()?;
         replacement.cluster = entry.cluster;
         replacement.size = entry.size;
+        replacement.created = entry.created;
+        replacement.accessed = entry.accessed;
+        replacement.modified = entry.modified;
         Ok(replacement)
     }
 }

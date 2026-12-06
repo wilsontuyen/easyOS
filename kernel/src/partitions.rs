@@ -252,6 +252,31 @@ pub fn read_code(d: &mut impl BlockDevice, p: Partition) -> Result<Option<Code>>
     Ok(Some(Code::parse(name)?))
 }
 
+pub fn read_created(d: &mut impl BlockDevice, p: Partition) -> u64 {
+    let mut boot = [0; 512];
+    if d.read(p.start as u64, &mut boot).is_err() {
+        return 0;
+    }
+    if u16::from_le_bytes([boot[14], boot[15]]) >= 3 {
+        let mut b = [0; 512];
+        if d.read(p.start as u64 + 2, &mut b).is_ok()
+            && &b[..8] == b"EASYVOL1"
+            && crc32(&b[..508]) == get(&b, 508)
+        {
+            if let Ok(bytes) = b[40..48].try_into() {
+                let ts = u64::from_le_bytes(bytes);
+                if ts != 0 {
+                    return ts;
+                }
+            }
+        }
+    }
+    if let Ok(vol) = crate::fat32::Volume::mount(d, p.start, p.sectors) {
+        return vol.volume_created(d);
+    }
+    0
+}
+
 #[derive(Clone, Copy)]
 pub struct Space {
     pub ebr: u32,
@@ -375,6 +400,8 @@ pub fn create(d: &mut impl BlockDevice, mib: u32, code: Code) -> Result<Partitio
     metadata[..8].copy_from_slice(b"EASYVOL1");
     metadata[8] = code.text().len() as u8;
     metadata[9..9 + code.text().len()].copy_from_slice(code.text().as_bytes());
+    let created = crate::timestamp::now();
+    metadata[40..48].copy_from_slice(&created.to_le_bytes());
     let crc = crc32(&metadata[..508]);
     put(&mut metadata, 508, crc);
     d.write(p.start as u64 + 2, &metadata)?;

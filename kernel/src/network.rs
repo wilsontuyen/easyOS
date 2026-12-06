@@ -43,6 +43,10 @@ pub fn smb_status() -> crate::smb::SmbStatus {
     SMB.lock().status()
 }
 
+pub fn smb_failure_details() -> Option<crate::smb::ProtocolReply> {
+    SMB.lock().failure_details()
+}
+
 pub fn smb_target_ip() -> [u8; 4] {
     SMB.lock().target_ip()
 }

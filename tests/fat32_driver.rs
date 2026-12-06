@@ -1,4 +1,6 @@
 #![allow(dead_code)]
+#[path = "../kernel/src/timestamp.rs"]
+mod timestamp;
 #[path = "../kernel/src/block.rs"]
 mod block;
 #[path = "../kernel/src/fat32.rs"]
@@ -80,22 +82,28 @@ fn folders_long_names_save_remount_rename_delete_and_boundary() {
     let before = d.bytes[..2048 * 512].to_vec();
     let after = d.bytes[(2048 + 73728) * 512..].to_vec();
     let folder = v.create(&mut d, v.root, "My Documents", true).unwrap();
+    assert_ne!(folder.created, 0);
     let mut file = v
         .create(&mut d, folder.cluster, "a long filename.txt", false)
         .unwrap();
     v.write_file(&mut d, &mut file, b"persistent content")
         .unwrap();
     v.write_file(&mut d, &mut file, b"updated").unwrap();
+    let timestamps = (file.created, file.accessed, file.modified);
     let v = Volume::mount(&mut d, 2048, 73728).unwrap();
     let dir = entries(v, &mut d, v.root)[0];
     assert_eq!(dir.name(), "My Documents");
     let file = entries(v, &mut d, dir.cluster)[0];
     assert_eq!(file.name(), "a long filename.txt");
+    assert_eq!((file.created, file.accessed, file.modified), timestamps);
     let mut b = [0; 512];
     assert_eq!(v.read_file(&mut d, file, &mut b).unwrap(), 7);
     assert_eq!(&b[..7], b"updated");
     assert!(v.remove(&mut d, dir).is_err());
     let file = v.rename(&mut d, file, "renamed.txt").unwrap();
+    assert_eq!((file.created, file.accessed, file.modified), timestamps);
+    let reloaded = entries(v, &mut d, dir.cluster)[0];
+    assert_eq!((reloaded.created, reloaded.accessed, reloaded.modified), timestamps);
     assert_eq!(entries(v, &mut d, dir.cluster)[0].name(), "renamed.txt");
     assert_eq!(v.read_file(&mut d, file, &mut b).unwrap(), 7);
     v.remove(&mut d, file).unwrap();

@@ -3,6 +3,8 @@
 macro_rules! serial_println {
     ($($args:tt)*) => {{}};
 }
+#[path = "../kernel/src/timestamp.rs"]
+mod timestamp;
 #[path = "../kernel/src/block.rs"]
 mod block;
 #[path = "../kernel/src/fat32.rs"]
@@ -208,6 +210,22 @@ fn dir_from(fs: &mut Vfs, root: NodeId) -> NodeId {
     fs.resolve_directory(root, "Projects").unwrap()
 }
 
+#[test]
+fn properties_summary_counts_nested_content_and_rejects_stale_nodes() {
+    let mut fs = filesystem();
+    let folder = fs.create(NodeId::ROOT,"parent",true).unwrap();
+    let nested = fs.create(folder,"nested",true).unwrap();
+    let file = fs.create(nested,"data.txt",false).unwrap();
+    fs.write_file(file,b"hello").unwrap();
+    let before = fs.stat(file).unwrap();
+    assert!(before.created > 1_700_000_000);
+    assert!(before.modified >= before.created);
+    assert_eq!(fs.subtree_summary(folder).unwrap(),(5,1,1));
+    assert_eq!(fs.subtree_summary(file).unwrap(),(5,1,0));
+    fs.delete_node(folder).unwrap();
+    assert!(fs.subtree_summary(folder).is_err());
+}
+
 struct DeviceFs;
 impl FileSystem for DeviceFs {
     fn root(&self) -> Inode {
@@ -221,6 +239,9 @@ impl FileSystem for DeviceFs {
                 size: 0,
                 readonly: true,
                 parent: Inode::ROOT,
+                created: 0,
+                accessed: 0,
+                modified: 0,
             })
         } else if id
             == (Inode {
@@ -234,6 +255,9 @@ impl FileSystem for DeviceFs {
                 size: 9,
                 readonly: true,
                 parent: Inode::ROOT,
+                created: 0,
+                accessed: 0,
+                modified: 0,
             })
         } else {
             Err("bad device inode")

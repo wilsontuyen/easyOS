@@ -69,6 +69,12 @@ static mut PS2_QUEUE_TAIL: usize = 0;
 static mut PS2_QUEUE_COUNT: usize = 0;
 
 impl Ps2Controller {
+    pub fn set_screen_size(&mut self, width: usize, height: usize) {
+        self.screen_w = width;
+        self.screen_h = height;
+        self.mouse_x = self.mouse_x.min(width.saturating_sub(1));
+        self.mouse_y = self.mouse_y.min(height.saturating_sub(1));
+    }
     pub fn new(screen_w: usize, screen_h: usize) -> Self {
         let mut ctrl = Self {
             shift_pressed: false,
@@ -496,10 +502,19 @@ impl Ps2Controller {
             0x01 => Some(KeyEvent::Esc),
             code => {
                 let ascii = match code {
-                    0x02 => '1', 0x03 => '2', 0x04 => '3', 0x05 => '4', 0x06 => '5',
-                    0x07 => '6', 0x08 => '7', 0x09 => '8', 0x0A => '9', 0x0B => '0',
+                    0x02 => if self.shift_pressed { '!' } else { '1' },
+                    0x03 => if self.shift_pressed { '@' } else { '2' },
+                    0x04 => if self.shift_pressed { '#' } else { '3' },
+                    0x05 => if self.shift_pressed { '$' } else { '4' },
+                    0x06 => if self.shift_pressed { '%' } else { '5' },
+                    0x07 => if self.shift_pressed { '^' } else { '6' },
+                    0x08 => if self.shift_pressed { '&' } else { '7' },
+                    0x09 => if self.shift_pressed { '*' } else { '8' },
+                    0x0A => if self.shift_pressed { '(' } else { '9' },
+                    0x0B => if self.shift_pressed { ')' } else { '0' },
                     0x0C => if self.shift_pressed { '_' } else { '-' },
                     0x0D => if self.shift_pressed { '+' } else { '=' },
+                    0x0F => '\t',
                     0x10 => 'q', 0x11 => 'w', 0x12 => 'e', 0x13 => 'r', 0x14 => 't',
                     0x15 => 'y', 0x16 => 'u', 0x17 => 'i', 0x18 => 'o', 0x19 => 'p',
                     0x1A => if self.shift_pressed { '{' } else { '[' },

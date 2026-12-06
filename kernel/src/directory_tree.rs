@@ -91,6 +91,8 @@ pub enum Action {
     Open(NodeId),
     OpenDrive(DriveRef),
     ExpandDrive(DriveRef),
+    ContextNode(NodeId, usize, usize),
+    ContextDrive(DriveRef, usize, usize),
 }
 
 pub struct DirectoryTree {
@@ -490,22 +492,46 @@ impl DirectoryTree {
     }
 
     pub fn handle(&mut self, event: InputEvent, x: usize, y: usize, w: usize, h: usize) -> Action {
-        if matches!(event, InputEvent::MouseLeftUp(_, _)) {
-            self.scroll.on_up();
-            return Action::None;
-        }
-        let InputEvent::MouseLeftClick(mx, my) = event else {
-            return Action::None;
+        let (mx, my, is_right) = match event {
+            InputEvent::MouseLeftUp(_, _) => {
+                self.scroll.on_up();
+                return Action::None;
+            }
+            InputEvent::MouseLeftClick(mx, my) => (mx, my, false),
+            InputEvent::MouseRightClick(mx, my) => (mx, my, true),
+            _ => return Action::None,
         };
         let width = width(w);
         if width == 0
             || !(x + 14..x + 14 + width).contains(&mx)
             || !(y + 112..y + h - 48).contains(&my)
         {
-            self.last_peer_click = None;
+            if !is_right {
+                self.last_peer_click = None;
+            }
             return Action::None;
         }
         let rows = Self::page_rows(h);
+        if is_right {
+            let sb_x = x + 14 + width.saturating_sub(15);
+            if mx >= sb_x || my < y + 116 || my >= y + h - 76 {
+                return Action::Consumed;
+            }
+            let visible = (my - (y + 116)) / ROW_H;
+            let global_idx = self.start + visible;
+            if visible >= rows || global_idx >= self.total || global_idx < self.window_start {
+                return Action::Consumed;
+            }
+            let local_idx = global_idx - self.window_start;
+            if local_idx >= self.len {
+                return Action::Consumed;
+            }
+            return match self.rows[local_idx].kind {
+                RowKind::Node(id) => Action::ContextNode(id, mx, my),
+                RowKind::Unmounted(dref) => Action::ContextDrive(dref, mx, my),
+                _ => Action::Consumed,
+            };
+        }
         let sb_x = x + 14 + width.saturating_sub(15);
         if let Some(next) =
             self.scroll

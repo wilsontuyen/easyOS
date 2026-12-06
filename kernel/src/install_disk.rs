@@ -950,10 +950,25 @@ impl Job {
                     };
                     buffer.fill(0);
                     if c == 0 {
+                        let now = crate::timestamp::now();
+                        let (date, time) = crate::timestamp::to_fat(now);
+                        let tenths = if now == 0 { 0 } else { ((now % 2) * 100) as u8 };
                         buffer[..11].copy_from_slice(&label);
                         buffer[11] = 0x08;
+                        buffer[13] = tenths;
+                        put16(&mut buffer, 14, time);
+                        put16(&mut buffer, 16, date);
+                        put16(&mut buffer, 18, date);
+                        put16(&mut buffer, 22, time);
+                        put16(&mut buffer, 24, date);
                         buffer[32..43].copy_from_slice(b"README  TXT");
                         buffer[32 + 11] = 0x20;
+                        buffer[32 + 13] = tenths;
+                        put16(&mut buffer, 32 + 14, time);
+                        put16(&mut buffer, 32 + 16, date);
+                        put16(&mut buffer, 32 + 18, date);
+                        put16(&mut buffer, 32 + 22, time);
+                        put16(&mut buffer, 32 + 24, date);
                         put16(&mut buffer, 32 + 26, 3);
                         put32(&mut buffer, 32 + 28, readme.len() as u32);
                     } else if c == layout.cluster_sectors as u64 {

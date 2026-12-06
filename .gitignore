@@ -4,4 +4,7 @@
 
 # Không commit thư mục log (ghi tạm thời, có timestamps)
 Logs/
+
+# Không commit chat log (du lieu hoi thoai tam thoi, co timestamps)
+conversations/
 /tests/__pycache__/

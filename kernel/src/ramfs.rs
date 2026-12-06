@@ -1,4 +1,5 @@
 //! RAM-only backend. No block driver or FAT metadata is stored here.
+use crate::timestamp::now;
 use crate::vfs::{FileSystem, Inode, Name, Result, Stat};
 const NODES: usize = 64;
 const PAGES: usize = 128;
@@ -11,6 +12,9 @@ struct Node {
     parent: Inode,
     directory: bool,
     size: u64,
+    created: u64,
+    accessed: u64,
+    modified: u64,
     first: Option<usize>,
 }
 impl Node {
@@ -21,6 +25,9 @@ impl Node {
         parent: Inode::ROOT,
         directory: false,
         size: 0,
+        created: 0,
+        accessed: 0,
+        modified: 0,
         first: None,
     };
 }
@@ -49,6 +56,7 @@ impl RamFs {
         }
     }
     pub fn initialize(&mut self) {
+        let now = now();
         self.nodes[0] = Node {
             used: true,
             generation: 1,
@@ -56,6 +64,9 @@ impl RamFs {
             parent: Inode::ROOT,
             directory: true,
             size: 0,
+            created: now,
+            accessed: now,
+            modified: now,
             first: None,
         };
     }
@@ -136,6 +147,7 @@ impl RamFs {
         }
         self.free_chain(at);
         self.nodes[inode.index].size = size;
+        self.nodes[inode.index].modified = now();
         if size > node.size {
             let mut offset = node.size;
             let zero = [0; PAGE_SIZE];
@@ -179,6 +191,9 @@ impl FileSystem for RamFs {
             size: n.size,
             readonly: false,
             parent: n.parent,
+            created: n.created,
+            accessed: n.accessed,
+            modified: n.modified,
         })
     }
     fn readdir(
@@ -215,6 +230,7 @@ impl FileSystem for RamFs {
             .find(|&i| !self.nodes[i].used)
             .ok_or("RAMFS da het inode.")?;
         let generation = self.nodes[index].generation.wrapping_add(1).max(1);
+        let now = now();
         self.nodes[index] = Node {
             used: true,
             generation,
@@ -222,6 +238,9 @@ impl FileSystem for RamFs {
             parent,
             directory,
             size: 0,
+            created: now,
+            accessed: now,
+            modified: now,
             first: None,
         };
         Ok(Inode { index, generation })
@@ -288,6 +307,7 @@ impl FileSystem for RamFs {
             position = 0;
             at = page.next;
         }
+        self.nodes[inode.index].accessed = now();
         Ok(count)
     }
     fn write_at(&mut self, inode: Inode, offset: u64, data: &[u8]) -> Result<usize> {

@@ -3,15 +3,68 @@
 
 use crate::netwire::{checksum, FRAME_SIZE};
 
+#[cfg(test)]
+mod wire_regressions {
+    use super::*;
+
+    #[test]
+    fn pipe_transceive_fields_match_ms_smb2_for_bind_and_enumeration() {
+        let mut client = SmbClient::new();
+        client.target_ip = [192,168,1,20];
+        client.file_id = [0x37;16];
+        for bind in [true,false] {
+            if bind { client.prepare_rpc_bind(); } else { client.prepare_rpc_share_enum(); }
+            let smb = &client.tx_pdu[4..client.tx_pdu_len];
+            assert_eq!(u16::from_le_bytes(smb[12..14].try_into().unwrap()),11);
+            let ioctl = &smb[64..];
+            assert_eq!(u16::from_le_bytes(ioctl[..2].try_into().unwrap()),57);
+            assert_eq!(read_u32_le(ioctl,4),Some(0x0011c017));
+            assert_eq!(&ioctl[8..24],&[0x37;16]);
+            assert_eq!(read_u32_le(ioctl,24),Some(120));
+            let count = read_u32_le(ioctl,28).unwrap() as usize;
+            assert_eq!(120+count,smb.len());
+            assert_eq!(read_u32_le(ioctl,32),Some(0)); // MaxInputResponse
+            assert_eq!(read_u32_le(ioctl,36),Some(0)); // OutputOffset
+            assert_eq!(read_u32_le(ioctl,40),Some(0)); // OutputCount MUST be zero
+            assert_eq!(read_u32_le(ioctl,44),Some(14336));
+            assert_eq!(read_u32_le(ioctl,48),Some(1)); // SMB2_0_IOCTL_IS_FSCTL
+            assert_eq!(read_u32_le(ioctl,52),Some(0));
+            assert_eq!(smb[122],if bind {11} else {0}); // RPC packet type
+        }
+    }
+
+    #[test]
+    fn server_ntstatus_keeps_failed_command_and_stage_for_diagnostics() {
+        for status in [0xc00000bb_u32,0xc000000d,0xc0000001] {
+            let mut client = SmbClient::new();
+            client.step = Step::RpcBind;
+            client.status = SmbStatus::Connecting;
+            client.rx_stream_len = 76;
+            client.rx_stream[3] = 72;
+            client.rx_stream[4..8].copy_from_slice(b"\xfeSMB");
+            client.rx_stream[12..16].copy_from_slice(&status.to_le_bytes());
+            client.rx_stream[16..18].copy_from_slice(&11u16.to_le_bytes());
+            client.rx_stream[20] = 1;
+            assert!(client.handle_smb2_response([0;6],0));
+            assert!(matches!(client.status(),SmbStatus::Error(_)));
+            assert_eq!(client.failure_details(),Some(ProtocolReply {
+                stage: "RPC_BIND", command:11, status,
+            }));
+            client.request_shares([192,168,1,20],1);
+            assert_eq!(client.failure_details(),None);
+        }
+    }
+}
+
 pub const MAX_SHARES: usize = 32;
 pub const MAX_REMOTE_ENTRIES: usize = 64;
 pub const MAX_SHARE_NAME: usize = 48;
 pub const MAX_REMARK: usize = 48;
 pub const MAX_PATH_LEN: usize = 160;
-pub const MAX_CRED_LEN: usize = 32;
+pub const MAX_CRED_LEN: usize = 128;
 pub const FILE_PREVIEW_CAP: usize = 512;
 const RX_STREAM_CAP: usize = 16384;
-const TX_PDU_CAP: usize = 1024;
+const TX_PDU_CAP: usize = 4096;
 const SMB_PORT: u16 = 445;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -271,7 +324,7 @@ pub fn hmac_md5_slices(key: &[u8], parts: &[&[u8]]) -> [u8; 16] {
         opad[i] ^= k_pad[i];
     }
 
-    let mut buf = [0u8; 1024];
+    let mut buf = [0u8; 4096];
     buf[..64].copy_from_slice(&ipad);
     let mut pos = 64;
     for part in parts {
@@ -401,47 +454,48 @@ pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
 // ============================================================================
 
 fn encode_utf16le_ascii(src: &[u8], upper: bool, out: &mut [u8]) -> usize {
+    let Ok(text) = core::str::from_utf8(src) else {
+        return 0;
+    };
     let mut pos = 0;
-    for &b in src {
-        if pos + 2 > out.len() {
-            break;
+    for ch in text.chars() {
+        let mut push = |c: char| {
+            for unit in c.encode_utf16(&mut [0u16; 2]).iter() {
+                if pos + 2 > out.len() {
+                    return;
+                }
+                out[pos..pos + 2].copy_from_slice(&unit.to_le_bytes());
+                pos += 2;
+            }
+        };
+        if upper {
+            for c in ch.to_uppercase() {
+                push(c);
+            }
+        } else {
+            push(ch);
         }
-        let c = if upper { b.to_ascii_uppercase() } else { b };
-        out[pos] = c;
-        out[pos + 1] = 0;
-        pos += 2;
     }
     pos
 }
 
 fn decode_utf16le(src: &[u8], out: &mut [u8]) -> usize {
     let mut pos = 0;
-    for pair in src.chunks_exact(2) {
-        let code = u16::from_le_bytes([pair[0], pair[1]]);
-        if code == 0 {
+    let units = src
+        .chunks_exact(2)
+        .map(|p| u16::from_le_bytes([p[0], p[1]]));
+    for ch in core::char::decode_utf16(units) {
+        let ch = ch.unwrap_or('\u{fffd}');
+        if ch == '\0' {
             break;
         }
-        let ch = if (0x20..0x7f).contains(&code) {
-            code as u8
-        } else if (0x80..=0xff).contains(&code) {
-            // Encode Latin-1 into UTF-8 so GuiCanvas can render common European/Latin-1 chars
-            if let Some(c) = char::from_u32(code as u32) {
-                let mut tmp = [0u8; 4];
-                let s = c.encode_utf8(&mut tmp);
-                if pos + s.len() <= out.len() {
-                    out[pos..pos + s.len()].copy_from_slice(s.as_bytes());
-                    pos += s.len();
-                }
-                continue;
-            }
-            b'?'
-        } else {
-            b'?'
-        };
-        if pos < out.len() {
-            out[pos] = ch;
-            pos += 1;
+        let mut tmp = [0u8; 4];
+        let bytes = ch.encode_utf8(&mut tmp).as_bytes();
+        if pos + bytes.len() > out.len() {
+            break;
         }
+        out[pos..pos + bytes.len()].copy_from_slice(bytes);
+        pos += bytes.len();
     }
     pos
 }
@@ -479,12 +533,12 @@ pub fn build_spnego_ntlm_negotiate(out: &mut [u8]) -> usize {
     ntlm[0..8].copy_from_slice(b"NTLMSSP\0");
     ntlm[8..12].copy_from_slice(&1u32.to_le_bytes());
     //UNICODE | REQUEST_TARGET | NTLM | ALWAYS_SIGN | EXTENDED_SESSIONSECURITY | 128 | 56
-    let flags: u32 = 0xa008_8205;
+    let flags: u32 = 0xa088_8205;
     ntlm[12..16].copy_from_slice(&flags.to_le_bytes());
 
     const MECH_LIST: [u8; 16] = [
-        0xa0, 0x0e, 0x30, 0x0c, 0x06, 0x0a, 0x2b, 0x06,
-        0x01, 0x04, 0x01, 0x82, 0x37, 0x02, 0x02, 0x0a,
+        0xa0, 0x0e, 0x30, 0x0c, 0x06, 0x0a, 0x2b, 0x06, 0x01, 0x04, 0x01, 0x82, 0x37, 0x02, 0x02,
+        0x0a,
     ];
     const SPNEGO_OID: [u8; 8] = [0x06, 0x06, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x02];
 
@@ -513,50 +567,108 @@ pub fn build_spnego_ntlm_negotiate(out: &mut [u8]) -> usize {
 pub struct NtlmChallenge {
     pub flags: u32,
     pub server_challenge: [u8; 8],
-    pub target_info: [u8; 320],
+    pub target_info: [u8; 512],
+    pub raw: [u8; 1024],
+    pub raw_len: usize,
     pub target_info_len: usize,
     pub timestamp: Option<[u8; 8]>,
 }
 
+fn ntlm_token(blob: &[u8], depth: u8) -> Option<&[u8]> {
+    if blob.starts_with(b"NTLMSSP\0") {
+        return Some(blob);
+    }
+    if depth == 0 {
+        return None;
+    }
+    let mut pos = 0;
+    while pos < blob.len() {
+        let tag = *blob.get(pos)?;
+        let first = *blob.get(pos + 1)?;
+        pos += 2;
+        let len = if first & 0x80 == 0 {
+            first as usize
+        } else {
+            let count = (first & 0x7f) as usize;
+            if count == 0 || count > 2 {
+                return None;
+            }
+            let mut len = 0usize;
+            for &b in blob.get(pos..pos + count)? {
+                len = len * 256 + b as usize;
+            }
+            pos += count;
+            len
+        };
+        let value = blob.get(pos..pos.checked_add(len)?)?;
+        if tag == 4 && value.starts_with(b"NTLMSSP\0") {
+            return Some(value);
+        }
+        if tag & 0x20 != 0 {
+            if let Some(token) = ntlm_token(value, depth - 1) {
+                return Some(token);
+            }
+        }
+        pos += len;
+    }
+    None
+}
+
 pub fn parse_ntlm_challenge(blob: &[u8]) -> Option<NtlmChallenge> {
-    let start = blob.windows(8).position(|w| w == b"NTLMSSP\0")?;
-    let msg = blob.get(start..)?;
+    let msg = ntlm_token(blob, 8)?;
     if msg.len() < 32 || u32::from_le_bytes(msg.get(8..12)?.try_into().ok()?) != 2 {
         return None;
     }
     let flags = u32::from_le_bytes(msg.get(20..24)?.try_into().ok()?);
     let server_challenge: [u8; 8] = msg.get(24..32)?.try_into().ok()?;
-    let mut target_info = [0u8; 320];
+    if msg.len() > 1024 {
+        return None;
+    }
+    let mut raw = [0u8; 1024];
+    raw[..msg.len()].copy_from_slice(msg);
+    let mut target_info = [0u8; 512];
     let mut target_info_len = 0usize;
     let mut timestamp = None;
 
-    if flags & 0x0080_0000 != 0 && msg.len() >= 48 {
+    if flags & 0x0080_0000 != 0 {
         let ti_len = u16::from_le_bytes(msg.get(40..42)?.try_into().ok()?) as usize;
         let ti_off = u32::from_le_bytes(msg.get(44..48)?.try_into().ok()?) as usize;
-        if let Some(ti) = msg.get(ti_off..ti_off.checked_add(ti_len)?) {
-            if ti.len() <= target_info.len() {
-                target_info[..ti.len()].copy_from_slice(ti);
-                target_info_len = ti.len();
-                let mut cur = 0;
-                while cur + 4 <= ti.len() {
-                    let av_id = u16::from_le_bytes([ti[cur], ti[cur + 1]]);
-                    let av_len = u16::from_le_bytes([ti[cur + 2], ti[cur + 3]]) as usize;
-                    cur += 4;
-                    if av_id == 0 {
-                        break;
-                    }
-                    if av_id == 7 && av_len == 8 && cur + 8 <= ti.len() {
-                        let mut ts = [0u8; 8];
-                        ts.copy_from_slice(&ti[cur..cur + 8]);
-                        timestamp = Some(ts);
-                    }
-                    cur = cur.saturating_add(av_len);
+        if ti_len > target_info.len() || ti_off < 48 {
+            return None;
+        }
+        let ti = msg.get(ti_off..ti_off.checked_add(ti_len)?)?;
+        target_info[..ti.len()].copy_from_slice(ti);
+        target_info_len = ti.len();
+        let mut cur = 0;
+        let mut terminated = ti.is_empty();
+        while cur + 4 <= ti.len() {
+            let av_id = u16::from_le_bytes([ti[cur], ti[cur + 1]]);
+            let av_len = u16::from_le_bytes([ti[cur + 2], ti[cur + 3]]) as usize;
+            cur += 4;
+            let value = ti.get(cur..cur.checked_add(av_len)?)?;
+            if av_id == 0 {
+                if av_len != 0 || cur != ti.len() {
+                    return None;
                 }
+                terminated = true;
+                break;
             }
+            if av_id == 7 {
+                timestamp = Some(value.try_into().ok()?);
+            }
+            if av_id == 6 && av_len != 4 {
+                return None;
+            }
+            cur += av_len;
+        }
+        if !terminated {
+            return None;
         }
     }
 
     Some(NtlmChallenge {
+        raw,
+        raw_len: msg.len(),
         flags,
         server_challenge,
         target_info,
@@ -576,12 +688,13 @@ pub fn build_spnego_ntlm_auth(
     client_nonce: [u8; 8],
     out: &mut [u8],
 ) -> (usize, [u8; 16]) {
-    let mut type3 = [0u8; 768];
+    let mut type3 = [0u8; 2048];
     type3[0..8].copy_from_slice(b"NTLMSSP\0");
     type3[8..12].copy_from_slice(&3u32.to_le_bytes());
 
     let mut session_key = [0u8; 16];
-    let mut cursor = 64usize; // Fixed 64-byte NTLMSSP Type 3 header (no OS Version field)
+    // Reserve Version (zero when not negotiated) and MIC, per MS-NLMP 2.2.1.3.
+    let mut cursor = if anonymous { 64usize } else { 88usize };
 
     let put_sec_buf = |hdr: &mut [u8], hdr_off: usize, offset: usize, len: usize| {
         hdr[hdr_off..hdr_off + 2].copy_from_slice(&(len as u16).to_le_bytes());
@@ -601,31 +714,58 @@ pub fn build_spnego_ntlm_auth(
         let flags = (challenge.flags & 0xa088_8205) | 0x0000_0800;
         type3[60..64].copy_from_slice(&flags.to_le_bytes());
     } else {
-        let mut dom_u16 = [0u8; 64];
+        let mut dom_u16 = [0u8; 512];
         let dom_len = encode_utf16le_ascii(domain, false, &mut dom_u16);
-        let mut user_u16 = [0u8; 64];
+        let mut user_u16 = [0u8; 512];
         let user_len = encode_utf16le_ascii(username, false, &mut user_u16);
-        let mut user_upper_u16 = [0u8; 64];
+        let mut user_upper_u16 = [0u8; 512];
         let user_upper_len = encode_utf16le_ascii(username, true, &mut user_upper_u16);
-        let mut pass_u16 = [0u8; 64];
+        let mut pass_u16 = [0u8; 512];
         let pass_len = encode_utf16le_ascii(password, false, &mut pass_u16);
         let mut wks_u16 = [0u8; 32];
         let wks_len = encode_utf16le_ascii(b"EASYOS", false, &mut wks_u16);
 
         let nt_hash = md4(&pass_u16[..pass_len]);
-        let response_key_nt =
-            hmac_md5_slices(&nt_hash, &[&user_upper_u16[..user_upper_len], &dom_u16[..dom_len]]);
+        let response_key_nt = hmac_md5_slices(
+            &nt_hash,
+            &[&user_upper_u16[..user_upper_len], &dom_u16[..dom_len]],
+        );
 
         // Construct NTLMv2 temp client blob
-        let mut temp = [0u8; 384];
+        let mut temp = [0u8; 576];
         temp[0] = 1;
         temp[1] = 1;
-        let ts = challenge.timestamp.unwrap_or([0x00, 0x80, 0x3e, 0xd5, 0xde, 0xb1, 0xd9, 0x01]);
+        let ts = challenge.timestamp.unwrap_or_else(|| {
+            ((crate::timestamp::now() + 11_644_473_600) * 10_000_000).to_le_bytes()
+        });
         temp[8..16].copy_from_slice(&ts);
         temp[16..24].copy_from_slice(&client_nonce);
-        let ti_len = challenge.target_info_len;
+        let mut ti_len = challenge.target_info_len;
         temp[28..28 + ti_len].copy_from_slice(&challenge.target_info[..ti_len]);
-        let temp_len = 28 + ti_len + 4; // +4 trailing zero bytes
+        if ti_len == 0 {
+            ti_len = 4;
+        } // MsvAvEOL
+        let mut cur = 0;
+        let mut flags_found = false;
+        while cur + 4 <= ti_len {
+            let id = u16::from_le_bytes([temp[28 + cur], temp[29 + cur]]);
+            let len = u16::from_le_bytes([temp[30 + cur], temp[31 + cur]]) as usize;
+            if id == 0 {
+                break;
+            }
+            if id == 6 {
+                temp[32 + cur] |= 2; // MsvAvFlags: MIC present
+                flags_found = true;
+            }
+            cur += 4 + len;
+        }
+        if !flags_found {
+            let pos = 28 + ti_len - 4;
+            temp[pos..pos + 8].copy_from_slice(&[6, 0, 4, 0, 2, 0, 0, 0]);
+            temp[pos + 8..pos + 12].fill(0);
+            ti_len += 8;
+        }
+        let temp_len = 28 + ti_len + 4;
 
         let nt_proof = hmac_md5_slices(
             &response_key_nt,
@@ -676,6 +816,23 @@ pub fn build_spnego_ntlm_auth(
         type3[60..64].copy_from_slice(&flags.to_le_bytes());
     }
 
+    if !anonymous {
+        let mut negotiate = [0u8; 96];
+        let n = build_spnego_ntlm_negotiate(&mut negotiate);
+        let start = negotiate[..n]
+            .windows(8)
+            .position(|w| w == b"NTLMSSP\0")
+            .unwrap();
+        let mic = hmac_md5_slices(
+            &session_key,
+            &[
+                &negotiate[start..n],
+                &challenge.raw[..challenge.raw_len],
+                &type3[..cursor],
+            ],
+        );
+        type3[72..88].copy_from_slice(&mic);
+    }
     let ntlm_slice = &type3[..cursor];
     let oct_len = 1 + der_len_size(ntlm_slice.len()) + ntlm_slice.len();
     let a2_len = 1 + der_len_size(oct_len) + oct_len;
@@ -975,6 +1132,30 @@ enum Step {
     Done,
 }
 
+impl Step {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Negotiate => "NEGOTIATE",
+            Self::SessionSetup1 | Self::SessionSetup2 => "LOGIN",
+            Self::TreeConnect => "TREE_CONNECT",
+            Self::CreateTarget => "OPEN",
+            Self::RpcBind => "RPC_BIND",
+            Self::RpcEnum => "SHARE_ENUM",
+            Self::QueryDir => "LIST_DIR",
+            Self::ReadData => "READ",
+            Self::CloseFile => "CLOSE",
+            _ => "CONNECT",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProtocolReply {
+    pub stage: &'static str,
+    pub command: u16,
+    pub status: u32,
+}
+
 #[derive(Clone, Copy)]
 struct SavedCred {
     ip: [u8; 4],
@@ -996,6 +1177,7 @@ impl SavedCred {
 
 pub struct SmbClient {
     status: SmbStatus,
+    last_reply: Option<ProtocolReply>,
     task: TaskKind,
     step: Step,
     target_ip: [u8; 4],
@@ -1045,6 +1227,7 @@ impl SmbClient {
     pub const fn new() -> Self {
         Self {
             status: SmbStatus::Idle,
+            last_reply: None,
             task: TaskKind::None,
             step: Step::Idle,
             target_ip: [0; 4],
@@ -1093,6 +1276,12 @@ impl SmbClient {
 
     pub fn status(&self) -> SmbStatus {
         self.status
+    }
+
+    pub fn failure_details(&self) -> Option<ProtocolReply> {
+        if matches!(self.status, SmbStatus::Error(_) | SmbStatus::AuthRequired) {
+            self.last_reply
+        } else { None }
     }
 
     pub fn is_busy(&self) -> bool {
@@ -1145,6 +1334,7 @@ impl SmbClient {
     }
 
     fn begin_connection(&mut self, ip: [u8; 4], anonymous_retry: bool, now_tick: u64) {
+        self.last_reply = None;
         self.target_ip = ip;
         self.peer_mac = [0; 6];
         self.local_port = 49200 + ((self.local_port.wrapping_sub(49199)) % 14000);
@@ -1273,16 +1463,44 @@ impl SmbClient {
 
     fn prepare_session_setup2(&mut self, challenge: &NtlmChallenge, mac: [u8; 6], now_tick: u64) {
         let raw_user = &self.user[..self.user_len];
-        let (domain, username) = if let Some(sep) = raw_user.iter().position(|&c| c == b'\\' || c == b'/') {
-            (&raw_user[..sep], &raw_user[sep + 1..])
-        } else {
-            (&[][..], raw_user)
-        };
+        let mut computer_name = [0u8; MAX_CRED_LEN];
+        let mut computer_len = 0;
+        let mut cur = 0;
+        while cur + 4 <= challenge.target_info_len {
+            let id =
+                u16::from_le_bytes([challenge.target_info[cur], challenge.target_info[cur + 1]]);
+            let len = u16::from_le_bytes([
+                challenge.target_info[cur + 2],
+                challenge.target_info[cur + 3],
+            ]) as usize;
+            if id == 1 {
+                computer_len = decode_utf16le(
+                    &challenge.target_info[cur + 4..cur + 4 + len],
+                    &mut computer_name,
+                );
+                break;
+            }
+            cur += 4 + len;
+        }
+        let (domain, username) =
+            if let Some(sep) = raw_user.iter().position(|&c| c == b'\\' || c == b'/') {
+                let domain = &raw_user[..sep];
+                (
+                    if domain == b"." {
+                        &computer_name[..computer_len]
+                    } else {
+                        domain
+                    },
+                    &raw_user[sep + 1..],
+                )
+            } else {
+                (&[][..], raw_user)
+            };
         let mut nonce = [0u8; 8];
         nonce[0..6].copy_from_slice(&mac);
         nonce[6..8].copy_from_slice(&(now_tick as u16).to_le_bytes());
 
-        let mut blob = [0u8; 820];
+        let mut blob = [0u8; 2100];
         let (blob_len, key) = build_spnego_ntlm_auth(
             challenge,
             domain,
@@ -1413,8 +1631,11 @@ impl SmbClient {
         b[8..24].copy_from_slice(&self.file_id);
         b[24..28].copy_from_slice(&120u32.to_le_bytes()); // InputOffset = 64 + 56
         b[28..32].copy_from_slice(&(rpc_pdu.len() as u32).to_le_bytes());
-        b[40..44].copy_from_slice(&14336u32.to_le_bytes()); // MaxOutputResponse
-        b[44..48].copy_from_slice(&1u32.to_le_bytes()); // SMB2_0_IOCTL_IS_FSCTL
+        // MS-SMB2 2.2.31: OutputCount at 40 MUST be zero; MaxOutputResponse
+        // and Flags are at 44 and 48. A four-byte shift makes real servers
+        // reject FSCTL_PIPE_TRANSCEIVE with INVALID_PARAMETER / NOT_SUPPORTED.
+        b[44..48].copy_from_slice(&14336u32.to_le_bytes()); // MaxOutputResponse
+        b[48..52].copy_from_slice(&1u32.to_le_bytes()); // SMB2_0_IOCTL_IS_FSCTL
         b[56..56 + rpc_pdu.len()].copy_from_slice(rpc_pdu);
         self.finalize_smb2();
         self.step = next_step;
@@ -1548,6 +1769,9 @@ impl SmbClient {
         }
         self.step = Step::Idle;
         self.status = match nt_status {
+            0 => SmbStatus::Error("Phan hoi SMB2 bi thieu du lieu."),
+            0xc000_000d => SmbStatus::Error("May chu tu choi tham so yeu cau SMB2."),
+            0xc000_00bb => SmbStatus::Error("May chu khong ho tro thao tac SMB2 nay."),
             0xc000_00cc => SmbStatus::Error("Khong tim thay thu muc chia se tren may LAN."),
             0xc000_0034 | 0xc000_003a => SmbStatus::Error("Khong tim thay duong dan tren may LAN."),
             _ => SmbStatus::Error("May tinh LAN tra ve loi giao thuc SMB2."),
@@ -1587,9 +1811,34 @@ impl SmbClient {
             // Skip SMB2 async interim STATUS_PENDING responses
             if status == 0x0000_0103 && (flags & 0x02) != 0 {
                 let rem = self.rx_stream_len - (4 + pdu_len);
-                self.rx_stream.copy_within(4 + pdu_len..self.rx_stream_len, 0);
+                self.rx_stream
+                    .copy_within(4 + pdu_len..self.rx_stream_len, 0);
                 self.rx_stream_len = rem;
                 continue;
+            }
+
+            self.last_reply = Some(ProtocolReply {
+                stage: self.step.label(),
+                command: u16::from_le_bytes([self.rx_stream[16], self.rx_stream[17]]),
+                status,
+            });
+
+            let key_available = self.session_key != [0; 16];
+            if self.sign_messages || (flags & 8 != 0 && key_available) {
+                let mut signature = [0u8; 16];
+                signature.copy_from_slice(&self.rx_stream[52..68]);
+                self.rx_stream[52..68].fill(0);
+                let expected = hmac_sha256(&self.session_key, &self.rx_stream[4..4 + pdu_len]);
+                self.rx_stream[52..68].copy_from_slice(&signature);
+                let mismatch = signature
+                    .iter()
+                    .zip(expected.iter())
+                    .fold(0u8, |acc, (a, b)| acc | (a ^ b));
+                if flags & 8 == 0 || mismatch != 0 {
+                    self.step = Step::Idle;
+                    self.status = SmbStatus::Error("Chu ky phan hoi SMB2 khong hop le.");
+                    return true;
+                }
             }
 
             let tree_id = u32::from_le_bytes([
@@ -1598,9 +1847,8 @@ impl SmbClient {
                 self.rx_stream[42],
                 self.rx_stream[43],
             ]);
-            let session_id = u64::from_le_bytes(
-                self.rx_stream[44..52].try_into().unwrap_or([0; 8]),
-            );
+            let session_id =
+                u64::from_le_bytes(self.rx_stream[44..52].try_into().unwrap_or([0; 8]));
 
             match self.step {
                 Step::Negotiate => {
@@ -1623,10 +1871,15 @@ impl SmbClient {
                         self.fail_or_retry_auth(status, now_tick);
                         return true;
                     }
-                    let sec_off = u16::from_le_bytes([self.rx_stream[72], self.rx_stream[73]]) as usize;
-                    let sec_len = u16::from_le_bytes([self.rx_stream[74], self.rx_stream[75]]) as usize;
+                    let sec_off =
+                        u16::from_le_bytes([self.rx_stream[72], self.rx_stream[73]]) as usize;
+                    let sec_len =
+                        u16::from_le_bytes([self.rx_stream[74], self.rx_stream[75]]) as usize;
                     let smb_end = 4 + pdu_len;
-                    let Some(blob) = self.rx_stream.get(4 + sec_off..(4 + sec_off + sec_len).min(smb_end)) else {
+                    let Some(blob) = self
+                        .rx_stream
+                        .get(4 + sec_off..(4 + sec_off + sec_len).min(smb_end))
+                    else {
                         self.step = Step::Idle;
                         self.status = SmbStatus::Error("Goi thach thuc NTLM khong hop le.");
                         return true;
@@ -1671,7 +1924,8 @@ impl SmbClient {
                         self.fail_or_retry_auth(status, now_tick);
                         return true;
                     }
-                    self.file_id.copy_from_slice(&self.rx_stream[68 + 64..68 + 80]);
+                    self.file_id
+                        .copy_from_slice(&self.rx_stream[68 + 64..68 + 80]);
                     match self.task {
                         TaskKind::ListShares => self.prepare_rpc_bind(),
                         TaskKind::ListDir => self.prepare_query_dir(),
@@ -1686,10 +1940,14 @@ impl SmbClient {
                         return true;
                     }
                     let out_off = u32::from_le_bytes(
-                        self.rx_stream[68 + 32..68 + 36].try_into().unwrap_or([0; 4]),
+                        self.rx_stream[68 + 32..68 + 36]
+                            .try_into()
+                            .unwrap_or([0; 4]),
                     ) as usize;
                     let out_len = u32::from_le_bytes(
-                        self.rx_stream[68 + 36..68 + 40].try_into().unwrap_or([0; 4]),
+                        self.rx_stream[68 + 36..68 + 40]
+                            .try_into()
+                            .unwrap_or([0; 4]),
                     ) as usize;
                     let Some(rpc) = self.rx_stream.get(4 + out_off..4 + out_off + out_len) else {
                         self.step = Step::Idle;
@@ -1710,10 +1968,14 @@ impl SmbClient {
                         return true;
                     }
                     let out_off = u32::from_le_bytes(
-                        self.rx_stream[68 + 32..68 + 36].try_into().unwrap_or([0; 4]),
+                        self.rx_stream[68 + 32..68 + 36]
+                            .try_into()
+                            .unwrap_or([0; 4]),
                     ) as usize;
                     let out_len = u32::from_le_bytes(
-                        self.rx_stream[68 + 36..68 + 40].try_into().unwrap_or([0; 4]),
+                        self.rx_stream[68 + 36..68 + 40]
+                            .try_into()
+                            .unwrap_or([0; 4]),
                     ) as usize;
                     let Some(rpc) = self.rx_stream.get(4 + out_off..4 + out_off + out_len) else {
                         self.step = Step::Idle;
@@ -1758,7 +2020,9 @@ impl SmbClient {
                         self.fail_or_retry_auth(status, now_tick);
                         return true;
                     }
-                    let out_off = u16::from_le_bytes([self.rx_stream[68 + 2], self.rx_stream[68 + 3]]) as usize;
+                    let out_off =
+                        u16::from_le_bytes([self.rx_stream[68 + 2], self.rx_stream[68 + 3]])
+                            as usize;
                     let out_len = u32::from_le_bytes(
                         self.rx_stream[68 + 4..68 + 8].try_into().unwrap_or([0; 4]),
                     ) as usize;

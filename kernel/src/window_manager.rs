@@ -11,11 +11,26 @@ use crate::system_log::SystemLog;
 use crate::installer_gui;
 use core::fmt::{self, Write};
 
-pub const MAX_WINDOWS: usize = 8;
+pub const MAX_WINDOWS: usize = 64;
 const TASKBAR_HEIGHT: usize = 32;
 pub const CLOCK_WIDTH: usize = 100;
 pub const NET_ICON_WIDTH: usize = 38;
 const TRAY_WIDTH: usize = CLOCK_WIDTH + NET_ICON_WIDTH;
+
+/// Hop thoai "Cai dat man hinh".
+const DISPLAY_DIALOG_W: usize = 480;
+const DISPLAY_DIALOG_H: usize = 356;
+
+/// Runtime modes supported by the Bochs DISPI driver.
+const DISPLAY_PRESETS: &[(usize, usize, &'static str)] = &[
+    (640, 480, "640 x 480"),
+    (800, 600, "800 x 600"),
+    (1024, 768, "1024 x 768"),
+    (1280, 720, "1280 x 720"),
+    (1280, 1024, "1280 x 1024"),
+    (1360, 768, "1360 x 768"),
+    (1920, 1080, "1920 x 1080"),
+];
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Kind {
@@ -87,6 +102,17 @@ pub struct WindowManager {
     clock: crate::rtc::DateTime,
     clock_marker: u8,
     last_tray: (bool, bool, crate::pcnet::ActivityLed),
+    display_open: bool,
+    display_selected: usize,
+    display_request: Option<(usize, usize)>,
+}
+
+#[derive(Clone, Copy)]
+enum DisplayClick {
+    Close,
+    Cancel,
+    Apply,
+    Select(usize),
 }
 
 impl WindowManager {
@@ -110,6 +136,9 @@ impl WindowManager {
             clock: crate::rtc::DateTime::empty(),
             clock_marker: 255,
             last_tray: (false, false, crate::pcnet::ActivityLed::Idle),
+            display_open: false,
+            display_selected: 0,
+            display_request: None,
         }
     }
 
@@ -138,9 +167,9 @@ impl WindowManager {
             if let Some(source) = source {
                 self.windows[source].as_mut().unwrap().app.notepad = None;
             }
-            self.notice = "Toi da 8 cua so. Hay dong bot.";
+            self.notice = "Toi da 64 cua so. Hay dong bot.";
             self.repaint_all = true;
-            crate::log::log_warn("WM: window limit reached (8)");
+            crate::log::log_warn("WM: window limit reached (64)");
             return;
         };
         let id = self.next_id;
@@ -327,6 +356,227 @@ impl WindowManager {
         }
     }
 
+    /// Chi so preset khop voi do phan giai man hinh hien tai (hoac 0 neu khong co trong danh sach).
+    fn current_resolution_index(&self) -> usize {
+        DISPLAY_PRESETS
+            .iter()
+            .position(|(w, h, _)| *w == self.screen_w && *h == self.screen_h)
+            .unwrap_or(0)
+    }
+
+    fn open_display_settings(&mut self) {
+        self.display_open = true;
+        self.display_selected = self.current_resolution_index();
+        self.repaint_all = true;
+        self.notice = "";
+        crate::serial_println!(
+            "[DISPLAY] mo cai dat man hinh (hien tai {} x {})",
+            self.screen_w,
+            self.screen_h
+        );
+    }
+
+    fn close_display_settings(&mut self) {
+        self.display_open = false;
+        self.repaint_all = true;
+        crate::serial_println!("[DISPLAY] dong cai dat man hinh");
+    }
+
+    /// Queue the hardware mode change for the GUI loop, which owns the canvas and mouse.
+    fn apply_display_resolution(&mut self, full: &mut bool, index: usize) {
+        self.display_request = DISPLAY_PRESETS.get(index).map(|&(w, h, _)| (w, h));
+        *full = true;
+    }
+
+    pub fn take_display_request(&mut self) -> Option<(usize, usize)> {
+        self.display_request.take()
+    }
+
+    pub fn finish_display_change(&mut self, result: Result<(), &'static str>, w: usize, h: usize) {
+        self.repaint_all = true;
+        if let Err(error) = result {
+            self.notice = error;
+            self.display_open = false;
+            crate::serial_println!("[DISPLAY] rejected {} x {}: {}", w, h, error);
+            return;
+        }
+        self.screen_w = w;
+        self.screen_h = h;
+        self.dragging = None;
+        for window in self.windows.iter_mut().flatten() {
+            let app = &mut window.app;
+            app.address.close();
+            if window.restore_rect.is_some() {
+                window.restore_rect = window.restore_rect.map(|(x,y,rw,rh)| {
+                    let rw = rw.min(w);
+                    let rh = rh.min(h.saturating_sub(TASKBAR_HEIGHT));
+                    (x.min(w-rw), y.min(h-TASKBAR_HEIGHT-rh), rw, rh)
+                });
+                app.set_rect(0, 0, w, h.saturating_sub(TASKBAR_HEIGHT));
+            } else {
+                let width = app.win_w.min(w);
+                let height = app.win_h.min(h.saturating_sub(TASKBAR_HEIGHT));
+                app.set_rect(app.win_x.min(w-width), app.win_y.min(h-TASKBAR_HEIGHT-height), width, height);
+            }
+        }
+        self.display_open = false;
+        self.notice = "Da doi do phan giai man hinh.";
+        crate::serial_println!("[DISPLAY] applied {} x {}", w, h);
+    }
+
+    fn display_dialog_rect(screen_w: usize, screen_h: usize) -> (usize, usize) {
+        (
+            screen_w.saturating_sub(DISPLAY_DIALOG_W) / 2,
+            screen_h.saturating_sub(DISPLAY_DIALOG_H) / 2,
+        )
+    }
+
+    /// Chi so preset o dong (mx, my) nhan vao, neu co.
+    fn display_hit_row(mx: usize, my: usize, screen_w: usize, screen_h: usize) -> Option<usize> {
+        let (x, y) = Self::display_dialog_rect(screen_w, screen_h);
+        for i in 0..DISPLAY_PRESETS.len() {
+            let ry = y + 96 + i * 29;
+            if (x + 18..x + 18 + 444).contains(&mx) && (ry..ry + 26).contains(&my) {
+                return Some(i);
+            }
+        }
+        None
+    }
+
+    /// Xac hanh hanh duoc khi click vao hop thoai cai dat man hinh.
+    fn display_click_action(
+        mx: usize,
+        my: usize,
+        screen_w: usize,
+        screen_h: usize,
+    ) -> Option<DisplayClick> {
+        let (x, y) = Self::display_dialog_rect(screen_w, screen_h);
+        // Nut dong (X) o goc tren phai.
+        if (x + DISPLAY_DIALOG_W - 30..x + DISPLAY_DIALOG_W - 6).contains(&mx)
+            && (y + 5..y + 29).contains(&my)
+        {
+            return Some(DisplayClick::Close);
+        }
+        if let Some(i) = Self::display_hit_row(mx, my, screen_w, screen_h) {
+            return Some(DisplayClick::Select(i));
+        }
+        // Nut Ap dung / Huy o duoi cung.
+        if (y + 322..y + 322 + 32).contains(&my) {
+            if (x + 18..x + 218).contains(&mx) {
+                return Some(DisplayClick::Apply);
+            }
+            if (x + 242..x + 442).contains(&mx) {
+                return Some(DisplayClick::Cancel);
+            }
+        }
+        None
+    }
+
+    /// Dieu khien hop thoai "Cai dat man hinh" (modal: an toan bo su kien cua cac cua so khac).
+    fn handle_display_event(
+        &mut self,
+        event: InputEvent,
+        _fs: &mut Vfs,
+        full: &mut bool,
+        _input: &mut bool,
+        cursor: &mut bool,
+    ) {
+        match event {
+            InputEvent::Key(KeyEvent::Esc) => {
+                self.close_display_settings();
+                *full = true;
+            }
+            InputEvent::Key(KeyEvent::Up) => {
+                if self.display_selected > 0 {
+                    self.display_selected -= 1;
+                }
+                self.repaint_all = true;
+                *full = true;
+            }
+            InputEvent::Key(KeyEvent::Down) => {
+                self.display_selected = (self.display_selected + 1).min(DISPLAY_PRESETS.len() - 1);
+                self.repaint_all = true;
+                *full = true;
+            }
+            InputEvent::Key(KeyEvent::Enter) => {
+                self.apply_display_resolution(full, self.display_selected);
+            }
+            InputEvent::Key(_) => {}
+            InputEvent::MouseMove(_, _) => {
+                *cursor = true;
+
+            }
+            InputEvent::MouseLeftClick(mx, my) => {
+                if let Some(action) = Self::display_click_action(mx, my, self.screen_w, self.screen_h)
+                {
+                    match action {
+                        DisplayClick::Close | DisplayClick::Cancel => self.close_display_settings(),
+                        DisplayClick::Apply => self.apply_display_resolution(full, self.display_selected),
+                        DisplayClick::Select(i) => {
+                            self.display_selected = i;
+                            self.repaint_all = true;
+                        }
+                    }
+                    *full = true;
+                }
+            }
+            InputEvent::MouseRightClick(_, _) => {
+                self.close_display_settings();
+                *full = true;
+            }
+            _ => {}
+        }
+    }
+
+    /// Ve hop thoai "Cai dat man hinh" len tren toan bo scene (overlay modal).
+    fn render_display_dialog(canvas: &mut GuiCanvas, screen_w: usize, screen_h: usize, selected: usize) {
+        let (x, y) = Self::display_dialog_rect(screen_w, screen_h);
+        let panel = (0x0F, 0x1E, 0x34);
+        let accent = (0x38, 0xBD, 0xF8);
+        let white = (0xF1, 0xF5, 0xF9);
+        let muted = (0x94, 0xA3, 0xB8);
+
+        canvas.fill_rect(x + 6, y + 6, DISPLAY_DIALOG_W, DISPLAY_DIALOG_H, (0x07, 0x0E, 0x18));
+        canvas.fill_rect(x, y, DISPLAY_DIALOG_W, DISPLAY_DIALOG_H, panel);
+        canvas.draw_border(x, y, DISPLAY_DIALOG_W, DISPLAY_DIALOG_H, accent);
+        canvas.fill_rect(x + 2, y + 2, DISPLAY_DIALOG_W - 4, 32, (0x1E, 0x3A, 0x8A));
+        canvas.draw_text(x + 14, y + 9, "Cai dat man hinh", white, (0x1E, 0x3A, 0x8A));
+
+        // Nut dong (X).
+        canvas.fill_rect(x + DISPLAY_DIALOG_W - 30, y + 5, 24, 24, (0xDC, 0x26, 0x26));
+        canvas.draw_text(x + DISPLAY_DIALOG_W - 22, y + 8, "X", white, (0xDC, 0x26, 0x26));
+
+        let mut line = Label::new();
+        let _ = write!(line, "Do phan giai hien tai: {} x {}", screen_w, screen_h);
+        canvas.draw_text(x + 18, y + 46, line.text(), white, panel);
+
+        canvas.draw_text(x + 18, y + 72, "Chon do phan giai:", muted, panel);
+
+        for (i, (w, h, label)) in DISPLAY_PRESETS.iter().enumerate() {
+            let ry = y + 96 + i * 29;
+            let is_current = *w == screen_w && *h == screen_h;
+            let bg = if selected == i { accent } else { panel };
+            line.len = 0;
+            let _ = write!(line, "{} {}", label, if is_current { "(Hien tai)" } else { "" });
+            canvas.fill_rect(x + 18, ry, 444, 26, bg);
+            // Chuyen lua chon (dan trang).
+            canvas.fill_rect(x + 30, ry + 9, 8, 8, if selected == i { white } else { panel });
+            canvas.draw_text(x + 44, ry + 6, line.text(), white, bg);
+        }
+
+        let btn_h = 32;
+        let btn_y = y + 322;
+        canvas.fill_rect(x + 18, btn_y, 200, btn_h, (0x25, 0x63, 0xEB));
+        canvas.draw_text(x + 72, btn_y + 9, "Ap dung", white, (0x25, 0x63, 0xEB));
+        canvas.fill_rect(x + 242, btn_y, 200, btn_h, (0x33, 0x41, 0x55));
+        canvas.draw_text(x + 298, btn_y + 9, "Huy", white, (0x33, 0x41, 0x55));
+
+        // Huong dan phim tat.
+        let mut help = Label::new();
+        let _ = write!(help, "Len/Xuong: chon   Enter: Ap dung   Esc: Huy");
+        canvas.draw_text(x + 18, y + 304, help.text(), muted, panel);
+    }
+
     fn task_width(&self) -> usize {
         (self.screen_w.saturating_sub(TASK_START + STATUS_WIDTH + TRAY_WIDTH + 6) / self.count.max(1))
             .clamp(1, 144)
@@ -373,6 +623,12 @@ impl WindowManager {
             panic!("CRASH-SELF-TEST: deliberate panic for disk recovery test");
         }
         fs.clear_mount_pins();
+        // Hop thoai cai dat man hinh la modal: PHAI kiem tra TRUOC xu ly cua so/menu
+        // de chuan su an toan bo su kien chuot/ban phim khi hop thoai dang mo.
+        if self.display_open {
+            self.handle_display_event(event, fs, full, input, cursor);
+            return;
+        }
         for window in self.windows.iter().flatten() {
             if window.kind==Kind::Explorer && window.app.view_type==crate::explorer::ExplorerView::Files {fs.pin_node(window.app.current_dir);}
             if let Some(note)=&window.app.notepad {fs.pin_node(note.file_idx);}
@@ -431,6 +687,7 @@ impl WindowManager {
                     *full = true;
                     return;
                 }
+                ContextAction::DisplaySettings => self.open_display_settings(),
             }
             self.repaint_all = true;
             *full = true;
@@ -725,6 +982,11 @@ impl WindowManager {
         dirty
     }
 
+    /// Kich thuoc man hinh logic hien tai (sau khi da doi do phan giai).
+    pub fn screen_size(&self) -> (usize, usize) {
+        (self.screen_w, self.screen_h)
+    }
+
     pub fn clock(&self) -> crate::rtc::DateTime {
         self.clock
     }
@@ -763,8 +1025,8 @@ impl WindowManager {
     }
 
     pub fn render_clock_only(&self, canvas: &mut GuiCanvas) -> (usize, usize, usize, usize) {
-        let x = self.screen_w.saturating_sub(TRAY_WIDTH);
-        let y = self.screen_h.saturating_sub(TASKBAR_HEIGHT);
+        let x = canvas.info.width.saturating_sub(TRAY_WIDTH);
+        let y = canvas.info.height.saturating_sub(TASKBAR_HEIGHT);
         let bg = (0x0F, 0x17, 0x2A);
         canvas.fill_rect(x, y, CLOCK_WIDTH, TASKBAR_HEIGHT, bg);
         canvas.fill_rect(x + 2, y + 6, 1, 20, (0x33, 0x41, 0x55));
@@ -779,8 +1041,8 @@ impl WindowManager {
     }
 
     pub fn render_net_tray_only(&self, canvas: &mut GuiCanvas) -> (usize, usize, usize, usize) {
-        let x = self.screen_w.saturating_sub(NET_ICON_WIDTH);
-        let y = self.screen_h.saturating_sub(TASKBAR_HEIGHT);
+        let x = canvas.info.width.saturating_sub(NET_ICON_WIDTH);
+        let y = canvas.info.height.saturating_sub(TASKBAR_HEIGHT);
         let bg = (0x0F, 0x17, 0x2A);
         canvas.fill_rect(x, y, NET_ICON_WIDTH, TASKBAR_HEIGHT, bg);
         canvas.fill_rect(x, y + 6, 1, 20, (0x33, 0x41, 0x55));
@@ -817,7 +1079,7 @@ impl WindowManager {
         // Center circular LED dot between the 2 monitors (Green = TX, Blue = RX)
         let (dot_main, dot_core) = match led {
             crate::pcnet::ActivityLed::TxGreen => ((0x22, 0xC5, 0x5E), (0x86, 0xEF, 0xAC)),
-            crate::pcnet::ActivityLed::RxBlue => ((0x3B, 0x82, 0xF6), (0x93, 0xC5, 0xFD)),
+            crate::pcnet::ActivityLed::RxBlue => ((0xDC, 0x26, 0x26), (0xF0, 0x6A, 0x6A)),
             crate::pcnet::ActivityLed::Idle => {
                 if is_bound {
                     ((0x64, 0x74, 0x8B), (0x94, 0xA3, 0xB8))
@@ -928,9 +1190,11 @@ impl WindowManager {
     }
 
     fn taskbar(&self, canvas: &mut GuiCanvas) {
-        let y = self.screen_h.saturating_sub(TASKBAR_HEIGHT);
-        canvas.fill_rect(0, y, self.screen_w, TASKBAR_HEIGHT, (0x0F, 0x17, 0x2A));
-        self.menu.task_button(canvas, self.screen_h);
+        // Taskbar luon o duoi cua man hinh VAT LY (canvas.info.height), khong theo
+        // kich thuc logic self.screen_h, de khong bi sa vi tri khi doi do phan giai.
+        let y = canvas.info.height.saturating_sub(TASKBAR_HEIGHT);
+        canvas.fill_rect(0, y, canvas.info.width, TASKBAR_HEIGHT, (0x0F, 0x17, 0x2A));
+        self.menu.task_button(canvas, canvas.info.height);
         let width = self.task_width();
         let mut button = 0;
         for (slot, window) in self.windows.iter().enumerate() {
@@ -970,7 +1234,7 @@ impl WindowManager {
         }
         let mut label = Label::new();
         if self.notice.is_empty() {
-            let _ = write!(label, "{}/8 cua so | Ctrl+N: mo them", self.count);
+            // Bo hien thi dem cua so: mo so cua so vo cuc, khong gioi han 8.
         } else {
             let _ = write!(label, "{}", self.notice);
         }
@@ -980,7 +1244,7 @@ impl WindowManager {
             .nth((STATUS_WIDTH - 16) / 8)
             .map_or(text.len(), |(i, _)| i);
         canvas.draw_text(
-            self.screen_w.saturating_sub(STATUS_WIDTH + TRAY_WIDTH - 6),
+            canvas.info.width.saturating_sub(STATUS_WIDTH + TRAY_WIDTH - 6),
             y + 9,
             &text[..end],
             if self.notice.is_empty() {
@@ -999,7 +1263,26 @@ impl WindowManager {
         canvas: &mut GuiCanvas,
         fs: &mut Vfs,
     ) -> (usize, usize, usize, usize) {
-        if self.repaint_all || self.focused.is_none() || self.menu.visible() || self.ctx_menu.visible() {
+        if self.repaint_all || self.focused.is_none() || self.menu.visible() || self.ctx_menu.visible() || self.display_open
+        {
+            // Luôn xóa sạch toàn bộ framebuffer vật lý (canvas.info), chứ không chỉ
+            // vùng màn hình logic (self.screen_w/self.screen_h). Nếu không, khi đổi
+            // độ phân giải sang nhỏ hơn, phần màn hình bên phải / bên dưới vẫn giữ
+            // nội dung cũ -> vết rạch, cửa sổ và taskbar bị che mất.
+            crate::serial_println!(
+                "[RENDER] full repaint phys={}x{} logic={}x{}",
+                canvas.info.width,
+                canvas.info.height,
+                self.screen_w,
+                self.screen_h
+            );
+            canvas.fill_rect(
+                0,
+                0,
+                canvas.info.width,
+                canvas.info.height,
+                (0x18, 0x28, 0x38),
+            );
             draw_desktop(canvas, self.screen_w, self.screen_h, self.selected_icon);
             for &slot in &self.order[..self.count] {
                 let window = self.windows[slot].as_mut().unwrap();
@@ -1016,11 +1299,19 @@ impl WindowManager {
                 .flatten()
                 .any(|w| w.app.notepad.as_ref().map_or(false, |n| n.is_modified));
             self.menu
-                .render(canvas, self.screen_w, self.screen_h, unsaved);
+                .render(canvas, canvas.info.width, canvas.info.height, unsaved);
             self.ctx_menu
-                .render(canvas, self.screen_w, self.screen_h, fs);
+                .render(canvas, canvas.info.width, canvas.info.height, fs);
+            if self.display_open {
+                Self::render_display_dialog(
+                    canvas,
+                    canvas.info.width,
+                    canvas.info.height,
+                    self.display_selected,
+                );
+            }
             self.repaint_all = false;
-            (0, 0, self.screen_w, self.screen_h)
+            (0, 0, canvas.info.width, canvas.info.height)
         } else {
             let window = self.windows[self.focused.unwrap()].as_mut().unwrap();
             Self::paint_window(canvas, window, fs);

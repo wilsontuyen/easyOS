@@ -45,6 +45,48 @@ pub enum Action {
     Ram,
     Close,
     Properties(u8),
+    ContextMenu(Drive, usize, usize),
+}
+
+/// Draw a 24x20 metallic hard-drive icon (silver/slate casing, cyan platter spindle,
+/// dark front bay, emerald activity LED) so drives never resemble yellow folder icons.
+pub fn draw_drive_icon(canvas: &mut GuiCanvas, x: usize, y: usize) {
+    let frame = (0x1E, 0x29, 0x3B);
+    let top_plate = (0xCB, 0xD5, 0xE1);
+    let shine = (0xF1, 0xF5, 0xF9);
+    let platter_ring = (0x64, 0x74, 0x8B);
+    let platter_disc = (0xE2, 0xE8, 0xF0);
+    let spindle = (0x02, 0x84, 0xC7);
+    let screw = (0x47, 0x55, 0x69);
+    let front_bay = (0x0F, 0x17, 0x2A);
+    let slot_bar = (0x47, 0x55, 0x69);
+    let led_glow = (0x10, 0xB9, 0x81);
+    let led_core = (0x6E, 0xE7, 0xB7);
+
+    // Rounded-corner outer chassis frame (24x20)
+    canvas.fill_rect(x + 1, y, 22, 20, frame);
+    canvas.fill_rect(x, y + 1, 24, 18, frame);
+
+    // Brushed metallic top cover
+    canvas.fill_rect(x + 1, y + 1, 22, 11, top_plate);
+    canvas.fill_rect(x + 2, y + 2, 20, 2, shine);
+
+    // Platter window & cyan spindle hub
+    canvas.fill_rect(x + 7, y + 4, 10, 6, platter_ring);
+    canvas.fill_rect(x + 8, y + 5, 8, 4, platter_disc);
+    canvas.fill_rect(x + 11, y + 6, 2, 2, spindle);
+
+    // Corner mounting screws
+    canvas.fill_rect(x + 3, y + 3, 1, 1, screw);
+    canvas.fill_rect(x + 20, y + 3, 1, 1, screw);
+    canvas.fill_rect(x + 3, y + 10, 1, 1, screw);
+    canvas.fill_rect(x + 20, y + 10, 1, 1, screw);
+
+    // Dark front bezel with connector slot and emerald status LED
+    canvas.fill_rect(x + 1, y + 12, 22, 7, front_bay);
+    canvas.fill_rect(x + 3, y + 15, 11, 2, slot_bar);
+    canvas.fill_rect(x + 18, y + 14, 3, 3, led_glow);
+    canvas.fill_rect(x + 18, y + 14, 2, 2, led_core);
 }
 struct Dialog {
     device: usize,
@@ -128,6 +170,16 @@ impl DriveManager {
         let mut found=None;
         named(&self.devices,|drive|{if drive.code==code{if found.is_some(){return Err("Ma o dia bi trung.");}found=Some(drive);}Ok(())})?;
         found.ok_or("Khong tim thay o dia trong duong dan.")
+    }
+    pub fn find_by_key(&self, disk_index: u8, start: u32) -> Option<Drive> {
+        let mut found = None;
+        let _ = named(&self.devices, |drive| {
+            if drive.disk.index == disk_index && drive.partition.start == start {
+                found = Some(drive);
+            }
+            Ok(())
+        });
+        found
     }
     pub fn visit_all(&self, visit: impl FnMut(Drive) -> Result<()>) -> Result<()> {
         named(&self.devices, visit)
@@ -564,6 +616,21 @@ impl DriveManager {
                     self.last_click = None;
                 }
             }
+            InputEvent::MouseRightClick(mx, my) => {
+                self.last_click = None;
+                let sidebar = crate::directory_tree::width(w);
+                let sb_x = x + w.saturating_sub(29);
+                if (x + 14 + sidebar..sb_x).contains(&mx) && (y + 124..y + h - 50).contains(&my) {
+                    let row = (my - y - 124) / H;
+                    let selected = self.page_start + row;
+                    if row < self.rows && selected < self.total {
+                        self.selected = selected;
+                        if let Some(d) = self.selected_drive() {
+                            return Action::ContextMenu(d, mx, my);
+                        }
+                    }
+                }
+            }
             _ => {}
         }
         Action::None
@@ -658,7 +725,7 @@ impl DriveManager {
                 if hovered && !selected {
                     canvas.draw_border(x + 18 + sidebar, ry, w - 52 - sidebar, 52, (0x93, 0xC5, 0xFD));
                 }
-                canvas.fill_rect(x + 28 + sidebar, ry + 8, 20, 16, (0xF5, 0x9E, 0x0B));
+                draw_drive_icon(canvas, x + 25 + sidebar, ry + 16);
                 let mut title = Text::new();
                 let _ = write!(title, "<{}>  FAT32", d.code.text());
                 canvas.draw_text(x + 58 + sidebar, ry + 6, title.text(), fg, row_bg);

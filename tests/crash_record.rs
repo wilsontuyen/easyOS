@@ -1,4 +1,6 @@
 #![allow(dead_code)]
+#[path = "../kernel/src/timestamp.rs"]
+mod timestamp;
 #[path = "../kernel/src/block.rs"]
 mod block;
 #[path = "../kernel/src/crash_record.rs"]
