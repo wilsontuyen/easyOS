@@ -19,7 +19,7 @@ def main():
         def geometry(ident):
             r = s.windows()[ident]
             return tuple(r[key] for key in ('x', 'y', 'w', 'h'))
-        def bar(frame): return frame.crop((0, s.height - 32, s.width, s.height)).tobytes()
+        def bar(frame): return frame.crop((0, s.height - 32, s.width - 100, s.height)).tobytes()
 
         explorer = 1
         root = s.content(s.shot('root_before_minimize'), explorer, address=True)

@@ -64,6 +64,7 @@ pub struct DriveManager {
     rows: usize,
     last_click: Option<usize>,
     dialog: Option<Dialog>,
+    epoch: u64,
     pub status: &'static str,
 }
 fn raw(
@@ -125,6 +126,22 @@ impl DriveManager {
         named(&self.devices,|drive|{if drive.code==code{if found.is_some(){return Err("Ma o dia bi trung.");}found=Some(drive);}Ok(())})?;
         found.ok_or("Khong tim thay o dia trong duong dan.")
     }
+    pub fn visit_all(&self, visit: impl FnMut(Drive) -> Result<()>) -> Result<()> {
+        named(&self.devices, visit)
+    }
+    pub fn disk_by_index(&self, index: u8) -> Option<Disk> {
+        self.devices.iter().flatten().copied().find(|d| d.index == index)
+    }
+    pub fn sync_epoch(&mut self) {
+        let now = partitions::drive_epoch();
+        if self.epoch != now {
+            self.devices = ata::scan();
+            if let Err(e) = self.refresh() {
+                self.status = e;
+            }
+            self.epoch = partitions::drive_epoch();
+        }
+    }
     pub fn new(devices: [Option<Disk>; 4], height: usize) -> Self {
         let mut this = Self {
             devices,
@@ -135,6 +152,7 @@ impl DriveManager {
             rows: Self::rows(height),
             last_click: None,
             dialog: None,
+            epoch: partitions::drive_epoch(),
             status: "Bam dup / Enter: Mo   N: O moi   PgUp/PgDn: Trang   R: Phan vung",
         };
         if let Err(e) = this.refresh() {
@@ -269,6 +287,7 @@ impl DriveManager {
         }
         let mut disk = self.devices[dialog.device].unwrap();
         let p = partitions::create(&mut disk, size, code)?;
+        self.epoch = partitions::drive_epoch();
         crate::crash_log::init();
         crate::serial_println!(
             "[DRIVE] created code={} disk={} start={} sectors={}",
@@ -374,6 +393,8 @@ impl DriveManager {
             InputEvent::Key(KeyEvent::Char('n' | 'N')) => self.show_dialog(),
             InputEvent::Key(KeyEvent::Char('s' | 'S')) => {
                 self.devices = ata::scan();
+                partitions::bump_drive_epoch();
+                self.epoch = partitions::drive_epoch();
                 if let Err(e) = self.refresh() {
                     self.status = e;
                 }
@@ -410,6 +431,8 @@ impl DriveManager {
                         self.show_dialog();
                     } else if (x + 128..x + 228).contains(&mx) {
                         self.devices = ata::scan();
+                        partitions::bump_drive_epoch();
+                        self.epoch = partitions::drive_epoch();
                         if let Err(e) = self.refresh() {
                             self.status = e;
                         }
@@ -420,7 +443,7 @@ impl DriveManager {
                     } else if (x + 470..x + 570).contains(&mx) {
                         return Action::Close;
                     }
-                } else if (x + 14..x + w - 14).contains(&mx) && (y + 124..y + h - 50).contains(&my)
+                } else if (x + 14 + crate::directory_tree::width(w)..x + w - 14).contains(&mx) && (y + 124..y + h - 50).contains(&my)
                 {
                     let row = (my - y - 124) / H;
                     let selected = self.page_start + row;
@@ -476,11 +499,24 @@ impl DriveManager {
             self.total.div_ceil(self.rows).max(1)
         );
         canvas.draw_text(x + 16, y + 82, line.text(), ink, bg);
-        canvas.fill_rect(x + 14, y + 112, w - 28, h - 162, white);
-        canvas.draw_border(x + 14, y + 112, w - 28, h - 162, (0xCB, 0xD5, 0xE1));
+        let mut net_buf = [0u8; 48];
+        if let Some((net_txt, bound)) = crate::network::summary(&mut net_buf) {
+            let nw = GuiCanvas::text_width(net_txt);
+            if w > nw + 320 {
+                let net_fg = if bound {
+                    (0x05, 0x96, 0x69)
+                } else {
+                    (0x47, 0x55, 0x69)
+                };
+                canvas.draw_text(x + w - 16 - nw, y + 82, net_txt, net_fg, bg);
+            }
+        }
+        let sidebar = crate::directory_tree::width(w);
+        canvas.fill_rect(x + 14 + sidebar, y + 112, w - 28 - sidebar, h - 162, white);
+        canvas.draw_border(x + 14 + sidebar, y + 112, w - 28 - sidebar, h - 162, (0xCB, 0xD5, 0xE1));
         if self.total == 0 {
             canvas.draw_text(
-                x + 34,
+                x + 34 + sidebar,
                 y + 148,
                 "Chua co FAT32. Nhan N de tao o moi tu dung luong trong.",
                 (0x64, 0x74, 0x8B),
@@ -493,11 +529,11 @@ impl DriveManager {
                 let selected = self.page_start + row == self.selected;
                 let row_bg = if selected { (0x25, 0x63, 0xEB) } else { white };
                 let fg = if selected { white } else { ink };
-                canvas.fill_rect(x + 18, ry, w - 36, 52, row_bg);
-                canvas.fill_rect(x + 28, ry + 8, 20, 16, (0xF5, 0x9E, 0x0B));
+                canvas.fill_rect(x + 18 + sidebar, ry, w - 36 - sidebar, 52, row_bg);
+                canvas.fill_rect(x + 28 + sidebar, ry + 8, 20, 16, (0xF5, 0x9E, 0x0B));
                 let mut title = Text::new();
                 let _ = write!(title, "<{}>  FAT32", d.code.text());
-                canvas.draw_text(x + 58, ry + 6, title.text(), fg, row_bg);
+                canvas.draw_text(x + 58 + sidebar, ry + 6, title.text(), fg, row_bg);
                 let mut info = Text::new();
                 let _ = write!(
                     info,
@@ -506,11 +542,14 @@ impl DriveManager {
                     d.disk.index,
                     d.partition.start
                 );
-                canvas.draw_text(x + 58, ry + 28, info.text(), fg, row_bg);
+                canvas.draw_text(x + 58 + sidebar, ry + 28, info.text(), fg, row_bg);
             }
         }
         canvas.fill_rect(x + 2, y + h - 36, w - 4, 34, (0xE2, 0xE8, 0xF0));
         canvas.draw_text(x + 14, y + h - 27, status, ink, (0xE2, 0xE8, 0xF0));
+    }
+    pub fn render_dialog(&self, canvas: &mut GuiCanvas, x: usize, y: usize, w: usize, h: usize) {
+        let white = (255, 255, 255);
         if let Some(d) = &self.dialog {
             let (dx, dy, dw) = Self::dialog_rect(x, y, w, h);
             let panel = (0x0F, 0x1E, 0x34);

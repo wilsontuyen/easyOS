@@ -1,0 +1,557 @@
+//! Bounded, sliding-window directory & drive tree. Streams all drives and VFS folders.
+use crate::{
+    canvas::GuiCanvas,
+    drive_manager::{Drive, DriveManager},
+    partitions::{self, Code, Partition, CODE_LEN},
+    ps2::InputEvent,
+    vfs::{NodeId, Vfs},
+};
+
+const CAP: usize = 48;
+const BLOCK: usize = 24;
+const ROW_H: usize = 24;
+
+pub fn width(window_width: usize) -> usize {
+    190.min(window_width.saturating_sub(360))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct DriveRef {
+    pub disk_index: u8,
+    code_len: u8,
+    code_bytes: [u8; CODE_LEN],
+    pub start: u32,
+    pub sectors: u32,
+    pub kind: u8,
+}
+
+impl DriveRef {
+    fn from_drive(d: Drive) -> Self {
+        let mut code_bytes = [0u8; CODE_LEN];
+        let text = d.code.text().as_bytes();
+        let len = text.len().min(CODE_LEN);
+        code_bytes[..len].copy_from_slice(&text[..len]);
+        Self {
+            disk_index: d.disk.index,
+            code_len: len as u8,
+            code_bytes,
+            start: d.partition.start,
+            sectors: d.partition.sectors,
+            kind: d.partition.kind,
+        }
+    }
+
+    pub fn code_str(&self) -> &str {
+        core::str::from_utf8(&self.code_bytes[..self.code_len as usize]).unwrap_or("?")
+    }
+
+    pub fn to_drive(&self, drives: &DriveManager) -> Option<Drive> {
+        let disk = drives.disk_by_index(self.disk_index)?;
+        let code = Code::parse(self.code_str()).ok()?;
+        Some(Drive {
+            disk,
+            partition: Partition {
+                start: self.start,
+                sectors: self.sectors,
+                kind: self.kind,
+            },
+            code,
+        })
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RowKind {
+    MySystem,
+    DriveList,
+    Node(NodeId),
+    Unmounted(DriveRef),
+}
+
+#[derive(Clone, Copy)]
+struct Row {
+    kind: RowKind,
+    depth: u8,
+}
+
+const EMPTY: Row = Row {
+    kind: RowKind::MySystem,
+    depth: 0,
+};
+
+pub enum Action {
+    None,
+    Consumed,
+    Disks,
+    Open(NodeId),
+    OpenDrive(DriveRef),
+    ExpandDrive(DriveRef),
+}
+
+pub struct DirectoryTree {
+    rows: [Row; CAP],
+    len: usize,
+    window_start: usize,
+    total: usize,
+    expanded: [NodeId; 32],
+    expanded_count: usize,
+    my_system_open: bool,
+    drive_list_open: bool,
+    disks_focus_drives: bool,
+    start: usize,
+    last_selected: Option<Option<NodeId>>,
+    last_vfs_gen: u64,
+    last_drive_epoch: u64,
+    dirty: bool,
+    error: Option<&'static str>,
+}
+
+impl DirectoryTree {
+    pub const fn new() -> Self {
+        Self {
+            rows: [EMPTY; CAP],
+            len: 0,
+            window_start: 0,
+            total: 0,
+            expanded: [NodeId::ROOT; 32],
+            expanded_count: 0,
+            my_system_open: true,
+            drive_list_open: true,
+            disks_focus_drives: false,
+            start: 0,
+            last_selected: None,
+            last_vfs_gen: 0,
+            last_drive_epoch: 0,
+            dirty: true,
+            error: None,
+        }
+    }
+
+    fn expanded(&self, id: NodeId) -> bool {
+        self.expanded[..self.expanded_count].contains(&id)
+    }
+
+    pub fn expand_node(&mut self, id: NodeId) {
+        if !self.expanded(id) {
+            if self.expanded_count == self.expanded.len() {
+                self.expanded.copy_within(1.., 0);
+                self.expanded_count -= 1;
+            }
+            self.expanded[self.expanded_count] = id;
+            self.expanded_count += 1;
+        }
+        self.dirty = true;
+    }
+
+    fn page_rows(height: usize) -> usize {
+        (height.saturating_sub(192) / ROW_H).max(1)
+    }
+
+    pub fn refresh(
+        &mut self,
+        fs: &mut Vfs,
+        drives: &mut DriveManager,
+        selected: Option<NodeId>,
+        win_h: usize,
+    ) {
+        drives.sync_epoch();
+        let vfs_gen = fs.tree_generation();
+        let drv_epoch = partitions::drive_epoch();
+        let selected_changed = self.last_selected != Some(selected);
+        let page = Self::page_rows(win_h);
+        let outside_window =
+            self.start < self.window_start || self.start + page > self.window_start + CAP;
+
+        if !self.dirty
+            && !selected_changed
+            && !outside_window
+            && self.last_vfs_gen == vfs_gen
+            && self.last_drive_epoch == drv_epoch
+        {
+            return;
+        }
+
+        // Prune invalidated handles.
+        let mut n = 0;
+        for i in 0..self.expanded_count {
+            if fs.stat(self.expanded[i]).is_ok_and(|m| m.is_dir) {
+                self.expanded[n] = self.expanded[i];
+                n += 1;
+            }
+        }
+        self.expanded_count = n;
+
+        // Always keep Root expanded initially when first constructed.
+        if self.last_selected.is_none() {
+            self.expand_node(NodeId::ROOT);
+        }
+
+        if selected_changed {
+            self.last_selected = Some(selected);
+            if let Some(mut node) = selected {
+                let mut root = node;
+                for _ in 0..128 {
+                    self.expand_node(node);
+                    if fs.is_root(node) {
+                        root = node;
+                        break;
+                    }
+                    let Ok(parent) = fs.parent(node) else {
+                        break;
+                    };
+                    node = parent;
+                }
+                if root == NodeId::ROOT {
+                    self.my_system_open = true;
+                } else {
+                    self.drive_list_open = true;
+                }
+            }
+        }
+
+        let target_pos = self.rebuild_pass(fs, drives, selected);
+        if selected_changed {
+            if let Some(pos) = target_pos {
+                if pos < self.start || pos >= self.start + page {
+                    self.start = pos.saturating_sub(page / 2);
+                    let _ = self.rebuild_pass(fs, drives, selected);
+                }
+            }
+        }
+        if self.start >= self.total && self.total > 0 {
+            self.start = self.total.saturating_sub(page);
+            let _ = self.rebuild_pass(fs, drives, selected);
+        }
+
+        self.last_vfs_gen = fs.tree_generation();
+        self.last_drive_epoch = partitions::drive_epoch();
+        self.dirty = false;
+    }
+
+    fn rebuild_pass(
+        &mut self,
+        fs: &mut Vfs,
+        drives: &DriveManager,
+        selected: Option<NodeId>,
+    ) -> Option<usize> {
+        self.error = None;
+        self.window_start = (self.start / BLOCK) * BLOCK;
+        self.len = 0;
+        let win_start = self.window_start;
+        let mut total = 0usize;
+        let mut found_selected = None;
+
+        let mut emit = |rows: &mut [Row; CAP], len: &mut usize, row: Row| {
+            if let (Some(sel), RowKind::Node(id)) = (selected, row.kind) {
+                if sel == id {
+                    found_selected = Some(total);
+                }
+            }
+            if total >= win_start && total - win_start < CAP {
+                rows[total - win_start] = row;
+                *len += 1;
+            }
+            total += 1;
+        };
+
+        // Branch 1: My System (RAMFS Root & subdirectories)
+        emit(
+            &mut self.rows,
+            &mut self.len,
+            Row {
+                kind: RowKind::MySystem,
+                depth: 0,
+            },
+        );
+        if self.my_system_open {
+            Self::walk_vfs_node(
+                fs,
+                &self.expanded[..self.expanded_count],
+                NodeId::ROOT,
+                1,
+                &mut self.error,
+                &mut |row| emit(&mut self.rows, &mut self.len, row),
+            );
+        }
+
+        // Branch 2: Drive List (peer to My System, lists all drives in the system immediately)
+        emit(
+            &mut self.rows,
+            &mut self.len,
+            Row {
+                kind: RowKind::DriveList,
+                depth: 0,
+            },
+        );
+        if self.drive_list_open {
+            if let Err(err) = drives.visit_all(|drive| {
+                if let Some(root_id) = fs.mounted_by_key(drive.disk, drive.partition.start) {
+                    Self::walk_vfs_node(
+                        fs,
+                        &self.expanded[..self.expanded_count],
+                        root_id,
+                        1,
+                        &mut self.error,
+                        &mut |row| emit(&mut self.rows, &mut self.len, row),
+                    );
+                } else {
+                    emit(
+                        &mut self.rows,
+                        &mut self.len,
+                        Row {
+                            kind: RowKind::Unmounted(DriveRef::from_drive(drive)),
+                            depth: 1,
+                        },
+                    );
+                }
+                Ok(())
+            }) {
+                self.error = Some(err);
+            }
+        }
+
+        self.total = total;
+        found_selected
+    }
+
+    fn walk_vfs_node(
+        fs: &mut Vfs,
+        expanded: &[NodeId],
+        root: NodeId,
+        root_depth: u8,
+        error: &mut Option<&'static str>,
+        emit: &mut dyn FnMut(Row),
+    ) {
+        let mut stack = [(NodeId::ROOT, 0u8); 32];
+        let mut sp = 1usize;
+        stack[0] = (root, root_depth);
+
+        while sp > 0 {
+            sp -= 1;
+            let (node, depth) = stack[sp];
+            emit(Row {
+                kind: RowKind::Node(node),
+                depth,
+            });
+            if expanded.contains(&node) && depth < 12 {
+                let mut children = [NodeId::ROOT; 32];
+                let mut count = 0usize;
+                if let Err(err) = fs.visit_dir(node, &mut |entry| {
+                    if entry.metadata.is_dir && count < children.len() {
+                        children[count] = entry.id;
+                        count += 1;
+                    }
+                    Ok(())
+                }) {
+                    *error = Some(err);
+                }
+                for &child in children[..count].iter().rev() {
+                    if sp < stack.len() {
+                        stack[sp] = (child, depth + 1);
+                        sp += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn handle(&mut self, event: InputEvent, x: usize, y: usize, w: usize, h: usize) -> Action {
+        let InputEvent::MouseLeftClick(mx, my) = event else {
+            return Action::None;
+        };
+        let width = width(w);
+        if width == 0
+            || !(x + 14..x + 14 + width).contains(&mx)
+            || !(y + 112..y + h - 48).contains(&my)
+        {
+            return Action::None;
+        }
+        let rows = Self::page_rows(h);
+        if my >= y + h - 76 {
+            if mx < x + 14 + width / 2 {
+                self.start = self.start.saturating_sub(rows);
+            } else if self.total > rows {
+                self.start = (self.start + rows).min(self.total - rows);
+            }
+            self.dirty = true;
+            return Action::Consumed;
+        }
+        if my < y + 116 {
+            return Action::Consumed;
+        }
+        let visible = (my - (y + 116)) / ROW_H;
+        let global_idx = self.start + visible;
+        if visible >= rows || global_idx >= self.total || global_idx < self.window_start {
+            return Action::Consumed;
+        }
+        let local_idx = global_idx - self.window_start;
+        if local_idx >= self.len {
+            return Action::Consumed;
+        }
+        let row = self.rows[local_idx];
+        let indent = row.depth.min(7) as usize * 10;
+        let on_toggle = mx < x + 14 + indent + 24;
+
+        match row.kind {
+            RowKind::MySystem => {
+                if on_toggle {
+                    self.my_system_open = !self.my_system_open;
+                    self.dirty = true;
+                    Action::Consumed
+                } else {
+                    self.disks_focus_drives = false;
+                    Action::Disks
+                }
+            }
+            RowKind::DriveList => {
+                if on_toggle {
+                    self.drive_list_open = !self.drive_list_open;
+                    self.dirty = true;
+                    Action::Consumed
+                } else {
+                    self.disks_focus_drives = true;
+                    Action::Disks
+                }
+            }
+            RowKind::Node(id) => {
+                if on_toggle {
+                    if let Some(pos) = self.expanded[..self.expanded_count]
+                        .iter()
+                        .position(|&x| x == id)
+                    {
+                        self.expanded_count -= 1;
+                        self.expanded[pos] = self.expanded[self.expanded_count];
+                        self.dirty = true;
+                    } else {
+                        self.expand_node(id);
+                    }
+                    Action::Consumed
+                } else {
+                    Action::Open(id)
+                }
+            }
+            RowKind::Unmounted(dref) => {
+                if on_toggle {
+                    Action::ExpandDrive(dref)
+                } else {
+                    Action::OpenDrive(dref)
+                }
+            }
+        }
+    }
+
+    pub fn render(
+        &self,
+        canvas: &mut GuiCanvas,
+        fs: &Vfs,
+        selected: Option<NodeId>,
+        x: usize,
+        y: usize,
+        w: usize,
+        h: usize,
+    ) {
+        let width = width(w);
+        if width == 0 {
+            return;
+        }
+        let x = x + 14;
+        let top = y + 112;
+        let bg = (0xE9, 0xF0, 0xF7);
+        let ink = (0x33, 0x41, 0x55);
+        let branch_fg = (0x1D, 0x4E, 0xD8);
+        let hi = (0xCF, 0xE4, 0xFC);
+
+        canvas.fill_rect(x, top, width, h - 160, bg);
+        canvas.draw_border(x, top, width, h - 160, (0xCB, 0xD5, 0xE1));
+
+        let rows = Self::page_rows(h);
+        for vis in 0..rows {
+            let global_idx = self.start + vis;
+            if global_idx >= self.total || global_idx < self.window_start {
+                break;
+            }
+            let local_idx = global_idx - self.window_start;
+            if local_idx >= self.len {
+                break;
+            }
+            let row = self.rows[local_idx];
+            let ry = y + 116 + vis * ROW_H;
+            let is_sel = match row.kind {
+                RowKind::MySystem => selected.is_none() && !self.disks_focus_drives,
+                RowKind::DriveList => selected.is_none() && self.disks_focus_drives,
+                RowKind::Node(id) => selected == Some(id),
+                RowKind::Unmounted(_) => false,
+            };
+            let row_bg = if is_sel { hi } else { bg };
+            canvas.fill_rect(x + 2, ry, width - 4, ROW_H - 1, row_bg);
+
+            let indent = row.depth.min(7) as usize * 10;
+            let is_open = match row.kind {
+                RowKind::MySystem => self.my_system_open,
+                RowKind::DriveList => self.drive_list_open,
+                RowKind::Node(id) => self.expanded(id),
+                RowKind::Unmounted(_) => false,
+            };
+            canvas.draw_text(
+                x + 8 + indent,
+                ry + 3,
+                if is_open { "-" } else { "+" },
+                ink,
+                row_bg,
+            );
+
+            let max_chars = width.saturating_sub(indent + 30) / 7;
+            match row.kind {
+                RowKind::MySystem => {
+                    let s = Self::clip("My System", max_chars);
+                    canvas.draw_text(x + 24 + indent, ry + 3, s, branch_fg, row_bg);
+                }
+                RowKind::DriveList => {
+                    let s = Self::clip("Drive List", max_chars);
+                    canvas.draw_text(x + 24 + indent, ry + 3, s, branch_fg, row_bg);
+                }
+                RowKind::Node(id) => {
+                    if let Ok(meta) = fs.stat(id) {
+                        let s = Self::clip(meta.name.text(), max_chars);
+                        canvas.draw_text(x + 24 + indent, ry + 3, s, ink, row_bg);
+                    }
+                }
+                RowKind::Unmounted(dref) => {
+                    let mut label_buf = [0u8; CODE_LEN + 2];
+                    let code = dref.code_str().as_bytes();
+                    let clen = code.len().min(CODE_LEN);
+                    label_buf[0] = b'<';
+                    label_buf[1..1 + clen].copy_from_slice(&code[..clen]);
+                    label_buf[1 + clen] = b'>';
+                    if let Ok(text) = core::str::from_utf8(&label_buf[..clen + 2]) {
+                        let s = Self::clip(text, max_chars);
+                        canvas.draw_text(x + 24 + indent, ry + 3, s, ink, row_bg);
+                    }
+                }
+            }
+        }
+
+        canvas.draw_text(x + 8, y + h - 72, "< Truoc", ink, bg);
+        canvas.draw_text(
+            x + width.saturating_sub(62),
+            y + h - 72,
+            if self.error.is_some() {
+                "Loi doc"
+            } else if self.start + rows < self.total {
+                "Sau > *"
+            } else {
+                "Sau >"
+            },
+            ink,
+            bg,
+        );
+    }
+
+    fn clip(text: &str, max_chars: usize) -> &str {
+        let end = text
+            .char_indices()
+            .nth(max_chars)
+            .map_or(text.len(), |(i, _)| i);
+        &text[..end]
+    }
+}

@@ -37,6 +37,18 @@ fn bcd_to_bin(val: u8) -> u8 {
     (val & 0x0f) + ((val >> 4) * 10)
 }
 
+/// Cheap change detector; returns `u8::MAX` if RTC update is in progress so the
+/// GUI loop never spins waiting for CMOS UIP with interrupts disabled.
+pub fn second_marker() -> u8 {
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        if read_cmos(0x0a) & 0x80 != 0 {
+            u8::MAX
+        } else {
+            read_cmos(0x00)
+        }
+    })
+}
+
 fn sample_raw() -> (u8, u8, u8, u8, u8, u8, u8, u8) {
     for _ in 0..10_000 {
         if read_cmos(0x0a) & 0x80 == 0 {

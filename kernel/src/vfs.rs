@@ -181,6 +181,7 @@ pub struct Vfs {
     fat: [Fat32Fs; MOUNTS - 1],
     external: [Option<&'static mut dyn FileSystem>; MOUNTS - 1],
     mounts: [Mount; MOUNTS],
+    tree_gen: u64,
     pub last_error: Option<&'static str>,
 }
 impl Vfs {
@@ -190,8 +191,19 @@ impl Vfs {
             fat: [const { Fat32Fs::empty() }; MOUNTS - 1],
             external: [const { None }; MOUNTS - 1],
             mounts: [Mount::EMPTY; MOUNTS],
+            tree_gen: 1,
             last_error: None,
         }
+    }
+    pub fn tree_generation(&self) -> u64 {
+        self.tree_gen
+    }
+    pub fn mounted_by_key(&self, disk: Disk, start: u32) -> Option<NodeId> {
+        let slot = self
+            .mounts
+            .iter()
+            .position(|m| m.active && m.key == Some((disk, start)))?;
+        Some(self.id(slot, self.backend(slot).ok()?.root()))
     }
     pub fn initialize(&mut self) {
         self.ram.initialize();
@@ -205,6 +217,17 @@ impl Vfs {
     }
     pub fn root(&self) -> NodeId {
         NodeId::ROOT
+    }
+    pub fn mount_roots(&self, output: &mut [NodeId]) -> usize {
+        let mut count = 0;
+        for (index, mount) in self.mounts.iter().enumerate() {
+            if mount.active && count < output.len() {
+                if let Ok(backend) = self.backend(index) {
+                    output[count] = self.id(index, backend.root()); count += 1;
+                }
+            }
+        }
+        count
     }
     pub fn mounted_root(&self, prefix: &str) -> Option<NodeId> {
         let slot = self
@@ -333,6 +356,7 @@ impl Vfs {
     pub fn create(&mut self, parent: NodeId, name: &str, directory: bool) -> Result<NodeId> {
         let m = self.validate(parent)?;
         let inode = self.backend_mut(m)?.create(parent.inode, name, directory)?;
+        self.tree_gen = self.tree_gen.wrapping_add(1);
         crate::serial_println!(
             "[FS] created {} name={} parent={} persistent={}",
             if directory { "folder" } else { "file" },
@@ -374,12 +398,15 @@ impl Vfs {
     pub fn rename_node(&mut self, node: NodeId, name: &str) -> Result<()> {
         let m = self.validate(node)?;
         self.backend_mut(m)?.rename(node.inode, name)?;
+        self.tree_gen = self.tree_gen.wrapping_add(1);
         crate::serial_println!("[FS] renamed name={} persistent={}", name, m != 0);
         Ok(())
     }
     pub fn delete_node(&mut self, node: NodeId) -> Result<()> {
         let m = self.validate(node)?;
-        self.backend_mut(m)?.remove(node.inode)
+        self.backend_mut(m)?.remove(node.inode)?;
+        self.tree_gen = self.tree_gen.wrapping_add(1);
+        Ok(())
     }
     pub fn clear_mount_pins(&mut self) {
         for m in &mut self.mounts[1..] {
@@ -401,6 +428,7 @@ impl Vfs {
         }
         self.mounts[slot].active = false;
         self.external[slot - 1] = None;
+        self.tree_gen = self.tree_gen.wrapping_add(1);
         Ok(slot)
     }
     fn publish_mount(
@@ -417,6 +445,7 @@ impl Vfs {
             pinned: true,
             key,
         };
+        self.tree_gen = self.tree_gen.wrapping_add(1);
         Ok(self.id(slot, self.backend(slot)?.root()))
     }
     pub fn mount(&mut self, prefix: &str, backend: &'static mut dyn FileSystem) -> Result<NodeId> {
@@ -484,6 +513,7 @@ impl Vfs {
         self.backend_mut(m)?.sync()?;
         self.mounts[m].active = false;
         self.external[m - 1] = None;
+        self.tree_gen = self.tree_gen.wrapping_add(1);
         Ok(())
     }
     pub fn resolve_directory(&mut self, mut directory: NodeId, path: &str) -> Result<NodeId> {

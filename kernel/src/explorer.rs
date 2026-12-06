@@ -1,6 +1,7 @@
+use crate::block::BlockDevice;
 use crate::canvas::GuiCanvas;
 use crate::drive_manager::Drive;
-use crate::install_disk::{PartitionPlan, SECTORS_PER_MIB};
+use crate::install_disk::SECTORS_PER_MIB;
 use crate::installer_gui::{self, SetupOutcome};
 use crate::power::Action;
 use crate::ps2::{InputEvent, KeyEvent};
@@ -84,6 +85,15 @@ pub struct PartitionEntry {
 }
 
 impl PartitionEntry {
+    pub const fn empty() -> Self {
+        Self {
+            start: 0,
+            sectors: 0,
+            part_type: 0,
+            label: *b"           ",
+            existing_fat32: false,
+        }
+    }
     pub fn size_mib(&self) -> u32 {
         self.sectors / SECTORS_PER_MIB as u32
     }
@@ -107,6 +117,111 @@ impl PartitionEntry {
             "Chua dinh dang"
         }
     }
+}
+
+const PART_PAGE_CAP: usize = 16;
+
+#[derive(Clone, Copy)]
+pub struct DiskPartitionPage {
+    pub items: [PartitionEntry; PART_PAGE_CAP],
+    pub len: usize,
+    pub page_start: usize,
+    pub total: usize,
+    pub boot_sectors: u32,
+    pub used_sectors: u64,
+}
+
+fn disk_partition_rows(win_h: usize) -> usize {
+    (win_h.saturating_sub(128 + 50 + 32) / DISK_ROW_H).clamp(1, PART_PAGE_CAP)
+}
+
+fn write_usize_ascii(mut n: usize, out: &mut [u8], pos: &mut usize) {
+    let mut tmp = [0u8; 20];
+    let mut len = 0;
+    if n == 0 {
+        tmp[0] = b'0';
+        len = 1;
+    } else {
+        while n > 0 && len < tmp.len() {
+            tmp[len] = b'0' + (n % 10) as u8;
+            n /= 10;
+            len += 1;
+        }
+    }
+    for i in (0..len).rev() {
+        if *pos < out.len() {
+            out[*pos] = tmp[i];
+            *pos += 1;
+        }
+    }
+}
+
+fn stream_disk_partition_page(
+    disk: &mut crate::ata::Disk,
+    page_start: usize,
+    rows: usize,
+) -> Result<DiskPartitionPage, &'static str> {
+    let mut sector = [0u8; 512];
+    disk.read(0, &mut sector)?;
+    let mut boot_sectors = 0u32;
+    if sector[510..512] == [0x55, 0xaa] {
+        let t1 = sector[450];
+        let s1 = u32::from_le_bytes([sector[454], sector[455], sector[456], sector[457]]);
+        let n1 = u32::from_le_bytes([sector[458], sector[459], sector[460], sector[461]]);
+        let t2 = sector[466];
+        let s2 = u32::from_le_bytes([sector[470], sector[471], sector[472], sector[473]]);
+        let n2 = u32::from_le_bytes([sector[474], sector[475], sector[476], sector[477]]);
+        if t1 == 0x20 && s1 == 1 && n1 > 0 && t2 == 0x0c && s2 == s1.saturating_add(n1) && n2 > 0 {
+            let end = (s2 as u64 + n2 as u64).div_ceil(SECTORS_PER_MIB as u64) * SECTORS_PER_MIB as u64;
+            if end < disk.sectors {
+                boot_sectors = end as u32;
+            }
+        }
+    }
+    let cap = rows.clamp(1, PART_PAGE_CAP);
+    let mut page = DiskPartitionPage {
+        items: [PartitionEntry::empty(); PART_PAGE_CAP],
+        len: 0,
+        page_start,
+        total: 0,
+        boot_sectors,
+        used_sectors: 0,
+    };
+    crate::partitions::visit(disk, |d, p| {
+        let p_end = p.start as u64 + p.sectors as u64;
+        if boot_sectors > 0 && p_end <= boot_sectors as u64 {
+            return Ok(());
+        }
+        page.used_sectors = page.used_sectors.saturating_add(p.sectors as u64);
+        if page.total >= page_start && page.len < cap {
+            let mut existing_fat32 = false;
+            let mut label = *b"RAW PART   ";
+            if d.read(p.start as u64, &mut sector).is_ok()
+                && sector[510..512] == [0x55, 0xaa]
+                && &sector[82..90] == b"FAT32   "
+                && u16::from_le_bytes([sector[11], sector[12]]) == 512
+            {
+                existing_fat32 = true;
+                label.copy_from_slice(&sector[71..82]);
+                for b in &mut label {
+                    if !b.is_ascii_graphic() && *b != b' ' {
+                        *b = b' ';
+                    }
+                }
+            }
+            page.items[page.len] = PartitionEntry {
+                start: p.start,
+                sectors: p.sectors,
+                part_type: p.kind,
+                label,
+                existing_fat32,
+            };
+            page.len += 1;
+        }
+        page.total += 1;
+        Ok(())
+    })?;
+    Ok(page)
 }
 
 #[derive(PartialEq, Clone, Copy, Debug)]
@@ -706,6 +821,7 @@ impl EasyNotepad {
 pub fn render_easy_explorer(
     canvas: &mut GuiCanvas,
     address: &crate::address_bar::AddressBar,
+    tree: &crate::directory_tree::DirectoryTree,
     fs: &Vfs,
     current_dir: NodeId,
     children: &[NodeId],
@@ -752,9 +868,10 @@ pub fn render_easy_explorer(
     address.render(canvas,fs,current_dir,win_x,win_y,win_w);
 
     // Danh sách tập tin & thư mục
-    let list_x = win_x + 14;
+    let sidebar = crate::directory_tree::width(win_w);
+    let list_x = win_x + 14 + sidebar;
     let list_y = win_y + 112;
-    let list_w = win_w - 28;
+    let list_w = win_w - 28 - sidebar;
     let list_h = win_h - 160;
     canvas.fill_rect(list_x, list_y, list_w, list_h, (0xFF, 0xFF, 0xFF));
     canvas.draw_border(list_x, list_y, list_w, list_h, (0xCB, 0xD5, 0xE1));
@@ -816,6 +933,8 @@ pub fn render_easy_explorer(
             }
         }
     }
+
+    tree.render(canvas, fs, Some(current_dir), win_x, win_y, win_w, win_h);
 
     // Thanh trạng thái
     let status_y = win_y + win_h - 36;
@@ -985,14 +1104,13 @@ fn render_partition_row(
     canvas.fill_rect(icon_x + 6, icon_y + 4, 8, 8, (0xFF, 0xFF, 0xFF));
     canvas.fill_rect(icon_x + 8, icon_y + 12, 4, 2, (0x1E, 0x29, 0x3B));
 
-    // Ten phan vung
+    // Ten phan vung (ho tro so thu tu nhieu chu so: Phan vung 1 .. Phan vung 1000+)
     let mut title_buf = [0u8; 64];
     let mut cur = 0;
     let prefix = b"Phan vung ";
     title_buf[cur..cur + prefix.len()].copy_from_slice(prefix);
     cur += prefix.len();
-    title_buf[cur] = b'0' + (idx as u8 + 1);
-    cur += 1;
+    write_usize_ascii(idx + 1, &mut title_buf, &mut cur);
     let label = part.label_text();
     if !label.is_empty() {
         title_buf[cur..cur + 2].copy_from_slice(b" [");
@@ -1150,11 +1268,11 @@ pub fn render_disk_list(
     );
 }
 
-/// Vẽ man hinh danh sach phan vung cua mot o dia.
+/// Vẽ man hinh danh sach phan vung cua mot o dia (EBR streaming theo trang, khong gioi han so luong).
 pub fn render_disk_partitions(
     canvas: &mut GuiCanvas,
     disk: &DiskInfo,
-    plan: &PartitionPlan,
+    page: &DiskPartitionPage,
     selected_part: usize,
     win_x: usize,
     win_y: usize,
@@ -1212,8 +1330,10 @@ pub fn render_disk_partitions(
     let mut cur_px = bar_x + 1;
 
     // Vung Boot (dau dia)
-    if plan.boot_sectors > 0 {
-        let seg_w = ((plan.boot_sectors as u64 * usable_px as u64) / total).max(24).min(usable_px as u64) as usize;
+    if page.boot_sectors > 0 {
+        let seg_w = ((page.boot_sectors as u64 * usable_px as u64) / total)
+            .max(24)
+            .min(usable_px as u64) as usize;
         if seg_w > 0 {
             canvas.fill_rect(cur_px, bar_y + 1, seg_w, bar_h - 2, (0x1E, 0x3A, 0x8A));
             if seg_w >= 44 {
@@ -1223,33 +1343,54 @@ pub fn render_disk_partitions(
         }
     }
 
-    // Cac phan vung
-    let part_count = plan.count;
-    for i in 0..part_count {
-        let p = &plan.partitions[i];
-        let seg_w = ((p.sectors as u64 * usable_px as u64) / total).max(24).min((bar_x + 1 + usable_px).saturating_sub(cur_px) as u64) as usize;
-        if seg_w == 0 {
-            continue;
+    // Cac phan vung tren trang hien tai (hoac tong quan neu nhieu trang)
+    let part_count = page.total;
+    if part_count == page.len {
+        let min_seg = (usable_px / (page.len * 2).max(1)).clamp(4, 24) as u64;
+        for i in 0..page.len {
+            let p = &page.items[i];
+            let seg_w = ((p.sectors as u64 * usable_px as u64) / total)
+                .max(min_seg)
+                .min((bar_x + 1 + usable_px).saturating_sub(cur_px) as u64) as usize;
+            if seg_w == 0 {
+                continue;
+            }
+            let (seg_color, short_lbl) = if p.start < page.boot_sectors {
+                ((0xDC, 0x26, 0x26), "Xung dot")
+            } else if p.existing_fat32 {
+                ((0x0D, 0x94, 0x88), "FAT32")
+            } else if p.part_type == 0x0c {
+                ((0x02, 0x84, 0xC7), "FAT32*")
+            } else {
+                ((0xD9, 0x77, 0x06), "Khac")
+            };
+            canvas.fill_rect(cur_px, bar_y + 1, seg_w, bar_h - 2, seg_color);
+            if page.page_start + i == selected_part {
+                canvas.draw_border(cur_px, bar_y + 1, seg_w, bar_h - 2, (0xFD, 0xE0, 0x47));
+            } else if cur_px + seg_w < bar_x + 1 + usable_px {
+                canvas.fill_rect(cur_px + seg_w - 1, bar_y + 1, 1, bar_h - 2, (0xFF, 0xFF, 0xFF));
+            }
+            if seg_w >= 54 {
+                canvas.draw_text(cur_px + 6, bar_y + 8, short_lbl, (0xFF, 0xFF, 0xFF), seg_color);
+            }
+            cur_px += seg_w;
         }
-        let (seg_color, short_lbl) = if p.start < plan.boot_sectors {
-            ((0xDC, 0x26, 0x26), "Xung dot")
-        } else if p.existing_fat32 {
-            ((0x0D, 0x94, 0x88), "FAT32")
-        } else if p.part_type == 0x0c {
-            ((0x02, 0x84, 0xC7), "FAT32*")
-        } else {
-            ((0xD9, 0x77, 0x06), "Khac")
-        };
-        canvas.fill_rect(cur_px, bar_y + 1, seg_w, bar_h - 2, seg_color);
-        if i == selected_part {
-            canvas.draw_border(cur_px, bar_y + 1, seg_w, bar_h - 2, (0xFD, 0xE0, 0x47));
-        } else if cur_px + seg_w < bar_x + 1 + usable_px {
-            canvas.fill_rect(cur_px + seg_w - 1, bar_y + 1, 1, bar_h - 2, (0xFF, 0xFF, 0xFF));
+    } else if part_count > 0 {
+        let rem_px = (bar_x + 1 + usable_px).saturating_sub(cur_px);
+        let used_px = ((page.used_sectors * rem_px as u64) / total).clamp(64, rem_px as u64) as usize;
+        canvas.fill_rect(cur_px, bar_y + 1, used_px, bar_h - 2, (0x0D, 0x94, 0x88));
+        let mut bar_lbl = [0u8; 48];
+        let mut bl = 0;
+        write_usize_ascii(part_count, &mut bar_lbl, &mut bl);
+        let tag = b" phan vung (PgUp/PgDn)";
+        let cp = tag.len().min(bar_lbl.len() - bl);
+        bar_lbl[bl..bl + cp].copy_from_slice(&tag[..cp]);
+        bl += cp;
+        if used_px >= 160 {
+            if let Ok(s) = core::str::from_utf8(&bar_lbl[..bl]) {
+                canvas.draw_text(cur_px + 8, bar_y + 8, s, (0xFF, 0xFF, 0xFF), (0x0D, 0x94, 0x88));
+            }
         }
-        if seg_w >= 54 {
-            canvas.draw_text(cur_px + 6, bar_y + 8, short_lbl, (0xFF, 0xFF, 0xFF), seg_color);
-        }
-        cur_px += seg_w;
     }
 
     // Danh sach phan vung chi tiet
@@ -1262,8 +1403,25 @@ pub fn render_disk_partitions(
     canvas.draw_border(list_x, list_y, list_w, list_h, (0xCB, 0xD5, 0xE1));
 
     // Header cot
+    let rows = disk_partition_rows(win_h);
     canvas.fill_rect(list_x + 1, list_y + 1, list_w - 2, 26, (0xE2, 0xE8, 0xF0));
-    canvas.draw_text(list_x + 12, list_y + 5, "Ten phan vung", (0x0F, 0x17, 0x2A), (0xE2, 0xE8, 0xF0));
+    let mut hdr_buf = [0u8; 64];
+    let mut hl = 0;
+    let hprefix = b"Ten phan vung (";
+    hdr_buf[..hprefix.len()].copy_from_slice(hprefix);
+    hl += hprefix.len();
+    write_usize_ascii(part_count, &mut hdr_buf, &mut hl);
+    let hmid = b" PV - Trang ";
+    hdr_buf[hl..hl + hmid.len()].copy_from_slice(hmid);
+    hl += hmid.len();
+    write_usize_ascii(page.page_start / rows + 1, &mut hdr_buf, &mut hl);
+    hdr_buf[hl] = b'/';
+    hl += 1;
+    write_usize_ascii(part_count.div_ceil(rows).max(1), &mut hdr_buf, &mut hl);
+    hdr_buf[hl] = b')';
+    hl += 1;
+    let hdr_text = core::str::from_utf8(&hdr_buf[..hl]).unwrap_or("Ten phan vung");
+    canvas.draw_text(list_x + 12, list_y + 5, hdr_text, (0x0F, 0x17, 0x2A), (0xE2, 0xE8, 0xF0));
     canvas.draw_text(list_x + list_w - 300, list_y + 5, "Loai", (0x0F, 0x17, 0x2A), (0xE2, 0xE8, 0xF0));
     canvas.draw_text(list_x + list_w - 200, list_y + 5, "Dung luong", (0x0F, 0x17, 0x2A), (0xE2, 0xE8, 0xF0));
     canvas.draw_text(list_x + list_w - 100, list_y + 5, "Trang thai", (0x0F, 0x17, 0x2A), (0xE2, 0xE8, 0xF0));
@@ -1277,22 +1435,21 @@ pub fn render_disk_partitions(
             (0xFF, 0xFF, 0xFF),
         );
     } else {
-        let rows = (list_h.saturating_sub(32) / DISK_ROW_H).max(1);
-        let start = selected_part / rows * rows;
-        for i in start..part_count {
-            let row_y = list_y + 32 + (i - start) * DISK_ROW_H;
+        for i in 0..page.len {
+            let row_y = list_y + 32 + i * DISK_ROW_H;
             if row_y + DISK_ROW_H > list_y + list_h {
                 break;
             }
-            let upart = &plan.partitions[i];
-            let part = PartitionEntry {
-                start: upart.start,
-                sectors: upart.sectors,
-                part_type: upart.part_type,
-                label: upart.label,
-                existing_fat32: upart.existing_fat32,
-            };
-            render_partition_row(canvas, list_x, row_y, list_w, &part, i == selected_part, i);
+            let global_idx = page.page_start + i;
+            render_partition_row(
+                canvas,
+                list_x,
+                row_y,
+                list_w,
+                &page.items[i],
+                global_idx == selected_part,
+                global_idx,
+            );
         }
     }
 
@@ -1311,6 +1468,7 @@ pub fn render_disk_partitions(
 pub struct EasyExplorer {
     pub(crate) address: crate::address_bar::AddressBar,
     pub(crate) drives: crate::drive_manager::DriveManager,
+    tree: crate::directory_tree::DirectoryTree,
     pub current_dir: NodeId,
     pub selected_idx: usize,
     pub mode: AppMode,
@@ -1333,7 +1491,7 @@ pub struct EasyExplorer {
     pub disk_count: usize,
     pub selected_disk: usize,
     pub selected_partition: usize,
-    pub current_plan: Option<PartitionPlan>,
+    pub current_part_page: Option<DiskPartitionPage>,
     last_disk_click: Option<usize>,
 }
 
@@ -1364,6 +1522,7 @@ impl EasyExplorer {
         Self {
             address: crate::address_bar::AddressBar::new(),
             drives: crate::drive_manager::DriveManager::new(devices,win_h),
+            tree: crate::directory_tree::DirectoryTree::new(),
             current_dir: NodeId::ROOT,
             selected_idx: 0,
             mode: AppMode::Normal,
@@ -1385,7 +1544,7 @@ impl EasyExplorer {
             disk_count,
             selected_disk: 0,
             selected_partition: 0,
-            current_plan: None,
+            current_part_page: None,
             last_disk_click: None,
         }
     }
@@ -1419,10 +1578,19 @@ impl EasyExplorer {
         }
     }
 
-    // Doc bang phan vung MBR/EBR cua o dia duoc chon.
+    // Doc bang phan vung MBR/EBR theo trang streaming (khong gioi han so phan vung).
     fn load_partitions_for_disk(&mut self, disk_idx: usize) {
+        self.selected_partition = 0;
+        crate::log::log_info("Explorer: opening disk properties");
+        if let Some(disk_info) = self.disks[disk_idx] {
+            serial_println!("[EXPLORER] properties IDE {}", disk_info.index);
+        }
+        self.load_partition_page_at(disk_idx, 0);
+    }
+
+    fn load_partition_page_at(&mut self, disk_idx: usize, page_start: usize) {
         let Some(disk_info) = self.disks[disk_idx] else {
-            self.current_plan = None;
+            self.current_part_page = None;
             return;
         };
         let mut disk = crate::ata::Disk {
@@ -1431,20 +1599,43 @@ impl EasyExplorer {
             model: disk_info.model,
             serial: disk_info.serial,
         };
-        crate::log::log_info("Explorer: opening disk properties");
-        serial_println!("[EXPLORER] properties IDE {}", disk.index);
-        match PartitionPlan::read_from_disk(&mut disk, None) {
-            Ok(plan) => {
-                self.current_plan = Some(plan);
-                self.selected_partition = 0;
+        let rows = disk_partition_rows(self.win_h);
+        match stream_disk_partition_page(&mut disk, page_start, rows) {
+            Ok(page) => {
+                if self.selected_partition >= page.total && page.total > 0 {
+                    self.selected_partition = page.total - 1;
+                    let clamped_start = self.selected_partition / rows * rows;
+                    if clamped_start != page_start {
+                        if let Ok(reloaded) = stream_disk_partition_page(&mut disk, clamped_start, rows) {
+                            self.current_part_page = Some(reloaded);
+                            self.status_msg = "Da doc bang phan vung.";
+                            return;
+                        }
+                    }
+                }
+                self.current_part_page = Some(page);
                 self.status_msg = "Da doc bang phan vung.";
             }
             Err(err) => {
-                self.current_plan = None;
+                self.current_part_page = None;
                 self.status_msg = err;
                 self.drives.status = err;
                 crate::log::log_error(err);
             }
+        }
+    }
+
+    fn select_partition_index(&mut self, disk_idx: usize, new_idx: usize) {
+        let total = self.current_part_page.as_ref().map_or(0, |p| p.total);
+        if total == 0 {
+            self.selected_partition = 0;
+            return;
+        }
+        self.selected_partition = new_idx.min(total - 1);
+        let rows = disk_partition_rows(self.win_h);
+        let needed_start = self.selected_partition / rows * rows;
+        if self.current_part_page.as_ref().map_or(true, |p| p.page_start != needed_start) {
+            self.load_partition_page_at(disk_idx, needed_start);
         }
     }
 
@@ -1568,7 +1759,7 @@ impl EasyExplorer {
         if self.is_setup {
             let setup = installer_gui::singleton_mut();
             let outcome = match event {
-                InputEvent::Key(key) => setup.handle_key(key),
+                InputEvent::Key(key) => setup.handle_key(key, self.win_h),
                 InputEvent::MouseLeftClick(mx, my) => {
                     setup.handle_click(mx, my, self.win_x, self.win_y, self.win_w, self.win_h)
                 }
@@ -1631,6 +1822,26 @@ impl EasyExplorer {
                 _ => {}
             }
             return;
+        }
+
+        if (self.view_type == ExplorerView::Files && self.mode == AppMode::Normal
+            && !self.address.editing && self.item_menu.is_none())
+            || (self.view_type == ExplorerView::Disks && !self.drives.modal()) {
+            if matches!(event, InputEvent::MouseLeftClick(_, _)) {
+                self.tree.refresh(fs, self.current_dir, self.win_h);
+            }
+            match self.tree.handle(event, self.win_x, self.win_y, self.win_w, self.win_h) {
+                crate::directory_tree::Action::None => {},
+                crate::directory_tree::Action::Consumed => { *need_window_redraw = true; return; },
+                crate::directory_tree::Action::Disks => {
+                    self.view_type = ExplorerView::Disks; *need_window_redraw = true; return;
+                },
+                crate::directory_tree::Action::Open(node) => {
+                    self.enter_directory(node, fs); self.view_type = ExplorerView::Files;
+                    serial_println!("[TREE] opened node={}", node);
+                    *need_window_redraw = true; return;
+                },
+            }
         }
 
         // 3. Nếu đang xem o dia / phan vung: chuyen xu ly sang handle_disk_event
@@ -1702,9 +1913,10 @@ impl EasyExplorer {
         match event {
             InputEvent::MouseRightClick(mx, my) => {
                 if self.is_visible && self.mode == AppMode::Normal {
-                    let list_x = self.win_x + 14;
+                    let sidebar = crate::directory_tree::width(self.win_w);
+                    let list_x = self.win_x + 14 + sidebar;
                     let list_y = self.win_y + 112;
-                    let list_w = self.win_w - 28;
+                    let list_w = self.win_w - 28 - sidebar;
                     if mx >= list_x && mx <= list_x + list_w && my >= list_y && my <= list_y + self.win_h - 160 {
                         let mut hit_item = false;
                         if my >= list_y + 8 {
@@ -1793,9 +2005,10 @@ impl EasyExplorer {
                         }
 
                         // Danh sách file/thư mục trong cửa sổ
-                        let list_x = self.win_x + 14;
+                        let sidebar = crate::directory_tree::width(self.win_w);
+                        let list_x = self.win_x + 14 + sidebar;
                         let list_y = self.win_y + 112;
-                        let list_w = self.win_w - 28;
+                        let list_w = self.win_w - 28 - sidebar;
                         if mx >= list_x && mx <= list_x + list_w && my >= list_y + 8 && my <= list_y + self.win_h - 160 {
                             let visible_row = (my - (list_y + 8)) / 28;
                             let clicked_row = explorer_list_start(self.selected_idx, self.win_h) + visible_row;
@@ -1989,6 +2202,11 @@ impl EasyExplorer {
         // 4. Xem o dia / phan vung (Easy Explorer - Quan ly o dia)
         else if self.view_type != ExplorerView::Files && self.is_visible {
             self.render_disk_window(canvas);
+            if self.view_type == ExplorerView::Disks {
+                self.tree.refresh(fs, self.current_dir, self.win_h);
+                self.tree.render(canvas, fs, None, self.win_x, self.win_y, self.win_w, self.win_h);
+                self.drives.render_dialog(canvas, self.win_x, self.win_y, self.win_w, self.win_h);
+            }
         }
         // 3. Duyet thu muc thong qua VFS cho moi backend.
         else if self.is_visible {
@@ -2001,9 +2219,11 @@ impl EasyExplorer {
                 self.selected_idx
             };
 
+            self.tree.refresh(fs, self.current_dir, self.win_h);
             render_easy_explorer(
                 canvas,
                 &self.address,
+                &self.tree,
                 fs,
                 self.current_dir,
                 &children,
@@ -2052,11 +2272,11 @@ impl EasyExplorer {
             }
             ExplorerView::DiskPartitions { disk_idx } => {
                 if let Some(disk) = self.disks[disk_idx] {
-                    if let Some(plan) = self.current_plan.as_ref() {
+                    if let Some(page) = self.current_part_page.as_ref() {
                         render_disk_partitions(
                             canvas,
                             &disk,
-                            plan,
+                            page,
                             self.selected_partition,
                             self.win_x,
                             self.win_y,
@@ -2096,7 +2316,7 @@ impl EasyExplorer {
                 Action::Properties(index)=>{
                     if let Some(slot)=self.disks.iter().position(|d|d.is_some_and(|d|d.index==index)) {
                         self.selected_disk=slot;self.load_partitions_for_disk(slot);
-                        if self.current_plan.is_some(){self.view_type=ExplorerView::DiskPartitions{disk_idx:slot};}
+                        if self.current_part_page.is_some(){self.view_type=ExplorerView::DiskPartitions{disk_idx:slot};}
                     }
                 },
                 Action::Open(drive)=>self.open_drive(drive, fs),
@@ -2142,13 +2362,13 @@ impl EasyExplorer {
                             *need_window_redraw = true;
                         }
                     }
-                    ExplorerView::DiskPartitions { .. } => {
-                        let plan = self.current_plan.as_ref().map_or(0, |p| p.count);
+                    ExplorerView::DiskPartitions { disk_idx } => {
+                        let total = self.current_part_page.as_ref().map_or(0, |p| p.total);
                         if self.selected_partition > 0 {
-                            self.selected_partition -= 1;
+                            self.select_partition_index(disk_idx, self.selected_partition - 1);
                             *need_window_redraw = true;
-                        } else if plan > 0 {
-                            self.selected_partition = plan - 1;
+                        } else if total > 0 {
+                            self.select_partition_index(disk_idx, total - 1);
                             *need_window_redraw = true;
                         }
                     }
@@ -2163,14 +2383,43 @@ impl EasyExplorer {
                             *need_window_redraw = true;
                         }
                     }
-                    ExplorerView::DiskPartitions { .. } => {
-                        let plan = self.current_plan.as_ref().map_or(0, |p| p.count);
-                        if self.selected_partition + 1 < plan {
-                            self.selected_partition += 1;
+                    ExplorerView::DiskPartitions { disk_idx } => {
+                        let total = self.current_part_page.as_ref().map_or(0, |p| p.total);
+                        if self.selected_partition + 1 < total {
+                            self.select_partition_index(disk_idx, self.selected_partition + 1);
                             *need_window_redraw = true;
                         }
                     }
                     ExplorerView::Files => {}
+                }
+            }
+            InputEvent::Key(KeyEvent::PageUp) => {
+                if let ExplorerView::DiskPartitions { disk_idx } = self.view_type {
+                    let rows = disk_partition_rows(self.win_h);
+                    self.select_partition_index(disk_idx, self.selected_partition.saturating_sub(rows));
+                    *need_window_redraw = true;
+                }
+            }
+            InputEvent::Key(KeyEvent::PageDown) => {
+                if let ExplorerView::DiskPartitions { disk_idx } = self.view_type {
+                    let rows = disk_partition_rows(self.win_h);
+                    self.select_partition_index(disk_idx, self.selected_partition.saturating_add(rows));
+                    *need_window_redraw = true;
+                }
+            }
+            InputEvent::Key(KeyEvent::Home | KeyEvent::CtrlHome) => {
+                if let ExplorerView::DiskPartitions { disk_idx } = self.view_type {
+                    self.select_partition_index(disk_idx, 0);
+                    *need_window_redraw = true;
+                }
+            }
+            InputEvent::Key(KeyEvent::End | KeyEvent::CtrlEnd) => {
+                if let ExplorerView::DiskPartitions { disk_idx } = self.view_type {
+                    let total = self.current_part_page.as_ref().map_or(0, |p| p.total);
+                    if total > 0 {
+                        self.select_partition_index(disk_idx, total - 1);
+                        *need_window_redraw = true;
+                    }
                 }
             }
             InputEvent::Key(KeyEvent::Enter) => {
@@ -2180,10 +2429,9 @@ impl EasyExplorer {
                         *need_window_redraw = true;
                     }
                     ExplorerView::DiskPartitions { disk_idx: _ } => {
-                        if let Some(plan) = self.current_plan.as_ref() {
-                            if self.selected_partition < plan.count {
-                                let _upart = plan.partitions[self.selected_partition];
-                                self.status_msg = "Da chon phan vung - Nhan R de xem chi tiet.";
+                        if let Some(page) = self.current_part_page.as_ref() {
+                            if self.selected_partition < page.total {
+                                self.status_msg = "Da chon phan vung - Nhan R de tai lai.";
                                 *need_window_redraw = true;
                             }
                         }
@@ -2208,15 +2456,12 @@ impl EasyExplorer {
                             *need_window_redraw = true;
                         }
                     }
-                    ExplorerView::DiskPartitions { .. } => {
-                        if let Some(disk_idx) = match self.view_type {
-                            ExplorerView::DiskPartitions { disk_idx } => Some(disk_idx),
-                            _ => None,
-                        } {
-                            self.load_partitions_for_disk(disk_idx);
-                            *need_window_redraw = true;
-                            self.status_msg = "Da tai lai bang phan vung.";
-                        }
+                    ExplorerView::DiskPartitions { disk_idx } => {
+                        let rows = disk_partition_rows(self.win_h);
+                        let start = self.selected_partition / rows * rows;
+                        self.load_partition_page_at(disk_idx, start);
+                        *need_window_redraw = true;
+                        self.status_msg = "Da tai lai bang phan vung.";
                     }
                     ExplorerView::Files => {}
                 }
@@ -2306,11 +2551,12 @@ impl EasyExplorer {
                         if mx >= self.win_x + 14 && mx <= self.win_x + self.win_w - 14
                             && my >= list_y + 32
                         {
-                            let rows = (self.win_h.saturating_sub(128 + 50 + 32) / DISK_ROW_H).max(1);
-                            let row = self.selected_partition / rows * rows + (my - (list_y + 32)) / DISK_ROW_H;
-                            if let Some(plan) = self.current_plan.as_ref() {
-                                if row < plan.count {
-                                    self.selected_partition = row;
+                            let rows = disk_partition_rows(self.win_h);
+                            let start = self.current_part_page.as_ref().map_or(0, |p| p.page_start);
+                            let vis = (my - (list_y + 32)) / DISK_ROW_H;
+                            if let Some(page) = self.current_part_page.as_ref() {
+                                if vis < page.len && start + vis < page.total {
+                                    self.selected_partition = start + vis;
                                     *need_window_redraw = true;
                                 }
                             }
@@ -2329,12 +2575,14 @@ impl EasyExplorer {
                         }
                     }
                     ExplorerView::DiskPartitions { .. } => {
-                        if let Some(plan) = self.current_plan.as_ref() {
-                            if self.selected_partition < plan.count {
-                                let p = plan.partitions[self.selected_partition];
-                                self.status_msg = match p.existing_fat32 {
-                                    true => "Phan vung FAT32 - Da dinh dang",
-                                    false => "Phan vung - Chua dinh dang",
+                        if let Some(page) = self.current_part_page.as_ref() {
+                            let offset = self.selected_partition.saturating_sub(page.page_start);
+                            if offset < page.len {
+                                let p = page.items[offset];
+                                self.status_msg = if p.existing_fat32 {
+                                    "Phan vung FAT32 - Da dinh dang"
+                                } else {
+                                    "Phan vung - Chua dinh dang"
                                 };
                                 *need_window_redraw = true;
                             }
@@ -2421,6 +2669,11 @@ impl EasyExplorer {
         self.win_w = width;
         self.win_h = height;
         self.drives.resize(height);
+        if let ExplorerView::DiskPartitions { disk_idx } = self.view_type {
+            let rows = disk_partition_rows(height);
+            let start = self.selected_partition / rows * rows;
+            self.load_partition_page_at(disk_idx, start);
+        }
         if let Some(ref mut note) = self.notepad {
             note.win_w = width;
             note.win_h = height;

@@ -25,6 +25,10 @@ SCANCODES = {
     "e": ("12", "92"),
     "r": ("13", "93"),
     "a": ("1e", "9e"),
+    "b": ("30", "b0"),
+    "o": ("18", "98"),
+    "x": ("2d", "ad"),
+    "space": ("39", "b9"),
     "s": ("1f", "9f"),
     "0": ("0b", "8b"),
     "1": ("02", "82"),
@@ -103,9 +107,9 @@ def main():
         wait_for(lambda: "[KBD] ready:" in read_log(serial_iso), serial_iso, "VBox ISO boot did not reach GUI")
         assert "[SETUP] payload ready bytes=" in read_log(serial_iso)
 
-        # Open Easy OS Setup via System Menu: F10 -> Down x3 -> Enter
+        # Open Easy OS Setup via System Menu: F10 -> Right -> Down x2 -> Enter
         press("f10")
-        press("down", "down", "down", "enter")
+        press("right", "down", "down", "enter")
         wait_for(lambda: "[SETUP] opened disks=1" in read_log(serial_iso), serial_iso, "VBox Setup did not find VDI")
         shot("01_vbox_setup_initial")
 
@@ -126,7 +130,7 @@ def main():
         wait_for(lambda: "[SETUP] confirm target_disk=0 target_part=0" in read_log(serial_iso),
                  serial_iso, "ConfirmErase did not open")
         shot("03_vbox_confirm_erase")
-        press("e", "r", "a", "s", "e", "enter")
+        press("x", "o", "a", "space", "b", "o", "enter")
         wait_for(lambda: "[SETUP] install complete disk=0 target_part=0 parts=2" in read_log(serial_iso),
                  serial_iso, "VBox install did not complete", timeout=75)
         shot("04_vbox_install_done")

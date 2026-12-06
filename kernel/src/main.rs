@@ -10,6 +10,11 @@ mod fat32_fs;
 mod fat32;
 mod partitions;
 mod drive_manager;
+mod directory_tree;
+mod pci;
+mod pcnet;
+mod netwire;
+mod network;
 mod address_bar;
 mod clipboard;
 mod canvas;
@@ -147,6 +152,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     serial_println!("[DEBUG] Memory init xong");
     log_info("He thong bo nhao ao + Frame Allocator da khoi tao");
     power::init(boot_info);
+    network::init(&mapper);
 
     // 5. Khởi chạy thử nghiệm Task 03B: IA-32e Compatibility Mode (Ring 3 32-bit)
     //    TAM THOI BO QUA de uu tien multitasking (ham nay la noreturn, chan tao thread).
@@ -436,6 +442,7 @@ pub fn run_gui(boot_info: &'static mut BootInfo) -> ! {
 
     let mut need_window_redraw = false;
     let mut need_input_only_redraw = false;
+    let mut need_clock_redraw = false;
     let mut need_cursor_redraw = false;
 
     loop {
@@ -452,15 +459,29 @@ pub fn run_gui(boot_info: &'static mut BootInfo) -> ! {
             );
         }
 
-        if explorer.poll_system_log() {
+        let clock_changed = explorer.poll_clock();
+        let net_changed = network::poll(clock_changed.then(|| explorer.clock()));
+        if explorer.poll_system_log() || net_changed {
             need_window_redraw = true;
+        }
+        if clock_changed {
+            if explorer.needs_full_repaint() {
+                need_window_redraw = true;
+            } else {
+                need_clock_redraw = true;
+            }
         }
 
         // Neu khong co su kiens va khong can ve lai gi, ngu CPU cho den ngat tiep theo.
         // PHAI bat ngat (STI) truoc hlt: neu IF = 0, timer IRQ (va tat ca ngat mat canh khac)
         // khong the mo CPU tu trang thai halt, vong lap GUI se bi dung lan vinh vien
         // => chuot/ban phim khong bao gi duoc doc lai.
-        if !had_event && !need_window_redraw && !need_input_only_redraw && !need_cursor_redraw {
+        if !had_event
+            && !need_window_redraw
+            && !need_input_only_redraw
+            && !need_clock_redraw
+            && !need_cursor_redraw
+        {
             unsafe { x86_64::instructions::interrupts::enable(); }
             x86_64::instructions::hlt();
             continue;
@@ -472,10 +493,18 @@ pub fn run_gui(boot_info: &'static mut BootInfo) -> ! {
             x86_64::instructions::interrupts::without_interrupts(|| {
                 let old_cur = canvas.restore_cursor_bg();
                 let (dx, dy, dw, dh) = explorer.render_scene(&mut canvas, fs);
+                let clock_rect = if need_clock_redraw && (dx, dy, dw, dh) != (0, 0, screen_w, screen_h) {
+                    Some(explorer.render_clock_only(&mut canvas))
+                } else {
+                    None
+                };
                 canvas.draw_cursor(ps2.mouse_x, ps2.mouse_y);
 
                 // Copy vung thay doi len VRAM (Dirty-Rect)
                 canvas.present_rect(dx, dy, dw, dh);
+                if let Some((cx, cy, cw, ch)) = clock_rect {
+                    canvas.present_rect(cx, cy, cw, ch);
+                }
                 if let Some((ox, oy)) = old_cur {
                     canvas.present_rect(ox, oy, CURSOR_W, CURSOR_H);
                 }
@@ -483,21 +512,40 @@ pub fn run_gui(boot_info: &'static mut BootInfo) -> ! {
             });
             need_window_redraw = false;
             need_input_only_redraw = false;
+            need_clock_redraw = false;
             need_cursor_redraw = false;
         } else if need_input_only_redraw {
             // CHI ve lai dung o nhap chu hoac khung van ban khi dang go phim!
             x86_64::instructions::interrupts::without_interrupts(|| {
                 let old_cur = canvas.restore_cursor_bg();
                 let (bx, by, bw, bh) = explorer.render_dialog_input_only(&mut canvas);
+                let clock_rect = need_clock_redraw.then(|| explorer.render_clock_only(&mut canvas));
                 canvas.draw_cursor(ps2.mouse_x, ps2.mouse_y);
 
                 canvas.present_rect(bx, by, bw, bh);
+                if let Some((cx, cy, cw, ch)) = clock_rect {
+                    canvas.present_rect(cx, cy, cw, ch);
+                }
                 if let Some((ox, oy)) = old_cur {
                     canvas.present_rect(ox, oy, CURSOR_W, CURSOR_H);
                 }
                 canvas.present_rect(ps2.mouse_x, ps2.mouse_y, CURSOR_W, CURSOR_H);
             });
             need_input_only_redraw = false;
+            need_clock_redraw = false;
+            need_cursor_redraw = false;
+        } else if need_clock_redraw {
+            x86_64::instructions::interrupts::without_interrupts(|| {
+                let old_cur = canvas.restore_cursor_bg();
+                let (cx, cy, cw, ch) = explorer.render_clock_only(&mut canvas);
+                canvas.draw_cursor(ps2.mouse_x, ps2.mouse_y);
+                canvas.present_rect(cx, cy, cw, ch);
+                if let Some((ox, oy)) = old_cur {
+                    canvas.present_rect(ox, oy, CURSOR_W, CURSOR_H);
+                }
+                canvas.present_rect(ps2.mouse_x, ps2.mouse_y, CURSOR_W, CURSOR_H);
+            });
+            need_clock_redraw = false;
             need_cursor_redraw = false;
         } else if need_cursor_redraw {
             // CHI copy dung 2 mienh 12x19 pixel khi di chuot!

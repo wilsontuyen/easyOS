@@ -75,12 +75,13 @@ def verify_fat32_partition(f, start_lba: int, sectors: int, expected_label: byte
 
 def type_text(s: GuiSession, text: str):
     for ch in text:
-        s.key(ch.lower())
+        s.key("spc" if ch == " " else ch.lower())
 
 
 def open_setup_from_menu(s: GuiSession):
     s.key("f10")
-    for _ in range(3):
+    s.key("right")
+    for _ in range(2):
         s.key("down")
     s.key("ret")
     s.wait_log("[SETUP] opened disks=")
@@ -166,7 +167,7 @@ def main():
         s.key("ret")
         s.wait_log("[SETUP] confirm target_disk=0 target_part=0")
         s.shot("04_confirm_erase_modal")
-        type_text(s, "erase")
+        type_text(s, "xoa bo")
         s.key("ret")
         s.wait_log("[SETUP] install complete disk=0 target_part=0 parts=3")
         s.shot("05_install_complete")
@@ -272,7 +273,7 @@ def main():
         s.wait_log("[SETUP] format_marked part=0")
         s.key("ret")
         s.wait_log("[SETUP] confirm target_disk=0 target_part=0")
-        type_text(s, "erase")
+        type_text(s, "xoa bo")
         s.key("ret")
         s.wait_log("[SETUP] install complete disk=0 target_part=0 parts=3")
 

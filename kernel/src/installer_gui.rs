@@ -188,7 +188,7 @@ impl DiskSetup {
                 }; MAX_ROWS];
                 let count = self.plan.rows(&mut rows);
                 self.selected_row = if count > 1 { 1 } else { 0 };
-                self.status = "San sang. Moi thay doi chi luu nhap cho den khi xac nhan ERASE.";
+                self.status = "San sang. Moi thay doi chi luu nhap cho den khi xac nhan XOA BO.";
                 serial_println!(
                     "[SETUP] disk={} model={} sectors={} parts={} boot_installed={}",
                     disk.index,
@@ -227,20 +227,27 @@ impl DiskSetup {
         }
     }
 
-    fn current_rows(&self) -> ([RowKind; MAX_ROWS], usize) {
+    fn visible_rows(h: usize) -> usize {
+        (h.saturating_sub(240 + 34) / 28).max(1)
+    }
+
+    fn page_start(selected_row: usize, max_vis: usize) -> usize {
+        selected_row / max_vis * max_vis
+    }
+
+    fn fill_rows(&self, rows: &mut [RowKind; MAX_ROWS]) -> usize {
+        if self.plan_error.is_some() || self.current_disk().is_none() {
+            return 0;
+        }
+        self.plan.rows(rows)
+    }
+
+    fn clamp_selection(&mut self) {
         let mut rows = [RowKind::BootReserved {
             installed: false,
             sectors: DEFAULT_BOOT_SECTORS,
         }; MAX_ROWS];
-        if self.plan_error.is_some() || self.current_disk().is_none() {
-            return (rows, 0);
-        }
-        let len = self.plan.rows(&mut rows);
-        (rows, len)
-    }
-
-    fn clamp_selection(&mut self) {
-        let (_, len) = self.current_rows();
+        let len = self.fill_rows(&mut rows);
         if len == 0 {
             self.selected_row = 0;
         } else if self.selected_row >= len {
@@ -249,7 +256,11 @@ impl DiskSetup {
     }
 
     fn open_create_dialog(&mut self) {
-        let (rows, len) = self.current_rows();
+        let mut rows = [RowKind::BootReserved {
+            installed: false,
+            sectors: DEFAULT_BOOT_SECTORS,
+        }; MAX_ROWS];
+        let len = self.fill_rows(&mut rows);
         if self.selected_row >= len {
             return;
         }
@@ -259,7 +270,7 @@ impl DiskSetup {
         };
         let max_mib = self.plan.max_new_mib(start, sectors);
         if max_mib < MIN_FAT32_MIB {
-            self.status = "Vung trong nho hon 36 MiB hoac da dat toi da 4 phan vung.";
+            self.status = "Vung trong nho hon 36 MiB hoac da dat toi da 32 phan vung.";
             return;
         }
         let mut line = Line::new();
@@ -289,7 +300,11 @@ impl DiskSetup {
         match self.plan.create_partition(start, sectors, size_mib) {
             Ok(part_idx) => {
                 self.mode = Mode::Browse;
-                let (rows, len) = self.current_rows();
+                let mut rows = [RowKind::BootReserved {
+                    installed: false,
+                    sectors: DEFAULT_BOOT_SECTORS,
+                }; MAX_ROWS];
+                let len = self.fill_rows(&mut rows);
                 if let Some(pos) = rows[..len]
                     .iter()
                     .position(|&r| r == RowKind::Partition { index: part_idx })
@@ -313,7 +328,11 @@ impl DiskSetup {
     }
 
     fn delete_selected(&mut self) {
-        let (rows, len) = self.current_rows();
+        let mut rows = [RowKind::BootReserved {
+            installed: false,
+            sectors: DEFAULT_BOOT_SECTORS,
+        }; MAX_ROWS];
+        let len = self.fill_rows(&mut rows);
         if self.selected_row >= len {
             return;
         }
@@ -325,8 +344,8 @@ impl DiskSetup {
         match self.plan.delete_partition(index) {
             Ok(()) => {
                 serial_println!("[SETUP] deleted part={}", index);
-                let (new_rows, new_len) = self.current_rows();
-                if let Some(pos) = new_rows[..new_len].iter().position(|&r| match r {
+                let new_len = self.fill_rows(&mut rows);
+                if let Some(pos) = rows[..new_len].iter().position(|&r| match r {
                     RowKind::Unallocated { start, sectors } => {
                         deleted_lba >= start && deleted_lba < start.saturating_add(sectors)
                     }
@@ -343,7 +362,11 @@ impl DiskSetup {
     }
 
     fn format_selected(&mut self) {
-        let (rows, len) = self.current_rows();
+        let mut rows = [RowKind::BootReserved {
+            installed: false,
+            sectors: DEFAULT_BOOT_SECTORS,
+        }; MAX_ROWS];
+        let len = self.fill_rows(&mut rows);
         if self.selected_row >= len {
             return;
         }
@@ -365,21 +388,27 @@ impl DiskSetup {
             self.status = "He thong dang chay tu o cung. Hay boot tu ISO de cai dat.";
             return;
         }
-        let (rows, len) = self.current_rows();
+        let mut rows = [RowKind::BootReserved {
+            installed: false,
+            sectors: DEFAULT_BOOT_SECTORS,
+        }; MAX_ROWS];
+        let len = self.fill_rows(&mut rows);
         if self.selected_row >= len {
             return;
         }
-        let prev_plan = self.plan;
-        match self.plan.prepare_install(rows[self.selected_row]) {
+        let selected = rows[self.selected_row];
+        self.backup_plan = Some(self.plan);
+        match self.plan.prepare_install(selected) {
             Ok(target_part) => {
                 if let Err(err) = self.plan.validate_for_commit() {
-                    self.plan = prev_plan;
+                    if let Some(prev) = self.backup_plan.take() {
+                        self.plan = prev;
+                    }
                     self.status = err;
                     return;
                 }
-                self.backup_plan = Some(prev_plan);
-                let (new_rows, new_len) = self.current_rows();
-                if let Some(pos) = new_rows[..new_len]
+                let new_len = self.fill_rows(&mut rows);
+                if let Some(pos) = rows[..new_len]
                     .iter()
                     .position(|&r| r == RowKind::Partition { index: target_part })
                 {
@@ -388,7 +417,7 @@ impl DiskSetup {
                 self.input.fill(0);
                 self.input_len = 0;
                 self.mode = Mode::ConfirmErase { target_part };
-                self.status = "Kiem tra ky thong tin va go ERASE de bat dau ghi xuong o dia.";
+                self.status = "Kiem tra ky thong tin va go XOA BO de bat dau ghi xuong o dia.";
                 if let Some(disk) = self.current_disk() {
                     serial_println!(
                         "[SETUP] confirm target_disk={} target_part={}",
@@ -398,7 +427,9 @@ impl DiskSetup {
                 }
             }
             Err(err) => {
-                self.plan = prev_plan;
+                if let Some(prev) = self.backup_plan.take() {
+                    self.plan = prev;
+                }
                 self.status = err;
             }
         }
@@ -420,8 +451,8 @@ impl DiskSetup {
             return;
         };
         let typed = core::str::from_utf8(&self.input[..self.input_len]).unwrap_or("");
-        if typed != "ERASE" {
-            self.status = "Ban phai go dung chu ERASE (in hoa) de xac nhan.";
+        if typed != "XOA BO" {
+            self.status = "Ban phai go dung cum tu XOA BO de xac nhan.";
             return;
         }
         let Some(image) = installer_image() else {
@@ -470,6 +501,8 @@ impl DiskSetup {
         match job.step(&mut disk) {
             Ok(()) => {
                 if job.phase == Phase::Done {
+                    crate::partitions::bump_drive_epoch();
+                    crate::crash_log::init();
                     let target_part = job.target_index;
                     self.plan = job.plan;
                     self.job = None;
@@ -496,7 +529,7 @@ impl DiskSetup {
         }
     }
 
-    pub fn handle_key(&mut self, key: KeyEvent) -> SetupOutcome {
+    pub fn handle_key(&mut self, key: KeyEvent, h: usize) -> SetupOutcome {
         match self.mode {
             Mode::Installing => SetupOutcome::Continue,
             Mode::Done => match key {
@@ -564,8 +597,8 @@ impl DiskSetup {
                             self.input_len -= 1;
                         }
                     }
-                    KeyEvent::Char(ch) if ch.is_ascii_alphabetic() => {
-                        if self.input_len < 8 {
+                    KeyEvent::Char(ch) if ch.is_ascii_alphabetic() || ch == ' ' => {
+                        if self.input_len < 12 {
                             self.input[self.input_len] = ch.to_ascii_uppercase() as u8;
                             self.input_len += 1;
                         }
@@ -575,7 +608,12 @@ impl DiskSetup {
                 SetupOutcome::Continue
             }
             Mode::Browse => {
-                let (_, len) = self.current_rows();
+                let mut rows = [RowKind::BootReserved {
+                    installed: false,
+                    sectors: DEFAULT_BOOT_SECTORS,
+                }; MAX_ROWS];
+                let len = self.fill_rows(&mut rows);
+                let page = Self::visible_rows(h);
                 match key {
                     KeyEvent::Esc => return SetupOutcome::Close,
                     KeyEvent::Up => {
@@ -588,8 +626,16 @@ impl DiskSetup {
                             self.selected_row += 1;
                         }
                     }
-                    KeyEvent::Home => self.selected_row = 0,
-                    KeyEvent::End => {
+                    KeyEvent::PageUp => {
+                        self.selected_row = self.selected_row.saturating_sub(page);
+                    }
+                    KeyEvent::PageDown => {
+                        if len > 0 {
+                            self.selected_row = (self.selected_row + page).min(len - 1);
+                        }
+                    }
+                    KeyEvent::Home | KeyEvent::CtrlHome => self.selected_row = 0,
+                    KeyEvent::End | KeyEvent::CtrlEnd => {
                         if len > 0 {
                             self.selected_row = len - 1;
                         }
@@ -686,11 +732,17 @@ impl DiskSetup {
         // Partition table rows
         let table_top = 182;
         let table_bottom = h.saturating_sub(92);
-        let (_, len) = self.current_rows();
+        let mut rows = [RowKind::BootReserved {
+            installed: false,
+            sectors: DEFAULT_BOOT_SECTORS,
+        }; MAX_ROWS];
+        let len = self.fill_rows(&mut rows);
         if (14..w.saturating_sub(14)).contains(&rx) && (table_top..table_bottom).contains(&ry) {
-            let row = (ry - table_top) / 28;
-            if row < len {
-                self.selected_row = row;
+            let max_vis = Self::visible_rows(h);
+            let start = Self::page_start(self.selected_row, max_vis);
+            let vis = (ry - table_top) / 28;
+            if vis < max_vis && start + vis < len {
+                self.selected_row = start + vis;
             }
             return SetupOutcome::Continue;
         }
@@ -773,10 +825,29 @@ impl DiskSetup {
         canvas.fill_rect(bar_x, bar_y, bar_w, bar_h, (0xCB, 0xD5, 0xE1));
         canvas.draw_border(bar_x, bar_y, bar_w, bar_h, (0x64, 0x74, 0x8B));
 
-        let (rows, row_count) = self.current_rows();
+        let mut rows = [RowKind::BootReserved {
+            installed: false,
+            sectors: DEFAULT_BOOT_SECTORS,
+        }; MAX_ROWS];
+        let row_count = self.fill_rows(&mut rows);
+        let max_vis = Self::visible_rows(h);
+        if row_count > max_vis {
+            let mut pg = Line::new();
+            let _ = write!(
+                pg,
+                "Trang {}/{} [PgUp/PgDn]",
+                self.selected_row / max_vis + 1,
+                row_count.div_ceil(max_vis)
+            );
+            let pw = GuiCanvas::text_width(pg.text());
+            if w > pw + 32 {
+                canvas.draw_text(x + w - 14 - pw, y + 73, pg.text(), muted, (0xE2, 0xE8, 0xF0));
+            }
+        }
         if row_count > 0 && self.plan.disk_sectors > 0 {
             let mut cur_px = bar_x + 1;
             let usable_px = bar_w.saturating_sub(2);
+            let min_seg = (usable_px / (row_count * 2).max(1)).clamp(4, 24) as u64;
             for i in 0..row_count {
                 let row_sectors = match rows[i] {
                     RowKind::BootReserved { sectors, .. } => sectors,
@@ -787,7 +858,7 @@ impl DiskSetup {
                     (bar_x + 1 + usable_px).saturating_sub(cur_px)
                 } else {
                     ((row_sectors as u64 * usable_px as u64) / self.plan.disk_sectors as u64)
-                        .max(24)
+                        .max(min_seg)
                         .min((bar_x + 1 + usable_px).saturating_sub(cur_px) as u64)
                         as usize
                 };
@@ -863,9 +934,9 @@ impl DiskSetup {
         if let Some(err) = self.plan_error {
             canvas.draw_text(tbl_x + 16, tbl_y + 44, err, (0xB9, 0x1C, 0x1C), white);
         } else {
-            let max_vis = (tbl_h.saturating_sub(34)) / 28;
-            for i in 0..row_count.min(max_vis) {
-                let ry = tbl_y + 32 + i * 28;
+            let start = Self::page_start(self.selected_row, max_vis);
+            for i in start..row_count.min(start + max_vis) {
+                let ry = tbl_y + 32 + (i - start) * 28;
                 let selected = i == self.selected_row;
                 let (row_bg, fg, sub_fg) = if selected {
                     ((0x25, 0x63, 0xEB), white, (0xE0, 0xF2, 0xFE))
@@ -1025,7 +1096,7 @@ impl DiskSetup {
                 let val = core::str::from_utf8(&self.input[..self.input_len]).unwrap_or("");
                 canvas.draw_text(dx + 26, dy + 87, val, ink, (0xF8, 0xFA, 0xFC));
                 canvas.draw_text(
-                    dx + 26 + self.input_len * 9,
+                    dx + 26 + GuiCanvas::text_width(val),
                     dy + 87,
                     "_ MiB",
                     (0x25, 0x63, 0xEB),
@@ -1079,7 +1150,7 @@ impl DiskSetup {
                 canvas.draw_text(
                     dx + 16,
                     dy + 98,
-                    "Go chinh xac tu ERASE de xac nhan ghi xuong o dia:",
+                    "Go chinh xac cum tu XOA BO de xac nhan ghi xuong o dia:",
                     (0xB9, 0x1C, 0x1C),
                     white,
                 );
@@ -1089,7 +1160,7 @@ impl DiskSetup {
                 let typed = core::str::from_utf8(&self.input[..self.input_len]).unwrap_or("");
                 canvas.draw_text(dx + 28, dy + 136, typed, ink, (0xFE, 0xF2, 0xF2));
                 canvas.draw_text(
-                    dx + 28 + self.input_len * 9,
+                    dx + 28 + GuiCanvas::text_width(typed),
                     dy + 136,
                     "_",
                     (0xDC, 0x26, 0x26),
@@ -1103,7 +1174,7 @@ impl DiskSetup {
                     dy + 196,
                     234,
                     "Xac nhan Cai dat [Enter]",
-                    typed == "ERASE",
+                    typed == "XOA BO",
                     true,
                 );
             }

@@ -1,8 +1,19 @@
 //! Streaming MBR/EBR volumes and append-only creation in verified free space.
 use crate::block::{BlockDevice, Sector};
 use crate::install_disk::{crc32, FatLayout, SECTORS_PER_MIB};
+use core::sync::atomic::{AtomicU64, Ordering};
 type Result<T> = core::result::Result<T, &'static str>;
 pub const CODE_LEN: usize = 24;
+
+static DRIVE_EPOCH: AtomicU64 = AtomicU64::new(1);
+
+pub fn drive_epoch() -> u64 {
+    DRIVE_EPOCH.load(Ordering::Relaxed)
+}
+
+pub fn bump_drive_epoch() {
+    DRIVE_EPOCH.fetch_add(1, Ordering::Relaxed);
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Code {
@@ -427,5 +438,6 @@ pub fn create(d: &mut impl BlockDevice, mib: u32, code: Code) -> Result<Partitio
     if !visible {
         return Err("Chua doc lai duoc phan vung moi trong bang EBR.");
     }
+    bump_drive_epoch();
     Ok(p)
 }

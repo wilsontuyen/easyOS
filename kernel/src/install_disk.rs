@@ -5,8 +5,8 @@ pub const SECTORS_PER_MIB: u32 = 2048;
 pub const MIN_FAT32_MIB: u32 = 36;
 pub const MIN_FAT32_SECTORS: u32 = MIN_FAT32_MIB * SECTORS_PER_MIB;
 pub const DEFAULT_BOOT_SECTORS: u32 = 8 * SECTORS_PER_MIB;
-pub const MAX_PARTITIONS: usize = 4;
-pub const MAX_ROWS: usize = 10;
+pub const MAX_PARTITIONS: usize = 32;
+pub const MAX_ROWS: usize = 66;
 
 const SYSTEM_README: &[u8] = b"Easy OS installed successfully.\r\nThe small boot partition preserves the existing Rust BIOS bootloader.\r\nThis system partition is formatted as FAT32.\r\nDesktop Explorer currently uses a RAM filesystem; user files do not persist yet.\r\nRemove the installation ISO before booting from this disk.\r\n";
 const DATA_README: &[u8] = b"Easy OS FAT32 data partition.\r\nCreated by Easy OS Setup Partition Manager.\r\n";
@@ -46,6 +46,26 @@ fn write_mbr_entry(mbr: &mut [u8; 512], offset: usize, boot: u8, kind: u8, start
     mbr[offset + 5..offset + 8].copy_from_slice(&[0xfe, 0xff, 0xff]);
     put32(mbr, offset + 8, start);
     put32(mbr, offset + 12, sectors);
+}
+
+fn format_default_label(short9: &[u8; 9], compact8: &[u8; 8], n: usize) -> [u8; 11] {
+    let mut out = *b"           ";
+    if n < 10 {
+        out[..9].copy_from_slice(short9);
+        out[9] = b' ';
+        out[10] = b'0' + n as u8;
+    } else if n < 100 {
+        out[..9].copy_from_slice(short9);
+        out[9] = b'0' + (n / 10) as u8;
+        out[10] = b'0' + (n % 10) as u8;
+    } else {
+        let clamped = n.min(999);
+        out[..8].copy_from_slice(compact8);
+        out[8] = b'0' + (clamped / 100) as u8;
+        out[9] = b'0' + ((clamped / 10) % 10) as u8;
+        out[10] = b'0' + (clamped % 10) as u8;
+    }
+    out
 }
 
 pub fn boot_reserved_sectors(image_len: usize) -> Result<u32, &'static str> {
@@ -295,7 +315,7 @@ impl PartitionPlan {
                 continue;
             }
             if plan.count >= MAX_PARTITIONS {
-                return Err("Nhieu phan vung: hay quan ly bang Easy Explorer. Setup khong sua bang nay.");
+                return Err("Tren 32 phan vung: hay quan ly bang Easy Explorer. Setup khong sua bang nay.");
             }
             if matches!(kind, 0x05 | 0x0f) {
                 let ext_base = start;
@@ -321,7 +341,7 @@ impl PartitionPlan {
                     }
                     if matches!(nk, 0x05 | 0x0f) && ns > 0 {
                         if plan.count >= MAX_PARTITIONS {
-                            return Err("Nhieu phan vung: hay quan ly bang Easy Explorer. Setup khong sua bang nay.");
+                            return Err("Tren 32 phan vung: hay quan ly bang Easy Explorer. Setup khong sua bang nay.");
                         }
                         let next_ebr = ext_base.saturating_add(ns);
                         if next_ebr <= cur_ebr || next_ebr >= ext_end {
@@ -390,6 +410,13 @@ impl PartitionPlan {
         self.count += 1;
     }
 
+    pub fn uses_extended(&self) -> bool {
+        self.count > 2
+            || (self.count == 2
+                && self.partitions[1].start
+                    >= self.partitions[0].end().saturating_add(SECTORS_PER_MIB))
+    }
+
     pub fn has_boot_conflict(&self) -> bool {
         self.partitions[..self.count]
             .iter()
@@ -411,8 +438,8 @@ impl PartitionPlan {
 
         for idx in 0..self.count {
             let p = &self.partitions[idx];
-            // When >2 user partitions exist, logical partitions (idx >= 1) keep a 1 MiB EBR header right before p.start.
-            let logical_meta = if self.count > 2 && idx >= 1 {
+            // Logical partitions (idx >= 1 when extended container is active) keep a 1 MiB EBR header right before p.start.
+            let logical_meta = if self.uses_extended() && idx >= 1 {
                 SECTORS_PER_MIB
             } else {
                 0
@@ -454,10 +481,7 @@ impl PartitionPlan {
         if self.count >= MAX_PARTITIONS {
             return 0;
         }
-        let start = unalloc_start
-            .max(self.boot_sectors)
-            .div_ceil(SECTORS_PER_MIB)
-            * SECTORS_PER_MIB;
+        let start = unalloc_start.max(self.boot_sectors).div_ceil(SECTORS_PER_MIB) * SECTORS_PER_MIB;
         let end = unalloc_start.saturating_add(unalloc_sectors);
         if end <= start {
             return 0;
@@ -467,7 +491,7 @@ impl PartitionPlan {
             .iter()
             .position(|p| p.start >= end)
             .unwrap_or(self.count);
-        let need_ebr_here = new_count > 2 && pos >= 1;
+        let need_ebr_here = new_count >= 2 && pos >= 1;
         let prev_end = if pos == 0 {
             self.boot_sectors
         } else {
@@ -488,7 +512,7 @@ impl PartitionPlan {
         size_mib: u32,
     ) -> Result<usize, &'static str> {
         if self.count >= MAX_PARTITIONS {
-            return Err("Toi da 4 phan vung tren 1 o dia.");
+            return Err("Toi da 32 phan vung tren 1 o dia.");
         }
         if self.has_boot_conflict() {
             return Err("Hay xoa phan vung cu de len vung Boot dau dia truoc.");
@@ -534,12 +558,9 @@ impl PartitionPlan {
             }
         }
 
-        let mut start = unalloc_start
-            .max(self.boot_sectors)
-            .div_ceil(SECTORS_PER_MIB)
-            * SECTORS_PER_MIB;
+        let mut start = unalloc_start.max(self.boot_sectors).div_ceil(SECTORS_PER_MIB) * SECTORS_PER_MIB;
         let new_count = self.count + 1;
-        if new_count > 2 && pos >= 1 {
+        if new_count >= 2 && pos >= 1 {
             let prev_end = self.partitions[pos - 1].end();
             if start < prev_end.saturating_add(SECTORS_PER_MIB) {
                 start = prev_end.saturating_add(SECTORS_PER_MIB);
@@ -547,7 +568,7 @@ impl PartitionPlan {
         }
 
         let mut avail_end = region_end;
-        if new_count > 2 && pos == 0 && self.count > 0 {
+        if new_count >= 2 && pos == 0 && self.count > 0 {
             let next_start = self.partitions[0].start;
             if avail_end > next_start.saturating_sub(SECTORS_PER_MIB) {
                 if self.partitions[0].needs_format
@@ -570,8 +591,7 @@ impl PartitionPlan {
         FatLayout::new(start, sectors)?;
 
         self.partitions.copy_within(pos..self.count, pos + 1);
-        let mut label = *b"EASY PART 1";
-        label[10] = b'1' + (pos as u8).min(8);
+        let label = format_default_label(b"EASY PART", b"EASY PRT", pos + 1);
         self.partitions[pos] = UserPartition {
             start,
             sectors,
@@ -588,18 +608,9 @@ impl PartitionPlan {
         if index >= self.count {
             return Err("Phan vung khong ton tai.");
         }
-        let was_extended = self.count > 2;
         self.partitions.copy_within(index + 1..self.count, index);
         self.count -= 1;
         self.partitions[self.count] = UserPartition::empty();
-        // If dropping from >2 partitions back to 2 primary partitions, reclaim the 1 MiB EBR slot on draft partition 1.
-        if was_extended && self.count == 2 && self.partitions[1].needs_format {
-            let p0_end = self.partitions[0].end();
-            if self.partitions[1].start == p0_end.saturating_add(SECTORS_PER_MIB) {
-                self.partitions[1].start -= SECTORS_PER_MIB;
-                self.partitions[1].sectors += SECTORS_PER_MIB;
-            }
-        }
         Ok(())
     }
 
@@ -669,7 +680,7 @@ impl PartitionPlan {
             if p.needs_format {
                 FatLayout::new(p.start, p.sectors)?;
             }
-            if self.count > 2 && i >= 1 {
+            if self.uses_extended() && i >= 1 {
                 let prev_end = self.partitions[i - 1].end();
                 if p.start < prev_end.saturating_add(SECTORS_PER_MIB) {
                     return Err("Thieu khoang EBR 1 MiB cho phan vung mo rong.");
@@ -710,13 +721,13 @@ impl PartitionPlan {
             let p0 = &self.partitions[0];
             write_mbr_entry(&mut mbr, 478, 0, p0.part_type, p0.start, p0.sectors);
         }
-        if self.count == 2 {
-            let p1 = &self.partitions[1];
-            write_mbr_entry(&mut mbr, 494, 0, p1.part_type, p1.start, p1.sectors);
-        } else if self.count > 2 {
+        if self.uses_extended() {
             let ext_base = self.partitions[1].start - SECTORS_PER_MIB;
             let ext_end = self.partitions[self.count - 1].end();
             write_mbr_entry(&mut mbr, 494, 0, 0x0f, ext_base, ext_end - ext_base);
+        } else if self.count == 2 {
+            let p1 = &self.partitions[1];
+            write_mbr_entry(&mut mbr, 494, 0, p1.part_type, p1.start, p1.sectors);
         }
         mbr[510..512].copy_from_slice(&[0x55, 0xaa]);
         mbr
@@ -766,15 +777,14 @@ impl Job {
         }
         plan.validate_for_commit()?;
 
-        let mut data_num = 1u8;
+        let mut data_num = 1usize;
         for i in 0..plan.count {
             if plan.partitions[i].needs_format {
                 if i == target_index {
                     plan.partitions[i].label = *b"EASY OS    ";
                 } else {
-                    let mut lbl = *b"EASY DATA 1";
-                    lbl[10] = b'0' + data_num.min(9);
-                    plan.partitions[i].label = lbl;
+                    plan.partitions[i].label =
+                        format_default_label(b"EASY DATA", b"EASY DAT", data_num);
                     data_num = data_num.saturating_add(1);
                 }
             }
@@ -790,7 +800,7 @@ impl Job {
         if wipe_tail {
             total += 33;
         }
-        if plan.count > 2 {
+        if plan.uses_extended() {
             total += 2 * (plan.count as u64 - 1);
         }
         for i in 0..plan.count {
@@ -846,7 +856,7 @@ impl Job {
                 return Phase::FormatReserved(idx);
             }
         }
-        if self.plan.count > 2 {
+        if self.plan.uses_extended() {
             Phase::WriteEbr(1)
         } else if self.wipe_tail {
             Phase::WipeTail
@@ -861,7 +871,7 @@ impl Job {
                 return Phase::VerifyPartition(idx);
             }
         }
-        if self.plan.count > 2 {
+        if self.plan.uses_extended() {
             Phase::VerifyEbr(1)
         } else {
             Phase::CommitMbr

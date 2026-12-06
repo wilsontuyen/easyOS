@@ -39,6 +39,12 @@ pub struct Ps2Controller {
     alt_pressed: bool,
     keyboard_extended: bool,
     keyboard_pause_bytes: u8,
+    num_lock: bool,
+    num_lock_down: bool,
+    led_stage: u8,
+    led_applied: u8,
+    led_target: u8,
+    led_wait: u16,
     mouse_cycle: u8,
     mouse_bytes: [u8; 3],
     pub mouse_x: usize,
@@ -66,6 +72,12 @@ impl Ps2Controller {
             alt_pressed: false,
             keyboard_extended: false,
             keyboard_pause_bytes: 0,
+            num_lock: true,
+            num_lock_down: false,
+            led_stage: 0,
+            led_applied: 2,
+            led_target: 2,
+            led_wait: 0,
             mouse_cycle: 0,
             mouse_bytes: [0; 3],
             mouse_x: screen_w / 2,
@@ -121,7 +133,7 @@ impl Ps2Controller {
             cmd_port.write(0xAE); // Enable keyboard clock.
 
             // Every byte of a keyboard command has its own ACK.
-            for command in [0xF0, 0x01, 0xF4] {
+            for command in [0xF0, 0x01, 0xED, 0x02, 0xF4] {
                 self.wait_write();
                 data_port.write(command);
                 let reply = self.read_data();
@@ -303,11 +315,42 @@ impl Ps2Controller {
             }
             None
         } else {
+            if self.led_stage != 0 && matches!(data, 0xFA | 0xFE) {
+                if data == 0xFA && self.led_stage == 2 {
+                    self.led_stage = 3;
+                } else {
+                    self.led_applied = self.led_target;
+                    self.led_stage = 0;
+                }
+                self.led_wait = 0;
+                return None;
+            }
             self.decode_key(data).map(InputEvent::Key)
         }
     }
 
     pub fn poll(&mut self) -> Option<InputEvent> {
+        // LED commands share the IRQ byte stream; ACKs must not steal keyboard
+        // or mouse data. Advance at most one byte without waiting for a reply.
+        let desired = if self.num_lock { 2 } else { 0 };
+        if self.led_stage == 0
+            && self.led_applied != desired
+            && !self.keyboard_extended
+            && self.keyboard_pause_bytes == 0
+        {
+            self.led_target = desired;
+            self.led_stage = 1;
+            self.led_wait = 0;
+        }
+        if matches!(self.led_stage, 1 | 3) && unsafe { Port::<u8>::new(0x64).read() } & 2 == 0 {
+            let command = if self.led_stage == 1 { 0xED } else { self.led_target };
+            unsafe { Port::<u8>::new(0x60).write(command); }
+            self.led_stage += 1;
+        }
+        if self.led_stage != 0 {
+            self.led_wait += 1;
+            if self.led_wait > 100 { self.led_stage = 0; self.led_applied = desired; }
+        }
         // Only IRQ handlers read port 0x60 after initialization. A concurrent
         // polling read could steal a byte from an IRQ and reorder the stream.
         while let Some((data, is_mouse)) = Self::pop_irq_byte() {
@@ -339,6 +382,14 @@ impl Ps2Controller {
         // In set 1, bit 7 marks release (there is no 0xF0 break prefix).
         let released = (scancode & 0x80) != 0;
         let code = scancode & 0x7F;
+        if !extended && code == 0x45 {
+            if !released && !self.num_lock_down {
+                self.num_lock = !self.num_lock;
+                crate::serial_println!("[KBD] NumLock={}", self.num_lock);
+            }
+            self.num_lock_down = !released;
+            return None;
+        }
         if code == 0x1D {
             self.ctrl_pressed = !released;
             return None;
@@ -358,6 +409,21 @@ impl Ps2Controller {
         if self.alt_pressed && code == 0x3E { return Some(KeyEvent::AltF4); }
         if (!extended && code == 0x44) || (extended && matches!(code, 0x5b | 0x5c)) {
             return Some(KeyEvent::SystemMenu);
+        }
+        if extended && code == 0x35 { return Some(KeyEvent::Char('/')); }
+        if !extended {
+            if let Some(c) = match code { 0x37 => Some('*'), 0x4a => Some('-'), 0x4e => Some('+'), _ => None } {
+                return Some(KeyEvent::Char(c));
+            }
+            if self.num_lock ^ self.shift_pressed {
+                let digit = match code {
+                    0x47 => Some('7'), 0x48 => Some('8'), 0x49 => Some('9'),
+                    0x4b => Some('4'), 0x4c => Some('5'), 0x4d => Some('6'),
+                    0x4f => Some('1'), 0x50 => Some('2'), 0x51 => Some('3'),
+                    0x52 => Some('0'), 0x53 => Some('.'), _ => None,
+                };
+                if let Some(c) = digit { return Some(KeyEvent::Char(c)); }
+            }
         }
         // Dedicated navigation keys (E0 prefix), or the matching keypad keys.
         match code {

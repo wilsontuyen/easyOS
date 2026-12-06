@@ -13,6 +13,7 @@ use core::fmt::{self, Write};
 
 pub const MAX_WINDOWS: usize = 8;
 const TASKBAR_HEIGHT: usize = 32;
+const CLOCK_WIDTH: usize = 100;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Kind {
@@ -80,6 +81,8 @@ pub struct WindowManager {
     menu: DesktopMenu,
     ctx_menu: DesktopContextMenu,
     power_request: Option<Action>,
+    clock: crate::rtc::DateTime,
+    clock_marker: u8,
 }
 
 impl WindowManager {
@@ -99,12 +102,15 @@ impl WindowManager {
             menu: DesktopMenu::new(),
             ctx_menu: DesktopContextMenu::new(),
             power_request: None,
+            clock: crate::rtc::DateTime::empty(),
+            clock_marker: 255,
         }
     }
 
     pub fn init(&mut self, width: usize, height: usize, fs: &mut Vfs) {
         self.screen_w = width;
         self.screen_h = height;
+        self.clock = crate::rtc::now();
         self.open(Kind::Explorer, None, fs);
     }
 
@@ -316,7 +322,7 @@ impl WindowManager {
     }
 
     fn task_width(&self) -> usize {
-        (self.screen_w.saturating_sub(TASK_START + STATUS_WIDTH + 6) / self.count.max(1))
+        (self.screen_w.saturating_sub(TASK_START + STATUS_WIDTH + CLOCK_WIDTH + 6) / self.count.max(1))
             .clamp(1, 144)
     }
 
@@ -454,7 +460,7 @@ impl WindowManager {
             InputEvent::MouseLeftClick(mx, my) => {
                 if my >= self.screen_h.saturating_sub(TASKBAR_HEIGHT) {
                     let width = self.task_width();
-                    if mx >= TASK_START && mx < self.screen_w.saturating_sub(STATUS_WIDTH) {
+                    if mx >= TASK_START && mx < self.screen_w.saturating_sub(STATUS_WIDTH + CLOCK_WIDTH) {
                         let button = (mx - TASK_START) / width;
                         // Buttons use slot order, so taskbar positions remain stable while focusing.
                         if let Some(slot) = self
@@ -607,6 +613,47 @@ impl WindowManager {
         dirty
     }
 
+    pub fn clock(&self) -> crate::rtc::DateTime {
+        self.clock
+    }
+
+    pub fn poll_clock(&mut self) -> bool {
+        let marker = crate::rtc::second_marker();
+        if marker == u8::MAX || marker == self.clock_marker {
+            return false;
+        }
+        self.clock_marker = marker;
+        let now = crate::rtc::now();
+        if now == self.clock {
+            return false;
+        }
+        self.clock = now;
+        if self.menu.visible() || self.ctx_menu.visible() {
+            self.repaint_all = true;
+        }
+        true
+    }
+
+    pub fn needs_full_repaint(&self) -> bool {
+        self.repaint_all
+    }
+
+    pub fn render_clock_only(&self, canvas: &mut GuiCanvas) -> (usize, usize, usize, usize) {
+        let x = self.screen_w.saturating_sub(CLOCK_WIDTH);
+        let y = self.screen_h.saturating_sub(TASKBAR_HEIGHT);
+        let bg = (0x0F, 0x17, 0x2A);
+        canvas.fill_rect(x, y, CLOCK_WIDTH, TASKBAR_HEIGHT, bg);
+        canvas.fill_rect(x + 2, y + 6, 1, 20, (0x33, 0x41, 0x55));
+        let t = self.clock;
+        let mut time = Label::new();
+        let mut date = Label::new();
+        let _ = write!(time, "{:02}:{:02}:{:02}", t.hour, t.minute, t.second);
+        let _ = write!(date, "{:02}/{:02}/{:04}", t.day, t.month, t.year);
+        canvas.draw_text(x + 20, y, time.text(), (255, 255, 255), bg);
+        canvas.draw_text(x + 13, y + 16, date.text(), (0xCB, 0xD5, 0xE1), bg);
+        (x, y, CLOCK_WIDTH, TASKBAR_HEIGHT)
+    }
+
     pub fn take_power_request(&mut self) -> Option<Action> {
         self.power_request.take()
     }
@@ -743,7 +790,7 @@ impl WindowManager {
             .nth((STATUS_WIDTH - 16) / 8)
             .map_or(text.len(), |(i, _)| i);
         canvas.draw_text(
-            self.screen_w.saturating_sub(STATUS_WIDTH - 6),
+            self.screen_w.saturating_sub(STATUS_WIDTH + CLOCK_WIDTH - 6),
             y + 9,
             &text[..end],
             if self.notice.is_empty() {
@@ -753,6 +800,7 @@ impl WindowManager {
             },
             (0x0F, 0x17, 0x2A),
         );
+        self.render_clock_only(canvas);
     }
 
     pub fn render_scene(

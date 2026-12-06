@@ -69,9 +69,9 @@ def main():
     with GuiSession('fat32_explorer_smoke/create',cdrom=True,extra_args=extra) as s:
         window = s.windows()[1]; x,y = window['x'],window['y']
         s.shot('drive_a1')
-        s.click(x+140,y+140)
+        s.click(x+250,y+140)
         assert '[FAT32] mounted' not in s.log(), 'single click opened drive'
-        s.click(x+140,y+140)
+        s.click(x+250,y+140)
         s.shot('after_double_click')
         s.wait_log('[FAT32] mounted disk=0')
         s.shot('fat32_root')

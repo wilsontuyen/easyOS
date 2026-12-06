@@ -98,7 +98,10 @@ fn creates_more_than_four_real_partitions_preserving_old_file() {
     })
     .unwrap();
     assert_eq!(count, 9);
-    assert!(install_disk::PartitionPlan::read_from_disk(&mut disk,None).is_err(),"legacy setup must not truncate a large EBR chain");
+    assert_eq!(
+        install_disk::PartitionPlan::read_from_disk(&mut disk, None).unwrap().count,
+        9
+    );
     let mut b = [0; 512];
     assert_eq!(v.read_file(&mut disk, file, &mut b).unwrap(), 18);
     assert_eq!(&b[..18], b"keep original data");
@@ -138,6 +141,10 @@ fn streams_1100_partitions_without_a_fixed_catalog_limit() {
     })
     .unwrap();
     assert_eq!(count, 1100);
+    assert!(
+        install_disk::PartitionPlan::read_from_disk(&mut disk, None).is_err(),
+        "setup must refuse rather than truncate an EBR chain exceeding MAX_PARTITIONS"
+    );
     // A backward link must be rejected without any write.
     let mut ebr = *disk.data.get(&2048).unwrap();
     ebr[470..474].copy_from_slice(&0u32.to_le_bytes());

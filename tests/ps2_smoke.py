@@ -128,7 +128,7 @@ def main():
                 wx = (width - min(760, width - 40)) // 2
                 wy = (height - min(520, height - 40)) // 2
                 explorer_x, explorer_y = wx, wy
-                list_rect = (wx + 14, wy + 112, wx + 740, wy + 470)
+                list_rect = (wx + 204, wy + 112, wx + 740, wy + 470)
                 def list_pixels(frame):
                     return frame.crop(list_rect).tobytes()
 
@@ -356,8 +356,8 @@ def main():
                 assert list_pixels(screenshot("explorer_previous_page")) != second_page
                 tap("pgdn")
                 assert list_pixels(screenshot("explorer_next_page")) == second_page
-                # Mouse currently rests on the +File toolbar button.
-                move(-31, 26)
+                # Mouse currently rests on the +File toolbar button; move right into file list.
+                move(30, 26)
                 for down in (True, False):
                     qmp("input-send-event", events=[
                         {"type": "btn", "data": {"down": down, "button": "left"}}])
@@ -371,7 +371,7 @@ def main():
                 tap("home")
                 tap("pgup")
                 assert list_pixels(screenshot("explorer_page_up_limit")) == first_page
-                move(31, -26)  # Restore the pointer position used by second_page.
+                move(-30, -26)  # Restore the pointer position used by second_page.
                 tap("end")
                 tap("pgdn")
                 assert list_pixels(screenshot("explorer_page_down_limit")) == second_page
