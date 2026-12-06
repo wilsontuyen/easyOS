@@ -72,6 +72,7 @@ pub struct Reply {
     pub ip: [u8; 4],
     pub server: [u8; 4],
     pub lease: u32,
+    pub mask: [u8; 4],
 }
 pub fn dhcp_reply(frame: &[u8], mac: [u8; 6], xid: u32) -> Option<Reply> {
     if frame.len() < 14 + 20 + 8 + 240
@@ -118,6 +119,7 @@ pub fn dhcp_reply(frame: &[u8], mac: [u8; 6], xid: u32) -> Option<Reply> {
         ip: b[16..20].try_into().ok()?,
         server: [0; 4],
         lease: 0,
+        mask: [0; 4],
     };
     let mut i = 240;
     let mut ended = false;
@@ -139,6 +141,7 @@ pub fn dhcp_reply(frame: &[u8], mac: [u8; 6], xid: u32) -> Option<Reply> {
             (53, 1) => result.kind = v[0],
             (54, 4) => result.server.copy_from_slice(v),
             (51, 4) => result.lease = u32::from_be_bytes(v.try_into().ok()?),
+            (1, 4) => result.mask.copy_from_slice(v),
             _ => {}
         }
     }
@@ -172,4 +175,156 @@ pub fn arp_reply(
     out[32..38].copy_from_slice(&frame[22..28]);
     out[38..42].copy_from_slice(&frame[28..32]);
     Some(42)
+}
+pub fn icmp_echo_reply(
+    frame: &[u8],
+    mac: [u8; 6],
+    ip: [u8; 4],
+    out: &mut [u8; FRAME_SIZE],
+) -> Option<usize> {
+    if frame.len() < 42 || be16(frame, 12) != 0x800 {
+        return None;
+    }
+    let h = &frame[14..];
+    if h.len() < 28 || h[0] != 0x45 || h[9] != 1 {
+        return None;
+    }
+    if be16(h, 6) & 0x3fff != 0 || checksum(&h[..20]) != 0 {
+        return None;
+    }
+    let total = be16(h, 2) as usize;
+    if total < 28 || total > h.len() || h[16..20] != ip {
+        return None;
+    }
+    let icmp_len = total - 20;
+    let icmp = &h[20..total];
+    if icmp[0] != 8 || icmp[1] != 0 || checksum(icmp) != 0 {
+        return None;
+    }
+    out[..6].copy_from_slice(&frame[6..12]);
+    out[6..12].copy_from_slice(&mac);
+    out[12..14].copy_from_slice(&0x800u16.to_be_bytes());
+    let o = &mut out[14..34];
+    o.fill(0);
+    o[0] = 0x45;
+    o[2..4].copy_from_slice(&(total as u16).to_be_bytes());
+    o[8] = 64;
+    o[9] = 1;
+    o[12..16].copy_from_slice(&ip);
+    o[16..20].copy_from_slice(&h[12..16]);
+    let c = checksum(&o[..20]);
+    o[10..12].copy_from_slice(&c.to_be_bytes());
+    out[34..34 + icmp_len].copy_from_slice(icmp);
+    out[34] = 0;
+    out[35] = 0;
+    out[36..38].fill(0);
+    let c = checksum(&out[34..34 + icmp_len]);
+    out[36..38].copy_from_slice(&c.to_be_bytes());
+    Some(14 + total)
+}
+/// Maximum length of the computer name (spaces allowed).
+pub const MAX_COMPUTER_NAME: usize = 32;
+
+const DEFAULT_NAME: [u8; 7] = *b"Easy OS";
+
+const fn default_name() -> [u8; MAX_COMPUTER_NAME] {
+    let mut bytes = [0u8; MAX_COMPUTER_NAME];
+    let mut i = 0;
+    while i < DEFAULT_NAME.len() {
+        bytes[i] = DEFAULT_NAME[i];
+        i += 1;
+    }
+    bytes
+}
+
+static mut NAME: [u8; MAX_COMPUTER_NAME] = default_name();
+static mut NAME_LEN: usize = DEFAULT_NAME.len();
+
+/// Copies the current computer name into `out`; returns the number of bytes.
+pub fn copy_computer_name(out: &mut [u8]) -> usize {
+    let len = unsafe { NAME_LEN }.min(out.len());
+    unsafe { out[..len].copy_from_slice(&NAME[..len]) }
+    len
+}
+
+/// Renames the computer. Spaces are allowed; length must be <= 32.
+pub fn set_computer_name(name: &str) -> Result<(), &'static str> {
+    let bytes = name.as_bytes();
+    if bytes.is_empty() {
+        return Err("Ten may khong duoc bo trong.");
+    }
+    if bytes.len() > MAX_COMPUTER_NAME {
+        return Err("Ten may toi da 32 ky tu.");
+    }
+    if bytes.iter().any(|&c| c < 0x20 || c == 0x7f) {
+        return Err("Ten may chua ky tu khong hop le.");
+    }
+    unsafe {
+        NAME[..bytes.len()].copy_from_slice(bytes);
+        NAME_LEN = bytes.len();
+    }
+    Ok(())
+}
+
+/// Windows-valid NetBIOS base name (15 chars): uppercase, spaces become
+/// hyphens, then space-padded. NetBIOS forbids spaces and >15 characters.
+fn netbios_base_name() -> [u8; 15] {
+    let mut out = [b' '; 15];
+    let mut j = 0;
+    unsafe {
+        for i in 0..NAME_LEN {
+            if j >= 15 {
+                break;
+            }
+            let c = NAME[i].to_ascii_uppercase();
+            out[j] = if c == b' ' { b'-' } else { c };
+            j += 1;
+        }
+    }
+    out
+}
+
+fn is_our_netbios_name(name: &[u8; 16]) -> bool {
+    if name[15] >= 0x20 {
+        return false;
+    }
+    let base = netbios_base_name();
+    for i in 0..15 {
+        if name[i].to_ascii_uppercase() != base[i] {
+            return false;
+        }
+    }
+    true
+}
+
+/// Writes the computer name wrapped in square brackets, e.g. "[Easy OS]".
+pub fn write_display_name(out: &mut [u8; 40]) -> usize {
+    let mut len = 0;
+    out[len] = b'[';
+    len += 1;
+    unsafe {
+        for i in 0..NAME_LEN {
+            out[len] = NAME[i];
+            len += 1;
+        }
+    }
+    out[len] = b']';
+    len + 1
+}
+pub fn nbns_reply(frame: &[u8], mac: [u8;6], ip: [u8;4], out: &mut [u8;FRAME_SIZE]) -> Option<usize> {
+    let (name,_,_,_) = crate::discovery::name_query(frame,0x20)?;
+    if !is_our_netbios_name(&name) { return None; }
+    let mut data = [0u8;6]; data[2..].copy_from_slice(&ip);
+    crate::discovery::name_reply(frame,mac,ip,out,0x20,&data)
+}
+pub fn nbstat_reply(frame: &[u8], mac: [u8;6], ip: [u8;4], out: &mut [u8;FRAME_SIZE]) -> Option<usize> {
+    let (name,_,_,_) = crate::discovery::name_query(frame,0x21)?;
+    let mut wildcard = [0u8;16]; wildcard[0] = b'*';
+    if name != wildcard && !is_our_netbios_name(&name) { return None; }
+    // Workstation name only; Easy OS does not offer SMB file service yet.
+    let mut data = [0u8;65]; data[0] = 1;
+    data[1..16].copy_from_slice(&netbios_base_name());
+    data[17..19].copy_from_slice(&0x0400u16.to_be_bytes());
+    data[19..25].copy_from_slice(&mac);
+    crate::discovery::name_reply(frame,mac,ip,out,0x21,&data)
 }

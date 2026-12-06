@@ -71,6 +71,7 @@ pub struct WindowManager {
     order: [usize; MAX_WINDOWS],
     count: usize,
     focused: Option<usize>,
+    hovered: Option<usize>,
     dragging: Option<(usize, usize, usize)>,
     selected_icon: DesktopIcon,
     next_id: u64,
@@ -92,6 +93,7 @@ impl WindowManager {
             order: [0; MAX_WINDOWS],
             count: 0,
             focused: None,
+            hovered: None,
             dragging: None,
             selected_icon: DesktopIcon::None,
             next_id: 1,
@@ -400,6 +402,31 @@ impl WindowManager {
                 ContextAction::RefreshDesktop => {
                     self.notice = "";
                 }
+                ContextAction::RenameComputer => {
+                    let slot = self
+                        .windows
+                        .iter()
+                        .position(|w| w.as_ref().map_or(false, |w| w.kind == Kind::Explorer));
+                    let slot = match slot {
+                        Some(slot) => {
+                            self.focus(slot);
+                            slot
+                        }
+                        None => {
+                            self.open(Kind::Explorer, None, fs);
+                            self.windows
+                                .iter()
+                                .position(|w| w.as_ref().map_or(false, |w| w.kind == Kind::Explorer))
+                                .unwrap_or(0)
+                        }
+                    };
+                    let app = &mut self.windows[slot].as_mut().unwrap().app;
+                    app.view_type = crate::explorer::ExplorerView::Files;
+                    app.begin_rename_computer_pub();
+                    self.repaint_all = true;
+                    *full = true;
+                    return;
+                }
             }
             self.repaint_all = true;
             *full = true;
@@ -426,6 +453,14 @@ impl WindowManager {
             return;
         }
         match event {
+            InputEvent::MouseWheel(mx, my, _) => {
+                if let Some(slot) = self.hit_window(mx, my) {
+                    self.windows[slot].as_mut().unwrap().app.handle_event(event, fs, full, input, cursor);
+                    self.repaint_all = true;
+                    *full = true;
+                }
+                return;
+            }
             InputEvent::MouseMove(mx, my) => {
                 *cursor = true;
                 if let Some((slot, dx, dy)) = self.dragging {
@@ -441,6 +476,21 @@ impl WindowManager {
                         self.repaint_all = true;
                         *full = true;
                     }
+                } else {
+                    let hovered = self.hit_window(mx, my);
+                    let previous_hover = self.hovered;
+                    self.hovered = hovered;
+                    // Notify the old window as well, so hover highlights clear on leaving.
+                    for slot in 0..MAX_WINDOWS {
+                        if Some(slot) == hovered || Some(slot) == previous_hover || Some(slot) == self.focused {
+                            if let Some(window) = self.windows[slot].as_mut() {
+                                window.app.handle_event(event, fs, full, input, cursor);
+                            }
+                        }
+                    }
+                    if *full && (hovered != self.focused || previous_hover != self.focused) {
+                        self.repaint_all = true;
+                    }
                 }
                 return;
             }
@@ -455,6 +505,9 @@ impl WindowManager {
                     );
                 }
                 self.dragging = None;
+                if let Some(slot) = self.focused {
+                    self.windows[slot].as_mut().unwrap().app.handle_event(event, fs, full, input, cursor);
+                }
                 return;
             }
             InputEvent::MouseLeftClick(mx, my) => {
@@ -660,6 +713,7 @@ impl WindowManager {
 
     pub fn power_failed(&mut self, message: &'static str) {
         crate::log::log_error(message);
+        crate::crash_log::checkpoint(format_args!("{}", message));
         self.menu.power_failed(message);
         self.repaint_all = true;
     }

@@ -235,6 +235,7 @@ pub struct PartitionPlan {
     pub disk_sectors: u32,
     pub boot_sectors: u32,
     pub boot_installed: bool,
+    pub deleted_any: bool,
     pub partitions: [UserPartition; MAX_PARTITIONS],
     pub count: usize,
 }
@@ -245,6 +246,7 @@ impl PartitionPlan {
             disk_sectors: 0,
             boot_sectors: DEFAULT_BOOT_SECTORS,
             boot_installed: false,
+            deleted_any: false,
             partitions: [UserPartition::empty(); MAX_PARTITIONS],
             count: 0,
         }
@@ -292,6 +294,7 @@ impl PartitionPlan {
             disk_sectors,
             boot_sectors,
             boot_installed,
+            deleted_any: false,
             partitions: [UserPartition::empty(); MAX_PARTITIONS],
             count: 0,
         };
@@ -611,6 +614,7 @@ impl PartitionPlan {
         self.partitions.copy_within(index + 1..self.count, index);
         self.count -= 1;
         self.partitions[self.count] = UserPartition::empty();
+        self.deleted_any = true;
         Ok(())
     }
 
@@ -1040,6 +1044,15 @@ impl Job {
                     }
                 }
                 Phase::CommitMbr => {
+                    if self.plan.deleted_any && self.plan.count > 0 {
+                        let tail_ebr = (self.plan.partitions[self.plan.count - 1].end() as u64)
+                            .div_ceil(SECTORS_PER_MIB as u64)
+                            * SECTORS_PER_MIB as u64;
+                        if tail_ebr < self.plan.disk_sectors as u64 {
+                            buffer.fill(0);
+                            let _ = disk.write(tail_ebr, &buffer);
+                        }
+                    }
                     let expected = self.plan.build_mbr(&self.image[..512]);
                     disk.write(0, &expected)?;
                     disk.flush()?;

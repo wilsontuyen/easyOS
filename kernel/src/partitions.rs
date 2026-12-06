@@ -441,3 +441,164 @@ pub fn create(d: &mut impl BlockDevice, mib: u32, code: Code) -> Result<Partitio
     bump_drive_epoch();
     Ok(p)
 }
+
+/// Safely reconnects an intact, CRC-verified `EASYVOL1` EBR chain immediately following
+/// the last linked logical volume (e.g. when a tail EBR link was left zeroed).
+pub fn recover_tail(d: &mut impl BlockDevice) -> Result<usize> {
+    if d.sectors() > 0x1000_0000 {
+        return Ok(0);
+    }
+    let mut b = mbr(d)?;
+    let mut ext = None;
+    for i in 0..4 {
+        let p = record(&b, 446 + i * 16);
+        if extended(p.kind) {
+            if ext.is_some() {
+                return Ok(0);
+            }
+            ext = Some((i, p));
+        }
+    }
+    let Some((slot, ext_p)) = ext else {
+        return Ok(0);
+    };
+    let mut active_codes = [None; 64];
+    let mut active_len = 0usize;
+    let mut has_err = false;
+    let _ = visit(d, |dev, p| {
+        if matches!(p.kind, 0x0b | 0x0c) {
+            if let Ok(Some(c)) = read_code(dev, p) {
+                if active_len < active_codes.len() {
+                    active_codes[active_len] = Some(c);
+                    active_len += 1;
+                }
+            }
+        } else {
+            has_err = false;
+        }
+        Ok(())
+    });
+    let _ = has_err;
+
+    let (last_ebr, tail) = walk_extended(d, ext_p, |_, _| Ok(()))?;
+    let mut limit = d.sectors();
+    for j in 0..4 {
+        let other = record(&b, 446 + j * 16);
+        if j != slot && other.kind != 0 && other.start > ext_p.start {
+            limit = limit.min(other.start as u64);
+        }
+    }
+    let first_cand = tail.div_ceil(2048) * 2048;
+    if first_cand + 2048 >= limit || first_cand > u32::MAX as u64 {
+        return Ok(0);
+    }
+
+    let mut cur_ebr = first_cand as u32;
+    let mut prev_end = first_cand;
+    let mut recovered = 0usize;
+    let mut first_part_sectors = 0u32;
+
+    for _ in 0..64 {
+        let mut sec = [0u8; 512];
+        if d.read(cur_ebr as u64, &mut sec).is_err() || sec[510..512] != [0x55, 0xaa] {
+            break;
+        }
+        if record(&sec, 478).kind != 0 || record(&sec, 494).kind != 0 {
+            break;
+        }
+        let local = record(&sec, 446);
+        if !matches!(local.kind, 0x0b | 0x0c) || local.start != 2048 || local.sectors < 66_600 {
+            break;
+        }
+        let Some(part_start) = cur_ebr.checked_add(local.start) else {
+            break;
+        };
+        let part = Partition {
+            start: part_start,
+            sectors: local.sectors,
+            kind: local.kind,
+        };
+        let part_end = end(part);
+        if (part_start as u64) <= prev_end || part_end > limit {
+            break;
+        }
+        // Require both a valid FAT32 BPB and a CRC32-verified Easy OS volume code (`EASYVOL1`).
+        let mut bpb = [0u8; 512];
+        if d.read(part_start as u64, &mut bpb).is_err()
+            || bpb[510..512] != [0x55, 0xaa]
+            || &bpb[82..90] != b"FAT32   "
+        {
+            break;
+        }
+        let Ok(Some(code)) = read_code(d, part) else {
+            break;
+        };
+        if active_codes[..active_len].contains(&Some(code)) {
+            break;
+        }
+        if active_len < active_codes.len() {
+            active_codes[active_len] = Some(code);
+            active_len += 1;
+        }
+        if recovered == 0 {
+            first_part_sectors = local.sectors;
+        }
+        recovered += 1;
+        prev_end = part_end;
+
+        let next = record(&sec, 462);
+        if next.kind == 0 {
+            break;
+        }
+        if !extended(next.kind) || next.sectors == 0 {
+            // Stop at cur_ebr cleanly by zeroing a broken forward link only if we decide to link;
+            // safer: refuse partial chain if next link is malformed.
+            return Ok(0);
+        }
+        let Some(target) = ext_p.start.checked_add(next.start) else {
+            return Ok(0);
+        };
+        if (target as u64) < prev_end
+            || target <= cur_ebr
+            || (target as u64) + (next.sectors as u64) > limit
+        {
+            return Ok(0);
+        }
+        cur_ebr = target;
+    }
+
+    if recovered == 0 {
+        return Ok(0);
+    }
+
+    let mut prev_sec = [0u8; 512];
+    d.read(last_ebr as u64, &mut prev_sec)?;
+    if record(&prev_sec, 462).kind != 0 {
+        return Ok(0);
+    }
+
+    let new_ext_end = prev_end.max(end(ext_p));
+    let new_container = Partition {
+        start: ext_p.start,
+        sectors: (new_ext_end - ext_p.start as u64) as u32,
+        kind: ext_p.kind,
+    };
+    if end(record(&b, 446 + slot * 16)) != end(new_container) {
+        table_entry(&mut b, 446 + slot * 16, new_container);
+        d.write(0, &b)?;
+        d.flush()?;
+    }
+    table_entry(
+        &mut prev_sec,
+        462,
+        Partition {
+            start: first_cand as u32 - ext_p.start,
+            sectors: 2048 + first_part_sectors,
+            kind: 0x05,
+        },
+    );
+    d.write(last_ebr as u64, &prev_sec)?;
+    d.flush()?;
+    bump_drive_epoch();
+    Ok(recovered)
+}

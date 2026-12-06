@@ -130,14 +130,14 @@ pub fn init(boot: &BootInfo) {
             c.reset_port
         );
     } else {
-        crate::log::log_warn("ACPI power controls unavailable");
+        crate::log::log_warn("POWER E001: ACPI tables unavailable; shutdown disabled");
     }
     *CONTROLS.lock() = config;
 }
 
 fn settle() {
     // Bounded I/O delay; never leave the GUI in an infinite loop if firmware refuses.
-    for _ in 0..100_000 {
+    for _ in 0..1_000 {
         unsafe {
             let _ = Port::<u8>::new(0x80).read();
         }
@@ -150,11 +150,14 @@ pub fn execute(action: Action) -> Result<(), &'static str> {
         Action::Shutdown => "System shutdown requested",
         Action::Restart => "System restart requested",
     });
-    let config = *CONTROLS.lock();
+    crate::crash_log::checkpoint(format_args!("POWER {:?}: firmware operation pending", action));
+    crate::serial_println!("[POWER] diagnostic saved; reading controls");
+    let config = *CONTROLS.try_lock().ok_or("POWER E005: Bo dieu khien nguon dang ban.")?;
+    crate::serial_println!("[POWER] controls acquired");
     match action {
         Action::Shutdown => {
             let Some(c) = config.filter(|c| c.pm1a != 0) else {
-                return Err("ACPI S5 chua duoc ho tro tren may nay.");
+                return Err("POWER E001: Khong co ACPI S5 hop le tren may nay.");
             };
             unsafe {
                 if Port::<u16>::new(c.pm1a).read() & 1 == 0 && c.smi_port != 0 && c.acpi_enable != 0
@@ -167,10 +170,11 @@ pub fn execute(action: Action) -> Result<(), &'static str> {
                         core::hint::spin_loop();
                     }
                     if Port::<u16>::new(c.pm1a).read() & 1 == 0 {
-                        return Err("Firmware khong bat duoc ACPI.");
+                        return Err("POWER E002: Firmware khong bat duoc ACPI.");
                     }
                 }
                 let preserved = Port::<u16>::new(c.pm1a).read() & !((7 << 10) | (1 << 13));
+                crate::serial_println!("[POWER] S5 write pm1a={:#x} value={:#x}", c.pm1a, preserved | c.sleep_a | (1 << 13));
                 Port::<u16>::new(c.pm1a).write(preserved | c.sleep_a | (1 << 13));
                 if c.pm1b != 0 {
                     let preserved = Port::<u16>::new(c.pm1b).read() & !((7 << 10) | (1 << 13));
@@ -178,25 +182,28 @@ pub fn execute(action: Action) -> Result<(), &'static str> {
                 }
             }
             settle();
-            Err("Firmware khong thuc hien Shutdown.")
+            Err("POWER E003: Firmware khong thuc hien Shutdown.")
         }
         Action::Restart => {
             if let Some(c) = config.filter(|c| c.reset_port != 0) {
+                crate::serial_println!("[POWER] reset write port={:#x} value={:#x}", c.reset_port, c.reset_value);
                 unsafe {
                     Port::<u8>::new(c.reset_port).write(c.reset_value);
                 }
                 settle();
             }
+            crate::serial_println!("[POWER] 8042 reset: waiting for input buffer");
             for _ in 0..100_000 {
                 if unsafe { Port::<u8>::new(0x64).read() } & 2 == 0 {
                     unsafe {
+                        crate::serial_println!("[POWER] 8042 reset write");
                         Port::<u8>::new(0x64).write(0xfe);
                     }
                     settle();
                     break;
                 }
             }
-            Err("Firmware khong thuc hien Restart.")
+            Err("POWER E004: Firmware khong thuc hien Restart.")
         }
     }
 }

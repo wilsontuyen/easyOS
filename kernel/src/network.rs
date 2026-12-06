@@ -3,9 +3,24 @@ use crate::{
     netwire::{self, FRAME_SIZE},
     pcnet::Card,
 };
-use core::fmt::{self, Write};
+use core::{
+    fmt::{self, Write},
+    sync::atomic::{AtomicU64, Ordering},
+};
 use spin::Mutex;
 use x86_64::structures::paging::OffsetPageTable;
+
+pub const MAX_PEERS: usize = 32;
+static NET_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+pub fn generation() -> u64 {
+    NET_GENERATION.load(Ordering::Relaxed)
+}
+
+pub fn bump_generation() {
+    NET_GENERATION.fetch_add(1, Ordering::Relaxed);
+}
+
 struct State {
     card: Option<Card>,
     rx: [u8; FRAME_SIZE],
@@ -15,7 +30,14 @@ struct State {
     bound: Option<[u8; 4]>,
     lease: u32,
     ticks: u32,
+    discovery_ticks: u32,
+    discovery_id: u32,
+    mask: [u8; 4],
+    scan_cursor: u16,
+    scan_poll_div: u8,
     last_second: Option<u32>,
+    peers: [([u8; 32], [u8; 4]); MAX_PEERS],
+    peer_count: usize,
 }
 static STATE: Mutex<State> = Mutex::new(State {
     card: None,
@@ -26,7 +48,14 @@ static STATE: Mutex<State> = Mutex::new(State {
     bound: None,
     lease: 0,
     ticks: 0,
+    discovery_ticks: 30,
+    discovery_id: 0,
+    mask: [0; 4],
+    scan_cursor: 0,
+    scan_poll_div: 0,
     last_second: None,
+    peers: [([0; 32], [0; 4]); MAX_PEERS],
+    peer_count: 0,
 });
 struct Text {
     bytes: [u8; 96],
@@ -78,11 +107,19 @@ pub fn summary(out: &mut [u8; 48]) -> Option<(&str, bool)> {
         len: 0,
     };
     let bound = if let Some(ip) = state.bound {
-        let _ = write!(
-            text,
-            "Net: {}.{}.{}.{} (PCnet)",
-            ip[0], ip[1], ip[2], ip[3]
-        );
+        if state.peer_count > 0 {
+            let _ = write!(
+                text,
+                "Net: {}.{}.{}.{} ({} PC)",
+                ip[0], ip[1], ip[2], ip[3], state.peer_count
+            );
+        } else {
+            let _ = write!(
+                text,
+                "Net: {}.{}.{}.{} (PCnet)",
+                ip[0], ip[1], ip[2], ip[3]
+            );
+        }
         true
     } else {
         let _ = write!(
@@ -96,6 +133,26 @@ pub fn summary(out: &mut [u8; 48]) -> Option<(&str, bool)> {
     out[..len].copy_from_slice(&text.bytes[..len]);
     core::str::from_utf8(&out[..len]).ok().map(|s| (s, bound))
 }
+pub fn peers(out: &mut [([u8; 32], [u8; 4])]) -> usize {
+    let state = STATE.lock();
+    let n = state.peer_count.min(out.len());
+    out[..n].copy_from_slice(&state.peers[..n]);
+    n
+}
+pub fn status_detail() -> Option<([u8; 6], Option<([u8; 4], [u8; 4])>, usize, bool)> {
+    let state = STATE.lock();
+    let card = state.card.as_ref()?;
+    let ip_mask = state.bound.map(|ip| (ip, state.mask));
+    let scanning = state.bound.is_some() && state.scan_cursor < 254;
+    Some((card.mac, ip_mask, state.peer_count, scanning))
+}
+pub fn refresh_discovery() {
+    let mut state = STATE.lock();
+    state.discovery_ticks = 30;
+    state.scan_cursor = 0;
+    state.scan_poll_div = 6;
+    bump_generation();
+}
 pub fn poll(now: Option<crate::rtc::DateTime>) -> bool {
     let mut state = STATE.lock();
     let State {
@@ -107,7 +164,14 @@ pub fn poll(now: Option<crate::rtc::DateTime>) -> bool {
         bound,
         lease,
         ticks,
+        discovery_ticks,
+        discovery_id,
+        mask,
+        scan_cursor,
+        scan_poll_div,
         last_second,
+        peers,
+        peer_count,
     } = &mut *state;
     let Some(card) = card else {
         return false;
@@ -121,12 +185,15 @@ pub fn poll(now: Option<crate::rtc::DateTime>) -> bool {
         };
         *last_second = Some(second);
         *ticks = ticks.saturating_add(elapsed);
+        *discovery_ticks = discovery_ticks.saturating_add(elapsed);
         if bound.is_some() {
             *lease = lease.saturating_sub(elapsed);
             if *lease == 0 {
                 *bound = None;
                 *offered = None;
                 *ticks = 4;
+                *peer_count = 0;
+                *discovery_ticks = 30;
                 changed = true;
                 crate::log::log_warn("Network DHCP lease expired; reacquiring");
             }
@@ -156,6 +223,9 @@ pub fn poll(now: Option<crate::rtc::DateTime>) -> bool {
             {
                 *bound = Some(reply.ip);
                 *lease = reply.lease.min(86400);
+                *mask = reply.mask;
+                *scan_cursor = 0;
+                *discovery_ticks = 30;
                 changed = true;
                 info(format_args!(
                     "Network DHCP bound {}.{}.{}.{}",
@@ -177,8 +247,73 @@ pub fn poll(now: Option<crate::rtc::DateTime>) -> bool {
                 crate::log::log_warn("Network DHCP NAK; restarting discovery");
             }
         } else if let Some(ip) = *bound {
-            if let Some(n) = netwire::arp_reply(&rx[..n], card.mac, ip, tx) {
+            if let Some((peer_mac,peer_ip)) = crate::discovery::arp_neighbor(&rx[..n],card.mac,ip,*mask) {
+                let n = crate::discovery::nbstat_query(tx,card.mac,ip,peer_mac,peer_ip);
                 let _ = card.send(&tx[..n]);
+                crate::serial_println!("[NET] ARP neighbor {}.{}.{}.{}; unicast NBSTAT",peer_ip[0],peer_ip[1],peer_ip[2],peer_ip[3]);
+            } else if let Some(n) = netwire::arp_reply(&rx[..n], card.mac, ip, tx) {
+                let _ = card.send(&tx[..n]);
+            } else if let Some(n) = netwire::icmp_echo_reply(&rx[..n], card.mac, ip, tx) {
+                let _ = card.send(&tx[..n]);
+                crate::serial_println!("[NET] ICMP echo reply");
+            } else if let Some(n) = netwire::nbns_reply(&rx[..n], card.mac, ip, tx) {
+                let _ = card.send(&tx[..n]);
+                crate::serial_println!("[NET] NetBIOS name query answered");
+            } else if let Some(n) = netwire::nbstat_reply(&rx[..n], card.mac, ip, tx) {
+                let _ = card.send(&tx[..n]);
+                crate::serial_println!("[NET] NetBIOS node status answered");
+            } else if let Some((name, peer_ip)) = crate::discovery::node_status(&rx[..n])
+                .or_else(|| crate::discovery::announcement(&rx[..n]))
+                .or_else(|| crate::discovery::windows_host(&rx[..n], *discovery_id)) {
+                if peer_ip == ip || peer_ip == [0;4] || peer_ip[0] >= 224 { continue; }
+                let wsd = crate::discovery::windows_host(&rx[..n], *discovery_id).is_some();
+                if let Some(slot) = peers[..*peer_count].iter().position(|(_, p)| *p == peer_ip) {
+                    // Keep the NetBIOS name when a later WSD response only supplies an IP.
+                    if !wsd && peers[slot].0 != name { peers[slot] = (name, peer_ip); changed = true; }
+                } else if *peer_count < peers.len() {
+                    peers[*peer_count] = (name, peer_ip);
+                    *peer_count += 1;
+                    changed = true;
+                    info(format_args!("LAN computer {} at {}.{}.{}.{}",
+                        core::str::from_utf8(&name).unwrap_or("?").trim_end_matches('\0'),
+                        peer_ip[0],peer_ip[1],peer_ip[2],peer_ip[3]));
+                }
+                if wsd {
+                    let n = crate::discovery::nbstat_query(tx,card.mac,ip,rx[6..12].try_into().unwrap(),peer_ip);
+                    let _ = card.send(&tx[..n]);
+                }
+            }
+        }
+    }
+    if let Some(ip) = *bound {
+        if *discovery_ticks >= 30 {
+            *discovery_id = discovery_id.wrapping_add(1);
+            let n = crate::discovery::wsd_probe(tx, card.mac, ip, *discovery_id);
+            let _ = card.send(&tx[..n]);
+            let dest = crate::discovery::broadcast(ip,*mask).unwrap_or([255;4]);
+            let n = crate::discovery::nbstat_query(tx, card.mac, ip, [255;6], dest);
+            let _ = card.send(&tx[..n]);
+            *discovery_ticks = 0;
+            if *scan_cursor >= 254 { *scan_cursor = 0; }
+            *scan_poll_div = 6;
+            crate::serial_println!("[NET] LAN discovery: WSD Probe + NBSTAT query");
+        }
+        if *scan_cursor < 254 && *mask != [0;4] {
+            *scan_poll_div = scan_poll_div.saturating_add(1);
+            if *scan_poll_div >= 6 || now.is_some() {
+                *scan_poll_div = 0;
+                for _ in 0..8 {
+                    if *scan_cursor >= 254 { break; }
+                    if let Some(target) = crate::discovery::scan_target(ip,*mask,*scan_cursor) {
+                        let n = crate::discovery::arp_request(tx,card.mac,ip,target);
+                        if card.send(&tx[..n]).is_err() { break; }
+                    }
+                    *scan_cursor += 1;
+                }
+                if *scan_cursor == 254 {
+                    changed = true;
+                    info(format_args!("LAN scan complete: {} computers found",*peer_count));
+                }
             }
         }
     }
@@ -196,6 +331,9 @@ pub fn poll(now: Option<crate::rtc::DateTime>) -> bool {
                 card.sent
             );
         }
+    }
+    if changed {
+        bump_generation();
     }
     changed
 }

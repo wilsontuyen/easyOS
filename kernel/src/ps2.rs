@@ -31,6 +31,7 @@ pub enum InputEvent {
     MouseLeftClick(usize, usize),
     MouseRightClick(usize, usize),
     MouseLeftUp(usize, usize),
+    MouseWheel(usize, usize, i8),
 }
 
 pub struct Ps2Controller {
@@ -53,6 +54,9 @@ pub struct Ps2Controller {
     screen_h: usize,
     prev_left_btn: bool,
     prev_right_btn: bool,
+    mouse_has_wheel: bool,
+    mouse_explorer: bool,
+    pending_wheel: i8,
 }
 
 /// Hàng đợi byte PS/2 đã được IRQ handler đọc sẵn.
@@ -86,6 +90,9 @@ impl Ps2Controller {
             screen_h,
             prev_left_btn: false,
             prev_right_btn: false,
+            mouse_has_wheel: false,
+            mouse_explorer: false,
+            pending_wheel: 0,
         };
         // Command replies must not be consumed by the IRQ handlers.
         x86_interrupts::without_interrupts(|| {
@@ -236,6 +243,26 @@ impl Ps2Controller {
             self.write_mouse(100);
             let _ = self.read_data();
 
+            // Bật chế độ IntelliMouse (bánh cuộn) bằng chuỗi sample rate "ma thuật".
+            self.write_mouse(0xF3);
+            let _ = self.read_data();
+            self.write_mouse(200);
+            let _ = self.read_data();
+            self.write_mouse(0xF3);
+            let _ = self.read_data();
+            self.write_mouse(100);
+            let _ = self.read_data();
+            self.write_mouse(0xF3);
+            let _ = self.read_data();
+            self.write_mouse(80);
+            let _ = self.read_data();
+            self.write_mouse(0xF2);
+            let _ = self.read_data(); // ACK (0xFA)
+            let mouse_id = self.read_data();
+            self.mouse_has_wheel = matches!(mouse_id, 3 | 4);
+            self.mouse_explorer = mouse_id == 4;
+            crate::serial_println!("[MOUSE] device={} wheel={}", mouse_id, self.mouse_has_wheel);
+
             self.write_mouse(0xF4);
             let _ = self.read_data();
 
@@ -243,6 +270,53 @@ impl Ps2Controller {
                 let _ = data_port.read();
             }
         }
+    }
+
+    fn process_mouse_packet(&mut self, z: i8) -> Option<InputEvent> {
+        let flags = self.mouse_bytes[0];
+        if (flags & 0xC0) != 0 {
+            return None;
+        }
+        let mut dx = self.mouse_bytes[1] as i16;
+        let mut dy = self.mouse_bytes[2] as i16;
+        if (flags & 0x10) != 0 {
+            dx -= 256;
+        }
+        if (flags & 0x20) != 0 {
+            dy -= 256;
+        }
+        let abs_dx = dx.abs() as isize;
+        let abs_dy = dy.abs() as isize;
+        let scale_x = if abs_dx <= 2 { 2 } else { 3 };
+        let scale_y = if abs_dy <= 2 { 2 } else { 3 };
+        let new_x = (self.mouse_x as isize + (dx as isize) * scale_x)
+            .clamp(0, (self.screen_w.saturating_sub(1)) as isize);
+        let new_y = (self.mouse_y as isize - (dy as isize) * scale_y)
+            .clamp(0, (self.screen_h.saturating_sub(1)) as isize);
+        let moved = new_x as usize != self.mouse_x || new_y as usize != self.mouse_y;
+        self.mouse_x = new_x as usize;
+        self.mouse_y = new_y as usize;
+        let left_btn = (flags & 0x01) != 0;
+        let right_btn = (flags & 0x02) != 0;
+        let clicked = left_btn && !self.prev_left_btn;
+        let right_clicked = right_btn && !self.prev_right_btn;
+        let released = !left_btn && self.prev_left_btn;
+        self.prev_left_btn = left_btn;
+        self.prev_right_btn = right_btn;
+        self.pending_wheel = z;
+        if clicked {
+            return Some(InputEvent::MouseLeftClick(self.mouse_x, self.mouse_y));
+        } else if right_clicked {
+            return Some(InputEvent::MouseRightClick(self.mouse_x, self.mouse_y));
+        } else if released {
+            return Some(InputEvent::MouseLeftUp(self.mouse_x, self.mouse_y));
+        } else if z != 0 {
+            self.pending_wheel = 0;
+            return Some(InputEvent::MouseWheel(self.mouse_x, self.mouse_y, z));
+        } else if moved {
+            return Some(InputEvent::MouseMove(self.mouse_x, self.mouse_y));
+        }
+        None
     }
 
     /// Xử lý một byte PS/2 đã đọc (từ hàng đợi ngắt hoặc trực tiếp cổng).
@@ -262,54 +336,17 @@ impl Ps2Controller {
                 }
                 2 => {
                     self.mouse_bytes[2] = data;
+                    if self.mouse_has_wheel {
+                        self.mouse_cycle = 3;
+                    } else {
+                        self.mouse_cycle = 0;
+                        return self.process_mouse_packet(0);
+                    }
+                }
+                3 => {
                     self.mouse_cycle = 0;
-
-                    let flags = self.mouse_bytes[0];
-                    if (flags & 0xC0) != 0 {
-                        return None;
-                    }
-
-                    let mut dx = self.mouse_bytes[1] as i16;
-                    let mut dy = self.mouse_bytes[2] as i16;
-                    if (flags & 0x10) != 0 {
-                        dx -= 256;
-                    }
-                    if (flags & 0x20) != 0 {
-                        dy -= 256;
-                    }
-
-                    let abs_dx = dx.abs() as isize;
-                    let abs_dy = dy.abs() as isize;
-
-                    let scale_x = if abs_dx <= 2 { 2 } else { 3 };
-                    let scale_y = if abs_dy <= 2 { 2 } else { 3 };
-
-                    let new_x = (self.mouse_x as isize + (dx as isize) * scale_x)
-                        .clamp(0, (self.screen_w.saturating_sub(1)) as isize);
-                    let new_y = (self.mouse_y as isize - (dy as isize) * scale_y)
-                        .clamp(0, (self.screen_h.saturating_sub(1)) as isize);
-
-                    let moved = new_x as usize != self.mouse_x || new_y as usize != self.mouse_y;
-                    self.mouse_x = new_x as usize;
-                    self.mouse_y = new_y as usize;
-
-                    let left_btn = (flags & 0x01) != 0;
-                    let right_btn = (flags & 0x02) != 0;
-                    let clicked = left_btn && !self.prev_left_btn;
-                    let right_clicked = right_btn && !self.prev_right_btn;
-                    let released = !left_btn && self.prev_left_btn;
-                    self.prev_left_btn = left_btn;
-                    self.prev_right_btn = right_btn;
-
-                    if clicked {
-                        return Some(InputEvent::MouseLeftClick(self.mouse_x, self.mouse_y));
-                    } else if right_clicked {
-                        return Some(InputEvent::MouseRightClick(self.mouse_x, self.mouse_y));
-                    } else if released {
-                        return Some(InputEvent::MouseLeftUp(self.mouse_x, self.mouse_y));
-                    } else if moved {
-                        return Some(InputEvent::MouseMove(self.mouse_x, self.mouse_y));
-                    }
+                    let delta = if self.mouse_explorer { ((data << 4) as i8) >> 4 } else { data as i8 };
+                    return self.process_mouse_packet(delta);
                 }
                 _ => self.mouse_cycle = 0,
             }
@@ -330,6 +367,11 @@ impl Ps2Controller {
     }
 
     pub fn poll(&mut self) -> Option<InputEvent> {
+        if self.pending_wheel != 0 {
+            let delta = self.pending_wheel;
+            self.pending_wheel = 0;
+            return Some(InputEvent::MouseWheel(self.mouse_x, self.mouse_y, delta));
+        }
         // LED commands share the IRQ byte stream; ACKs must not steal keyboard
         // or mouse data. Advance at most one byte without waiting for a reply.
         let desired = if self.num_lock { 2 } else { 0 };

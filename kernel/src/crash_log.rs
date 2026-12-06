@@ -35,14 +35,22 @@ pub fn init() {
                         );
                         let mut text = crash_record::message(&state.buffer);
                         if !text.is_empty() {
-                            crate::log::log_error("Previous fatal error recovered from disk:");
+                            if text.contains("POWER") {
+                                crate::log::log_warn("Previous power diagnostic recovered from disk:");
+                            } else {
+                                crate::log::log_error("Previous fatal error recovered from disk:");
+                            }
                             crate::serial_println!("[CRASH] recovered: {}", text);
                             while !text.is_empty() {
                                 let mut n = text.len().min(crate::log::LOG_MSG_MAX - 1);
                                 while !text.is_char_boundary(n) {
                                     n -= 1;
                                 }
-                                crate::log::log_error(&text[..n]);
+                                if text.contains("POWER") {
+                                    crate::log::log_warn(&text[..n]);
+                                } else {
+                                    crate::log::log_error(&text[..n]);
+                                }
                                 text = &text[n..];
                             }
                         }
@@ -69,6 +77,15 @@ pub fn available() -> bool {
 
 pub fn capture(args: fmt::Arguments<'_>) {
     x86_64::instructions::interrupts::disable();
+    save(args);
+}
+
+/// Persist the last power-operation diagnostic without changing interrupt state.
+pub fn checkpoint(args: fmt::Arguments<'_>) {
+    x86_64::instructions::interrupts::without_interrupts(|| save(args));
+}
+
+fn save(args: fmt::Arguments<'_>) {
     let Some(mut state) = STATE.try_lock() else {
         return;
     };

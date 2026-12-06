@@ -49,6 +49,7 @@ pub enum ContextAction {
     OpenIcon(DesktopIcon),
     ClearSelection,
     RefreshDesktop,
+    RenameComputer,
 }
 
 pub struct DesktopContextMenu {
@@ -122,6 +123,7 @@ impl DesktopContextMenu {
         match target {
             ContextTarget::Icon(icon) => match row {
                 0 | 1 => Some(ContextAction::OpenIcon(icon)),
+                2 if icon == DesktopIcon::MySystem => Some(ContextAction::RenameComputer),
                 2 => Some(ContextAction::ClearSelection),
                 _ => {
                     self.properties = Some(icon);
@@ -276,6 +278,12 @@ impl DesktopContextMenu {
             canvas.draw_text(self.x + 14, self.y + 8, header, accent, (0x16, 0x2A, 0x47));
 
             let items: [&str; 4] = match target {
+                ContextTarget::Icon(DesktopIcon::MySystem) => [
+                    "Mo (Open)",
+                    "Mo cua so moi",
+                    "Ten may",
+                    "Thuoc tinh...",
+                ],
                 ContextTarget::Icon(_) => [
                     "Mo (Open)",
                     "Mo cua so moi",

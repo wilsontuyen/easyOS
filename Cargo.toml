@@ -22,3 +22,11 @@ opt-level = 2
 [profile.release]
 panic = "abort"
 opt-level = 3
+
+# The kernel is an artifact build dependency. Explicit package overrides keep
+# its runtime code optimized instead of using Cargo's opt-level=0 build override.
+[profile.dev.package.kernel]
+opt-level = 2
+
+[profile.release.package.kernel]
+opt-level = 3

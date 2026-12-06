@@ -33,6 +33,8 @@ mod system_log;
 mod window_manager;
 mod acpi_power;
 mod power;
+mod scrollbar;
+mod discovery;
 mod desktop_menu;
 mod context_menu;
 mod block;
@@ -431,7 +433,9 @@ pub fn run_gui(boot_info: &'static mut BootInfo) -> ! {
     let screen_w = canvas.info.width;
     let screen_h = canvas.info.height;
     let explorer = unsafe { &mut *core::ptr::addr_of_mut!(DESKTOP) };
+    syscall::init_gui_stack_guard();
     explorer.init(screen_w, screen_h, fs);
+    assert!(syscall::gui_stack_intact(), "GUI stack overflow during desktop initialization");
 
     // Ve toan canh Desktop & Window lan dau va day len toan bo VRAM
     explorer.render_scene(&mut canvas, fs);
@@ -560,6 +564,7 @@ pub fn run_gui(boot_info: &'static mut BootInfo) -> ! {
             need_cursor_redraw = false;
         }
         if let Some(action) = explorer.take_power_request() {
+            assert!(syscall::gui_stack_intact(), "GUI stack overflow before power request");
             if let Err(message) = power::execute(action) {
                 explorer.power_failed(message);
                 need_window_redraw = true;

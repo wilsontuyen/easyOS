@@ -28,6 +28,25 @@ struct SyscallStack([u8; 64 * 1024]);
 #[no_mangle]
 static mut KERNEL_SYSCALL_STACK: SyscallStack = SyscallStack([0; 64 * 1024]);
 
+static GUI_STACK_GUARD: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Check the existing stack's low end without changing its mapping, size or ABI.
+pub fn init_gui_stack_guard() {
+    let base = core::ptr::addr_of_mut!(KERNEL_SYSCALL_STACK).cast::<u8>();
+    let sp: usize;
+    unsafe { core::arch::asm!("mov {}, rsp", out(reg) sp, options(nomem, nostack, preserves_flags)); }
+    if sp > base as usize + 128 && sp < base as usize + 64 * 1024 {
+        unsafe { core::ptr::write_bytes(base, 0xa5, 128); }
+        GUI_STACK_GUARD.store(true, core::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+pub fn gui_stack_intact() -> bool {
+    if !GUI_STACK_GUARD.load(core::sync::atomic::Ordering::Relaxed) { return true; }
+    let base = core::ptr::addr_of!(KERNEL_SYSCALL_STACK).cast::<u8>();
+    (0..128).all(|i| unsafe { core::ptr::read_volatile(base.add(i)) == 0xa5 })
+}
+
 #[no_mangle]
 static mut USER_RSP_SCRATCH: u64 = 0;
 

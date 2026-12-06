@@ -32,6 +32,9 @@ def build_image(context_self_test=False, build_log=None, log_self_test=False, cr
         raise RuntimeError("Cargo build failed:\n" + '\n'.join(errors)[-8000:] + result.stderr[-2000:])
     for line in result.stdout.splitlines():
         event = json.loads(line)
+        if (event.get("reason") == "compiler-artifact" and event.get("target", {}).get("name") == "kernel"
+                and event.get("profile", {}).get("opt_level") == "0"):
+            raise RuntimeError("Kernel artifact is unoptimized: verify the explicit profile.package.kernel override (GUI stack regression)")
         if event.get("reason") == "build-script-executed":
             for name, value in event.get("env", []):
                 if name == "BIOS_IMAGE":

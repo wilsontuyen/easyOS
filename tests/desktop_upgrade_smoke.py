@@ -10,8 +10,9 @@ def main():
         box=(s.width-100,s.height-32,s.width,s.height)
         assert before.crop(box).tobytes()!=after.crop(box).tobytes(), 'Clock stopped while idle'
         win=s.windows()[1];x,y=win['x'],win['y']
-        # The tree starts with Root, System, Documents, Projects, Games.
-        s.click(x+75,y+164+2*24+10)
+        # Tree rows: My System, Root, System, Documents, Projects, Games, Drive List.
+        # "Documents" is row index 3 (y + 116 + 3*24 + 10).
+        s.click(x+75,y+116+3*24+10)
         s.wait_log('[TREE] opened node=')
         s.click(x+win['w']-64,y+87);s.wait_log('[PATH] copied /Root/Documents')
         s.shot('documents_from_tree')

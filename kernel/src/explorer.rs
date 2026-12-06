@@ -20,10 +20,6 @@ fn explorer_page_rows(win_h: usize) -> usize {
     (win_h.saturating_sub(176) / 28).max(1)
 }
 
-fn explorer_list_start(selected: usize, win_h: usize) -> usize {
-    let rows = explorer_page_rows(win_h);
-    selected / rows * rows
-}
 
 #[derive(PartialEq, Clone, Copy, Debug)]
 pub enum DesktopIcon {
@@ -40,6 +36,7 @@ pub enum AppMode {
     CreatingFolder,
     CreatingFile,
     Renaming,
+    RenamingComputer,
 }
 
 // ============================================================================
@@ -827,6 +824,9 @@ pub fn render_easy_explorer(
     children: &[NodeId],
     children_count: usize,
     selected_idx: usize,
+    hovered_idx: Option<usize>,
+    pane_hovered: bool,
+    list_start: usize,
     mode: &AppMode,
     input_buf: &[u8; MAX_NAME_LEN],
     input_len: usize,
@@ -841,10 +841,13 @@ pub fn render_easy_explorer(
 
     // Thanh tiêu đề màu xanh (có thể kéo thả)
     canvas.fill_rect(win_x, win_y, win_w, 34, (0x2B, 0x57, 0x9A));
+    let mut name_buf = [0u8; 40];
+    let name_len = crate::netwire::write_display_name(&mut name_buf);
+    let title = core::str::from_utf8(&name_buf[..name_len]).unwrap_or("[Easy OS]");
     canvas.draw_text(
         win_x + 14,
         win_y + 9,
-        "Easy Explorer v1.4 - Keo tha Cua so & Desktop",
+        title,
         (0xFF, 0xFF, 0xFF),
         (0x2B, 0x57, 0x9A),
     );
@@ -873,8 +876,13 @@ pub fn render_easy_explorer(
     let list_y = win_y + 112;
     let list_w = win_w - 28 - sidebar;
     let list_h = win_h - 160;
+    let pane_border = if pane_hovered {
+        (0x3B, 0x82, 0xF6)
+    } else {
+        (0xCB, 0xD5, 0xE1)
+    };
     canvas.fill_rect(list_x, list_y, list_w, list_h, (0xFF, 0xFF, 0xFF));
-    canvas.draw_border(list_x, list_y, list_w, list_h, (0xCB, 0xD5, 0xE1));
+    canvas.draw_border(list_x, list_y, list_w, list_h, pane_border);
 
     if children_count == 0 {
         canvas.draw_text(
@@ -886,21 +894,24 @@ pub fn render_easy_explorer(
         );
     } else {
         let mut sz_buf = [0u8; 16];
-        let start = explorer_list_start(selected_idx, win_h);
+        let start = list_start;
         for i in start..children_count.min(start + explorer_page_rows(win_h)) {
             let node_id = children[i];
             let Ok(metadata)=fs.stat(node_id) else{continue;};
             let is_dir = metadata.is_dir;
             let row_y = list_y + 8 + (i - start) * 28;
             let is_selected = i == selected_idx;
+            let is_hovered = hovered_idx == Some(i);
 
             let (row_bg, text_fg) = if is_selected {
                 ((0x25, 0x63, 0xEB), (0xFF, 0xFF, 0xFF))
+            } else if is_hovered {
+                ((0xDB, 0xEA, 0xFE), (0x1E, 0x29, 0x3B))
             } else {
                 ((0xFF, 0xFF, 0xFF), (0x1E, 0x29, 0x3B))
             };
 
-            canvas.fill_rect(list_x + 4, row_y, list_w - 8, 26, row_bg);
+            canvas.fill_rect(list_x + 4, row_y, list_w.saturating_sub(20), 26, row_bg);
 
             if is_dir {
                 let icon_bg = (0xF5, 0x9E, 0x0B);
@@ -934,6 +945,9 @@ pub fn render_easy_explorer(
         }
     }
 
+    crate::scrollbar::draw(canvas, list_x + list_w - 14, list_y + 2,
+        list_h - 4, list_start, children_count, explorer_page_rows(win_h));
+
     tree.render(canvas, fs, Some(current_dir), win_x, win_y, win_w, win_h);
 
     // Thanh trạng thái
@@ -962,6 +976,7 @@ pub fn render_easy_explorer(
             AppMode::CreatingFolder => "Tao thu muc moi (Enter = Luu, Esc = Huy):",
             AppMode::CreatingFile => "Tao file van ban moi (vi du note.txt):",
             AppMode::Renaming => "Doi ten (Enter = Luu, Esc = Huy):",
+            AppMode::RenamingComputer => "Doi ten may tinh (Enter = Luu, Esc = Huy):",
             AppMode::Normal => "",
         };
         canvas.draw_text(dlg_x + 16, dlg_y + 16, title, (0x1E, 0x29, 0x3B), (0xFF, 0xFF, 0xFF));
@@ -1445,13 +1460,22 @@ pub fn render_disk_partitions(
                 canvas,
                 list_x,
                 row_y,
-                list_w,
+                list_w.saturating_sub(14),
                 &page.items[i],
                 global_idx == selected_part,
                 global_idx,
             );
         }
     }
+    crate::scrollbar::draw(
+        canvas,
+        list_x + list_w - 14,
+        list_y + 28,
+        list_h.saturating_sub(30),
+        page.page_start,
+        part_count,
+        rows,
+    );
 
     // Thanh trang thai
     let status_y = win_y + win_h - 36;
@@ -1471,6 +1495,17 @@ pub struct EasyExplorer {
     tree: crate::directory_tree::DirectoryTree,
     pub current_dir: NodeId,
     pub selected_idx: usize,
+    file_hovered: Option<usize>,
+    file_pane_hovered: bool,
+    list_start: usize,
+    scrollbar_drag: bool,
+    part_scroll_drag: bool,
+    network_view: bool,
+    selected_peer: usize,
+    net_page_start: usize,
+    net_hovered: Option<usize>,
+    net_pane_hovered: bool,
+    net_scroll_drag: bool,
     pub mode: AppMode,
     pub input_buf: [u8; MAX_NAME_LEN],
     pub input_len: usize,
@@ -1525,6 +1560,17 @@ impl EasyExplorer {
             tree: crate::directory_tree::DirectoryTree::new(),
             current_dir: NodeId::ROOT,
             selected_idx: 0,
+            file_hovered: None,
+            file_pane_hovered: false,
+            list_start: 0,
+            scrollbar_drag: false,
+            part_scroll_drag: false,
+            network_view: false,
+            selected_peer: 0,
+            net_page_start: 0,
+            net_hovered: None,
+            net_pane_hovered: false,
+            net_scroll_drag: false,
             mode: AppMode::Normal,
             input_buf: [0u8; MAX_NAME_LEN],
             input_len: 0,
@@ -1651,6 +1697,7 @@ impl EasyExplorer {
         }
         self.current_dir = directory;
         self.selected_idx = 0;
+        self.list_start = 0;
         self.address.close();
         self.status_msg = "Da mo thu muc.";
     }
@@ -1684,6 +1731,19 @@ impl EasyExplorer {
             Ok(meta)=>{self.mode=AppMode::Renaming;self.input_buf.fill(0);let name=meta.name.text();self.input_buf[..name.len()].copy_from_slice(name.as_bytes());self.input_len=name.len();self.status_msg="Dang doi ten...";},
             Err(err)=>self.status_msg=err,
         }
+    }
+
+    fn begin_rename_computer(&mut self) {
+        self.mode = AppMode::RenamingComputer;
+        self.input_buf = [0; MAX_NAME_LEN];
+        let mut tmp = [0u8; 40];
+        let n = crate::netwire::copy_computer_name(&mut tmp).min(MAX_NAME_LEN - 1);
+        self.input_buf[..n].copy_from_slice(&tmp[..n]);
+        self.input_len = n;
+        self.status_msg = "Nhap ten may tinh moi (Enter = Luu, Esc = Huy)...";
+    }
+    pub(crate) fn begin_rename_computer_pub(&mut self) {
+        self.begin_rename_computer();
     }
 
     fn go_parent(&mut self, fs: &mut Vfs) {
@@ -1738,6 +1798,7 @@ impl EasyExplorer {
         }
         self.current_dir = NodeId::ROOT;
         self.selected_idx = 0;
+        self.list_start = 0;
         self.mode = AppMode::Normal;
         self.address.close();
         self.input_len = 0;
@@ -1777,6 +1838,12 @@ impl EasyExplorer {
             let close = match event {
                 InputEvent::Key(key) => viewer.handle_key(key, self.win_w, self.win_h),
                 InputEvent::MouseLeftClick(mx, my) => viewer.handle_click(mx, my, self.win_x, self.win_y, self.win_w, self.win_h),
+                InputEvent::MouseWheel(_, _, delta) => {
+                    for _ in 0..delta.unsigned_abs() as usize * 3 {
+                        viewer.handle_key(if delta < 0 { KeyEvent::Up } else { KeyEvent::Down }, self.win_w, self.win_h);
+                    }
+                    false
+                }
                 _ => false,
             };
             if close { self.system_log = None; }
@@ -1787,6 +1854,12 @@ impl EasyExplorer {
         // 1. Nếu đang mở Easy Notepad: ủy quyền sự kiện cho Notepad
         if let Some(ref mut notepad) = self.notepad {
             match event {
+                InputEvent::MouseWheel(_, _, delta) => {
+                    let total = text_navigation::position(&notepad.buffer[..notepad.buffer_len],
+                        notepad.text_columns(), notepad.buffer_len).0 + 1;
+                    notepad.scroll_row = crate::scrollbar::wheel(notepad.scroll_row, delta, total, notepad.text_rows());
+                    *need_window_redraw = true;
+                }
                 InputEvent::MouseLeftClick(mx, my) => {
                     match notepad.handle_mouse_click(mx, my, fs) {
                         NotepadAction::Close => {
@@ -1824,30 +1897,119 @@ impl EasyExplorer {
             return;
         }
 
+        if matches!(event, InputEvent::MouseLeftUp(_, _)) {
+            self.tree.pointer_up();
+            self.scrollbar_drag = false;
+            self.part_scroll_drag = false;
+            self.net_scroll_drag = false;
+        }
+
         if (self.view_type == ExplorerView::Files && self.mode == AppMode::Normal
             && !self.address.editing && self.item_menu.is_none())
             || (self.view_type == ExplorerView::Disks && !self.drives.modal()) {
+            if let InputEvent::MouseMove(mx, my) = event {
+                *need_window_redraw |= self.tree.pointer_move(
+                    mx, my, self.win_x, self.win_y, self.win_w, self.win_h,
+                );
+            }
+            if let InputEvent::MouseWheel(mx, my, delta) = event {
+                let width = crate::directory_tree::width(self.win_w);
+                if (self.win_x + 14..self.win_x + 14 + width).contains(&mx)
+                    && (self.win_y + 112..self.win_y + self.win_h - 48).contains(&my)
+                {
+                    self.tree.scroll(delta, self.win_h);
+                    *need_window_redraw = true;
+                    return;
+                }
+            }
             if matches!(event, InputEvent::MouseLeftClick(_, _)) {
-                self.tree.refresh(fs, self.current_dir, self.win_h);
+                let selected = if self.view_type == ExplorerView::Files {
+                    Some(self.current_dir)
+                } else {
+                    None
+                };
+                self.tree.refresh(fs, &mut self.drives, selected, self.win_h);
             }
             match self.tree.handle(event, self.win_x, self.win_y, self.win_w, self.win_h) {
                 crate::directory_tree::Action::None => {},
                 crate::directory_tree::Action::Consumed => { *need_window_redraw = true; return; },
                 crate::directory_tree::Action::Disks => {
+                    self.network_view = false;
                     self.view_type = ExplorerView::Disks; *need_window_redraw = true; return;
                 },
+                crate::directory_tree::Action::Network(peer) => {
+                    self.network_view = true;
+                    self.view_type = ExplorerView::Disks;
+                    if let Some(idx) = peer {
+                        self.selected_peer = idx as usize;
+                    }
+                    self.status_msg = "My Network: Lan chuot / S: Quet lai LAN / N: Doi ten may";
+                    *need_window_redraw = true;
+                    return;
+                },
                 crate::directory_tree::Action::Open(node) => {
+                    self.network_view = false;
+                    self.tree.set_active_network(false);
                     self.enter_directory(node, fs); self.view_type = ExplorerView::Files;
                     serial_println!("[TREE] opened node={}", node);
+                    *need_window_redraw = true; return;
+                },
+                crate::directory_tree::Action::OpenDrive(dref) => {
+                    self.network_view = false;
+                    self.tree.set_active_network(false);
+                    if let Some(drive) = dref.to_drive(&self.drives) {
+                        self.open_drive(drive, fs);
+                    } else {
+                        self.status_msg = "Khong tim thay o dia.";
+                    }
+                    *need_window_redraw = true; return;
+                },
+                crate::directory_tree::Action::ExpandDrive(dref) => {
+                    if let Some(drive) = dref.to_drive(&self.drives) {
+                        match Self::mount_drive(fs, drive) {
+                            Ok(root) => self.tree.expand_node(root),
+                            Err(err) => {
+                                self.status_msg = err;
+                                self.drives.status = err;
+                            }
+                        }
+                    } else {
+                        self.status_msg = "Khong tim thay o dia.";
+                    }
                     *need_window_redraw = true; return;
                 },
             }
         }
 
-        // 3. Nếu đang xem o dia / phan vung: chuyen xu ly sang handle_disk_event
+        // 3. Nếu đang xem o dia / phan vung / mang LAN: chuyen xu ly sang handle_disk_event
         if self.view_type != ExplorerView::Files {
             self.handle_disk_event(event, fs, need_window_redraw, need_input_only_redraw);
             return;
+        }
+        if let InputEvent::MouseMove(mx, my) = event {
+            if !self.scrollbar_drag {
+                let sidebar = crate::directory_tree::width(self.win_w);
+                let list_x = self.win_x + 14 + sidebar;
+                let list_y = self.win_y + 112;
+                let list_w = self.win_w - 28 - sidebar;
+                let in_pane = self.mode == AppMode::Normal
+                    && self.item_menu.is_none()
+                    && (list_x..list_x + list_w).contains(&mx)
+                    && (list_y..list_y + self.win_h - 160).contains(&my);
+                let hovered = if in_pane && mx < list_x + list_w.saturating_sub(16) && my >= list_y + 8 {
+                    let vis = (my - (list_y + 8)) / 28;
+                    let idx = self.list_start + vis;
+                    (vis < explorer_page_rows(self.win_h)).then_some(idx)
+                } else {
+                    None
+                };
+                if self.file_hovered != hovered || self.file_pane_hovered != in_pane {
+                    self.file_hovered = hovered;
+                    self.file_pane_hovered = in_pane;
+                    *need_window_redraw = true;
+                }
+                return;
+            }
         }
 
         if self.mode==AppMode::Normal && self.item_menu.is_none(){
@@ -1911,6 +2073,34 @@ impl EasyExplorer {
         }
 
         match event {
+            InputEvent::MouseLeftUp(_, _) => { self.scrollbar_drag = false; return; }
+            InputEvent::MouseMove(_, my) if self.scrollbar_drag => {
+                self.list_start = crate::scrollbar::position(my, self.win_y + 114,
+                    self.win_h - 164, children_count, explorer_page_rows(self.win_h));
+                self.file_hovered = None;
+                *need_window_redraw = true;
+                return;
+            }
+            InputEvent::MouseWheel(mx, my, delta) => {
+                let sidebar = crate::directory_tree::width(self.win_w);
+                let left = self.win_x + 14 + sidebar;
+                let list_w = self.win_w - 28 - sidebar;
+                if self.mode == AppMode::Normal && !self.address.editing
+                    && (left..self.win_x + self.win_w - 14).contains(&mx)
+                    && (self.win_y + 112..self.win_y + self.win_h - 48).contains(&my) {
+                    self.list_start = crate::scrollbar::wheel(self.list_start, delta,
+                        children_count, explorer_page_rows(self.win_h));
+                    self.file_pane_hovered = true;
+                    self.file_hovered = if mx < left + list_w.saturating_sub(16) && my >= self.win_y + 120 {
+                        let vis = (my - (self.win_y + 120)) / 28;
+                        (vis < explorer_page_rows(self.win_h)).then_some(self.list_start + vis)
+                    } else {
+                        None
+                    };
+                    *need_window_redraw = true;
+                }
+                return;
+            }
             InputEvent::MouseRightClick(mx, my) => {
                 if self.is_visible && self.mode == AppMode::Normal {
                     let sidebar = crate::directory_tree::width(self.win_w);
@@ -1921,7 +2111,7 @@ impl EasyExplorer {
                         let mut hit_item = false;
                         if my >= list_y + 8 {
                             let visible_row = (my - (list_y + 8)) / 28;
-                            let clicked_row = explorer_list_start(self.selected_idx, self.win_h) + visible_row;
+                            let clicked_row = self.list_start + visible_row;
                             if visible_row < explorer_page_rows(self.win_h) && clicked_row < children_count {
                                 self.selected_idx = clicked_row;
                                 hit_item = true;
@@ -2009,9 +2199,19 @@ impl EasyExplorer {
                         let list_x = self.win_x + 14 + sidebar;
                         let list_y = self.win_y + 112;
                         let list_w = self.win_w - 28 - sidebar;
+                        let sb_x = list_x + list_w - 14;
+                        if (sb_x..sb_x + 12).contains(&mx)
+                            && (list_y + 2..list_y + self.win_h - 162).contains(&my) {
+                            self.scrollbar_drag = true;
+                            self.file_hovered = None;
+                            self.list_start = crate::scrollbar::position(my, list_y + 2,
+                                self.win_h - 164, children_count, explorer_page_rows(self.win_h));
+                            *need_window_redraw = true;
+                            return;
+                        }
                         if mx >= list_x && mx <= list_x + list_w && my >= list_y + 8 && my <= list_y + self.win_h - 160 {
                             let visible_row = (my - (list_y + 8)) / 28;
-                            let clicked_row = explorer_list_start(self.selected_idx, self.win_h) + visible_row;
+                            let clicked_row = self.list_start + visible_row;
                             if visible_row < explorer_page_rows(self.win_h) && clicked_row < children_count {
                                 if self.selected_idx == clicked_row {
                                     let target = children[clicked_row];
@@ -2042,6 +2242,7 @@ impl EasyExplorer {
                     AppMode::Normal => match key {
                         KeyEvent::Home | KeyEvent::CtrlHome => {
                             self.selected_idx = 0;
+                            self.list_start = 0;
                             *need_window_redraw = true;
                         }
                         KeyEvent::End | KeyEvent::CtrlEnd => {
@@ -2119,7 +2320,8 @@ impl EasyExplorer {
                         }
                         _ => {}
                     },
-                    AppMode::CreatingFolder | AppMode::CreatingFile | AppMode::Renaming => match key {
+                    AppMode::CreatingFolder | AppMode::CreatingFile | AppMode::Renaming
+                        | AppMode::RenamingComputer => match key {
                         KeyEvent::Esc => {
                             self.mode = AppMode::Normal;
                             self.status_msg = "Da huy thao tac.";
@@ -2163,6 +2365,19 @@ impl EasyExplorer {
                                             self.status_msg = "Da cap nhat ten!";
                                         }
                                     }
+                                    AppMode::RenamingComputer => {
+                                        match crate::netwire::set_computer_name(name_str) {
+                                            Ok(()) => {
+                                                crate::network::bump_generation();
+                                                self.status_msg = "Da doi ten may tinh thanh cong!";
+                                            }
+                                            Err(err) => {
+                                                self.status_msg = err;
+                                                *need_window_redraw = true;
+                                                return;
+                                            }
+                                        }
+                                    }
                                     AppMode::Normal => {}
                                 }
                             }
@@ -2181,6 +2396,14 @@ impl EasyExplorer {
                 }
             }
             _ => {}
+        }
+        if matches!(event, InputEvent::Key(_)) {
+            let rows = explorer_page_rows(self.win_h);
+            if self.selected_idx < self.list_start { self.list_start = self.selected_idx; }
+            if self.selected_idx >= self.list_start + rows {
+                self.list_start = self.selected_idx + 1 - rows;
+            }
+            self.list_start = self.list_start.min(children_count.saturating_sub(rows));
         }
     }
 
@@ -2203,7 +2426,7 @@ impl EasyExplorer {
         else if self.view_type != ExplorerView::Files && self.is_visible {
             self.render_disk_window(canvas);
             if self.view_type == ExplorerView::Disks {
-                self.tree.refresh(fs, self.current_dir, self.win_h);
+                self.tree.refresh(fs, &mut self.drives, None, self.win_h);
                 self.tree.render(canvas, fs, None, self.win_x, self.win_y, self.win_w, self.win_h);
                 self.drives.render_dialog(canvas, self.win_x, self.win_y, self.win_w, self.win_h);
             }
@@ -2218,8 +2441,11 @@ impl EasyExplorer {
             } else {
                 self.selected_idx
             };
+            self.list_start = self.list_start.min(children_count.saturating_sub(explorer_page_rows(self.win_h)));
 
-            self.tree.refresh(fs, self.current_dir, self.win_h);
+            self.tree.set_active_network(false);
+            self.tree.refresh(fs, &mut self.drives, Some(self.current_dir), self.win_h);
+            let hovered = self.file_hovered.filter(|&h| h < children_count);
             render_easy_explorer(
                 canvas,
                 &self.address,
@@ -2229,6 +2455,9 @@ impl EasyExplorer {
                 &children,
                 children_count,
                 selected,
+                hovered,
+                self.file_pane_hovered || self.scrollbar_drag,
+                self.list_start,
                 &self.mode,
                 &self.input_buf,
                 self.input_len,
@@ -2268,7 +2497,12 @@ impl EasyExplorer {
     fn render_disk_window(&mut self, canvas: &mut GuiCanvas) {
         match self.view_type {
             ExplorerView::Disks => {
-                self.drives.render(canvas,self.win_x,self.win_y,self.win_w,self.win_h,self.status_msg);
+                self.tree.set_active_network(self.network_view);
+                if self.network_view {
+                    self.render_network_window(canvas);
+                } else {
+                    self.drives.render(canvas,self.win_x,self.win_y,self.win_w,self.win_h,self.status_msg);
+                }
             }
             ExplorerView::DiskPartitions { disk_idx } => {
                 if let Some(disk) = self.disks[disk_idx] {
@@ -2306,13 +2540,21 @@ impl EasyExplorer {
         _need_input_only_redraw: &mut bool,
     ) {
         if self.view_type==ExplorerView::Disks {
+            if self.network_view {
+                self.handle_network_event(event, fs, need_window_redraw);
+                return;
+            }
+            if let InputEvent::MouseMove(mx,my) = event {
+                *need_window_redraw |= self.drives.pointer_move(mx,my,self.win_x,self.win_y,self.win_w,self.win_h);
+                return;
+            }
             use crate::drive_manager::Action;
             let action=self.drives.handle(event,self.win_x,self.win_y,self.win_w,self.win_h);
             self.status_msg=self.drives.status;
             match action {
                 Action::None=>{},
                 Action::Close=>self.is_visible=false,
-                Action::Ram=>{self.view_type=ExplorerView::Files;self.enter_directory(NodeId::ROOT,fs);},
+                Action::Ram=>{self.network_view=false;self.view_type=ExplorerView::Files;self.enter_directory(NodeId::ROOT,fs);},
                 Action::Properties(index)=>{
                     if let Some(slot)=self.disks.iter().position(|d|d.is_some_and(|d|d.index==index)) {
                         self.selected_disk=slot;self.load_partitions_for_disk(slot);
@@ -2326,6 +2568,33 @@ impl EasyExplorer {
         }
         if matches!(event,InputEvent::Key(_)) { self.last_disk_click = None; }
         match event {
+            InputEvent::MouseMove(_, my) if self.part_scroll_drag => {
+                if let ExplorerView::DiskPartitions { disk_idx } = self.view_type {
+                    let rows = disk_partition_rows(self.win_h);
+                    let total = self.current_part_page.as_ref().map_or(0, |p| p.total);
+                    let start = crate::scrollbar::position(
+                        my,
+                        self.win_y + 156,
+                        self.win_h.saturating_sub(208),
+                        total,
+                        rows,
+                    );
+                    self.select_partition_index(disk_idx, start);
+                    *need_window_redraw = true;
+                }
+                return;
+            }
+            InputEvent::MouseMove(_, _) => return,
+            InputEvent::MouseWheel(mx, my, delta)
+                if (self.win_x + 14..self.win_x + self.win_w - 14).contains(&mx)
+                    && (self.win_y + 128..self.win_y + self.win_h - 50).contains(&my) => {
+                if let ExplorerView::DiskPartitions { disk_idx } = self.view_type {
+                    let target = self.selected_partition.saturating_add_signed(
+                        delta as isize * 3);
+                    self.select_partition_index(disk_idx, target);
+                    *need_window_redraw = true;
+                }
+            }
             InputEvent::Key(KeyEvent::Esc) => {
                 match self.view_type {
                     ExplorerView::DiskPartitions { .. } => {
@@ -2546,12 +2815,30 @@ impl EasyExplorer {
                                 return;
                             }
                         }
-                        // Click vao dong phan vung
+                        // Click thanh cuon hoac dong phan vung
                         let list_y = self.win_y + 128;
-                        if mx >= self.win_x + 14 && mx <= self.win_x + self.win_w - 14
-                            && my >= list_y + 32
+                        if let ExplorerView::DiskPartitions { disk_idx } = self.view_type {
+                            if (self.win_x + self.win_w - 28..self.win_x + self.win_w - 14).contains(&mx)
+                                && (list_y + 28..self.win_y + self.win_h - 52).contains(&my)
+                            {
+                                self.part_scroll_drag = true;
+                                let rows = disk_partition_rows(self.win_h);
+                                let total = self.current_part_page.as_ref().map_or(0, |p| p.total);
+                                let start = crate::scrollbar::position(
+                                    my,
+                                    list_y + 28,
+                                    self.win_h.saturating_sub(208),
+                                    total,
+                                    rows,
+                                );
+                                self.select_partition_index(disk_idx, start);
+                                *need_window_redraw = true;
+                                return;
+                            }
+                        }
+                        let mx_in = mx >= self.win_x + 14 && mx <= self.win_x + self.win_w - 28;
+                        if mx_in && my >= list_y + 32
                         {
-                            let rows = disk_partition_rows(self.win_h);
                             let start = self.current_part_page.as_ref().map_or(0, |p| p.page_start);
                             let vis = (my - (list_y + 32)) / DISK_ROW_H;
                             if let Some(page) = self.current_part_page.as_ref() {
@@ -2706,5 +2993,342 @@ impl EasyExplorer {
             false
         };
         log_dirty || setup_dirty
+    }
+
+    fn network_rows(win_h: usize) -> usize {
+        (win_h.saturating_sub(222) / 52).max(1)
+    }
+
+    fn render_network_window(&mut self, canvas: &mut GuiCanvas) {
+        use core::fmt::Write;
+        struct Line {
+            buf: [u8; 128],
+            len: usize,
+        }
+        impl Line {
+            fn new() -> Self {
+                Self { buf: [0; 128], len: 0 }
+            }
+            fn as_str(&self) -> &str {
+                core::str::from_utf8(&self.buf[..self.len]).unwrap_or("")
+            }
+        }
+        impl Write for Line {
+            fn write_str(&mut self, s: &str) -> core::fmt::Result {
+                let n = s.len().min(self.buf.len() - self.len);
+                self.buf[self.len..self.len + n].copy_from_slice(&s.as_bytes()[..n]);
+                self.len += n;
+                Ok(())
+            }
+        }
+
+        let (x, y, w, h) = (self.win_x, self.win_y, self.win_w, self.win_h);
+        let bg = (0xF4, 0xF6, 0xF8);
+        let ink = (0x0F, 0x17, 0x2A);
+        let white = (0xFF, 0xFF, 0xFF);
+        canvas.fill_rect(x, y, w, h, bg);
+        canvas.draw_border(x, y, w, h, (0x2B, 0x57, 0x9A));
+        canvas.fill_rect(x + 2, y + 34, w - 4, 34, (0xE1, 0xE6, 0xEB));
+        for (offset, bw, label) in [
+            (14, 120, "Quet lai LAN [S]"),
+            (138, 125, "Doi ten may [N]"),
+            (267, 105, "< O dia [Bksp]"),
+            (376, 95, "< RAM [R]"),
+            (475, 100, "Dong [Esc]"),
+        ] {
+            if offset + bw + 8 < w {
+                draw_button(canvas, x + offset, y + 39, bw, label);
+            }
+        }
+
+        let mut peers = [([0u8; 32], [0u8; 4]); crate::network::MAX_PEERS];
+        let count = crate::network::peers(&mut peers);
+        let rows = Self::network_rows(h);
+        let max_start = count.saturating_sub(rows);
+        if self.net_page_start > max_start {
+            self.net_page_start = max_start;
+        }
+        if self.selected_peer >= count && count > 0 {
+            self.selected_peer = count - 1;
+        }
+        let total_pages = count.div_ceil(rows).max(1);
+        let cur_page = if self.net_page_start == 0 {
+            1
+        } else {
+            ((self.net_page_start + rows - 1) / rows + 1).min(total_pages)
+        };
+
+        let mut hdr = Line::new();
+        let _ = write!(
+            hdr,
+            "My Network  |  {} may tinh LAN  |  Trang {} / {}",
+            count, cur_page, total_pages
+        );
+        canvas.draw_text(x + 16, y + 82, hdr.as_str(), ink, bg);
+
+        let mut cname = [0u8; 40];
+        let cn = crate::netwire::write_display_name(&mut cname);
+        let cname_str = core::str::from_utf8(&cname[..cn]).unwrap_or("[Easy OS]");
+        let detail = crate::network::status_detail();
+
+        if let Some((_, bound, peer_count, _)) = detail {
+            let mut badge = Line::new();
+            if peer_count > 0 {
+                let _ = write!(badge, "{}  ({} PC)", cname_str, peer_count);
+            } else {
+                let _ = write!(badge, "{}", cname_str);
+            }
+            let nw = GuiCanvas::text_width(badge.as_str());
+            if w > nw + 320 {
+                let net_fg = if bound.is_some() { (0x05, 0x96, 0x69) } else { (0x47, 0x55, 0x69) };
+                canvas.draw_text(x + w - 16 - nw, y + 82, badge.as_str(), net_fg, bg);
+            }
+        }
+
+        let sidebar = crate::directory_tree::width(w);
+        let pane_x = x + 14 + sidebar;
+        let pane_w = w - 28 - sidebar;
+        let border = if self.net_pane_hovered || self.net_scroll_drag {
+            (0x3B, 0x82, 0xF6)
+        } else {
+            (0xCB, 0xD5, 0xE1)
+        };
+        canvas.fill_rect(pane_x, y + 112, pane_w, h - 162, white);
+        canvas.draw_border(pane_x, y + 112, pane_w, h - 162, border);
+
+        // Thong tin may cuc bo (chi hien thi ten may Easy OS, khong hien IP)
+        let local_bg = (0xF1, 0xF5, 0xF9);
+        canvas.fill_rect(pane_x + 4, y + 116, pane_w.saturating_sub(8), 44, local_bg);
+        let mut local_line = Line::new();
+        match detail {
+            Some((_, Some(_), _, true)) => {
+                let _ = write!(local_line, "May nay: {}   (Dang quet mang LAN...)", cname_str);
+            }
+            _ => {
+                let _ = write!(local_line, "May nay: {}", cname_str);
+            }
+        }
+        let max_local_chars = pane_w.saturating_sub(24) / 7;
+        let local_txt = local_line.as_str();
+        let local_end = local_txt
+            .char_indices()
+            .nth(max_local_chars)
+            .map_or(local_txt.len(), |(i, _)| i);
+        canvas.draw_text(pane_x + 12, y + 129, &local_txt[..local_end], (0x1E, 0x3A, 0x8A), local_bg);
+
+        if count == 0 {
+            let msg = match detail {
+                Some((_, Some(_), _, true)) => {
+                    "Dang quet mang LAN (ARP / NetBIOS / WSD)... Cac may Windows se hien tu dong."
+                }
+                Some((_, Some(_), _, false)) => {
+                    "Chua phat hien may tinh khac phan hoi tren LAN. Nhan [S] de quet lai."
+                }
+                _ => "Chua co ket noi mang LAN (hay kiem tra card mang Bridged / NAT).",
+            };
+            canvas.draw_text(pane_x + 18, y + 184, msg, (0x64, 0x74, 0x8B), white);
+        } else {
+            for vis in 0..rows {
+                let idx = self.net_page_start + vis;
+                if idx >= count {
+                    break;
+                }
+                let ry = y + 168 + vis * 52;
+                let selected = idx == self.selected_peer;
+                let hovered = self.net_hovered == Some(idx);
+                let row_bg = if selected {
+                    (0x25, 0x63, 0xEB)
+                } else if hovered {
+                    (0xDB, 0xEA, 0xFE)
+                } else {
+                    white
+                };
+                let fg = if selected { white } else { ink };
+                let sub_fg = if selected { (0xDB, 0xEA, 0xFE) } else { (0x47, 0x55, 0x69) };
+                canvas.fill_rect(pane_x + 4, ry, pane_w.saturating_sub(24), 48, row_bg);
+                if hovered && !selected {
+                    canvas.draw_border(pane_x + 4, ry, pane_w.saturating_sub(24), 48, (0x93, 0xC5, 0xFD));
+                }
+                // Icon may tinh
+                canvas.fill_rect(pane_x + 14, ry + 8, 20, 14, (0x02, 0x84, 0xC7));
+                canvas.fill_rect(pane_x + 16, ry + 10, 16, 10, (0xE0, 0xF2, 0xFE));
+                canvas.fill_rect(pane_x + 20, ry + 23, 8, 3, (0x64, 0x74, 0x8B));
+
+                let raw_name = &peers[idx].0;
+                let n_end = raw_name.iter().position(|&b| b == 0).unwrap_or(raw_name.len());
+                let name_str = core::str::from_utf8(&raw_name[..n_end]).unwrap_or("?");
+                let ip = peers[idx].1;
+
+                let mut title = Line::new();
+                let _ = write!(title, "[{}]   May tinh Windows / LAN", name_str);
+                canvas.draw_text(pane_x + 44, ry + 5, title.as_str(), fg, row_bg);
+
+                let mut sub = Line::new();
+                let _ = write!(
+                    sub,
+                    "Dia chi IPv4: {}.{}.{}.{}   |   Trang thai: Truc tuyen (Online)",
+                    ip[0], ip[1], ip[2], ip[3]
+                );
+                canvas.draw_text(pane_x + 44, ry + 26, sub.as_str(), sub_fg, row_bg);
+            }
+        }
+
+        crate::scrollbar::draw(
+            canvas,
+            x + w - 28,
+            y + 168,
+            h.saturating_sub(220),
+            self.net_page_start,
+            count,
+            rows,
+        );
+        canvas.fill_rect(x + 2, y + h - 36, w - 4, 34, (0xE2, 0xE8, 0xF0));
+        canvas.draw_text(x + 14, y + h - 27, self.status_msg, ink, (0xE2, 0xE8, 0xF0));
+    }
+
+    fn handle_network_event(
+        &mut self,
+        event: InputEvent,
+        fs: &mut Vfs,
+        need_window_redraw: &mut bool,
+    ) {
+        let (x, y, w, h) = (self.win_x, self.win_y, self.win_w, self.win_h);
+        let sidebar = crate::directory_tree::width(w);
+        let pane_x = x + 14 + sidebar;
+        let rows = Self::network_rows(h);
+        let mut peers = [([0u8; 32], [0u8; 4]); crate::network::MAX_PEERS];
+        let count = crate::network::peers(&mut peers);
+
+        match event {
+            InputEvent::MouseLeftUp(_, _) => {
+                self.net_scroll_drag = false;
+            }
+            InputEvent::MouseMove(mx, my) => {
+                let in_pane = (pane_x..x + w - 14).contains(&mx) && (y + 112..y + h - 50).contains(&my);
+                if self.net_scroll_drag {
+                    let start = crate::scrollbar::position(my, y + 168, h.saturating_sub(220), count, rows);
+                    if start != self.net_page_start || self.net_pane_hovered != in_pane {
+                        self.net_page_start = start;
+                        self.net_pane_hovered = in_pane;
+                        *need_window_redraw = true;
+                    }
+                    return;
+                }
+                let hovered = if (pane_x..x + w - 30).contains(&mx) && (y + 168..y + h - 50).contains(&my) {
+                    let vis = (my - (y + 168)) / 52;
+                    let idx = self.net_page_start + vis;
+                    (vis < rows && idx < count).then_some(idx)
+                } else {
+                    None
+                };
+                if self.net_hovered != hovered || self.net_pane_hovered != in_pane {
+                    self.net_hovered = hovered;
+                    self.net_pane_hovered = in_pane;
+                    *need_window_redraw = true;
+                }
+            }
+            InputEvent::MouseWheel(mx, my, delta)
+                if (pane_x..x + w - 14).contains(&mx) && (y + 112..y + h - 50).contains(&my) =>
+            {
+                self.net_page_start = crate::scrollbar::wheel(self.net_page_start, delta, count, rows);
+                *need_window_redraw = true;
+            }
+            InputEvent::MouseLeftClick(mx, my) => {
+                if (x + w - 28..x + w - 14).contains(&mx) && (y + 168..y + h - 52).contains(&my) {
+                    self.net_scroll_drag = true;
+                    self.net_page_start = crate::scrollbar::position(my, y + 168, h.saturating_sub(220), count, rows);
+                    *need_window_redraw = true;
+                    return;
+                }
+                if (y + 39..y + 64).contains(&my) {
+                    if (x + 14..x + 134).contains(&mx) {
+                        crate::network::refresh_discovery();
+                        self.status_msg = "Dang quet lai mang LAN (ARP / NetBIOS / WSD)...";
+                    } else if (x + 138..x + 263).contains(&mx) {
+                        self.network_view = false;
+                        self.view_type = ExplorerView::Files;
+                        self.begin_rename_computer();
+                    } else if (x + 267..x + 372).contains(&mx) {
+                        self.network_view = false;
+                        self.tree.set_active_network(false);
+                        self.status_msg = self.drives.status;
+                    } else if (x + 376..x + 471).contains(&mx) {
+                        self.network_view = false;
+                        self.tree.set_active_network(false);
+                        self.view_type = ExplorerView::Files;
+                        self.enter_directory(NodeId::ROOT, fs);
+                    } else if (x + 475..x + 575).contains(&mx) {
+                        self.is_visible = false;
+                    }
+                    *need_window_redraw = true;
+                    return;
+                }
+                if (pane_x..x + w - 30).contains(&mx) && (y + 168..y + h - 50).contains(&my) {
+                    let vis = (my - (y + 168)) / 52;
+                    let idx = self.net_page_start + vis;
+                    if vis < rows && idx < count {
+                        self.selected_peer = idx;
+                        *need_window_redraw = true;
+                    }
+                }
+            }
+            InputEvent::Key(KeyEvent::Char('s' | 'S')) => {
+                crate::network::refresh_discovery();
+                self.status_msg = "Dang quet lai mang LAN (ARP / NetBIOS / WSD)...";
+                *need_window_redraw = true;
+            }
+            InputEvent::Key(KeyEvent::Char('n' | 'N')) => {
+                self.network_view = false;
+                self.view_type = ExplorerView::Files;
+                self.begin_rename_computer();
+                *need_window_redraw = true;
+            }
+            InputEvent::Key(KeyEvent::Backspace) => {
+                self.network_view = false;
+                self.tree.set_active_network(false);
+                self.status_msg = self.drives.status;
+                *need_window_redraw = true;
+            }
+            InputEvent::Key(KeyEvent::Char('r' | 'R')) => {
+                self.network_view = false;
+                self.tree.set_active_network(false);
+                self.view_type = ExplorerView::Files;
+                self.enter_directory(NodeId::ROOT, fs);
+                *need_window_redraw = true;
+            }
+            InputEvent::Key(KeyEvent::Esc) => {
+                self.is_visible = false;
+                *need_window_redraw = true;
+            }
+            InputEvent::Key(KeyEvent::Up) => {
+                self.selected_peer = self.selected_peer.saturating_sub(1);
+                if self.selected_peer < self.net_page_start {
+                    self.net_page_start = self.selected_peer;
+                }
+                *need_window_redraw = true;
+            }
+            InputEvent::Key(KeyEvent::Down) => {
+                if count > 0 {
+                    self.selected_peer = (self.selected_peer + 1).min(count - 1);
+                    if self.selected_peer >= self.net_page_start + rows {
+                        self.net_page_start = self.selected_peer + 1 - rows;
+                    }
+                }
+                *need_window_redraw = true;
+            }
+            InputEvent::Key(KeyEvent::PageUp) => {
+                self.selected_peer = self.selected_peer.saturating_sub(rows);
+                self.net_page_start = self.net_page_start.saturating_sub(rows);
+                *need_window_redraw = true;
+            }
+            InputEvent::Key(KeyEvent::PageDown) => {
+                if count > 0 {
+                    self.selected_peer = (self.selected_peer + rows).min(count - 1);
+                    self.net_page_start = (self.net_page_start + rows).min(count.saturating_sub(rows));
+                }
+                *need_window_redraw = true;
+            }
+            _ => {}
+        }
     }
 }

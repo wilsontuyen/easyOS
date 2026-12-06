@@ -8,7 +8,7 @@ use crate::{
 };
 use core::fmt::{self, Write};
 type Result<T> = core::result::Result<T, &'static str>;
-const PAGE: usize = 8;
+const PAGE: usize = 16;
 const H: usize = 56;
 struct Text {
     bytes: [u8; 128],
@@ -63,6 +63,9 @@ pub struct DriveManager {
     page_start: usize,
     rows: usize,
     last_click: Option<usize>,
+    scroll_drag: bool,
+    hovered: Option<usize>,
+    pane_hovered: bool,
     dialog: Option<Dialog>,
     epoch: u64,
     pub status: &'static str,
@@ -142,7 +145,10 @@ impl DriveManager {
             self.epoch = partitions::drive_epoch();
         }
     }
-    pub fn new(devices: [Option<Disk>; 4], height: usize) -> Self {
+    pub fn new(mut devices: [Option<Disk>; 4], height: usize) -> Self {
+        for dev in devices.iter_mut().flatten() {
+            let _ = partitions::recover_tail(dev);
+        }
         let mut this = Self {
             devices,
             items: [None; PAGE],
@@ -151,6 +157,9 @@ impl DriveManager {
             page_start: 0,
             rows: Self::rows(height),
             last_click: None,
+            scroll_drag: false,
+            hovered: None,
+            pane_hovered: false,
             dialog: None,
             epoch: partitions::drive_epoch(),
             status: "Bam dup / Enter: Mo   N: O moi   PgUp/PgDn: Trang   R: Phan vung",
@@ -172,7 +181,6 @@ impl DriveManager {
     fn refresh(&mut self) -> Result<()> {
         self.items = [None; PAGE];
         self.total = 0;
-        self.page_start = self.selected / self.rows * self.rows;
         let page = self.page_start;
         let mut count = 0;
         let result = named(&self.devices, |drive| {
@@ -184,6 +192,11 @@ impl DriveManager {
         });
         self.total = count;
         result?;
+        let last_start = count.saturating_sub(self.rows);
+        if self.page_start > last_start {
+            self.page_start = last_start;
+            return self.refresh();
+        }
         if self.selected >= count && count > 0 {
             self.selected = count - 1;
             return self.refresh();
@@ -203,10 +216,38 @@ impl DriveManager {
     }
     fn select(&mut self, index: usize) {
         self.selected = index.min(self.total.saturating_sub(1));
+        if self.selected < self.page_start {
+            self.page_start = self.selected;
+        } else if self.selected >= self.page_start + self.rows {
+            self.page_start = self.selected + 1 - self.rows;
+        }
         self.last_click = None;
         if let Err(e) = self.refresh() {
             self.status = e;
         }
+    }
+    pub fn pointer_move(&mut self, mx: usize, my: usize, x: usize, y: usize, w: usize, h: usize) -> bool {
+        let sidebar = crate::directory_tree::width(w);
+        let in_pane = (x + 14 + sidebar..x + w - 14).contains(&mx)
+            && (y + 112..y + h - 50).contains(&my);
+        if self.scroll_drag {
+            let start = crate::scrollbar::position(my, y + 114, h - 166, self.total, self.rows);
+            let pane_changed = self.pane_hovered != in_pane;
+            self.pane_hovered = in_pane;
+            if start == self.page_start { return pane_changed; }
+            self.page_start = start;
+            if let Err(e) = self.refresh() { self.status = e; }
+            return true;
+        }
+        let hovered = if (x + 14 + sidebar..x + w - 30).contains(&mx)
+            && (y + 124..y + h - 50).contains(&my) {
+            let index = self.page_start + (my - y - 124) / H;
+            (index < self.total && index < self.page_start + self.rows).then_some(index)
+        } else { None };
+        let changed = self.hovered != hovered || self.pane_hovered != in_pane;
+        self.hovered = hovered;
+        self.pane_hovered = in_pane;
+        changed
     }
     fn next_code(&self) -> Result<Code> {
         let mut base = 0u64;
@@ -308,6 +349,9 @@ impl DriveManager {
             Ok(())
         })?;
         self.selected = found;
+        if found < self.page_start || found >= self.page_start + self.rows {
+            self.page_start = found.saturating_sub(self.rows.saturating_sub(1));
+        }
         self.refresh()
     }
     fn dialog_event(&mut self, event: InputEvent, x: usize, y: usize, w: usize, h: usize) {
@@ -390,9 +434,27 @@ impl DriveManager {
             return Action::None;
         }
         match event {
+            InputEvent::MouseLeftUp(_, _) => { self.scroll_drag = false; }
+            InputEvent::MouseMove(mx, my) => {
+                self.pointer_move(mx,my,x,y,w,h);
+            }
+            InputEvent::MouseWheel(mx, my, delta)
+                if (x + 14 + crate::directory_tree::width(w)..x + w - 14).contains(&mx)
+                    && (y + 112..y + h - 50).contains(&my) => {
+                self.page_start = crate::scrollbar::wheel(self.page_start, delta, self.total, self.rows);
+                self.last_click = None;
+                self.hovered = if mx < x + w - 30 && my >= y + 124 {
+                    let index = self.page_start + (my - y - 124) / H;
+                    (index < self.total && index < self.page_start + self.rows).then_some(index)
+                } else { None };
+                if let Err(e) = self.refresh() { self.status = e; }
+            }
             InputEvent::Key(KeyEvent::Char('n' | 'N')) => self.show_dialog(),
             InputEvent::Key(KeyEvent::Char('s' | 'S')) => {
                 self.devices = ata::scan();
+                for dev in self.devices.iter_mut().flatten() {
+                    let _ = partitions::recover_tail(dev);
+                }
                 partitions::bump_drive_epoch();
                 self.epoch = partitions::drive_epoch();
                 if let Err(e) = self.refresh() {
@@ -425,12 +487,24 @@ impl DriveManager {
                 ))
             }
             InputEvent::MouseLeftClick(mx, my) => {
+                if (x + w - 28..x + w - 16).contains(&mx)
+                    && (y + 114..y + h - 52).contains(&my) {
+                    self.scroll_drag = true;
+                    let start = crate::scrollbar::position(my, y + 114, h - 166, self.total, self.rows);
+                    self.page_start = start;
+                    self.hovered = None;
+                    if let Err(e) = self.refresh() { self.status = e; }
+                    return Action::None;
+                }
                 if (y + 39..y + 64).contains(&my) {
                     self.last_click = None;
                     if (x + 14..x + 124).contains(&mx) {
                         self.show_dialog();
                     } else if (x + 128..x + 228).contains(&mx) {
                         self.devices = ata::scan();
+                        for dev in self.devices.iter_mut().flatten() {
+                            let _ = partitions::recover_tail(dev);
+                        }
                         partitions::bump_drive_epoch();
                         self.epoch = partitions::drive_epoch();
                         if let Err(e) = self.refresh() {
@@ -490,30 +564,49 @@ impl DriveManager {
         ] {
             draw_button(canvas, x + offset, y + 39, width, label);
         }
+        let total_pages = self.total.div_ceil(self.rows).max(1);
+        let cur_page = if self.page_start == 0 {
+            1
+        } else {
+            ((self.page_start + self.rows - 1) / self.rows + 1).min(total_pages)
+        };
         let mut line = Text::new();
         let _ = write!(
             line,
-            "{} o FAT32  |  Trang {} / {}  |  PgUp / PgDn",
+            "{} o FAT32  |  Trang {} / {}  |  Lan chuot / PgUp / PgDn",
             self.total,
-            self.page_start / self.rows + 1,
-            self.total.div_ceil(self.rows).max(1)
+            cur_page,
+            total_pages
         );
         canvas.draw_text(x + 16, y + 82, line.text(), ink, bg);
-        let mut net_buf = [0u8; 48];
-        if let Some((net_txt, bound)) = crate::network::summary(&mut net_buf) {
-            let nw = GuiCanvas::text_width(net_txt);
+        let mut cname_buf = [0u8; 40];
+        let cname_len = crate::netwire::write_display_name(&mut cname_buf);
+        let cname_txt = core::str::from_utf8(&cname_buf[..cname_len]).unwrap_or("[Easy OS]");
+        if let Some((_, bound, peer_count, _)) = crate::network::status_detail() {
+            let mut badge = Text::new();
+            if peer_count > 0 {
+                let _ = write!(badge, "{}  ({} PC)", cname_txt, peer_count);
+            } else {
+                let _ = write!(badge, "{}", cname_txt);
+            }
+            let nw = GuiCanvas::text_width(badge.text());
             if w > nw + 320 {
-                let net_fg = if bound {
+                let net_fg = if bound.is_some() {
                     (0x05, 0x96, 0x69)
                 } else {
                     (0x47, 0x55, 0x69)
                 };
-                canvas.draw_text(x + w - 16 - nw, y + 82, net_txt, net_fg, bg);
+                canvas.draw_text(x + w - 16 - nw, y + 82, badge.text(), net_fg, bg);
             }
         }
         let sidebar = crate::directory_tree::width(w);
+        let pane_border = if self.pane_hovered || self.scroll_drag {
+            (0x3B, 0x82, 0xF6)
+        } else {
+            (0xCB, 0xD5, 0xE1)
+        };
         canvas.fill_rect(x + 14 + sidebar, y + 112, w - 28 - sidebar, h - 162, white);
-        canvas.draw_border(x + 14 + sidebar, y + 112, w - 28 - sidebar, h - 162, (0xCB, 0xD5, 0xE1));
+        canvas.draw_border(x + 14 + sidebar, y + 112, w - 28 - sidebar, h - 162, pane_border);
         if self.total == 0 {
             canvas.draw_text(
                 x + 34 + sidebar,
@@ -527,9 +620,15 @@ impl DriveManager {
             if let Some(d) = item {
                 let ry = y + 124 + row * H;
                 let selected = self.page_start + row == self.selected;
-                let row_bg = if selected { (0x25, 0x63, 0xEB) } else { white };
+                let hovered = self.hovered == Some(self.page_start + row);
+                let row_bg = if selected { (0x25, 0x63, 0xEB) }
+                    else if hovered { (0xDB, 0xEA, 0xFE) }
+                    else { white };
                 let fg = if selected { white } else { ink };
-                canvas.fill_rect(x + 18 + sidebar, ry, w - 36 - sidebar, 52, row_bg);
+                canvas.fill_rect(x + 18 + sidebar, ry, w - 52 - sidebar, 52, row_bg);
+                if hovered && !selected {
+                    canvas.draw_border(x + 18 + sidebar, ry, w - 52 - sidebar, 52, (0x93, 0xC5, 0xFD));
+                }
                 canvas.fill_rect(x + 28 + sidebar, ry + 8, 20, 16, (0xF5, 0x9E, 0x0B));
                 let mut title = Text::new();
                 let _ = write!(title, "<{}>  FAT32", d.code.text());
@@ -545,6 +644,8 @@ impl DriveManager {
                 canvas.draw_text(x + 58 + sidebar, ry + 28, info.text(), fg, row_bg);
             }
         }
+        crate::scrollbar::draw(canvas, x + w - 28, y + 114, h - 166,
+            self.page_start, self.total, self.rows);
         canvas.fill_rect(x + 2, y + h - 36, w - 4, 34, (0xE2, 0xE8, 0xF0));
         canvas.draw_text(x + 14, y + h - 27, status, ink, (0xE2, 0xE8, 0xF0));
     }

@@ -64,6 +64,9 @@ impl DriveRef {
 enum RowKind {
     MySystem,
     DriveList,
+    Network,
+    NetInfo(u8),
+    Peer(u8),
     Node(NodeId),
     Unmounted(DriveRef),
 }
@@ -83,6 +86,7 @@ pub enum Action {
     None,
     Consumed,
     Disks,
+    Network(Option<u8>),
     Open(NodeId),
     OpenDrive(DriveRef),
     ExpandDrive(DriveRef),
@@ -97,11 +101,17 @@ pub struct DirectoryTree {
     expanded_count: usize,
     my_system_open: bool,
     drive_list_open: bool,
+    network_open: bool,
     disks_focus_drives: bool,
+    active_network: bool,
     start: usize,
+    hovered: Option<usize>,
+    pane_hovered: bool,
+    scroll_drag: bool,
     last_selected: Option<Option<NodeId>>,
     last_vfs_gen: u64,
     last_drive_epoch: u64,
+    last_net_gen: u64,
     dirty: bool,
     error: Option<&'static str>,
 }
@@ -117,14 +127,69 @@ impl DirectoryTree {
             expanded_count: 0,
             my_system_open: true,
             drive_list_open: true,
+            network_open: true,
             disks_focus_drives: false,
+            active_network: false,
             start: 0,
+            hovered: None,
+            pane_hovered: false,
+            scroll_drag: false,
             last_selected: None,
             last_vfs_gen: 0,
             last_drive_epoch: 0,
+            last_net_gen: 0,
             dirty: true,
             error: None,
         }
+    }
+
+    pub fn set_active_network(&mut self, active: bool) {
+        self.active_network = active;
+    }
+
+    pub fn pointer_up(&mut self) {
+        self.scroll_drag = false;
+    }
+
+    pub fn pointer_move(
+        &mut self,
+        mx: usize,
+        my: usize,
+        x: usize,
+        y: usize,
+        w: usize,
+        h: usize,
+    ) -> bool {
+        let width = width(w);
+        if width == 0 {
+            return false;
+        }
+        let rows = Self::page_rows(h);
+        let in_pane = (x + 14..x + 14 + width).contains(&mx)
+            && (y + 112..y + h - 48).contains(&my);
+        if self.scroll_drag {
+            let next = crate::scrollbar::position(my, y + 114, h.saturating_sub(188), self.total, rows);
+            let pane_changed = self.pane_hovered != in_pane;
+            self.pane_hovered = in_pane;
+            if next == self.start {
+                return pane_changed;
+            }
+            self.start = next;
+            self.dirty = true;
+            return true;
+        }
+        let hovered = if (x + 14..x + 14 + width.saturating_sub(14)).contains(&mx)
+            && (y + 116..y + 116 + rows * ROW_H).contains(&my)
+        {
+            let global_idx = self.start + (my - (y + 116)) / ROW_H;
+            (global_idx < self.total).then_some(global_idx)
+        } else {
+            None
+        };
+        let changed = self.hovered != hovered || self.pane_hovered != in_pane;
+        self.hovered = hovered;
+        self.pane_hovered = in_pane;
+        changed
     }
 
     fn expanded(&self, id: NodeId) -> bool {
@@ -147,6 +212,12 @@ impl DirectoryTree {
         (height.saturating_sub(192) / ROW_H).max(1)
     }
 
+    pub fn scroll(&mut self, delta: i8, win_h: usize) {
+        let rows = Self::page_rows(win_h);
+        self.start = crate::scrollbar::wheel(self.start, delta, self.total, rows);
+        self.dirty = true;
+    }
+
     pub fn refresh(
         &mut self,
         fs: &mut Vfs,
@@ -157,6 +228,7 @@ impl DirectoryTree {
         drives.sync_epoch();
         let vfs_gen = fs.tree_generation();
         let drv_epoch = partitions::drive_epoch();
+        let net_gen = crate::network::generation();
         let selected_changed = self.last_selected != Some(selected);
         let page = Self::page_rows(win_h);
         let outside_window =
@@ -167,6 +239,7 @@ impl DirectoryTree {
             && !outside_window
             && self.last_vfs_gen == vfs_gen
             && self.last_drive_epoch == drv_epoch
+            && self.last_net_gen == net_gen
         {
             return;
         }
@@ -225,6 +298,7 @@ impl DirectoryTree {
 
         self.last_vfs_gen = fs.tree_generation();
         self.last_drive_epoch = partitions::drive_epoch();
+        self.last_net_gen = crate::network::generation();
         self.dirty = false;
     }
 
@@ -310,6 +384,38 @@ impl DirectoryTree {
             }
         }
 
+        // Branch 3: My Network (placed below Drive List; displays computer names only).
+        emit(
+            &mut self.rows,
+            &mut self.len,
+            Row {
+                kind: RowKind::Network,
+                depth: 0,
+            },
+        );
+        if self.network_open {
+            emit(
+                &mut self.rows,
+                &mut self.len,
+                Row {
+                    kind: RowKind::NetInfo(0),
+                    depth: 1,
+                },
+            );
+            let mut peers = [([0; 32], [0u8; 4]); crate::network::MAX_PEERS];
+            let count = crate::network::peers(&mut peers);
+            for i in 0..count {
+                emit(
+                    &mut self.rows,
+                    &mut self.len,
+                    Row {
+                        kind: RowKind::Peer(i as u8),
+                        depth: 1,
+                    },
+                );
+            }
+        }
+
         self.total = total;
         found_selected
     }
@@ -356,6 +462,10 @@ impl DirectoryTree {
     }
 
     pub fn handle(&mut self, event: InputEvent, x: usize, y: usize, w: usize, h: usize) -> Action {
+        if matches!(event, InputEvent::MouseLeftUp(_, _)) {
+            self.scroll_drag = false;
+            return Action::None;
+        }
         let InputEvent::MouseLeftClick(mx, my) = event else {
             return Action::None;
         };
@@ -367,6 +477,15 @@ impl DirectoryTree {
             return Action::None;
         }
         let rows = Self::page_rows(h);
+        if (x + 14 + width.saturating_sub(14)..x + 14 + width).contains(&mx)
+            && (y + 114..y + h.saturating_sub(74)).contains(&my)
+        {
+            self.scroll_drag = true;
+            self.start = crate::scrollbar::position(my, y + 114, h.saturating_sub(188), self.total, rows);
+            self.hovered = None;
+            self.dirty = true;
+            return Action::Consumed;
+        }
         if my >= y + h - 76 {
             if mx < x + 14 + width / 2 {
                 self.start = self.start.saturating_sub(rows);
@@ -400,6 +519,7 @@ impl DirectoryTree {
                     Action::Consumed
                 } else {
                     self.disks_focus_drives = false;
+                    self.active_network = false;
                     Action::Disks
                 }
             }
@@ -410,8 +530,30 @@ impl DirectoryTree {
                     Action::Consumed
                 } else {
                     self.disks_focus_drives = true;
+                    self.active_network = false;
                     Action::Disks
                 }
+            }
+            RowKind::Network => {
+                crate::network::refresh_discovery();
+                if on_toggle {
+                    self.network_open = !self.network_open;
+                    self.dirty = true;
+                    Action::Consumed
+                } else {
+                    self.network_open = true;
+                    self.active_network = true;
+                    self.dirty = true;
+                    Action::Network(None)
+                }
+            }
+            RowKind::NetInfo(_) => {
+                self.active_network = true;
+                Action::Network(None)
+            }
+            RowKind::Peer(idx) => {
+                self.active_network = true;
+                Action::Network(Some(idx))
             }
             RowKind::Node(id) => {
                 if on_toggle {
@@ -461,8 +603,13 @@ impl DirectoryTree {
         let branch_fg = (0x1D, 0x4E, 0xD8);
         let hi = (0xCF, 0xE4, 0xFC);
 
+        let border_fg = if self.pane_hovered || self.scroll_drag {
+            (0x3B, 0x82, 0xF6)
+        } else {
+            (0xCB, 0xD5, 0xE1)
+        };
         canvas.fill_rect(x, top, width, h - 160, bg);
-        canvas.draw_border(x, top, width, h - 160, (0xCB, 0xD5, 0xE1));
+        canvas.draw_border(x, top, width, h - 160, border_fg);
 
         let rows = Self::page_rows(h);
         for vis in 0..rows {
@@ -477,18 +624,28 @@ impl DirectoryTree {
             let row = self.rows[local_idx];
             let ry = y + 116 + vis * ROW_H;
             let is_sel = match row.kind {
-                RowKind::MySystem => selected.is_none() && !self.disks_focus_drives,
-                RowKind::DriveList => selected.is_none() && self.disks_focus_drives,
+                RowKind::MySystem => selected.is_none() && !self.disks_focus_drives && !self.active_network,
+                RowKind::DriveList => selected.is_none() && self.disks_focus_drives && !self.active_network,
+                RowKind::Network => selected.is_none() && self.active_network,
+                RowKind::NetInfo(_) | RowKind::Peer(_) => false,
                 RowKind::Node(id) => selected == Some(id),
                 RowKind::Unmounted(_) => false,
             };
-            let row_bg = if is_sel { hi } else { bg };
-            canvas.fill_rect(x + 2, ry, width - 4, ROW_H - 1, row_bg);
+            let row_bg = if is_sel {
+                hi
+            } else if self.hovered == Some(global_idx) {
+                (0xDB, 0xEA, 0xFE)
+            } else {
+                bg
+            };
+            canvas.fill_rect(x + 2, ry, width.saturating_sub(16), ROW_H - 1, row_bg);
 
             let indent = row.depth.min(7) as usize * 10;
             let is_open = match row.kind {
                 RowKind::MySystem => self.my_system_open,
                 RowKind::DriveList => self.drive_list_open,
+                RowKind::Network => self.network_open,
+                RowKind::NetInfo(_) | RowKind::Peer(_) => false,
                 RowKind::Node(id) => self.expanded(id),
                 RowKind::Unmounted(_) => false,
             };
@@ -500,7 +657,7 @@ impl DirectoryTree {
                 row_bg,
             );
 
-            let max_chars = width.saturating_sub(indent + 30) / 7;
+            let max_chars = width.saturating_sub(indent + 40) / 7;
             match row.kind {
                 RowKind::MySystem => {
                     let s = Self::clip("My System", max_chars);
@@ -509,6 +666,40 @@ impl DirectoryTree {
                 RowKind::DriveList => {
                     let s = Self::clip("Drive List", max_chars);
                     canvas.draw_text(x + 24 + indent, ry + 3, s, branch_fg, row_bg);
+                }
+                RowKind::Network => {
+                    let s = Self::clip("My Network", max_chars);
+                    canvas.draw_text(x + 24 + indent, ry + 3, s, branch_fg, row_bg);
+                }
+                RowKind::NetInfo(0) => {
+                    let mut buf = [0u8; 40];
+                    let n = crate::netwire::write_display_name(&mut buf);
+                    let s = core::str::from_utf8(&buf[..n]).unwrap_or("[Easy OS]");
+                    let mut label = [0u8; 40];
+                    let s = Self::clip_computer(s, max_chars, &mut label);
+                    canvas.draw_text(x + 24 + indent, ry + 3, s, ink, row_bg);
+                }
+                RowKind::NetInfo(_) => {
+                    let mut buf = [0u8; 48];
+                    let text = crate::network::summary(&mut buf);
+                    let s = text.map_or("Net: chua ket noi", |(s, _)| s);
+                    canvas.draw_text(x + 24 + indent, ry + 3, Self::clip(s, max_chars), ink, row_bg);
+                }
+                RowKind::Peer(i) => {
+                    let mut buf = [([0; 32], [0u8; 4]); crate::network::MAX_PEERS];
+                    let count = crate::network::peers(&mut buf);
+                    if (i as usize) < count {
+                        let name = buf[i as usize].0;
+                        let end = name.iter().position(|&b| b == 0).unwrap_or(name.len());
+                        let mut label = [0u8; 34];
+                        label[0] = b'[';
+                        label[1..1+end].copy_from_slice(&name[..end]);
+                        label[end+1] = b']';
+                        let s = core::str::from_utf8(&label[..end+2]).unwrap_or("[?]");
+                        let mut clipped = [0u8; 40];
+                        let s = Self::clip_computer(s, max_chars, &mut clipped);
+                        canvas.draw_text(x + 24 + indent, ry + 3, s, ink, row_bg);
+                    }
                 }
                 RowKind::Node(id) => {
                     if let Ok(meta) = fs.stat(id) {
@@ -531,6 +722,15 @@ impl DirectoryTree {
             }
         }
 
+        crate::scrollbar::draw(
+            canvas,
+            x + width.saturating_sub(13),
+            top + 2,
+            h.saturating_sub(188),
+            self.start,
+            self.total,
+            rows,
+        );
         canvas.draw_text(x + 8, y + h - 72, "< Truoc", ink, bg);
         canvas.draw_text(
             x + width.saturating_sub(62),
@@ -553,5 +753,18 @@ impl DirectoryTree {
             .nth(max_chars)
             .map_or(text.len(), |(i, _)| i);
         &text[..end]
+    }
+
+    fn clip_computer<'a>(text: &str, max_chars: usize, out: &'a mut [u8; 40]) -> &'a str {
+        if text.chars().count() <= max_chars {
+            out[..text.len()].copy_from_slice(text.as_bytes());
+            return core::str::from_utf8(&out[..text.len()]).unwrap_or("[?]");
+        }
+        let inner = text.strip_prefix('[').and_then(|s| s.strip_suffix(']')).unwrap_or(text);
+        let prefix = Self::clip(inner, max_chars.saturating_sub(5));
+        out[0] = b'[';
+        out[1..1+prefix.len()].copy_from_slice(prefix.as_bytes());
+        out[1+prefix.len()..5+prefix.len()].copy_from_slice(b"...]");
+        core::str::from_utf8(&out[..5+prefix.len()]).unwrap_or("[?]")
     }
 }
