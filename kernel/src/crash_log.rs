@@ -1,0 +1,92 @@
+//! Fatal path bypasses VFS, Logger and blocking locks. All I/O is bounded ATA PIO.
+use crate::{
+    ata,
+    block::Sector,
+    crash_record::{self, Journal},
+    partitions,
+};
+use core::fmt;
+use spin::Mutex;
+
+struct State {
+    target: Option<(ata::Disk, Journal)>,
+    buffer: Sector,
+}
+static STATE: Mutex<State> = Mutex::new(State {
+    target: None,
+    buffer: [0; 512],
+});
+
+pub fn init() {
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        let mut state = STATE.lock();
+        if state.target.is_some() {
+            return;
+        }
+        for mut disk in ata::scan().into_iter().flatten() {
+            let result = partitions::visit(&mut disk, |d: &mut ata::Disk, p| {
+                if state.target.is_none() {
+                    if let Some(journal) = Journal::probe(d, p, &mut state.buffer)? {
+                        state.target = Some((*d, journal));
+                        crate::serial_println!(
+                            "[CRASH] journal ready IDE {} partition {}",
+                            d.index,
+                            p.start
+                        );
+                        let mut text = crash_record::message(&state.buffer);
+                        if !text.is_empty() {
+                            crate::log::log_error("Previous fatal error recovered from disk:");
+                            crate::serial_println!("[CRASH] recovered: {}", text);
+                            while !text.is_empty() {
+                                let mut n = text.len().min(crate::log::LOG_MSG_MAX - 1);
+                                while !text.is_char_boundary(n) {
+                                    n -= 1;
+                                }
+                                crate::log::log_error(&text[..n]);
+                                text = &text[n..];
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            });
+            if let Err(err) = result {
+                crate::log::log_warn(err);
+            }
+            if state.target.is_some() {
+                break;
+            }
+        }
+        if state.target.is_none() {
+            crate::log::log_warn("Crash history unavailable: no eligible Easy OS FAT32 volume");
+        }
+    });
+}
+
+pub fn available() -> bool {
+    x86_64::instructions::interrupts::without_interrupts(|| STATE.lock().target.is_some())
+}
+
+pub fn capture(args: fmt::Arguments<'_>) {
+    x86_64::instructions::interrupts::disable();
+    let Some(mut state) = STATE.try_lock() else {
+        return;
+    };
+    let State { target, buffer } = &mut *state;
+    let Some((disk, journal)) = target else {
+        crate::emergency_println!("[CRASH] no persistent target");
+        return;
+    };
+    let t = crate::rtc::now();
+    match journal.save(
+        disk,
+        buffer,
+        format_args!(
+            "{:04}-{:02}-{:02} {:02}:{:02}:{:02} | {}",
+            t.year, t.month, t.day, t.hour, t.minute, t.second, args
+        ),
+    ) {
+        Ok(()) => crate::emergency_println!("[CRASH] saved to disk"),
+        Err(err) => crate::emergency_println!("[CRASH] save failed: {}", err),
+    }
+}

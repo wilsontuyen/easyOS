@@ -1,12 +1,17 @@
 use crate::canvas::GuiCanvas;
-use crate::fs::{RamFileSystem, MAX_FILE_SIZE, MAX_NAME_LEN, MAX_NODES};
-use crate::ps2::{InputEvent, KeyEvent};
-use crate::serial_println;
-use crate::text_navigation;
-use crate::system_log::SystemLog;
+use crate::drive_manager::Drive;
+use crate::install_disk::{PartitionPlan, SECTORS_PER_MIB};
 use crate::installer_gui::{self, SetupOutcome};
 use crate::power::Action;
+use crate::ps2::{InputEvent, KeyEvent};
+use crate::serial_println;
+use crate::system_log::SystemLog;
+use crate::text_navigation;
+use crate::vfs::{
+    File, NodeId, Vfs, MAX_DIRECTORY_ENTRIES as MAX_NODES, NAME_CAPACITY as MAX_NAME_LEN,
+};
 
+const EDITOR_BUFFER_SIZE: usize = 512;
 const TEXT_CHAR_WIDTH: usize = 9;
 const TEXT_LINE_HEIGHT: usize = 20;
 
@@ -22,8 +27,8 @@ fn explorer_list_start(selected: usize, win_h: usize) -> usize {
 #[derive(PartialEq, Clone, Copy, Debug)]
 pub enum DesktopIcon {
     None,
-    MyComputer,
-    EasyNotepad,
+    MySystem,
+    EasyNote,
     SystemLog,
     InstallSetup,
 }
@@ -34,6 +39,81 @@ pub enum AppMode {
     CreatingFolder,
     CreatingFile,
     Renaming,
+}
+
+// ============================================================================
+// THONG TIN O DIA & PHAN VUNG (Easy Explorer - Quan ly o dia)
+// ============================================================================
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DiskInfo {
+    pub index: u8,
+    pub present: bool,
+    pub sectors: u64,
+    pub size_mib: u64,
+    pub model: [u8; 40],
+    pub serial: [u8; 20],
+}
+
+impl DiskInfo {
+    pub fn empty() -> Self {
+        Self {
+            index: 0,
+            present: false,
+            sectors: 0,
+            size_mib: 0,
+            model: [b' '; 40],
+            serial: [b' '; 20],
+        }
+    }
+    pub fn model_text(&self) -> &str {
+        core::str::from_utf8(&self.model).unwrap_or("").trim()
+    }
+    pub fn serial_text(&self) -> &str {
+        core::str::from_utf8(&self.serial).unwrap_or("").trim()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PartitionEntry {
+    pub start: u32,
+    pub sectors: u32,
+    pub part_type: u8,
+    pub label: [u8; 11],
+    pub existing_fat32: bool,
+}
+
+impl PartitionEntry {
+    pub fn size_mib(&self) -> u32 {
+        self.sectors / SECTORS_PER_MIB as u32
+    }
+    pub fn label_text(&self) -> &str {
+        core::str::from_utf8(&self.label).unwrap_or("").trim()
+    }
+    pub fn type_text(&self) -> &'static str {
+        match self.part_type {
+            0x0b | 0x0c => "FAT32",
+            0x05 | 0x0f => "Mo rong",
+            0x07 => "NTFS / exFAT",
+            0x83 => "Linux",
+            0xef => "EFI",
+            _ => "Khac",
+        }
+    }
+    pub fn status_text(&self) -> &'static str {
+        if self.existing_fat32 {
+            "Da dinh dang"
+        } else {
+            "Chua dinh dang"
+        }
+    }
+}
+
+#[derive(PartialEq, Clone, Copy, Debug)]
+pub enum ExplorerView {
+    Files,
+    Disks,
+    DiskPartitions { disk_idx: usize },
 }
 
 pub fn draw_button(canvas: &mut GuiCanvas, x: usize, y: usize, w: usize, label: &str) {
@@ -68,15 +148,15 @@ fn format_file_size(size: usize, buf: &mut [u8; 16]) -> &str {
 // Desktop applications.
 pub fn draw_desktop_icons(canvas: &mut GuiCanvas, selected_icon: DesktopIcon) {
     serial_println!("[GUI] draw_desktop_icons start");
-    // 1. Icon 1: My Computer tại (20, 20)
-    let (bg1, border1) = if selected_icon == DesktopIcon::MyComputer {
+    // 1. Icon 1: My System tại (20, 20)
+    let (bg1, border1) = if selected_icon == DesktopIcon::MySystem {
         ((0x1E, 0x3A, 0x5F), (0x38, 0xBD, 0xF8))
     } else {
         ((0x18, 0x28, 0x38), (0x18, 0x28, 0x38))
     };
     serial_println!("[GUI] icon1 fill_rect");
     canvas.fill_rect(20, 20, 96, 84, bg1);
-    if selected_icon == DesktopIcon::MyComputer {
+    if selected_icon == DesktopIcon::MySystem {
         canvas.draw_border(20, 20, 96, 84, border1);
     }
     // Vỏ màn hình Monitor
@@ -89,46 +169,11 @@ pub fn draw_desktop_icons(canvas: &mut GuiCanvas, selected_icon: DesktopIcon) {
     canvas.fill_rect(65, 56, 6, 5, (0x64, 0x74, 0x8B));
     canvas.fill_rect(58, 61, 20, 3, (0x94, 0xA3, 0xB8));
     // Tên Icon
-    canvas.draw_text(24, 70, "My Computer", (0xFF, 0xFF, 0xFF), bg1);
+    let label = "My System";
+    let label_x = 20 + 96usize.saturating_sub(GuiCanvas::text_width(label)) / 2;
+    canvas.draw_text(label_x, 70, label, (0xFF, 0xFF, 0xFF), bg1);
 
-    // 2. Icon 2: Easy Notepad tại (20, 114)
-    let (bg2, border2) = if selected_icon == DesktopIcon::EasyNotepad {
-        ((0x1E, 0x3A, 0x5F), (0x38, 0xBD, 0xF8))
-    } else {
-        ((0x18, 0x28, 0x38), (0x18, 0x28, 0x38))
-    };
-    serial_println!("[GUI] icon2 fill_rect");
-    canvas.fill_rect(20, 114, 96, 84, bg2);
-    if selected_icon == DesktopIcon::EasyNotepad {
-        canvas.draw_border(20, 114, 96, 84, border2);
-    }
-    // Trang giấy trắng
-    canvas.fill_rect(50, 120, 36, 36, (0xFF, 0xFF, 0xFF));
-    canvas.draw_border(50, 120, 36, 36, (0x0F, 0x76, 0x6E));
-    // Dải màu trên đầu sổ
-    canvas.fill_rect(52, 122, 32, 6, (0x0F, 0x76, 0x6E));
-    // Các dòng kẻ
-    canvas.fill_rect(54, 134, 24, 2, (0x94, 0xA3, 0xB8));
-    canvas.fill_rect(54, 140, 20, 2, (0x94, 0xA3, 0xB8));
-    canvas.fill_rect(54, 146, 16, 2, (0x94, 0xA3, 0xB8));
-    // Cây bút chì góc dưới
-    canvas.fill_rect(76, 142, 6, 14, (0xF5, 0x9E, 0x0B));
-    canvas.fill_rect(77, 154, 4, 3, (0x1E, 0x29, 0x3B));
-    // Tên Icon
-    canvas.draw_text(24, 164, "Easy Notepad", (0xFF, 0xFF, 0xFF), bg2);
-    let selected = selected_icon == DesktopIcon::SystemLog;
-    let background = if selected { (0x1E, 0x3A, 0x5F) } else { (0x18, 0x28, 0x38) };
-    canvas.fill_rect(20, 208, 96, 84, background);
-    if selected { canvas.draw_border(20, 208, 96, 84, (0x38, 0xBD, 0xF8)); }
-    canvas.fill_rect(48, 216, 40, 36, (0x33, 0x41, 0x55));
-    canvas.draw_border(48, 216, 40, 36, (0x94, 0xA3, 0xB8));
-    for (row, color) in [(0, (0x38, 0xBD, 0xF8)), (1, (0xFB, 0xBF, 0x24)), (2, (0xF8, 0x71, 0x71))] {
-        canvas.fill_rect(53, 223 + row * 8, 5, 3, color);
-        canvas.fill_rect(62, 223 + row * 8, 20, 3, (0xCB, 0xD5, 0xE1));
-    }
-    canvas.draw_text(28, 264, "System Log", (0xFF, 0xFF, 0xFF), background);
-
-    // 4. Icon 4: Easy Setup tại (20, 302) - chỉ hiển thị khi đang ở môi trường cài đặt (chưa cài lên ổ)
+    // 2. Icon 2: Easy Setup tại (20, 302) - chỉ hiển thị khi đang ở môi trường cài đặt (chưa cài lên ổ)
     if installer_gui::is_setup_available() {
         let selected_setup = selected_icon == DesktopIcon::InstallSetup;
         let bg_setup = if selected_setup { (0x1E, 0x3A, 0x5F) } else { (0x18, 0x28, 0x38) };
@@ -146,7 +191,7 @@ pub fn draw_desktop_icons(canvas: &mut GuiCanvas, selected_icon: DesktopIcon) {
     serial_println!("[GUI] draw_desktop_icons done");
 }
 
-// Vẽ nền Desktop và 2 Icon: My Computer & Easy Notepad
+// Vẽ nền Desktop và Icon: My System
 pub fn draw_desktop(
     canvas: &mut GuiCanvas,
     screen_w: usize,
@@ -208,11 +253,10 @@ pub enum NotepadAction {
 }
 
 pub struct EasyNotepad {
-    pub file_idx: usize,
-    file_generation: u64,
+    pub file_idx: NodeId,
     pub title: [u8; MAX_NAME_LEN],
     pub title_len: usize,
-    pub buffer: [u8; MAX_FILE_SIZE],
+    pub buffer: [u8; EDITOR_BUFFER_SIZE],
     pub buffer_len: usize,
     pub cursor_pos: usize,
     scroll_row: usize,
@@ -228,26 +272,37 @@ pub struct EasyNotepad {
 
 impl EasyNotepad {
     pub fn open(
-        file_idx: usize,
-        fs: &RamFileSystem,
+        file_idx: NodeId,
+        fs: &mut Vfs,
         win_x: usize,
         win_y: usize,
         win_w: usize,
         win_h: usize,
-    ) -> Self {
-        let node = &fs.nodes[file_idx];
+    ) -> Result<Self,&'static str> {
+        let node = fs.stat(file_idx)?;
+        if node.is_dir{return Err("Khong the soan thao thu muc.");}
+        if node.size>EDITOR_BUFFER_SIZE as u64{return Err("Tap tin vuot bo dem 512 byte cua Easy Note.");}
         let mut title = [0u8; MAX_NAME_LEN];
-        title.copy_from_slice(&node.name);
+        title[..node.name.text().len()].copy_from_slice(node.name.text().as_bytes());
 
-        let mut buffer = [0u8; MAX_FILE_SIZE];
-        buffer.copy_from_slice(&node.content);
-        let buffer_len = node.content_len.min(MAX_FILE_SIZE);
+        let mut buffer = [0u8; EDITOR_BUFFER_SIZE];
+        let buffer_len = node.size as usize;
+        {
+            let mut file = fs.open(file_idx)?;
+            let mut copied = 0;
+            while copied < buffer_len {
+                let n = file.read(&mut buffer[copied..buffer_len])?;
+                if n == 0 {
+                    return Err("Tap tin ket thuc som khi doc.");
+                }
+                copied += n;
+            }
+        }
 
         let mut editor = Self {
             file_idx,
-            file_generation: node.generation,
             title,
-            title_len: node.name_len,
+            title_len: node.name.text().len(),
             buffer,
             buffer_len,
             cursor_pos: buffer_len,
@@ -262,16 +317,18 @@ impl EasyNotepad {
             win_h,
         };
         editor.ensure_cursor_visible();
-        editor
+        Ok(editor)
     }
 
-    pub fn save(&mut self, fs: &mut RamFileSystem) {
-        let node = &fs.nodes[self.file_idx];
-        if !node.used || node.is_dir || node.generation != self.file_generation {
+    pub fn save(&mut self, fs: &mut Vfs) {
+        if !fs.stat(self.file_idx).is_ok_and(|meta|!meta.is_dir) {
             self.status_msg = "File da bi xoa/thay the. Noi dung chua duoc luu.";
             return;
         }
-        fs.nodes[self.file_idx].set_content(&self.buffer[..self.buffer_len]);
+        if let Err(err) = fs.write_file(self.file_idx, &self.buffer[..self.buffer_len]) {
+            self.status_msg = err;
+            return;
+        }
         self.is_modified = false;
         self.status_msg = "Da luu file thanh cong! (Ctrl+S)";
     }
@@ -334,7 +391,7 @@ impl EasyNotepad {
         }
     }
 
-    pub fn handle_key(&mut self, key: KeyEvent, fs: &mut RamFileSystem) -> NotepadAction {
+    pub fn handle_key(&mut self, key: KeyEvent, fs: &mut Vfs) -> NotepadAction {
         let selection = self.selection_range();
         if matches!(key, KeyEvent::Left | KeyEvent::Right | KeyEvent::Up | KeyEvent::Down
             | KeyEvent::Home | KeyEvent::End | KeyEvent::CtrlHome | KeyEvent::CtrlEnd
@@ -354,6 +411,19 @@ impl EasyNotepad {
                 self.save(fs);
                 NotepadAction::RedrawFullWindow
             }
+            KeyEvent::Ctrl('v') => crate::clipboard::with_text(|text| {
+                let removed=selection.map_or(0,|(start,end)|end-start);
+                if self.buffer_len-removed+text.len()>EDITOR_BUFFER_SIZE {
+                    self.status_msg="Clipboard vuot gioi han tap tin (512 byte).";
+                    return NotepadAction::RedrawFullWindow;
+                }
+                self.delete_selection();
+                self.buffer.copy_within(self.cursor_pos..self.buffer_len,self.cursor_pos+text.len());
+                self.buffer[self.cursor_pos..self.cursor_pos+text.len()].copy_from_slice(text.as_bytes());
+                self.buffer_len+=text.len();self.cursor_pos+=text.len();self.is_modified=true;
+                self.status_msg="Da dan noi dung tu clipboard.";
+                NotepadAction::RedrawTextOnly
+            }),
             KeyEvent::Esc => {
                 if selection.is_some() {
                     self.selection_anchor = None;
@@ -451,7 +521,7 @@ impl EasyNotepad {
             }
             KeyEvent::Enter => {
                 self.delete_selection();
-                if self.buffer_len < MAX_FILE_SIZE {
+                if self.buffer_len < EDITOR_BUFFER_SIZE {
                     for i in (self.cursor_pos..self.buffer_len).rev() {
                         self.buffer[i + 1] = self.buffer[i];
                     }
@@ -468,7 +538,7 @@ impl EasyNotepad {
             }
             KeyEvent::Char(c) => {
                 self.delete_selection();
-                if self.buffer_len < MAX_FILE_SIZE {
+                if self.buffer_len < EDITOR_BUFFER_SIZE {
                     for i in (self.cursor_pos..self.buffer_len).rev() {
                         self.buffer[i + 1] = self.buffer[i];
                     }
@@ -493,7 +563,7 @@ impl EasyNotepad {
         &mut self,
         mx: usize,
         my: usize,
-        fs: &mut RamFileSystem,
+        fs: &mut Vfs,
     ) -> NotepadAction {
         let btn_y = self.win_y + 39;
         if my >= btn_y && my <= btn_y + 24 {
@@ -525,7 +595,7 @@ impl EasyNotepad {
         let fname = core::str::from_utf8(&self.title[..self.title_len]).unwrap_or("Untitled.txt");
         let mut title_buf = [0u8; 64];
         let mut cur = 0;
-        let prefix = b"Easy Notepad - ";
+        let prefix = b"Easy Note - ";
         title_buf[cur..cur + prefix.len()].copy_from_slice(prefix);
         cur += prefix.len();
         let fname_bytes = fname.as_bytes();
@@ -537,7 +607,7 @@ impl EasyNotepad {
             title_buf[cur..cur + mod_tag.len()].copy_from_slice(mod_tag);
             cur += mod_tag.len();
         }
-        let full_title = core::str::from_utf8(&title_buf[..cur]).unwrap_or("Easy Notepad");
+        let full_title = core::str::from_utf8(&title_buf[..cur]).unwrap_or("Easy Note");
         canvas.draw_text(win_x + 14, win_y + 9, full_title, (0xFF, 0xFF, 0xFF), (0x0F, 0x76, 0x6E));
 
         // Nút Close [X] màu đỏ góc trên bên phải
@@ -635,9 +705,10 @@ impl EasyNotepad {
 // ============================================================================
 pub fn render_easy_explorer(
     canvas: &mut GuiCanvas,
-    fs: &RamFileSystem,
-    current_dir: usize,
-    children: &[usize],
+    address: &crate::address_bar::AddressBar,
+    fs: &Vfs,
+    current_dir: NodeId,
+    children: &[NodeId],
     children_count: usize,
     selected_idx: usize,
     mode: &AppMode,
@@ -678,25 +749,7 @@ pub fn render_easy_explorer(
     draw_button(canvas, win_x + 430, btn_y, 95, "Mo [Enter]");
     draw_button(canvas, win_x + 529, btn_y, 125, "< Lui [Bksp]");
 
-    // Thanh địa chỉ
-    canvas.fill_rect(win_x + 14, win_y + 74, win_w - 28, 28, (0xFF, 0xFF, 0xFF));
-    canvas.draw_border(win_x + 14, win_y + 74, win_w - 28, 28, (0xCB, 0xD5, 0xE1));
-    
-    let cur_folder_name = fs.nodes[current_dir].get_name();
-    canvas.draw_text(
-        win_x + 22,
-        win_y + 80,
-        "Thu muc hien tai: /",
-        (0x47, 0x55, 0x69),
-        (0xFF, 0xFF, 0xFF),
-    );
-    canvas.draw_text(
-        win_x + 178,
-        win_y + 80,
-        cur_folder_name,
-        (0x0F, 0x17, 0x2A),
-        (0xFF, 0xFF, 0xFF),
-    );
+    address.render(canvas,fs,current_dir,win_x,win_y,win_w);
 
     // Danh sách tập tin & thư mục
     let list_x = win_x + 14;
@@ -719,7 +772,8 @@ pub fn render_easy_explorer(
         let start = explorer_list_start(selected_idx, win_h);
         for i in start..children_count.min(start + explorer_page_rows(win_h)) {
             let node_id = children[i];
-            let is_dir = fs.nodes[node_id].is_dir;
+            let Ok(metadata)=fs.stat(node_id) else{continue;};
+            let is_dir = metadata.is_dir;
             let row_y = list_y + 8 + (i - start) * 28;
             let is_selected = i == selected_idx;
 
@@ -746,13 +800,14 @@ pub fn render_easy_explorer(
             canvas.draw_text(
                 list_x + 42,
                 row_y + 5,
-                fs.nodes[node_id].get_name(),
+                metadata.name.text(),
                 text_fg,
                 row_bg,
             );
 
             if !is_dir {
-                let sz_str = format_file_size(fs.nodes[node_id].content_len, &mut sz_buf);
+                let size = metadata.size as usize;
+                let sz_str = format_file_size(size, &mut sz_buf);
                 let tag_fg = if is_selected { (0xBA, 0xE6, 0xFD) } else { (0x64, 0x74, 0x8B) };
                 canvas.draw_text(list_x + list_w - 100, row_y + 5, sz_str, tag_fg, row_bg);
             } else {
@@ -796,9 +851,467 @@ pub fn render_easy_explorer(
     }
 }
 
+// ============================================================================
+// GIAO DIEN QUAN LY O DIA (This PC / My Computer)
+// ============================================================================
+
+const DISK_ROW_H: usize = 56;
+const DISK_LIST_Y_OFFSET: usize = 112;
+
+/// Vẽ 1 dòng o dia (hard drive) trong danh sach o dia.
+fn render_disk_row(
+    canvas: &mut GuiCanvas,
+    x: usize,
+    y: usize,
+    w: usize,
+    disk: &DiskInfo,
+    drive_number: usize,
+    is_selected: bool,
+) {
+    let (row_bg, text_fg) = if is_selected {
+        ((0x25, 0x63, 0xEB), (0xFF, 0xFF, 0xFF))
+    } else {
+        ((0xFF, 0xFF, 0xFF), (0x1E, 0x29, 0x3B))
+    };
+    canvas.fill_rect(x + 4, y, w - 8, DISK_ROW_H.saturating_sub(4), row_bg);
+
+    // Icon o dia (dia cua)
+    let icon_x = x + 14;
+    let icon_y = y + 4;
+    canvas.fill_rect(icon_x, icon_y, 20, 16, (0xF5, 0x9E, 0x0B));
+    canvas.fill_rect(icon_x + 4, icon_y + 4, 12, 2, (0xFF, 0xFF, 0xFF));
+    canvas.fill_rect(icon_x + 4, icon_y + 10, 12, 2, (0xFF, 0xFF, 0xFF));
+    canvas.fill_rect(icon_x + 8, icon_y + 6, 4, 2, (0x1E, 0x29, 0x3B));
+
+    // Display detected drives in order as <A1>, <A2>, ... .
+    let mut title_buf = [0u8; 64];
+    let mut cur = 0;
+    title_buf[cur] = b'<';
+    cur += 1;
+    title_buf[cur] = b'A';
+    cur += 1;
+    title_buf[cur] = b'0' + drive_number as u8;
+    cur += 1;
+    title_buf[cur] = b'>';
+    cur += 1;
+    title_buf[cur..cur + 3].copy_from_slice(b" - ");
+    cur += 3;
+    let model = disk.model_text();
+    if !model.is_empty() {
+        title_buf[cur..cur + 1].copy_from_slice(b"(");
+        cur += 1;
+        let m_len = model.as_bytes().len().min(title_buf.len() - cur - 2);
+        title_buf[cur..cur + m_len].copy_from_slice(&model.as_bytes()[..m_len]);
+        cur += m_len;
+        title_buf[cur..cur + 1].copy_from_slice(b")");
+        cur += 1;
+    }
+    let title = core::str::from_utf8(&title_buf[..cur]).unwrap_or("O dia");
+    canvas.draw_text(x + 44, y + 6, title, text_fg, row_bg);
+
+    // Dung luong (chuyen so sang buf, khong su dung format!)
+    let mut size_buf = [0u8; 32];
+    let mut sz_cur = 0;
+    let mut size_temp = [0u8; 12];
+    let mut s = disk.size_mib;
+    let mut i = 0;
+    while s > 0 && i < size_temp.len() {
+        size_temp[i] = b'0' + (s % 10) as u8;
+        s /= 10;
+        i += 1;
+    }
+    for j in (0..i).rev() {
+        size_buf[sz_cur] = size_temp[j];
+        sz_cur += 1;
+    }
+    if sz_cur == 0 {
+        size_buf[sz_cur] = b'0';
+        sz_cur += 1;
+    }
+    let mib_str = b" MiB";
+    size_buf[sz_cur..sz_cur + 4].copy_from_slice(mib_str);
+    sz_cur += 4;
+    let serial = disk.serial_text();
+    if !serial.is_empty() {
+        size_buf[sz_cur] = b' ';
+        sz_cur += 1;
+        let s = serial.as_bytes();
+        let sl = s.len().min(32 - sz_cur);
+        size_buf[sz_cur..sz_cur + sl].copy_from_slice(&s[..sl]);
+        sz_cur += sl;
+    }
+    let sz_text = core::str::from_utf8(&size_buf[..sz_cur]).unwrap_or("");
+    canvas.draw_text(x + 44, y + 26, sz_text, (0x47, 0x55, 0x69), row_bg);
+
+    // Trang thai
+    canvas.draw_text(
+        x + w - 140,
+        y + 6,
+        "San sang",
+        (0x0D, 0x94, 0x88),
+        row_bg,
+    );
+    canvas.draw_text(
+        x + w - 140,
+        y + 26,
+        "ATA LBA28",
+        (0x64, 0x74, 0x8B),
+        row_bg,
+    );
+}
+
+/// Vẽ 1 dòng phan vung trong danh sach phan vung cua mot o dia.
+fn render_partition_row(
+    canvas: &mut GuiCanvas,
+    x: usize,
+    y: usize,
+    w: usize,
+    part: &PartitionEntry,
+    is_selected: bool,
+    idx: usize,
+) {
+    let (row_bg, text_fg) = if is_selected {
+        ((0x25, 0x63, 0xEB), (0xFF, 0xFF, 0xFF))
+    } else {
+        ((0xFF, 0xFF, 0xFF), (0x1E, 0x29, 0x3B))
+    };
+    canvas.fill_rect(x + 4, y, w - 8, DISK_ROW_H.saturating_sub(4), row_bg);
+
+    // Icon phan vung
+    let icon_x = x + 14;
+    let icon_y = y + 4;
+    let part_color = if part.existing_fat32 { (0x0D, 0x94, 0x88) } else { (0xF5, 0x9E, 0x0B) };
+    canvas.fill_rect(icon_x, icon_y, 20, 16, part_color);
+    canvas.fill_rect(icon_x + 6, icon_y + 4, 8, 8, (0xFF, 0xFF, 0xFF));
+    canvas.fill_rect(icon_x + 8, icon_y + 12, 4, 2, (0x1E, 0x29, 0x3B));
+
+    // Ten phan vung
+    let mut title_buf = [0u8; 64];
+    let mut cur = 0;
+    let prefix = b"Phan vung ";
+    title_buf[cur..cur + prefix.len()].copy_from_slice(prefix);
+    cur += prefix.len();
+    title_buf[cur] = b'0' + (idx as u8 + 1);
+    cur += 1;
+    let label = part.label_text();
+    if !label.is_empty() {
+        title_buf[cur..cur + 2].copy_from_slice(b" [");
+        cur += 2;
+        let l = label.as_bytes().len().min(title_buf.len() - cur - 1);
+        title_buf[cur..cur + l].copy_from_slice(label.as_bytes());
+        cur += l;
+        title_buf[cur] = b']';
+        cur += 1;
+    }
+    let title = core::str::from_utf8(&title_buf[..cur]).unwrap_or("Phan vung");
+    canvas.draw_text(x + 44, y + 6, title, text_fg, row_bg);
+
+    // Loai + dung luong
+    let mut info_buf = [0u8; 64];
+    let mut icur = 0;
+    let type_str = part.type_text();
+    info_buf[icur..icur + type_str.len()].copy_from_slice(type_str.as_bytes());
+    icur += type_str.len();
+    info_buf[icur] = b' ';
+    icur += 1;
+    info_buf[icur] = b'(';
+    icur += 1;
+    // Chuyen size_mib sang buf (khong su dung format!)
+    let mut size_temp = [0u8; 12];
+    let mut sz = part.size_mib();
+    let mut si = 0;
+    while sz > 0 && si < size_temp.len() {
+        size_temp[si] = b'0' + (sz % 10) as u8;
+        sz /= 10;
+        si += 1;
+    }
+    for j in (0..si).rev() {
+        info_buf[icur] = size_temp[j];
+        icur += 1;
+    }
+    if si == 0 {
+        info_buf[icur] = b'0';
+        icur += 1;
+    }
+    let mib_str = b" MiB)";
+    info_buf[icur..icur + 5].copy_from_slice(mib_str);
+    icur += 5;
+    let info_text = core::str::from_utf8(&info_buf[..icur]).unwrap_or("");
+    canvas.draw_text(x + 44, y + 26, info_text, (0x47, 0x55, 0x69), row_bg);
+
+    // Trang thai
+    let st = part.status_text();
+    let st_color = if part.existing_fat32 {
+        (0x0D, 0x94, 0x88)
+    } else {
+        (0xB9, 0x1C, 0x1C)
+    };
+    canvas.draw_text(x + w - 140, y + 6, st, st_color, row_bg);
+    // Bat dau phan vung (LBA)
+    let mut start_buf = [0u8; 12];
+    let mut start_temp = [0u8; 12];
+    let mut s = part.start;
+    let mut i = 0;
+    while s > 0 && i < start_temp.len() {
+        start_temp[i] = b'0' + (s % 10) as u8;
+        s /= 10;
+        i += 1;
+    }
+    let mut out_len = 0;
+    for j in (0..i).rev() {
+        start_buf[out_len] = start_temp[j];
+        out_len += 1;
+    }
+    if out_len == 0 {
+        start_buf[out_len] = b'0';
+        out_len = 1;
+    }
+    canvas.draw_text(
+        x + w - 140,
+        y + 26,
+        core::str::from_utf8(&start_buf[..out_len]).unwrap_or("0"),
+        (0x64, 0x74, 0x8B),
+        row_bg,
+    );
+}
+
+/// Vẽ toàn bộ man hinh danh sach o dia (This PC style).
+pub fn render_disk_list(
+    canvas: &mut GuiCanvas,
+    disks: &[Option<DiskInfo>; 4],
+    disk_count: usize,
+    selected_disk: usize,
+    win_x: usize,
+    win_y: usize,
+    win_w: usize,
+    win_h: usize,
+    status_msg: &str,
+) {
+    canvas.fill_rect(win_x, win_y, win_w, win_h, (0xF4, 0xF6, 0xF8));
+    canvas.draw_border(win_x, win_y, win_w, win_h, (0x2B, 0x57, 0x9A));
+
+    // Thanh tieu de
+    canvas.fill_rect(win_x, win_y, win_w, 34, (0x2B, 0x57, 0x9A));
+    canvas.draw_text(
+        win_x + 14,
+        win_y + 9,
+        "Easy Explorer - O dia & Thiet bi",
+        (0xFF, 0xFF, 0xFF),
+        (0x2B, 0x57, 0x9A),
+    );
+    let close_x = win_x + win_w - 28;
+    let close_y = win_y + 5;
+    canvas.fill_rect(close_x, close_y, 22, 22, (0xDC, 0x26, 0x26));
+    canvas.draw_text(close_x + 6, close_y + 3, "X", (0xFF, 0xFF, 0xFF), (0xDC, 0x26, 0x26));
+
+    // Thanh co so
+    canvas.fill_rect(win_x + 2, win_y + 34, win_w - 4, 34, (0xE1, 0xE6, 0xEB));
+    let btn_y = win_y + 39;
+    draw_button(canvas, win_x + 14, btn_y, 110, "+ O dia moi [N]");
+    draw_button(canvas, win_x + 128, btn_y, 100, "Quet lai [S]");
+    draw_button(canvas, win_x + 232, btn_y, 105, "Thuoc tinh [R]");
+    draw_button(canvas, win_x + 341, btn_y, 95, "< He thong RAM [Bksp]");
+    draw_button(canvas, win_x + 470, btn_y, 100, "Dong [Esc]");
+
+    // Danh sach o dia
+    let list_x = win_x + 14;
+    let list_y = win_y + DISK_LIST_Y_OFFSET;
+    let list_w = win_w - 28;
+    let list_h = win_h - DISK_LIST_Y_OFFSET - 50;
+    canvas.fill_rect(list_x, list_y, list_w, list_h, (0xFF, 0xFF, 0xFF));
+    canvas.draw_border(list_x, list_y, list_w, list_h, (0xCB, 0xD5, 0xE1));
+
+    if disk_count == 0 {
+        canvas.draw_text(
+            list_x + 20,
+            list_y + 40,
+            "(Khong phat hien o cung IDE nao - Nhan [S] de quet lai)",
+            (0x94, 0xA3, 0xB8),
+            (0xFF, 0xFF, 0xFF),
+        );
+    } else {
+        for i in 0..disk_count {
+            if let Some(disk) = disks[i] {
+                let row_y = list_y + 12 + i * DISK_ROW_H;
+                render_disk_row(canvas, list_x, row_y, list_w, &disk, i + 1, i == selected_disk);
+            }
+        }
+    }
+
+    // Thanh trang thai
+    let status_y = win_y + win_h - 36;
+    canvas.fill_rect(win_x + 2, status_y, win_w - 4, 34, (0xE2, 0xE8, 0xF0));
+    canvas.draw_text(
+        win_x + 14,
+        status_y + 9,
+        status_msg,
+        (0x0F, 0x17, 0x2A),
+        (0xE2, 0xE8, 0xF0),
+    );
+}
+
+/// Vẽ man hinh danh sach phan vung cua mot o dia.
+pub fn render_disk_partitions(
+    canvas: &mut GuiCanvas,
+    disk: &DiskInfo,
+    plan: &PartitionPlan,
+    selected_part: usize,
+    win_x: usize,
+    win_y: usize,
+    win_w: usize,
+    win_h: usize,
+) {
+    canvas.fill_rect(win_x, win_y, win_w, win_h, (0xF4, 0xF6, 0xF8));
+    canvas.draw_border(win_x, win_y, win_w, win_h, (0x2B, 0x57, 0x9A));
+
+    // Thanh tieu de
+    canvas.fill_rect(win_x, win_y, win_w, 34, (0x2B, 0x57, 0x9A));
+    let mut title_buf = [0u8; 64];
+    let mut cur = 0;
+    let prefix = b"O dia #";
+    title_buf[cur..cur + prefix.len()].copy_from_slice(prefix);
+    cur += prefix.len();
+    title_buf[cur] = b'0' + disk.index as u8;
+    cur += 1;
+    title_buf[cur..cur + 3].copy_from_slice(b" - ");
+    cur += 3;
+    let model = disk.model_text();
+    let suffix = b" - Cac phan vung";
+    let m_len = model.as_bytes().len().min(title_buf.len() - cur - suffix.len());
+    title_buf[cur..cur + m_len].copy_from_slice(&model.as_bytes()[..m_len]);
+    cur += m_len;
+    title_buf[cur..cur + suffix.len()].copy_from_slice(suffix);
+    cur += suffix.len();
+    let title = core::str::from_utf8(&title_buf[..cur]).unwrap_or("O dia");
+    canvas.draw_text(win_x + 14, win_y + 9, title, (0xFF, 0xFF, 0xFF), (0x2B, 0x57, 0x9A));
+
+    let close_x = win_x + win_w - 28;
+    let close_y = win_y + 5;
+    canvas.fill_rect(close_x, close_y, 22, 22, (0xDC, 0x26, 0x26));
+    canvas.draw_text(close_x + 6, close_y + 3, "X", (0xFF, 0xFF, 0xFF), (0xDC, 0x26, 0x26));
+
+    // Thanh co so
+    canvas.fill_rect(win_x + 2, win_y + 34, win_w - 4, 34, (0xE1, 0xE6, 0xEB));
+    let btn_y = win_y + 39;
+    draw_button(canvas, win_x + 14, btn_y, 100, "Thuoc tinh [R]");
+    draw_button(canvas, win_x + 118, btn_y, 100, "Dinh dang [F]");
+    draw_button(canvas, win_x + 222, btn_y, 95, "Xoa [D]");
+    draw_button(canvas, win_x + 321, btn_y, 100, "< O dia [Bksp]");
+    draw_button(canvas, win_x + 425, btn_y, 100, "Dong [Esc]");
+
+    // Anh o dia duoc chon (Visual Disk Map)
+    let bar_x = win_x + 14;
+    let bar_y = win_y + 78;
+    let bar_w = win_w.saturating_sub(28);
+    let bar_h = 34;
+    canvas.fill_rect(bar_x, bar_y, bar_w, bar_h, (0xCB, 0xD5, 0xE1));
+    canvas.draw_border(bar_x, bar_y, bar_w, bar_h, (0x64, 0x74, 0x8B));
+
+    let total = disk.sectors.max(1);
+    let usable_px = bar_w.saturating_sub(2);
+    let mut cur_px = bar_x + 1;
+
+    // Vung Boot (dau dia)
+    if plan.boot_sectors > 0 {
+        let seg_w = ((plan.boot_sectors as u64 * usable_px as u64) / total).max(24).min(usable_px as u64) as usize;
+        if seg_w > 0 {
+            canvas.fill_rect(cur_px, bar_y + 1, seg_w, bar_h - 2, (0x1E, 0x3A, 0x8A));
+            if seg_w >= 44 {
+                canvas.draw_text(cur_px + 6, bar_y + 8, "Boot", (0xFF, 0xFF, 0xFF), (0x1E, 0x3A, 0x8A));
+            }
+            cur_px += seg_w;
+        }
+    }
+
+    // Cac phan vung
+    let part_count = plan.count;
+    for i in 0..part_count {
+        let p = &plan.partitions[i];
+        let seg_w = ((p.sectors as u64 * usable_px as u64) / total).max(24).min((bar_x + 1 + usable_px).saturating_sub(cur_px) as u64) as usize;
+        if seg_w == 0 {
+            continue;
+        }
+        let (seg_color, short_lbl) = if p.start < plan.boot_sectors {
+            ((0xDC, 0x26, 0x26), "Xung dot")
+        } else if p.existing_fat32 {
+            ((0x0D, 0x94, 0x88), "FAT32")
+        } else if p.part_type == 0x0c {
+            ((0x02, 0x84, 0xC7), "FAT32*")
+        } else {
+            ((0xD9, 0x77, 0x06), "Khac")
+        };
+        canvas.fill_rect(cur_px, bar_y + 1, seg_w, bar_h - 2, seg_color);
+        if i == selected_part {
+            canvas.draw_border(cur_px, bar_y + 1, seg_w, bar_h - 2, (0xFD, 0xE0, 0x47));
+        } else if cur_px + seg_w < bar_x + 1 + usable_px {
+            canvas.fill_rect(cur_px + seg_w - 1, bar_y + 1, 1, bar_h - 2, (0xFF, 0xFF, 0xFF));
+        }
+        if seg_w >= 54 {
+            canvas.draw_text(cur_px + 6, bar_y + 8, short_lbl, (0xFF, 0xFF, 0xFF), seg_color);
+        }
+        cur_px += seg_w;
+    }
+
+    // Danh sach phan vung chi tiet
+    let list_x = win_x + 14;
+    let list_y = win_y + 128;
+    let list_w = win_w - 28;
+    // Height is relative to the window, independent of its desktop position.
+    let list_h = win_h.saturating_sub(128 + 50);
+    canvas.fill_rect(list_x, list_y, list_w, list_h, (0xFF, 0xFF, 0xFF));
+    canvas.draw_border(list_x, list_y, list_w, list_h, (0xCB, 0xD5, 0xE1));
+
+    // Header cot
+    canvas.fill_rect(list_x + 1, list_y + 1, list_w - 2, 26, (0xE2, 0xE8, 0xF0));
+    canvas.draw_text(list_x + 12, list_y + 5, "Ten phan vung", (0x0F, 0x17, 0x2A), (0xE2, 0xE8, 0xF0));
+    canvas.draw_text(list_x + list_w - 300, list_y + 5, "Loai", (0x0F, 0x17, 0x2A), (0xE2, 0xE8, 0xF0));
+    canvas.draw_text(list_x + list_w - 200, list_y + 5, "Dung luong", (0x0F, 0x17, 0x2A), (0xE2, 0xE8, 0xF0));
+    canvas.draw_text(list_x + list_w - 100, list_y + 5, "Trang thai", (0x0F, 0x17, 0x2A), (0xE2, 0xE8, 0xF0));
+
+    if part_count == 0 {
+        canvas.draw_text(
+            list_x + 20,
+            list_y + 44,
+            "(O dia chua co phan vung nao)",
+            (0x94, 0xA3, 0xB8),
+            (0xFF, 0xFF, 0xFF),
+        );
+    } else {
+        let rows = (list_h.saturating_sub(32) / DISK_ROW_H).max(1);
+        let start = selected_part / rows * rows;
+        for i in start..part_count {
+            let row_y = list_y + 32 + (i - start) * DISK_ROW_H;
+            if row_y + DISK_ROW_H > list_y + list_h {
+                break;
+            }
+            let upart = &plan.partitions[i];
+            let part = PartitionEntry {
+                start: upart.start,
+                sectors: upart.sectors,
+                part_type: upart.part_type,
+                label: upart.label,
+                existing_fat32: upart.existing_fat32,
+            };
+            render_partition_row(canvas, list_x, row_y, list_w, &part, i == selected_part, i);
+        }
+    }
+
+    // Thanh trang thai
+    let status_y = win_y + win_h - 36;
+    canvas.fill_rect(win_x + 2, status_y, win_w - 4, 34, (0xE2, 0xE8, 0xF0));
+    canvas.draw_text(
+        win_x + 14,
+        status_y + 9,
+        "Enter/Xem: Thuoc tinh phan vung   |   Nut phai: Menu chuc nang   |   Backspace: Quay lai danh sach o dia",
+        (0x0F, 0x17, 0x2A),
+        (0xE2, 0xE8, 0xF0),
+    );
+}
+
 pub struct EasyExplorer {
-    pub current_dir: usize,
-    current_dir_generation: u64,
+    pub(crate) address: crate::address_bar::AddressBar,
+    pub(crate) drives: crate::drive_manager::DriveManager,
+    pub current_dir: NodeId,
     pub selected_idx: usize,
     pub mode: AppMode,
     pub input_buf: [u8; MAX_NAME_LEN],
@@ -814,6 +1327,14 @@ pub struct EasyExplorer {
     pub(crate) is_setup: bool,
     pub(crate) setup_power: Option<Action>,
     item_menu: Option<(usize, usize, bool, usize)>,
+    // --- Easy Explorer: Quan ly o dia ---
+    pub view_type: ExplorerView,
+    pub disks: [Option<DiskInfo>; 4],
+    pub disk_count: usize,
+    pub selected_disk: usize,
+    pub selected_partition: usize,
+    pub current_plan: Option<PartitionPlan>,
+    last_disk_click: Option<usize>,
 }
 
 impl EasyExplorer {
@@ -823,14 +1344,32 @@ impl EasyExplorer {
         let win_x = (screen_w - win_w) / 2;
         let win_y = (screen_h - win_h) / 2;
 
+        let mut disks = [None; 4];
+        let mut disk_count = 0;
+        let devices=crate::ata::scan();
+        for d in devices {
+            if let Some(disk) = d {
+                disks[disk_count] = Some(DiskInfo {
+                    index: disk.index,
+                    present: true,
+                    sectors: disk.sectors,
+                    size_mib: disk.sectors / SECTORS_PER_MIB as u64,
+                    model: disk.model,
+                    serial: disk.serial,
+                });
+                disk_count += 1;
+            }
+        }
+
         Self {
-            current_dir: 0,
-            current_dir_generation: 0,
+            address: crate::address_bar::AddressBar::new(),
+            drives: crate::drive_manager::DriveManager::new(devices,win_h),
+            current_dir: NodeId::ROOT,
             selected_idx: 0,
             mode: AppMode::Normal,
             input_buf: [0u8; MAX_NAME_LEN],
             input_len: 0,
-            status_msg: "San sang! Keo tha thanh tieu de hoac click dup icon Desktop.",
+            status_msg: "Bam dup / Enter: Mo FAT32   |   R: Phan vung   |   Backspace: RAM",
             win_x,
             win_y,
             win_w,
@@ -841,6 +1380,71 @@ impl EasyExplorer {
             is_setup: false,
             setup_power: None,
             item_menu: None,
+            view_type: ExplorerView::Disks,
+            disks,
+            disk_count,
+            selected_disk: 0,
+            selected_partition: 0,
+            current_plan: None,
+            last_disk_click: None,
+        }
+    }
+
+    // Quet lai danh sach o dia ATA (nhan nut "Quet lai [S]" o giao dien o dia).
+    pub fn rescan_disks(&mut self) {
+        self.last_disk_click = None;
+        let mut disk_count = 0;
+        self.disks = [None; 4];
+        for d in crate::ata::scan() {
+            if let Some(disk) = d {
+                self.disks[disk_count] = Some(DiskInfo {
+                    index: disk.index,
+                    present: true,
+                    sectors: disk.sectors,
+                    size_mib: disk.sectors / SECTORS_PER_MIB as u64,
+                    model: disk.model,
+                    serial: disk.serial,
+                });
+                disk_count += 1;
+            }
+        }
+        self.disk_count = disk_count;
+        if self.selected_disk >= disk_count && disk_count > 0 {
+            self.selected_disk = disk_count - 1;
+        }
+        if disk_count == 0 {
+            self.status_msg = "Khong phat hien o cung IDE nao.";
+        } else {
+            self.status_msg = "Da quet lai cac o dia.";
+        }
+    }
+
+    // Doc bang phan vung MBR/EBR cua o dia duoc chon.
+    fn load_partitions_for_disk(&mut self, disk_idx: usize) {
+        let Some(disk_info) = self.disks[disk_idx] else {
+            self.current_plan = None;
+            return;
+        };
+        let mut disk = crate::ata::Disk {
+            index: disk_info.index,
+            sectors: disk_info.sectors,
+            model: disk_info.model,
+            serial: disk_info.serial,
+        };
+        crate::log::log_info("Explorer: opening disk properties");
+        serial_println!("[EXPLORER] properties IDE {}", disk.index);
+        match PartitionPlan::read_from_disk(&mut disk, None) {
+            Ok(plan) => {
+                self.current_plan = Some(plan);
+                self.selected_partition = 0;
+                self.status_msg = "Da doc bang phan vung.";
+            }
+            Err(err) => {
+                self.current_plan = None;
+                self.status_msg = err;
+                self.drives.status = err;
+                crate::log::log_error(err);
+            }
         }
     }
 
@@ -849,20 +1453,102 @@ impl EasyExplorer {
         (self.win_x, self.win_y, self.win_w, self.win_h)
     }
 
-    fn enter_directory(&mut self, directory: usize, fs: &RamFileSystem) {
+    fn enter_directory(&mut self, directory: NodeId, fs: &mut Vfs) {
+        if let Err(err) = fs.load_directory(directory) {
+            self.status_msg = err;
+            return;
+        }
         self.current_dir = directory;
-        self.current_dir_generation = fs.nodes[directory].generation;
         self.selected_idx = 0;
+        self.address.close();
+        self.status_msg = "Da mo thu muc.";
+    }
+
+    fn follow_address(&mut self,fs:&mut Vfs)->Result<(),&'static str>{
+        let path=self.address.text();
+        if let Some(after)=path.strip_prefix('<'){
+            let end=after.find('>').ok_or("Duong dan o dia phai co dang <A1>/thu muc.")?;
+            let prefix=&path[..end+2];
+            if fs.mounted_root(prefix).is_none(){
+                let code=crate::partitions::Code::parse(&after[..end])?;
+                let drive=self.drives.find(code)?;
+                Self::mount_drive(fs, drive)?;
+            }
+        }
+        let directory=fs.lookup_path(self.current_dir,path)?;
+        if !fs.stat(directory)?.is_dir{return Err("Duong dan tro den tap tin, khong phai thu muc.");}
+        self.enter_directory(directory,fs);
+        crate::serial_println!("[PATH] navigated node={}",directory);
+        Ok(())
+    }
+
+    fn open_file(&mut self, target: NodeId, fs: &mut Vfs) {
+        match EasyNotepad::open(target,fs,self.win_x,self.win_y,self.win_w,self.win_h){
+            Ok(note)=>self.notepad=Some(note),Err(err)=>self.status_msg=err,
+        }
+    }
+
+    fn begin_rename(&mut self,target:NodeId,fs:&Vfs){
+        match fs.stat(target){
+            Ok(meta)=>{self.mode=AppMode::Renaming;self.input_buf.fill(0);let name=meta.name.text();self.input_buf[..name.len()].copy_from_slice(name.as_bytes());self.input_len=name.len();self.status_msg="Dang doi ten...";},
+            Err(err)=>self.status_msg=err,
+        }
+    }
+
+    fn go_parent(&mut self, fs: &mut Vfs) {
+        if fs.is_root(self.current_dir) {
+            self.view_type = ExplorerView::Disks;
+            self.last_disk_click = None;
+            self.status_msg = "Bam dup / Enter: Mo FAT32   |   R: Phan vung";
+        } else {
+            match fs.parent(self.current_dir){Ok(parent)=>self.enter_directory(parent,fs),Err(err)=>self.status_msg=err}
+        }
+    }
+
+    fn mount_drive(fs: &mut Vfs, drive: Drive) -> Result<NodeId, &'static str> {
+        let mut label = [0; crate::partitions::CODE_LEN + 2];
+        let len = drive.code.label(&mut label);
+        let label = core::str::from_utf8(&label[..len]).map_err(|_| "Ma o dia khong hop le.")?;
+        fs.mount_fat32(
+            drive.disk,
+            drive.partition.start,
+            drive.partition.sectors,
+            label,
+        )
+    }
+
+    fn open_drive(&mut self, drive: Drive, fs: &mut Vfs) {
+        match Self::mount_drive(fs, drive) {
+            Ok(root) => {
+                self.enter_directory(root, fs);
+                self.view_type = ExplorerView::Files;
+                self.status_msg = "FAT32: N tao thu muc, F tao file, Ctrl+S luu xuong dia.";
+            }
+            Err(err) => {
+                self.status_msg = err;
+                self.drives.status = err;
+            }
+        }
+    }
+
+    fn open_disk_files(&mut self, fs: &mut Vfs) {
+        self.last_disk_click = None;
+        if let Some(drive) = self.drives.selected_drive() {
+            self.open_drive(drive, fs);
+        } else {
+            self.status_msg = "Chua chon o dia FAT32.";
+        }
     }
 
     // Another Explorer can delete this folder and reuse its node before focus returns.
-    fn validate_directory(&mut self, fs: &RamFileSystem) -> bool {
-        let node = &fs.nodes[self.current_dir];
-        if node.used && node.is_dir && node.generation == self.current_dir_generation {
+    fn validate_directory(&mut self, fs: &Vfs) -> bool {
+        if fs.stat(self.current_dir).is_ok_and(|meta|meta.is_dir) {
             return false;
         }
-        self.enter_directory(0, fs);
+        self.current_dir = NodeId::ROOT;
+        self.selected_idx = 0;
         self.mode = AppMode::Normal;
+        self.address.close();
         self.input_len = 0;
         self.status_msg = "Thu muc da bi xoa/thay the. Da quay ve Root.";
         true
@@ -871,7 +1557,7 @@ impl EasyExplorer {
     pub fn handle_event(
         &mut self,
         event: InputEvent,
-        fs: &mut RamFileSystem,
+        fs: &mut Vfs,
         need_window_redraw: &mut bool,
         need_input_only_redraw: &mut bool,
         _need_cursor_redraw: &mut bool,
@@ -947,15 +1633,26 @@ impl EasyExplorer {
             return;
         }
 
-        // 2. Nếu đang ở màn hình Desktop / Easy Explorer
-        let mut children = [0usize; MAX_NODES];
-        let mut children_count = 0;
-        for i in 1..MAX_NODES {
-            if fs.nodes[i].used && fs.nodes[i].parent == self.current_dir {
-                children[children_count] = i;
-                children_count += 1;
+        // 3. Nếu đang xem o dia / phan vung: chuyen xu ly sang handle_disk_event
+        if self.view_type != ExplorerView::Files {
+            self.handle_disk_event(event, fs, need_window_redraw, need_input_only_redraw);
+            return;
+        }
+
+        if self.mode==AppMode::Normal && self.item_menu.is_none(){
+            match self.address.handle(event,fs,self.current_dir,self.win_x,self.win_y,self.win_w,&mut self.status_msg){
+                crate::address_bar::Action::None=>{},
+                crate::address_bar::Action::Consumed=>{*need_window_redraw=true;return;},
+                crate::address_bar::Action::Navigate=>{
+                    if let Err(err)=self.follow_address(fs){self.status_msg=err;}
+                    *need_window_redraw=true;return;
+                }
             }
         }
+
+        // 2. Nếu đang ở màn hình Desktop / Easy Explorer
+        let mut children = [NodeId::ROOT; MAX_NODES];
+        let children_count = match fs.readdir(self.current_dir,&mut children) { Ok(count)=>count, Err(err)=>{self.status_msg=err;0} };
         if self.selected_idx >= children_count && children_count > 0 {
             self.selected_idx = children_count - 1;
         }
@@ -1056,11 +1753,8 @@ impl EasyExplorer {
                             // Doi ten [R]
                             else if mx >= self.win_x + 232 && mx <= self.win_x + 337 {
                                 if children_count > 0 {
-                                    self.mode = AppMode::Renaming;
                                     let target = children[self.selected_idx];
-                                    self.input_buf = fs.nodes[target].name;
-                                    self.input_len = fs.nodes[target].name_len;
-                                    self.status_msg = "Dang doi ten...";
+                                    self.begin_rename(target,fs);
                                     *need_window_redraw = true;
                                 }
                                 return;
@@ -1069,8 +1763,10 @@ impl EasyExplorer {
                             else if mx >= self.win_x + 341 && mx <= self.win_x + 426 {
                                 if children_count > 0 {
                                     let target = children[self.selected_idx];
-                                    fs.delete_node(target);
-                                    self.status_msg = "Da xoa thanh cong!";
+                                    self.status_msg = match fs.delete_node(target) {
+                                        Ok(()) => "Da xoa thanh cong!",
+                                        Err(err) => err,
+                                    };
                                     *need_window_redraw = true;
                                 }
                                 return;
@@ -1079,18 +1775,10 @@ impl EasyExplorer {
                             else if mx >= self.win_x + 430 && mx <= self.win_x + 525 {
                                 if children_count > 0 {
                                     let target = children[self.selected_idx];
-                                    if fs.nodes[target].is_dir {
+                                    if fs.stat(target).is_ok_and(|m|m.is_dir) {
                                         self.enter_directory(target, fs);
-                                        self.status_msg = "Da mo thu muc.";
                                     } else {
-                                        self.notepad = Some(EasyNotepad::open(
-                                            target,
-                                            fs,
-                                            self.win_x,
-                                            self.win_y,
-                                            self.win_w,
-                                            self.win_h,
-                                        ));
+                                        self.open_file(target, fs);
                                     }
                                     *need_window_redraw = true;
                                 }
@@ -1098,11 +1786,8 @@ impl EasyExplorer {
                             }
                             // < Lui [Bksp]
                             else if mx >= self.win_x + 529 && mx <= self.win_x + 654 {
-                                if self.current_dir != 0 {
-                                    self.enter_directory(fs.nodes[self.current_dir].parent, fs);
-                                    self.status_msg = "Da quay lai thu muc cha.";
-                                    *need_window_redraw = true;
-                                }
+                                self.go_parent(fs);
+                                *need_window_redraw = true;
                                 return;
                             }
                         }
@@ -1117,23 +1802,15 @@ impl EasyExplorer {
                             if visible_row < explorer_page_rows(self.win_h) && clicked_row < children_count {
                                 if self.selected_idx == clicked_row {
                                     let target = children[clicked_row];
-                                    if fs.nodes[target].is_dir {
+                                    if fs.stat(target).is_ok_and(|m|m.is_dir) {
                                         self.enter_directory(target, fs);
-                                        self.status_msg = "Da mo thu muc (Click dup).";
                                     } else {
-                                        self.notepad = Some(EasyNotepad::open(
-                                            target,
-                                            fs,
-                                            self.win_x,
-                                            self.win_y,
-                                            self.win_w,
-                                            self.win_h,
-                                        ));
+                                        self.open_file(target, fs);
                                     }
                                 } else {
                                     self.selected_idx = clicked_row;
                                     let target = children[clicked_row];
-                                    if fs.nodes[target].is_dir {
+                                    if fs.stat(target).is_ok_and(|m|m.is_dir) {
                                         self.status_msg = "Da chon thu muc. Click them lan nua de mo!";
                                     } else {
                                         self.status_msg = "Da chon file .txt. Click them lan nua de mo Notepad!";
@@ -1182,28 +1859,17 @@ impl EasyExplorer {
                         KeyEvent::Enter => {
                             if children_count > 0 {
                                 let target = children[self.selected_idx];
-                                if fs.nodes[target].is_dir {
+                                if fs.stat(target).is_ok_and(|m|m.is_dir) {
                                     self.enter_directory(target, fs);
-                                    self.status_msg = "Da mo thu muc.";
                                 } else {
-                                    self.notepad = Some(EasyNotepad::open(
-                                        target,
-                                        fs,
-                                        self.win_x,
-                                        self.win_y,
-                                        self.win_w,
-                                        self.win_h,
-                                    ));
+                                    self.open_file(target, fs);
                                 }
                                 *need_window_redraw = true;
                             }
                         }
                         KeyEvent::Backspace => {
-                            if self.current_dir != 0 {
-                                self.enter_directory(fs.nodes[self.current_dir].parent, fs);
-                                self.status_msg = "Da quay lai thu muc cha.";
-                                *need_window_redraw = true;
-                            }
+                            self.go_parent(fs);
+                            *need_window_redraw = true;
                         }
                         KeyEvent::Char('n') | KeyEvent::Char('N') => {
                             self.mode = AppMode::CreatingFolder;
@@ -1223,19 +1889,18 @@ impl EasyExplorer {
                         }
                         KeyEvent::Char('r') | KeyEvent::Char('R') => {
                             if children_count > 0 {
-                                self.mode = AppMode::Renaming;
                                 let target = children[self.selected_idx];
-                                self.input_buf = fs.nodes[target].name;
-                                self.input_len = fs.nodes[target].name_len;
-                                self.status_msg = "Dang doi ten...";
+                                    self.begin_rename(target,fs);
                                 *need_window_redraw = true;
                             }
                         }
                         KeyEvent::Char('d') | KeyEvent::Char('D') => {
                             if children_count > 0 {
                                 let target = children[self.selected_idx];
-                                fs.delete_node(target);
-                                self.status_msg = "Da xoa thanh cong!";
+                                self.status_msg = match fs.delete_node(target) {
+                                    Ok(()) => "Da xoa thanh cong!",
+                                    Err(err) => err,
+                                };
                                 *need_window_redraw = true;
                             }
                         }
@@ -1259,17 +1924,29 @@ impl EasyExplorer {
                                     .unwrap_or("Untitled");
                                 match self.mode {
                                     AppMode::CreatingFolder => {
-                                        fs.create_folder(self.current_dir, name_str);
+                                        if fs.create_folder(self.current_dir, name_str).is_none() {
+                                            self.status_msg = fs.last_error.unwrap_or("Khong tao duoc thu muc.");
+                                            *need_window_redraw = true;
+                                            return;
+                                        }
                                         self.status_msg = "Da tao thu muc moi thanh cong!";
                                     }
                                     AppMode::CreatingFile => {
-                                        fs.create_file(self.current_dir, name_str, b"");
+                                        if fs.create_file(self.current_dir, name_str, b"").is_none() {
+                                            self.status_msg = fs.last_error.unwrap_or("Khong tao duoc tap tin.");
+                                            *need_window_redraw = true;
+                                            return;
+                                        }
                                         self.status_msg = "Da tao file van ban moi thanh cong!";
                                     }
                                     AppMode::Renaming => {
                                         if children_count > 0 {
                                             let target = children[self.selected_idx];
-                                            fs.nodes[target].set_name(name_str);
+                                            if let Err(err) = fs.rename_node(target, name_str) {
+                                                self.status_msg = err;
+                                                *need_window_redraw = true;
+                                                return;
+                                            }
                                             self.status_msg = "Da cap nhat ten!";
                                         }
                                     }
@@ -1295,7 +1972,7 @@ impl EasyExplorer {
     }
 
     /// Paint this window only; desktop composition belongs to WindowManager.
-    pub fn render_window(&mut self, canvas: &mut GuiCanvas, fs: &RamFileSystem) {
+    pub fn render_window(&mut self, canvas: &mut GuiCanvas, fs: &mut Vfs) {
         self.validate_directory(fs);
         // 2. Nếu Setup / Log / Notepad đang mở
         if self.is_setup {
@@ -1309,17 +1986,15 @@ impl EasyExplorer {
         else if let Some(ref notepad) = self.notepad {
             notepad.render(canvas);
         }
-        // 3. Nếu Easy Explorer đang hiển thị
+        // 4. Xem o dia / phan vung (Easy Explorer - Quan ly o dia)
+        else if self.view_type != ExplorerView::Files && self.is_visible {
+            self.render_disk_window(canvas);
+        }
+        // 3. Duyet thu muc thong qua VFS cho moi backend.
         else if self.is_visible {
 
-            let mut children = [0usize; MAX_NODES];
-            let mut children_count = 0;
-            for i in 1..MAX_NODES {
-                if fs.nodes[i].used && fs.nodes[i].parent == self.current_dir {
-                    children[children_count] = i;
-                    children_count += 1;
-                }
-            }
+            let mut children = [NodeId::ROOT; MAX_NODES];
+            let children_count = match fs.readdir(self.current_dir,&mut children) { Ok(count)=>count, Err(err)=>{self.status_msg=err;0} };
             let selected = if self.selected_idx >= children_count && children_count > 0 {
                 children_count - 1
             } else {
@@ -1328,6 +2003,7 @@ impl EasyExplorer {
 
             render_easy_explorer(
                 canvas,
+                &self.address,
                 fs,
                 self.current_dir,
                 &children,
@@ -1368,38 +2044,337 @@ impl EasyExplorer {
 
     }
 
+    /// Ve cua so theo view_type hien tai (Danh sach o dia hoac Danh sach phan vung).
+    fn render_disk_window(&mut self, canvas: &mut GuiCanvas) {
+        match self.view_type {
+            ExplorerView::Disks => {
+                self.drives.render(canvas,self.win_x,self.win_y,self.win_w,self.win_h,self.status_msg);
+            }
+            ExplorerView::DiskPartitions { disk_idx } => {
+                if let Some(disk) = self.disks[disk_idx] {
+                    if let Some(plan) = self.current_plan.as_ref() {
+                        render_disk_partitions(
+                            canvas,
+                            &disk,
+                            plan,
+                            self.selected_partition,
+                            self.win_x,
+                            self.win_y,
+                            self.win_w,
+                            self.win_h,
+                        );
+                    } else {
+                        // A failed read already set the status. Do not retry/log on
+                        // every repaint; return to the drive list with that error.
+                        self.view_type = ExplorerView::Disks;
+                        self.drives.render(canvas,self.win_x,self.win_y,self.win_w,self.win_h,self.status_msg);
+                    }
+                } else {
+                    self.view_type = ExplorerView::Disks;
+                }
+            }
+            ExplorerView::Files => {}
+        }
+    }
+
+    /// Xu ly su kien khi o che do xem o dia / phan vung.
+    fn handle_disk_event(
+        &mut self,
+        event: InputEvent,
+        fs: &mut Vfs,
+        need_window_redraw: &mut bool,
+        _need_input_only_redraw: &mut bool,
+    ) {
+        if self.view_type==ExplorerView::Disks {
+            use crate::drive_manager::Action;
+            let action=self.drives.handle(event,self.win_x,self.win_y,self.win_w,self.win_h);
+            self.status_msg=self.drives.status;
+            match action {
+                Action::None=>{},
+                Action::Close=>self.is_visible=false,
+                Action::Ram=>{self.view_type=ExplorerView::Files;self.enter_directory(NodeId::ROOT,fs);},
+                Action::Properties(index)=>{
+                    if let Some(slot)=self.disks.iter().position(|d|d.is_some_and(|d|d.index==index)) {
+                        self.selected_disk=slot;self.load_partitions_for_disk(slot);
+                        if self.current_plan.is_some(){self.view_type=ExplorerView::DiskPartitions{disk_idx:slot};}
+                    }
+                },
+                Action::Open(drive)=>self.open_drive(drive, fs),
+            }
+            *need_window_redraw=true;
+            return;
+        }
+        if matches!(event,InputEvent::Key(_)) { self.last_disk_click = None; }
+        match event {
+            InputEvent::Key(KeyEvent::Esc) => {
+                match self.view_type {
+                    ExplorerView::DiskPartitions { .. } => {
+                        self.view_type = ExplorerView::Disks;
+                        *need_window_redraw = true;
+                    }
+                    _ => {
+                        // O man hinh Disks, Esc dong cua so Explorer (giong [Dong])
+                        self.is_visible = false;
+                        *need_window_redraw = true;
+                    }
+                }
+            }
+            InputEvent::Key(KeyEvent::Backspace) => {
+                match self.view_type {
+                    ExplorerView::DiskPartitions { .. } => {
+                        self.view_type = ExplorerView::Disks;
+                        *need_window_redraw = true;
+                        self.status_msg = "Da quay lai danh sach o dia.";
+                    }
+                    ExplorerView::Disks => {
+                        self.view_type = ExplorerView::Files;
+                        self.status_msg = "Da quay lai he thong tap tin RAM.";
+                        *need_window_redraw = true;
+                    }
+                    ExplorerView::Files => {}
+                }
+            }
+            InputEvent::Key(KeyEvent::Up) => {
+                match self.view_type {
+                    ExplorerView::Disks => {
+                        if self.selected_disk > 0 {
+                            self.selected_disk -= 1;
+                            *need_window_redraw = true;
+                        }
+                    }
+                    ExplorerView::DiskPartitions { .. } => {
+                        let plan = self.current_plan.as_ref().map_or(0, |p| p.count);
+                        if self.selected_partition > 0 {
+                            self.selected_partition -= 1;
+                            *need_window_redraw = true;
+                        } else if plan > 0 {
+                            self.selected_partition = plan - 1;
+                            *need_window_redraw = true;
+                        }
+                    }
+                    ExplorerView::Files => {}
+                }
+            }
+            InputEvent::Key(KeyEvent::Down) => {
+                match self.view_type {
+                    ExplorerView::Disks => {
+                        if self.selected_disk + 1 < self.disk_count {
+                            self.selected_disk += 1;
+                            *need_window_redraw = true;
+                        }
+                    }
+                    ExplorerView::DiskPartitions { .. } => {
+                        let plan = self.current_plan.as_ref().map_or(0, |p| p.count);
+                        if self.selected_partition + 1 < plan {
+                            self.selected_partition += 1;
+                            *need_window_redraw = true;
+                        }
+                    }
+                    ExplorerView::Files => {}
+                }
+            }
+            InputEvent::Key(KeyEvent::Enter) => {
+                match self.view_type {
+                    ExplorerView::Disks => {
+                        if self.disk_count > 0 { self.open_disk_files(fs); }
+                        *need_window_redraw = true;
+                    }
+                    ExplorerView::DiskPartitions { disk_idx: _ } => {
+                        if let Some(plan) = self.current_plan.as_ref() {
+                            if self.selected_partition < plan.count {
+                                let _upart = plan.partitions[self.selected_partition];
+                                self.status_msg = "Da chon phan vung - Nhan R de xem chi tiet.";
+                                *need_window_redraw = true;
+                            }
+                        }
+                    }
+                    ExplorerView::Files => {}
+                }
+            }
+            InputEvent::Key(KeyEvent::Char('s') | KeyEvent::Char('S')) => {
+                if self.view_type == ExplorerView::Disks {
+                    self.rescan_disks();
+                    *need_window_redraw = true;
+                }
+            }
+            InputEvent::Key(KeyEvent::Char('r') | KeyEvent::Char('R')) => {
+                match self.view_type {
+                    ExplorerView::Disks => {
+                        if self.disk_count > 0 {
+                            self.load_partitions_for_disk(self.selected_disk);
+                            self.view_type = ExplorerView::DiskPartitions {
+                                disk_idx: self.selected_disk,
+                            };
+                            *need_window_redraw = true;
+                        }
+                    }
+                    ExplorerView::DiskPartitions { .. } => {
+                        if let Some(disk_idx) = match self.view_type {
+                            ExplorerView::DiskPartitions { disk_idx } => Some(disk_idx),
+                            _ => None,
+                        } {
+                            self.load_partitions_for_disk(disk_idx);
+                            *need_window_redraw = true;
+                            self.status_msg = "Da tai lai bang phan vung.";
+                        }
+                    }
+                    ExplorerView::Files => {}
+                }
+            }
+            InputEvent::MouseLeftClick(mx, my) => {
+                match self.view_type {
+                    ExplorerView::Disks => {
+                        // Nut dong [X]
+                        let right = self.win_x + self.win_w;
+                        if (right - 28..right - 4).contains(&mx)
+                            && (self.win_y + 4..self.win_y + 28).contains(&my)
+                        {
+                            self.is_visible = false;
+                            *need_window_redraw = true;
+                            return;
+                        }
+                        // Nut [Dong]
+                        if my >= self.win_y + 39 && my <= self.win_y + 63 {
+                            if (self.win_x + 470..self.win_x + 570).contains(&mx) {
+                                self.is_visible = false;
+                                *need_window_redraw = true;
+                                return;
+                            }
+                            // Nut [He thong RAM]
+                            if (self.win_x + 341..self.win_x + 436).contains(&mx) {
+                                self.view_type = ExplorerView::Files;
+                                self.status_msg = "Da quay lai he thong tap tin RAM.";
+                                *need_window_redraw = true;
+                                return;
+                            }
+                            // Nut [Quet lai]
+                            if (self.win_x + 128..self.win_x + 228).contains(&mx) {
+                                self.rescan_disks();
+                                *need_window_redraw = true;
+                                return;
+                            }
+                            if (self.win_x + 232..self.win_x + 337).contains(&mx) && self.disk_count > 0 {
+                                self.load_partitions_for_disk(self.selected_disk);
+                                self.view_type = ExplorerView::DiskPartitions { disk_idx:self.selected_disk };
+                                self.last_disk_click = None;
+                                *need_window_redraw = true;
+                                return;
+                            }
+                        }
+                        // Click vao dong o dia
+                        let list_y = self.win_y + DISK_LIST_Y_OFFSET;
+                        if mx >= self.win_x + 14 && mx <= self.win_x + self.win_w - 14
+                            && my >= list_y + 12 && my < self.win_y + self.win_h - 50
+                        {
+                            let row = (my - (list_y + 12)) / DISK_ROW_H;
+                            if row < self.disk_count {
+                                let open = self.last_disk_click == Some(row);
+                                self.selected_disk = row;
+                                self.last_disk_click = Some(row);
+                                if open { self.open_disk_files(fs); }
+                                *need_window_redraw = true;
+                                return;
+                            }
+                        }
+                        self.last_disk_click = None;
+                    }
+                    ExplorerView::DiskPartitions { .. } => {
+                        // Nut dong [X]
+                        let right = self.win_x + self.win_w;
+                        if (right - 28..right - 4).contains(&mx)
+                            && (self.win_y + 4..self.win_y + 28).contains(&my)
+                        {
+                            self.is_visible = false;
+                            *need_window_redraw = true;
+                            return;
+                        }
+                        // Nut [Dong] / [O dia]
+                        if my >= self.win_y + 39 && my <= self.win_y + 63 {
+                            if (self.win_x + 425..self.win_x + 525).contains(&mx) {
+                                self.is_visible = false;
+                                *need_window_redraw = true;
+                                return;
+                            }
+                            if (self.win_x + 321..self.win_x + 421).contains(&mx) {
+                                self.view_type = ExplorerView::Disks;
+                                *need_window_redraw = true;
+                                return;
+                            }
+                        }
+                        // Click vao dong phan vung
+                        let list_y = self.win_y + 128;
+                        if mx >= self.win_x + 14 && mx <= self.win_x + self.win_w - 14
+                            && my >= list_y + 32
+                        {
+                            let rows = (self.win_h.saturating_sub(128 + 50 + 32) / DISK_ROW_H).max(1);
+                            let row = self.selected_partition / rows * rows + (my - (list_y + 32)) / DISK_ROW_H;
+                            if let Some(plan) = self.current_plan.as_ref() {
+                                if row < plan.count {
+                                    self.selected_partition = row;
+                                    *need_window_redraw = true;
+                                }
+                            }
+                        }
+                    }
+                    ExplorerView::Files => {}
+                }
+            }
+            InputEvent::MouseRightClick(_, _) => {
+                // Chuot phai o che o dia: hien thong tin ngan
+                match self.view_type {
+                    ExplorerView::Disks => {
+                        if self.disk_count > 0 {
+                            self.status_msg = "O dia da chon - Nhan Enter de xem phan vung.";
+                            *need_window_redraw = true;
+                        }
+                    }
+                    ExplorerView::DiskPartitions { .. } => {
+                        if let Some(plan) = self.current_plan.as_ref() {
+                            if self.selected_partition < plan.count {
+                                let p = plan.partitions[self.selected_partition];
+                                self.status_msg = match p.existing_fat32 {
+                                    true => "Phan vung FAT32 - Da dinh dang",
+                                    false => "Phan vung - Chua dinh dang",
+                                };
+                                *need_window_redraw = true;
+                            }
+                        }
+                    }
+                    ExplorerView::Files => {}
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn exec_item_menu_choice(
         &mut self,
         choice: usize,
         has_item: bool,
-        children: &[usize; MAX_NODES],
+        children: &[NodeId; MAX_NODES],
         children_count: usize,
-        fs: &mut RamFileSystem,
+        fs: &mut Vfs,
     ) {
         if has_item {
             match choice {
                 0 if children_count > 0 => {
                     let target = children[self.selected_idx];
-                    if fs.nodes[target].is_dir {
+                    if fs.stat(target).is_ok_and(|m|m.is_dir) {
                         self.enter_directory(target, fs);
-                        self.status_msg = "Da mo thu muc.";
                     } else {
-                        self.notepad = Some(EasyNotepad::open(
-                            target, fs, self.win_x, self.win_y, self.win_w, self.win_h,
-                        ));
+                        self.open_file(target, fs);
                     }
                 }
                 1 if children_count > 0 => {
-                    self.mode = AppMode::Renaming;
                     let target = children[self.selected_idx];
-                    self.input_buf = fs.nodes[target].name;
-                    self.input_len = fs.nodes[target].name_len;
-                    self.status_msg = "Dang doi ten...";
+                                    self.begin_rename(target,fs);
                 }
                 2 if children_count > 0 => {
                     let target = children[self.selected_idx];
-                    fs.delete_node(target);
-                    self.status_msg = "Da xoa thanh cong!";
+                    self.status_msg = match fs.delete_node(target) {
+                        Ok(()) => "Da xoa thanh cong!",
+                        Err(err) => err,
+                    };
                 }
                 3 => {
                     self.mode = AppMode::CreatingFile;
@@ -1427,10 +2402,7 @@ impl EasyExplorer {
                     self.input_len = def_name.len();
                     self.status_msg = "Dang nhap ten file van ban (.txt)...";
                 }
-                2 if self.current_dir != 0 => {
-                    self.enter_directory(fs.nodes[self.current_dir].parent, fs);
-                    self.status_msg = "Da quay lai thu muc cha.";
-                }
+                2 => self.go_parent(fs),
                 _ => {
                     self.status_msg = "Da lam moi danh sach.";
                 }
@@ -1448,6 +2420,7 @@ impl EasyExplorer {
         self.set_position(x, y);
         self.win_w = width;
         self.win_h = height;
+        self.drives.resize(height);
         if let Some(ref mut note) = self.notepad {
             note.win_w = width;
             note.win_h = height;

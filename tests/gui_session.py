@@ -12,10 +12,10 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class GuiSession:
-    def __init__(self, label, log_self_test=False, allow_reboot=False, cdrom=False, extra_args=()):
+    def __init__(self, label, log_self_test=False, allow_reboot=False, cdrom=False, extra_args=(), crash_self_test=False):
         self.out = ROOT / "Logs" / label
         self.out.mkdir(parents=True, exist_ok=True)
-        self.image = build_image(log_self_test=log_self_test, build_log=self.out / "build.log")
+        self.image = build_image(log_self_test=log_self_test, build_log=self.out / "build.log", crash_self_test=crash_self_test)
         self.allow_reboot = allow_reboot
         self.cdrom = cdrom
         self.extra_args = list(extra_args)

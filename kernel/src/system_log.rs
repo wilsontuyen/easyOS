@@ -1,4 +1,4 @@
-//! Read-only viewer for structured system log events retained in RAM.
+//! Viewer for the RAM log, including recovered fatal records from disk.
 use core::fmt::{self, Write};
 use crate::canvas::GuiCanvas;
 use crate::log::{self, LogLevel, LOG_CAPACITY, LOG_MSG_MAX};
@@ -179,7 +179,12 @@ impl SystemLog {
         Self::button(canvas, x + 144, y + h - 74, 120, "Next [PgDn]", false);
         Self::button(canvas, x + w - 174, y + h - 74, 158,
             if self.follow { "Follow [F]: ON" } else { "Follow [F]: OFF" }, self.follow);
-        canvas.draw_text(x + 14, y + h - 34, "RAM only - toi da 256 su kien. Home/End: dau/cuoi. Esc: dong.",
+        let retention = if crate::crash_log::available() {
+            "256 su kien RAM; co bo luu loi tren dia. Home/End: dau/cuoi. Esc: dong."
+        } else {
+            "256 su kien RAM; chua co o FAT32 Easy OS de luu loi. Esc: dong."
+        };
+        canvas.draw_text(x + 14, y + h - 34, retention,
             (0x64, 0x74, 0x8B), (0xF1, 0xF5, 0xF9));
     }
 

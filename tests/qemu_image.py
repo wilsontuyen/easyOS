@@ -11,11 +11,12 @@ import subprocess
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def build_image(context_self_test=False, build_log=None, log_self_test=False):
+def build_image(context_self_test=False, build_log=None, log_self_test=False, crash_self_test=False):
     command = ["cargo", "build", "--offline", "--message-format=json"]
     features = []
     if context_self_test: features.append("context-self-test")
     if log_self_test: features.append("log-self-test")
+    if crash_self_test: features.append("crash-self-test")
     if features: command.extend(["--features", ",".join(features)])
     if shutil.which("rtk"):
         command = ["rtk", "proxy"] + command
@@ -25,7 +26,10 @@ def build_image(context_self_test=False, build_log=None, log_self_test=False):
     if build_log:
         Path(build_log).write_text(result.stderr, encoding="utf-8")
     if result.returncode:
-        raise RuntimeError("Cargo build failed:\n" + result.stderr[-4000:])
+        messages = [json.loads(line).get("message", {})
+                    for line in result.stdout.splitlines() if line.startswith('{')]
+        errors = [m.get("rendered", "") for m in messages if m.get("level") == "error"]
+        raise RuntimeError("Cargo build failed:\n" + '\n'.join(errors)[-8000:] + result.stderr[-2000:])
     for line in result.stdout.splitlines():
         event = json.loads(line)
         if event.get("reason") == "build-script-executed":

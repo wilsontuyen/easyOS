@@ -3,7 +3,7 @@ use core::fmt::{self, Write};
 
 use crate::canvas::GuiCanvas;
 use crate::explorer::DesktopIcon;
-use crate::fs::{RamFileSystem, MAX_NODES};
+use crate::vfs::{Vfs, MAX_DIRECTORY_ENTRIES as MAX_NODES};
 use crate::log::{self, LOG_CAPACITY};
 use crate::ps2::{InputEvent, KeyEvent};
 use crate::serial_println;
@@ -130,8 +130,8 @@ impl DesktopContextMenu {
                 }
             },
             ContextTarget::Desktop => match row {
-                0 => Some(ContextAction::OpenIcon(DesktopIcon::MyComputer)),
-                1 => Some(ContextAction::OpenIcon(DesktopIcon::EasyNotepad)),
+                0 => Some(ContextAction::OpenIcon(DesktopIcon::MySystem)),
+                1 => Some(ContextAction::OpenIcon(DesktopIcon::EasyNote)),
                 2 => Some(ContextAction::OpenIcon(DesktopIcon::SystemLog)),
                 _ => Some(ContextAction::RefreshDesktop),
             },
@@ -243,8 +243,8 @@ impl DesktopContextMenu {
 
     fn icon_title(icon: DesktopIcon) -> &'static str {
         match icon {
-            DesktopIcon::MyComputer => "My Computer",
-            DesktopIcon::EasyNotepad => "Easy Notepad",
+            DesktopIcon::MySystem => "My System",
+            DesktopIcon::EasyNote => "Easy Note",
             DesktopIcon::SystemLog => "System Log",
             DesktopIcon::InstallSetup => "Easy Setup",
             DesktopIcon::None => "Desktop",
@@ -256,7 +256,7 @@ impl DesktopContextMenu {
         canvas: &mut GuiCanvas,
         screen_w: usize,
         screen_h: usize,
-        fs: &RamFileSystem,
+        fs: &Vfs,
     ) {
         let panel = (0x0F, 0x1E, 0x34);
         let white = (0xF1, 0xF5, 0xF9);
@@ -283,8 +283,8 @@ impl DesktopContextMenu {
                     "Thuoc tinh...",
                 ],
                 ContextTarget::Desktop => [
-                    "Mo My Computer",
-                    "Mo Easy Notepad",
+                    "Mo My System",
+                    "Mo Easy Note",
                     "Mo System Log",
                     "Lam moi Desktop",
                 ],
@@ -343,17 +343,17 @@ impl DesktopContextMenu {
             let card = (0xF8, 0xFA, 0xFC);
 
             match icon {
-                DesktopIcon::MyComputer => {
-                    let used = fs.nodes.iter().filter(|n| n.used).count();
-                    canvas.draw_text(px + 18, py + 48, "Loai: Trinh quan ly tap tin Easy Explorer", ink, card);
+                DesktopIcon::MySystem => {
+                    let used = fs.cached_objects();
+                    canvas.draw_text(px + 18, py + 48, "Loai: Trinh quan ly he thong Easy Explorer", ink, card);
                     canvas.draw_text(px + 18, py + 76, "Vi tri: /Root (RAM Filesystem)", sub, card);
                     line.len = 0;
                     let _ = write!(line, "Trang thai: Dang luu {}/{} doi tuong trong RAM", used, MAX_NODES);
                     canvas.draw_text(px + 18, py + 104, line.text(), sub, card);
                     canvas.draw_text(px + 18, py + 132, "Thao tac: Tao thu muc [N], Tao file [F], Xoa [D]", sub, card);
                 }
-                DesktopIcon::EasyNotepad => {
-                    canvas.draw_text(px + 18, py + 48, "Loai: Trinh soan thao van ban Easy Notepad", ink, card);
+                DesktopIcon::EasyNote => {
+                    canvas.draw_text(px + 18, py + 48, "Loai: Trinh soan thao van ban Easy Note", ink, card);
                     canvas.draw_text(px + 18, py + 76, "Dinh dang: Van ban UTF-8 (.txt)", sub, card);
                     canvas.draw_text(px + 18, py + 104, "Bo dem: Toi da 512 bytes / tap tin", sub, card);
                     canvas.draw_text(px + 18, py + 132, "Phim tat: Ctrl+S (luu), Ctrl+N (file moi)", sub, card);

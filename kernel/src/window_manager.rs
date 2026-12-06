@@ -4,7 +4,7 @@ use crate::canvas::GuiCanvas;
 use crate::context_menu::{ContextAction, ContextTarget, DesktopContextMenu};
 use crate::desktop_menu::{Command, DesktopMenu, STATUS_WIDTH, TASK_START};
 use crate::explorer::{draw_desktop, DesktopIcon, EasyExplorer, EasyNotepad};
-use crate::fs::RamFileSystem;
+use crate::vfs::{Vfs,NodeId};
 use crate::power::Action;
 use crate::ps2::{InputEvent, KeyEvent};
 use crate::system_log::SystemLog;
@@ -24,8 +24,8 @@ enum Kind {
 impl Kind {
     fn name(self) -> &'static str {
         match self {
-            Self::Explorer => "My Computer",
-            Self::Notepad => "Notepad",
+            Self::Explorer => "My System",
+            Self::Notepad => "Easy Note",
             Self::Log => "System Log",
             Self::Setup => "Easy OS Setup",
         }
@@ -102,13 +102,13 @@ impl WindowManager {
         }
     }
 
-    pub fn init(&mut self, width: usize, height: usize, fs: &mut RamFileSystem) {
+    pub fn init(&mut self, width: usize, height: usize, fs: &mut Vfs) {
         self.screen_w = width;
         self.screen_h = height;
         self.open(Kind::Explorer, None, fs);
     }
 
-    fn open(&mut self, kind: Kind, source: Option<usize>, fs: &mut RamFileSystem) {
+    fn open(&mut self, kind: Kind, source: Option<usize>, fs: &mut Vfs) {
         if kind == Kind::Setup {
             if !installer_gui::is_setup_available() {
                 return;
@@ -146,14 +146,14 @@ impl WindowManager {
                 } else {
                     let mut name = Label::new();
                     let _ = write!(name, "note{}.txt", id);
-                    let Some(file) = fs.create_file(0, name.text(), b"") else {
+                    let Some(file) = fs.create_file(NodeId::ROOT, name.text(), b"") else {
                         self.notice = "Khong du cho tao file moi.";
                         self.repaint_all = true;
                         return;
                     };
-                    Some(EasyNotepad::open(
+                    match EasyNotepad::open(
                         file, fs, app.win_x, app.win_y, app.win_w, app.win_h,
-                    ))
+                    ){Ok(note)=>Some(note),Err(err)=>{self.notice=err;self.repaint_all=true;return;}}
                 };
             }
         }
@@ -188,6 +188,9 @@ impl WindowManager {
     }
 
     fn focus(&mut self, slot: usize) {
+        if self.focused!=Some(slot) {
+            if let Some(old)=self.focused {if let Some(window)=self.windows[old].as_mut(){window.app.address.close();}}
+        }
         let window = self.windows[slot].as_mut().unwrap();
         if window.minimized {
             window.minimized = false;
@@ -254,6 +257,7 @@ impl WindowManager {
 
     fn minimize(&mut self, slot: usize) {
         let window = self.windows[slot].as_mut().unwrap();
+        window.app.address.close();
         window.minimized = true;
         crate::serial_println!("[WM] minimized id={}", window.id);
         self.focused = self.top_visible();
@@ -301,10 +305,10 @@ impl WindowManager {
         );
     }
 
-    fn launch_icon(&mut self, fs: &mut RamFileSystem) {
+    fn launch_icon(&mut self, fs: &mut Vfs) {
         match self.selected_icon {
-            DesktopIcon::MyComputer => self.open(Kind::Explorer, None, fs),
-            DesktopIcon::EasyNotepad => self.open(Kind::Notepad, None, fs),
+            DesktopIcon::MySystem => self.open(Kind::Explorer, None, fs),
+            DesktopIcon::EasyNote => self.open(Kind::Notepad, None, fs),
             DesktopIcon::SystemLog => self.open(Kind::Log, None, fs),
             DesktopIcon::InstallSetup => self.open(Kind::Setup, None, fs),
             DesktopIcon::None => {}
@@ -319,9 +323,7 @@ impl WindowManager {
     fn icon_at(mx: usize, my: usize) -> DesktopIcon {
         if (20..=116).contains(&mx) {
             match my {
-                20..=104 => DesktopIcon::MyComputer,
-                114..=198 => DesktopIcon::EasyNotepad,
-                208..=292 => DesktopIcon::SystemLog,
+                20..=104 => DesktopIcon::MySystem,
                 302..=386 if installer_gui::is_setup_available() => DesktopIcon::InstallSetup,
                 _ => DesktopIcon::None,
             }
@@ -349,11 +351,31 @@ impl WindowManager {
     pub fn handle_event(
         &mut self,
         event: InputEvent,
-        fs: &mut RamFileSystem,
+        fs: &mut Vfs,
         full: &mut bool,
         input: &mut bool,
         cursor: &mut bool,
     ) {
+        #[cfg(feature = "crash-self-test")]
+        if matches!(event, InputEvent::Key(KeyEvent::Ctrl('k'))) {
+            panic!("CRASH-SELF-TEST: deliberate panic for disk recovery test");
+        }
+        fs.clear_mount_pins();
+        for window in self.windows.iter().flatten() {
+            if window.kind==Kind::Explorer && window.app.view_type==crate::explorer::ExplorerView::Files {fs.pin_node(window.app.current_dir);}
+            if let Some(note)=&window.app.notepad {fs.pin_node(note.file_idx);}
+        }
+        if let Some(slot)=self.focused {
+            let leave=matches!(event,InputEvent::Key(KeyEvent::AltTab|KeyEvent::AltF4|KeyEvent::SystemMenu))
+                || matches!(event,InputEvent::MouseLeftClick(mx,my)|InputEvent::MouseRightClick(mx,my) if self.hit_window(mx,my)!=Some(slot));
+            let window=self.windows[slot].as_mut().unwrap();
+            if leave {window.app.address.close();}
+            if window.app.drives.modal() || (window.app.address.editing && matches!(event,InputEvent::Key(key) if !matches!(key,KeyEvent::AltTab|KeyEvent::AltF4|KeyEvent::SystemMenu))) {
+                window.app.handle_event(event,fs,full,input,cursor);
+                *full=true;
+                return;
+            }
+        }
         let (ctx_consumed, ctx_redraw, ctx_action) =
             self.ctx_menu.handle(event, self.screen_w, self.screen_h);
         if ctx_redraw {
@@ -685,8 +707,8 @@ impl WindowManager {
                 canvas.fill_rect(x, y + 4, width.saturating_sub(4), 24, background);
                 let mut label = Label::new();
                 let name = match window.kind {
-                    Kind::Explorer => "Computer",
-                    Kind::Notepad => "Notepad",
+                    Kind::Explorer => "My System",
+                    Kind::Notepad => "Easy Note",
                     Kind::Log => "Logs",
                     Kind::Setup => "Setup",
                 };
@@ -736,7 +758,7 @@ impl WindowManager {
     pub fn render_scene(
         &mut self,
         canvas: &mut GuiCanvas,
-        fs: &RamFileSystem,
+        fs: &mut Vfs,
     ) -> (usize, usize, usize, usize) {
         if self.repaint_all || self.focused.is_none() || self.menu.visible() || self.ctx_menu.visible() {
             draw_desktop(canvas, self.screen_w, self.screen_h, self.selected_icon);
@@ -773,7 +795,7 @@ impl WindowManager {
         }
     }
 
-    fn paint_window(canvas: &mut GuiCanvas, window: &mut Window, fs: &RamFileSystem) {
+    fn paint_window(canvas: &mut GuiCanvas, window: &mut Window, fs: &mut Vfs) {
         let app = &mut window.app;
         if window.restore_rect.is_none() {
             canvas.fill_rect(

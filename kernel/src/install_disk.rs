@@ -294,6 +294,9 @@ impl PartitionPlan {
             if kind == 0 || start == 0 || len == 0 {
                 continue;
             }
+            if plan.count >= MAX_PARTITIONS {
+                return Err("Nhieu phan vung: hay quan ly bang Easy Explorer. Setup khong sua bang nay.");
+            }
             if matches!(kind, 0x05 | 0x0f) {
                 let ext_base = start;
                 let ext_end = start.saturating_add(len).min(disk_sectors);
@@ -317,6 +320,9 @@ impl PartitionPlan {
                         plan.try_insert_discovered(disk, abs_start, ln, lk, &mut sector);
                     }
                     if matches!(nk, 0x05 | 0x0f) && ns > 0 {
+                        if plan.count >= MAX_PARTITIONS {
+                            return Err("Nhieu phan vung: hay quan ly bang Easy Explorer. Setup khong sua bang nay.");
+                        }
                         let next_ebr = ext_base.saturating_add(ns);
                         if next_ebr <= cur_ebr || next_ebr >= ext_end {
                             break;

@@ -17,13 +17,31 @@ def main():
         s.click(48, s.height - 16)
         menu = s.shot("system_menu")
         assert menu.tobytes() != desktop.tobytes()
+        menu_y = s.height - 32 - 6 - 214
+        # Hover opens System; crossing into the child menu keeps it open.
+        s.point(110, menu_y + 8 + 17)
+        system = s.shot("system_submenu")
+        assert system.tobytes() != menu.tobytes()
+        s.click(370, menu_y + 8 + 8 + 38 + 17)
+        viewer = max(s.windows())
+        assert s.windows()[viewer]["kind"] == "System Log"
+        s.key("esc")
+        assert viewer not in s.windows()
+        s.key("f10")
         # Clicking outside dismisses without activating the window underneath.
         s.click(s.width - 12, 12)
         s.key("f10")
         s.key("down")
+        # Clicking the Notes parent opens its submenu without launching an app.
+        before = set(s.windows())
+        s.click(110, menu_y + 8 + 38 + 17)
+        s.shot("notes_submenu")
+        assert set(s.windows()) == before
+        s.key("left")
+        s.key("right")
         s.key("ret")
         note = max(s.windows())
-        assert s.windows()[note]["kind"] == "Notepad"
+        assert s.windows()[note]["kind"] == "Easy Note"
         s.key("a")
         text = s.content(s.shot("unsaved_note"), note)
         s.key("f10")
@@ -61,8 +79,7 @@ def main():
         assert set(s.windows()) == {1}, "Restart kept old GUI state"
         # Choose Shutdown with the mouse, then confirm with the mouse.
         s.click(48, s.height - 16)
-        menu_y = s.height - 32 - 6 - 300
-        s.click(110, menu_y + 74 + 4 * 38 + 12 + 17)
+        s.click(110, menu_y + 8 + 3 * 38 + 2 * 12 + 17)
         s.shot("shutdown_after_restart")
         x, y = (s.width - 464) // 2, (s.height - 212) // 2
         s.point(x + 330, y + 174)
@@ -73,7 +90,7 @@ def main():
         log = s.log()
         assert "[POWER] Shutdown requested" in log
         assert "[KERNEL PANIC]" not in log and "[EXCEPTION #" not in log
-        print("PASS: BIOS ISO boot; menu mouse/keyboard; modal isolation, cancel and unsaved buffer; real restart; ACPI shutdown")
+        print("PASS: BIOS ISO boot; hover/click submenus, keyboard navigation and separator skipping; modal isolation, cancel and unsaved buffer; real restart; ACPI shutdown")
         print("Artifacts: " + str(s.out))
 
 

@@ -1,5 +1,5 @@
 use bootloader_api::info::{FrameBufferInfo, PixelFormat};
-use noto_sans_mono_bitmap::{get_raster, FontWeight, RasterHeight};
+use noto_sans_mono_bitmap::{get_raster, get_raster_width, FontWeight, RasterHeight};
 
 pub const MAX_BUFFER_SIZE: usize = 1920 * 1080 * 4;
 pub static mut BACK_BUFFER: [u8; MAX_BUFFER_SIZE] = [0; MAX_BUFFER_SIZE];
@@ -155,6 +155,10 @@ impl GuiCanvas {
         self.fill_rect(x + w.saturating_sub(2), y, 2, h, color);
     }
 
+    pub fn text_width(text: &str) -> usize {
+        text.chars().count() * get_raster_width(FontWeight::Regular, RasterHeight::Size16)
+    }
+
     pub fn draw_text(&mut self, x: usize, y: usize, text: &str, fg: (u8, u8, u8), bg: (u8, u8, u8)) {
         let bpp = self.info.bytes_per_pixel;
         let stride = self.info.stride;
@@ -164,7 +168,16 @@ impl GuiCanvas {
 
         let mut cur_x = x;
         for c in text.chars() {
-            let raster = get_raster(c, FontWeight::Regular, RasterHeight::Size16)
+            // Latin Extended Additional is absent from the bitmap crate. Compose
+            // Vietnamese menu glyphs from its Latin-1 letters, in the same 7x16 cell.
+            let base = match c {
+                'Ệ' => 'Ê',
+                'Ố' => 'Ô',
+                'ệ' => 'ê',
+                'ố' => 'ô',
+                _ => c,
+            };
+            let raster = get_raster(base, FontWeight::Regular, RasterHeight::Size16)
                 .or_else(|| get_raster('?', FontWeight::Regular, RasterHeight::Size16))
                 .unwrap();
 
@@ -181,6 +194,21 @@ impl GuiCanvas {
                 let row_base = py * stride * bpp;
 
                 for (col_x, &intensity) in row.iter().enumerate() {
+                    let mark = match (c, row_y, col_x) {
+                        // Dot below the baseline of E-circumflex.
+                        ('Ệ' | 'ệ', 13, 3) => 220,
+                        ('Ệ' | 'ệ', 14, 3) => 160,
+                        // Acute to the upper right of O-circumflex.
+                        ('Ố', 0, 5) => 160,
+                        ('Ố', 0, 6) => 80,
+                        ('Ố', 1, 5) => 190,
+                        ('Ố', 2, 4) => 100,
+                        ('ố', 0, 5) => 160,
+                        ('ố', 0, 6) => 80,
+                        ('ố', 1, 4) => 190,
+                        _ => 0,
+                    };
+                    let intensity = intensity.max(mark);
                     let px = cur_x + col_x;
                     let byte_offset = row_base + px * bpp;
                     if byte_offset + 3 <= self.active_len {

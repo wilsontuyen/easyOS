@@ -260,8 +260,8 @@ pub fn trace_program_exit() {
     rec.record_program_exit();
 }
 
-/// Lưu trace vào RamFileSystem (tên file được chỉ định)
-pub fn save_trace_to_fs(fs: &mut crate::fs::RamFileSystem, parent_dir: usize, file_name: &str) -> Option<usize> {
+/// Luu trace qua VFS, khong phu thuoc backend.
+pub fn save_trace_to_fs(fs: &mut crate::vfs::Vfs, parent_dir: crate::vfs::NodeId, file_name: &str) -> Option<crate::vfs::NodeId> {
     let rec = TRACE_RECORDER.lock();
     let mut buf = [0u8; 2048];
     let len = match rec.serialize(&mut buf) {
@@ -271,22 +271,21 @@ pub fn save_trace_to_fs(fs: &mut crate::fs::RamFileSystem, parent_dir: usize, fi
             return None;
         }
     };
-    if len > crate::fs::MAX_FILE_SIZE {
-        serial_println!("[TRACE LOI] Trace qua lon ({} bytes) cho file he thong ({} bytes)!",
-            len, crate::fs::MAX_FILE_SIZE);
-        return None;
-    }
     let id = fs.create_file(parent_dir, file_name, &buf[..len]);
-    serial_println!("[TRACE] Da luu {} su kien vao file '{}' ({} bytes).",
-        rec.count, file_name, len);
+    if id.is_some(){serial_println!("[TRACE] Da luu {} su kien vao file '{}' ({} bytes).",rec.count,file_name,len);}
+    else{serial_println!("[TRACE LOI] {}",fs.last_error.unwrap_or("Khong tao duoc file trace."));}
     id
 }
 
-/// Nạp trace từ RamFileSystem (theo index node)
-pub fn load_trace_from_fs(fs: &crate::fs::RamFileSystem, node_idx: usize) -> Result<TraceRecorder, &'static str> {
-    let node = &fs.nodes[node_idx];
-    if node.content_len == 0 {
+/// Nap trace bang file VFS co offset.
+pub fn load_trace_from_fs(fs: &mut crate::vfs::Vfs, node_idx: crate::vfs::NodeId) -> Result<TraceRecorder, &'static str> {
+    use crate::vfs::File;
+    let size=fs.stat(node_idx)?.size;
+    if size == 0 {
         return Err("File trong!");
     }
-    TraceRecorder::deserialize(&node.content[..node.content_len])
+    let mut data=[0;2048];if size>data.len() as u64{return Err("Trace vuot bo dem doc 2048 byte.");}
+    let mut file=fs.open(node_idx)?;let mut used=0;
+    while used<size as usize{let n=file.read(&mut data[used..size as usize])?;if n==0{return Err("Trace bi cut.");}used+=n;}
+    TraceRecorder::deserialize(&data[..used])
 }

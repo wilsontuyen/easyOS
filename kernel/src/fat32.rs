@@ -1,0 +1,840 @@
+//! Bounded FAT32 file access. All LBAs are checked against the selected partition.
+use crate::block::{BlockDevice, Sector};
+
+pub const NAME_LEN: usize = 24;
+const EOC: u32 = 0x0fff_fff8;
+const CHAIN_LIMIT: u32 = 4096;
+type Result<T> = core::result::Result<T, &'static str>;
+
+fn u16_at(b: &[u8], o: usize) -> u16 {
+    u16::from_le_bytes([b[o], b[o + 1]])
+}
+fn u32_at(b: &[u8], o: usize) -> u32 {
+    u32::from_le_bytes(b[o..o + 4].try_into().unwrap())
+}
+fn put16(b: &mut [u8], o: usize, n: u16) {
+    b[o..o + 2].copy_from_slice(&n.to_le_bytes());
+}
+fn put32(b: &mut [u8], o: usize, n: u32) {
+    b[o..o + 4].copy_from_slice(&n.to_le_bytes());
+}
+fn checksum(name: &[u8]) -> u8 {
+    name.iter()
+        .fold(0u8, |s, &b| s.rotate_right(1).wrapping_add(b))
+}
+
+/// Discover data volumes independently of the installer's minimum disk size.
+pub fn find_partition(disk: &mut impl BlockDevice) -> Result<(u32, u32)> {
+    let mut mbr = [0; 512];
+    disk.read(0, &mut mbr)?;
+    if mbr[510..] != [0x55, 0xaa] {
+        return Err("O dia chua co bang phan vung MBR.");
+    }
+    for slot in 0..4 {
+        let offset = 446 + slot * 16;
+        let kind = mbr[offset + 4];
+        let start = u32_at(&mbr, offset + 8);
+        let sectors = u32_at(&mbr, offset + 12);
+        if matches!(kind, 0x0b | 0x0c) && Volume::mount(disk, start, sectors).is_ok() {
+            return Ok((start, sectors));
+        }
+        if matches!(kind, 0x05 | 0x0f) {
+            let end = start as u64 + sectors as u64;
+            if start == 0 || end > disk.sectors() {
+                continue;
+            }
+            let mut ebr_lba = start;
+            for _ in 0..32 {
+                let mut ebr = [0; 512];
+                disk.read(ebr_lba as u64, &mut ebr)?;
+                if ebr[510..] != [0x55, 0xaa] {
+                    break;
+                }
+                let Some(first) = ebr_lba.checked_add(u32_at(&ebr, 454)) else {
+                    break;
+                };
+                let length = u32_at(&ebr, 458);
+                if matches!(ebr[450], 0x0b | 0x0c)
+                    && first > ebr_lba
+                    && first as u64 + length as u64 <= end
+                    && Volume::mount(disk, first, length).is_ok()
+                {
+                    return Ok((first, length));
+                }
+                if !matches!(ebr[466], 0x05 | 0x0f) {
+                    break;
+                }
+                let Some(next) = start.checked_add(u32_at(&ebr, 470)) else {
+                    break;
+                };
+                if next <= ebr_lba || next as u64 >= end {
+                    break;
+                }
+                ebr_lba = next;
+            }
+        }
+    }
+    Err("Khong co FAT32 hop le. Mo Thuoc tinh [R] de xem phan vung.")
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Entry {
+    pub name: [u8; NAME_LEN],
+    pub len: usize,
+    pub directory: bool,
+    pub cluster: u32,
+    pub size: u32,
+    pub parent: u32,
+    pub slot: u32,
+    pub lfn_slots: u8,
+    pub read_only: bool,
+    short: [u8; 11],
+}
+impl Entry {
+    pub fn name(&self) -> &str {
+        core::str::from_utf8(&self.name[..self.len]).unwrap_or("?")
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Volume {
+    pub start: u32,
+    sectors: u32,
+    reserved: u32,
+    fat_sectors: u32,
+    fats: u32,
+    spc: u32,
+    clusters: u32,
+    pub root: u32,
+    id: u32,
+}
+
+impl Volume {
+    pub fn mount(disk: &mut impl BlockDevice, start: u32, length: u32) -> Result<Self> {
+        if start == 0
+            || length == 0
+            || start as u64 + length as u64 > disk.sectors()
+            || start as u64 + length as u64 > 0x1000_0000
+        {
+            return Err("Phan vung vuot gioi han o dia.");
+        }
+        let mut b = [0; 512];
+        disk.read(start as u64, &mut b)?;
+        let sectors = u32_at(&b, 32);
+        let reserved = u16_at(&b, 14) as u32;
+        let fats = b[16] as u32;
+        let fat_sectors = u32_at(&b, 36);
+        let spc = b[13] as u32;
+        let overhead = reserved as u64 + fats as u64 * fat_sectors as u64;
+        if b[510..] != [0x55, 0xaa]
+            || u16_at(&b, 11) != 512
+            || !spc.is_power_of_two()
+            || spc > 128
+            || reserved == 0
+            || !(1..=2).contains(&fats)
+            || fat_sectors == 0
+            || sectors > length
+            || sectors as u64 <= overhead
+            || u16_at(&b, 17) != 0
+            || u16_at(&b, 22) != 0
+            || u16_at(&b, 40) & 0x80 != 0
+            || u16_at(&b, 42) != 0
+        {
+            return Err("BPB FAT32 khong duoc ho tro hoac bi hong.");
+        }
+        let clusters = ((sectors as u64 - overhead) / spc as u64) as u32;
+        let root = u32_at(&b, 44);
+        if !(65_525..0x0fff_fff5).contains(&clusters)
+            || (clusters as u64 + 2) * 4 > fat_sectors as u64 * 512
+            || root < 2
+            || root >= clusters + 2
+        {
+            return Err("Cau truc FAT32 khong hop le.");
+        }
+        let volume = Self {
+            start,
+            sectors,
+            reserved,
+            fat_sectors,
+            fats,
+            spc,
+            clusters,
+            root,
+            id: u32_at(&b, 67),
+        };
+        if volume.fat(disk, root)? < 2 {
+            return Err("Root FAT32 khong hop le.");
+        }
+        Ok(volume)
+    }
+
+    fn read(&self, disk: &mut impl BlockDevice, relative: u32, b: &mut Sector) -> Result<()> {
+        if relative >= self.sectors {
+            return Err("Sector nam ngoai phan vung.");
+        }
+        disk.read(self.start as u64 + relative as u64, b)
+    }
+    fn write(&self, disk: &mut impl BlockDevice, relative: u32, b: &Sector) -> Result<()> {
+        if relative >= self.sectors {
+            return Err("Sector nam ngoai phan vung.");
+        }
+        disk.write(self.start as u64 + relative as u64, b)
+    }
+    fn valid_cluster(&self, cluster: u32) -> Result<()> {
+        if (2..self.clusters + 2).contains(&cluster) {
+            Ok(())
+        } else {
+            Err("Cluster FAT32 bi hong.")
+        }
+    }
+    fn cluster_sector(&self, cluster: u32) -> Result<u32> {
+        self.valid_cluster(cluster)?;
+        Ok(self.reserved + self.fats * self.fat_sectors + (cluster - 2) * self.spc)
+    }
+    fn fat(&self, disk: &mut impl BlockDevice, cluster: u32) -> Result<u32> {
+        self.valid_cluster(cluster)?;
+        let mut b = [0; 512];
+        self.read(disk, self.reserved + cluster / 128, &mut b)?;
+        let value = u32_at(&b, (cluster % 128 * 4) as usize) & 0x0fff_ffff;
+        for copy in 1..self.fats {
+            self.read(
+                disk,
+                self.reserved + copy * self.fat_sectors + cluster / 128,
+                &mut b,
+            )?;
+            if u32_at(&b, (cluster % 128 * 4) as usize) & 0x0fff_ffff != value {
+                return Err("Hai bang FAT khong khop. Ngung ghi de bao ve du lieu.");
+            }
+        }
+        Ok(value)
+    }
+    fn set_fat(&self, disk: &mut impl BlockDevice, cluster: u32, value: u32) -> Result<()> {
+        self.valid_cluster(cluster)?;
+        self.fat(disk, cluster)?;
+        let mut b = [0; 512];
+        for copy in 0..self.fats {
+            let sector = self.reserved + copy * self.fat_sectors + cluster / 128;
+            self.read(disk, sector, &mut b)?;
+            let offset = (cluster % 128 * 4) as usize;
+            let high = u32_at(&b, offset) & 0xf000_0000;
+            put32(&mut b, offset, high | (value & 0x0fff_ffff));
+            self.write(disk, sector, &b)?;
+        }
+        Ok(())
+    }
+    fn writable(&self, disk: &mut impl BlockDevice) -> Result<()> {
+        let mut b = [0; 512];
+        self.read(disk, 0, &mut b)?;
+        if u32_at(&b, 67) != self.id
+            || u32_at(&b, 32) != self.sectors
+            || u32_at(&b, 36) != self.fat_sectors
+            || b[13] as u32 != self.spc
+        {
+            return Err("Phan vung da thay doi. Hay khoi dong lai.");
+        }
+        // Invalidate the advisory free count before allocation, including its backup.
+        let info = u16_at(&b, 48) as u32;
+        let backup = u16_at(&b, 50) as u32;
+        if info > 0 && info < self.reserved {
+            self.read(disk, info, &mut b)?;
+            if u32_at(&b, 0) == 0x4161_5252 && u32_at(&b, 484) == 0x6141_7272 {
+                put32(&mut b, 488, 0xffff_ffff);
+                put32(&mut b, 492, 0xffff_ffff);
+                self.write(disk, info, &b)?;
+                if backup > 0 && backup.checked_add(info).is_some_and(|n| n < self.reserved) {
+                    self.write(disk, backup + info, &b)?;
+                }
+            }
+        }
+        Ok(())
+    }
+    fn allocate(&self, disk: &mut impl BlockDevice) -> Result<u32> {
+        let mut b = [0; 512];
+        let mut cached_sector = u32::MAX;
+        for c in 2..self.clusters + 2 {
+            let sector = self.reserved + c / 128;
+            if cached_sector != sector {
+                self.read(disk, sector, &mut b)?;
+                cached_sector = sector;
+            }
+            if u32_at(&b, (c % 128 * 4) as usize) & 0x0fff_ffff == 0 {
+                self.fat(disk, c)?;
+                self.set_fat(disk, c, 0x0fff_ffff)?;
+                let zero = [0; 512];
+                let start = self.cluster_sector(c)?;
+                for s in 0..self.spc {
+                    self.write(disk, start + s, &zero)?;
+                }
+                return Ok(c);
+            }
+        }
+        Err("Phan vung FAT32 da het cho.")
+    }
+    fn free_chain(&self, disk: &mut impl BlockDevice, first: u32) -> Result<()> {
+        if first == 0 {
+            return Ok(());
+        }
+        let mut c = first;
+        for _ in 0..self.clusters.min(CHAIN_LIMIT) {
+            let next = self.fat(disk, c)?;
+            if next < 2 {
+                return Err("Chuoi cluster FAT32 bi hong.");
+            }
+            self.set_fat(disk, c, 0)?;
+            if next >= EOC {
+                return Ok(());
+            }
+            c = next;
+        }
+        Err("Chuoi FAT32 qua dai hoac lap.")
+    }
+    fn slot(
+        &self,
+        disk: &mut impl BlockDevice,
+        directory: u32,
+        index: u32,
+        extend: bool,
+    ) -> Result<Option<(u32, usize)>> {
+        let per_cluster = self.spc * 16;
+        let hops = index / per_cluster;
+        if hops >= self.clusters.min(CHAIN_LIMIT) {
+            return Err("Thu muc FAT32 qua lon.");
+        }
+        let mut c = directory;
+        for _ in 0..hops {
+            let mut next = self.fat(disk, c)?;
+            if next >= EOC {
+                if !extend {
+                    return Ok(None);
+                }
+                next = self.allocate(disk)?;
+                self.set_fat(disk, c, next)?;
+            }
+            c = next;
+            self.valid_cluster(c)?;
+        }
+        Ok(Some((
+            self.cluster_sector(c)? + index % per_cluster / 16,
+            (index % 16 * 32) as usize,
+        )))
+    }
+    fn raw_entry(
+        &self,
+        disk: &mut impl BlockDevice,
+        directory: u32,
+        index: u32,
+    ) -> Result<Option<[u8; 32]>> {
+        let Some((sector, offset)) = self.slot(disk, directory, index, false)? else {
+            return Ok(None);
+        };
+        let mut b = [0; 512];
+        self.read(disk, sector, &mut b)?;
+        Ok(Some(b[offset..offset + 32].try_into().unwrap()))
+    }
+    fn write_entry(
+        &self,
+        disk: &mut impl BlockDevice,
+        directory: u32,
+        index: u32,
+        entry: &[u8; 32],
+    ) -> Result<()> {
+        let (sector, offset) = self
+            .slot(disk, directory, index, true)?
+            .ok_or("Thu muc FAT32 day.")?;
+        let mut b = [0; 512];
+        self.read(disk, sector, &mut b)?;
+        b[offset..offset + 32].copy_from_slice(entry);
+        self.write(disk, sector, &b)
+    }
+
+    pub fn list(
+        &self,
+        disk: &mut impl BlockDevice,
+        directory: u32,
+        mut visit: impl FnMut(Entry) -> Result<()>,
+    ) -> Result<()> {
+        let mut lfn = [0xffffu16; 260];
+        let mut remaining = 0u8;
+        let mut count = 0u8;
+        let mut sum = 0;
+        for index in 0..4096 {
+            let Some(raw) = self.raw_entry(disk, directory, index)? else {
+                return Ok(());
+            };
+            if raw[0] == 0 {
+                return Ok(());
+            }
+            if raw[0] == 0xe5 {
+                remaining = 0;
+                count = 0;
+                continue;
+            }
+            if raw[11] == 0x0f {
+                let seq = raw[0] & 0x1f;
+                if raw[0] & 0x40 != 0 {
+                    lfn.fill(0xffff);
+                    remaining = seq;
+                    count = seq;
+                    sum = raw[13];
+                }
+                if seq == 0
+                    || seq > 20
+                    || seq != remaining
+                    || raw[13] != sum
+                    || raw[12] != 0
+                    || u16_at(&raw, 26) != 0
+                {
+                    remaining = 0;
+                    count = 0;
+                    continue;
+                }
+                for (i, offset) in [1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30]
+                    .iter()
+                    .enumerate()
+                {
+                    lfn[(seq as usize - 1) * 13 + i] = u16_at(&raw, *offset);
+                }
+                remaining -= 1;
+                continue;
+            }
+            let mut entry = Entry {
+                name: [0; NAME_LEN],
+                len: 0,
+                directory: raw[11] & 0x10 != 0,
+                cluster: ((u16_at(&raw, 20) as u32) << 16) | u16_at(&raw, 26) as u32,
+                size: u32_at(&raw, 28),
+                parent: directory,
+                slot: index,
+                lfn_slots: 0,
+                short: raw[..11].try_into().unwrap(),
+                read_only: raw[11] & 1 != 0,
+            };
+            if remaining == 0 && count != 0 && checksum(&entry.short) == sum {
+                entry.lfn_slots = count;
+                let mut fits = true;
+                for c in core::char::decode_utf16(
+                    lfn.iter().copied().take_while(|&c| c != 0 && c != 0xffff),
+                ) {
+                    let c = c.unwrap_or('?');
+                    let mut utf8 = [0; 4];
+                    let bytes = c.encode_utf8(&mut utf8).as_bytes();
+                    if entry.len + bytes.len() > NAME_LEN {
+                        fits = false;
+                        break;
+                    }
+                    entry.name[entry.len..entry.len + bytes.len()].copy_from_slice(bytes);
+                    entry.len += bytes.len();
+                }
+                if !fits {
+                    entry.len = 0;
+                }
+            }
+            remaining = 0;
+            count = 0;
+            if entry.len == 0 {
+                for (part, range) in [(0, 0..8), (1, 8..11)] {
+                    let bytes = &raw[range];
+                    let len = bytes.iter().rposition(|&c| c != b' ').map_or(0, |i| i + 1);
+                    if part == 1 && len != 0 {
+                        entry.name[entry.len] = b'.';
+                        entry.len += 1;
+                    }
+                    for &c in &bytes[..len] {
+                        let lower = raw[12] & if part == 0 { 8 } else { 16 } != 0;
+                        entry.name[entry.len] = if !c.is_ascii() {
+                            b'?'
+                        } else if lower {
+                            c.to_ascii_lowercase()
+                        } else {
+                            c
+                        };
+                        entry.len += 1;
+                    }
+                }
+            }
+            if raw[11] & 8 != 0 || raw[0] == b'.' {
+                continue;
+            }
+            if entry.directory || entry.size > 0 {
+                self.valid_cluster(entry.cluster)?;
+            }
+            visit(entry)?;
+        }
+        Err("Thu muc FAT32 vuot gioi han 4096 muc.")
+    }
+
+    pub fn read_file(
+        &self,
+        disk: &mut impl BlockDevice,
+        entry: Entry,
+        output: &mut [u8],
+    ) -> Result<usize> {
+        if entry.size as usize > output.len() {
+            return Err("Bo dem doc khong du cho toan bo tap tin.");
+        }
+        self.read_at(disk, entry, 0, output)
+    }
+
+    pub fn read_at(
+        &self,
+        disk: &mut impl BlockDevice,
+        entry: Entry,
+        offset: u64,
+        output: &mut [u8],
+    ) -> Result<usize> {
+        if entry.directory {
+            return Err("Khong the doc thu muc nhu tap tin.");
+        }
+        if offset >= entry.size as u64 || output.is_empty() {
+            return Ok(0);
+        }
+        let bytes_per_cluster = self.spc as u64 * 512;
+        let hops = offset / bytes_per_cluster;
+        if hops >= CHAIN_LIMIT as u64 {
+            return Err("Chuoi tap tin vuot gioi han backend FAT32.");
+        }
+        let mut cluster = entry.cluster;
+        for _ in 0..hops {
+            cluster = self.fat(disk, cluster)?;
+            self.valid_cluster(cluster)?;
+        }
+        let count = output.len().min((entry.size as u64 - offset) as usize);
+        let mut copied = 0;
+        let mut inside = (offset % bytes_per_cluster) as usize;
+        let mut b = [0; 512];
+        for _ in hops..CHAIN_LIMIT as u64 {
+            let start = self.cluster_sector(cluster)?;
+            while inside < bytes_per_cluster as usize && copied < count {
+                self.read(disk, start + (inside / 512) as u32, &mut b)?;
+                let position = inside % 512;
+                let n = (512 - position).min(count - copied);
+                output[copied..copied + n].copy_from_slice(&b[position..position + n]);
+                copied += n;
+                inside += n;
+            }
+            if copied == count {
+                return Ok(count);
+            }
+            cluster = self.fat(disk, cluster)?;
+            self.valid_cluster(cluster)?;
+            inside = 0;
+        }
+        Err("Chuoi tap tin FAT32 qua dai.")
+    }
+
+    /// Construct replacement data before publishing the directory entry.
+    pub fn rewrite(
+        &self,
+        disk: &mut impl BlockDevice,
+        entry: &mut Entry,
+        size: u64,
+        patch_offset: u64,
+        patch: &[u8],
+        preserve: bool,
+    ) -> Result<()> {
+        if entry.read_only {
+            return Err("Tap tin FAT32 chi cho phep doc.");
+        }
+        if entry.directory
+            || size > u32::MAX as u64
+            || size > self.spc as u64 * 512 * self.clusters.min(CHAIN_LIMIT) as u64
+        {
+            return Err("Kich thuoc vuot gioi han backend FAT32.");
+        }
+        let patch_end = patch_offset
+            .checked_add(patch.len() as u64)
+            .ok_or("Offset FAT32 bi tran.")?;
+        if patch_end > size {
+            return Err("Vung ghi vuot kich thuoc tap tin.");
+        }
+        let mut raw = self.check_entry(disk, *entry)?;
+        self.writable(disk)?;
+        let mut first = 0;
+        let mut last = 0;
+        let mut position = 0u64;
+        while position < size {
+            let cluster = self.allocate(disk)?;
+            if first == 0 {
+                first = cluster;
+            }
+            if last != 0 {
+                self.set_fat(disk, last, cluster)?;
+            }
+            last = cluster;
+            let start = self.cluster_sector(cluster)?;
+            for sector in 0..self.spc {
+                if position >= size {
+                    break;
+                }
+                let mut b = [0; 512];
+                let n = (size - position).min(512) as usize;
+                if preserve && position < entry.size as u64 {
+                    self.read_at(disk, *entry, position, &mut b[..n])?;
+                }
+                let from = position.max(patch_offset);
+                let to = (position + n as u64).min(patch_end);
+                if from < to {
+                    b[(from - position) as usize..(to - position) as usize].copy_from_slice(
+                        &patch[(from - patch_offset) as usize..(to - patch_offset) as usize],
+                    );
+                }
+                self.write(disk, start + sector, &b)?;
+                position += n as u64;
+            }
+        }
+        disk.flush()?;
+        put16(&mut raw, 20, (first >> 16) as u16);
+        put16(&mut raw, 26, first as u16);
+        put32(&mut raw, 28, size as u32);
+        self.write_entry(disk, entry.parent, entry.slot, &raw)?;
+        disk.flush()?;
+        let old = entry.cluster;
+        entry.cluster = first;
+        entry.size = size as u32;
+        self.free_chain(disk, old)?;
+        disk.flush()
+    }
+
+    fn check_entry(&self, disk: &mut impl BlockDevice, entry: Entry) -> Result<[u8; 32]> {
+        let raw = self
+            .raw_entry(disk, entry.parent, entry.slot)?
+            .ok_or("Muc FAT32 khong con ton tai.")?;
+        if raw[..11] != entry.short
+            || raw[11] & 0x10 != if entry.directory { 0x10 } else { 0 }
+            || u32_at(&raw, 28) != entry.size
+            || ((u16_at(&raw, 20) as u32) << 16 | u16_at(&raw, 26) as u32) != entry.cluster
+        {
+            return Err("Tap tin tren dia da thay doi. Hay mo lai.");
+        }
+        Ok(raw)
+    }
+    pub fn write_file(
+        &self,
+        disk: &mut impl BlockDevice,
+        entry: &mut Entry,
+        data: &[u8],
+    ) -> Result<()> {
+        self.rewrite(disk, entry, data.len() as u64, 0, data, false)
+    }
+
+    pub fn valid_name(name: &str) -> Result<()> {
+        if name.is_empty()
+            || name.len() > NAME_LEN
+            || name == "."
+            || name == ".."
+            || name.ends_with([' ', '.'])
+            || name
+                .bytes()
+                .any(|c| !c.is_ascii() || c < 32 || b"\"*/:<>?\\|".contains(&c))
+        {
+            return Err("Ten khong hop le (toi da 24 ky tu ASCII).");
+        }
+        Ok(())
+    }
+    fn alias(&self, disk: &mut impl BlockDevice, parent: u32, name: &str) -> Result<[u8; 11]> {
+        let (base, ext) = name.rsplit_once('.').unwrap_or((name, ""));
+        for number in 1..100u8 {
+            let mut alias = [b' '; 11];
+            let digits = if number < 10 { 1 } else { 2 };
+            let mut n = 0;
+            for c in base.bytes().filter(|c| c.is_ascii_alphanumeric()) {
+                if n >= 7 - digits {
+                    break;
+                }
+                alias[n] = c.to_ascii_uppercase();
+                n += 1;
+            }
+            if n == 0 {
+                alias[0] = b'_';
+                n = 1;
+            }
+            alias[n] = b'~';
+            n += 1;
+            if digits == 2 {
+                alias[n] = b'0' + number / 10;
+                n += 1;
+            }
+            alias[n] = b'0' + number % 10;
+            for (i, c) in ext
+                .bytes()
+                .filter(|c| c.is_ascii_alphanumeric())
+                .take(3)
+                .enumerate()
+            {
+                alias[8 + i] = c.to_ascii_uppercase();
+            }
+            let mut exists = false;
+            self.list(disk, parent, |e| {
+                exists |= e.short == alias;
+                Ok(())
+            })?;
+            if !exists {
+                return Ok(alias);
+            }
+        }
+        Err("Khong tao duoc ten ngan FAT32.")
+    }
+    pub fn create(
+        &self,
+        disk: &mut impl BlockDevice,
+        parent: u32,
+        name: &str,
+        directory: bool,
+    ) -> Result<Entry> {
+        Self::valid_name(name)?;
+        let mut duplicate = false;
+        self.list(disk, parent, |e| {
+            duplicate |= e.name().eq_ignore_ascii_case(name);
+            Ok(())
+        })?;
+        if duplicate {
+            return Err("Ten tap tin/thu muc da ton tai.");
+        }
+        let short = self.alias(disk, parent, name)?;
+        self.writable(disk)?;
+        let lfn_slots = name.len().div_ceil(13) as u8;
+        let needed = lfn_slots as u32 + 1;
+        let mut run = 0;
+        let mut first = 0;
+        let mut ended = false;
+        for index in 0..4096u32 {
+            let raw = self.raw_entry(disk, parent, index)?;
+            ended |= raw.is_none_or(|r| r[0] == 0);
+            let free = ended || raw.is_some_and(|r| r[0] == 0xe5);
+            if free {
+                if run == 0 {
+                    first = index;
+                }
+                run += 1;
+                if run == needed {
+                    break;
+                }
+            } else {
+                run = 0;
+            }
+        }
+        if run != needed {
+            return Err("Thu muc FAT32 day.");
+        }
+        let cluster = if directory { self.allocate(disk)? } else { 0 };
+        if directory {
+            let mut b = [0; 512];
+            b[..11].fill(b' ');
+            b[0] = b'.';
+            b[11] = 0x10;
+            put16(&mut b, 20, (cluster >> 16) as u16);
+            put16(&mut b, 26, cluster as u16);
+            b[32..43].fill(b' ');
+            b[32..34].copy_from_slice(b"..");
+            b[43] = 0x10;
+            let p = if parent == self.root { 0 } else { parent };
+            put16(&mut b, 52, (p >> 16) as u16);
+            put16(&mut b, 58, p as u16);
+            self.write(disk, self.cluster_sector(cluster)?, &b)?;
+        }
+        if ended {
+            self.write_entry(disk, parent, first + needed, &[0; 32])?;
+        }
+        for i in 0..lfn_slots {
+            let seq = lfn_slots - i;
+            let mut raw = [0xff; 32];
+            raw[0] = seq | if i == 0 { 0x40 } else { 0 };
+            raw[11] = 0x0f;
+            raw[12] = 0;
+            raw[13] = checksum(&short);
+            put16(&mut raw, 26, 0);
+            for (j, offset) in [1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30]
+                .iter()
+                .enumerate()
+            {
+                let pos = (seq as usize - 1) * 13 + j;
+                let c = if pos < name.len() {
+                    name.as_bytes()[pos] as u16
+                } else if pos == name.len() {
+                    0
+                } else {
+                    0xffff
+                };
+                put16(&mut raw, *offset, c);
+            }
+            self.write_entry(disk, parent, first + i as u32, &raw)?;
+        }
+        disk.flush()?;
+        let mut raw = [0; 32];
+        raw[..11].copy_from_slice(&short);
+        raw[11] = if directory { 0x10 } else { 0x20 };
+        put16(&mut raw, 20, (cluster >> 16) as u16);
+        put16(&mut raw, 26, cluster as u16);
+        self.write_entry(disk, parent, first + lfn_slots as u32, &raw)?;
+        disk.flush()?;
+        let mut result = Entry {
+            name: [0; NAME_LEN],
+            len: name.len(),
+            directory,
+            cluster,
+            size: 0,
+            parent,
+            slot: first + lfn_slots as u32,
+            lfn_slots,
+            short,
+            read_only: false,
+        };
+        result.name[..name.len()].copy_from_slice(name.as_bytes());
+        Ok(result)
+    }
+    pub fn remove(&self, disk: &mut impl BlockDevice, entry: Entry) -> Result<()> {
+        if entry.read_only {
+            return Err("Tap tin FAT32 chi cho phep doc.");
+        }
+        self.check_entry(disk, entry)?;
+        if entry.directory {
+            let mut not_empty = false;
+            self.list(disk, entry.cluster, |_| {
+                not_empty = true;
+                Ok(())
+            })?;
+            if not_empty {
+                return Err("Thu muc chua rong. Hay xoa noi dung truoc.");
+            }
+        }
+        self.writable(disk)?;
+        self.unlink(disk, entry)?;
+        self.free_chain(disk, entry.cluster)?;
+        disk.flush()
+    }
+    fn unlink(&self, disk: &mut impl BlockDevice, entry: Entry) -> Result<()> {
+        // Unlink first: an interrupted delete may leak space, never expose freed data.
+        for slot in (entry.slot - entry.lfn_slots as u32..=entry.slot).rev() {
+            let mut raw = self
+                .raw_entry(disk, entry.parent, slot)?
+                .ok_or("Muc FAT32 khong ton tai.")?;
+            raw[0] = 0xe5;
+            self.write_entry(disk, entry.parent, slot, &raw)?;
+        }
+        disk.flush()?;
+        Ok(())
+    }
+    pub fn rename(&self, disk: &mut impl BlockDevice, entry: Entry, name: &str) -> Result<Entry> {
+        if entry.read_only {
+            return Err("Tap tin FAT32 chi cho phep doc.");
+        }
+        self.check_entry(disk, entry)?;
+        if entry.name() == name {
+            return Ok(entry);
+        }
+        let mut replacement = self.create(disk, entry.parent, name, entry.directory)?;
+        let temporary = replacement.cluster;
+        let mut raw = self.check_entry(disk, replacement)?;
+        put16(&mut raw, 20, (entry.cluster >> 16) as u16);
+        put16(&mut raw, 26, entry.cluster as u16);
+        put32(&mut raw, 28, entry.size);
+        self.write_entry(disk, replacement.parent, replacement.slot, &raw)?;
+        disk.flush()?;
+        self.unlink(disk, entry)?;
+        self.free_chain(disk, temporary)?;
+        disk.flush()?;
+        replacement.cluster = entry.cluster;
+        replacement.size = entry.size;
+        Ok(replacement)
+    }
+}

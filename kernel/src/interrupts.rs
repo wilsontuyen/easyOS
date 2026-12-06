@@ -121,6 +121,9 @@ extern "x86-interrupt" fn double_fault_handler(
     stack_frame: InterruptStackFrame,
     error_code: u64,
 ) -> ! {
+    use crate::emergency_println as serial_println;
+    crate::crash_log::capture(format_args!("DOUBLE FAULT code={:#x} RIP={:#x} RSP={:#x}",
+        error_code, stack_frame.instruction_pointer.as_u64(), stack_frame.stack_pointer.as_u64()));
     serial_println!("!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!");
     serial_println!("!!!!!!!!!! [FATAL EXCEPTION #DF: DOUBLE FAULT] !!!!!!!!!!!!!!");
     serial_println!("!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!");
@@ -152,6 +155,9 @@ extern "x86-interrupt" fn general_protection_fault_handler(
     stack_frame: InterruptStackFrame,
     error_code: u64,
 ) {
+    use crate::emergency_println as serial_println;
+    crate::crash_log::capture(format_args!("GENERAL PROTECTION code={:#x} RIP={:#x} RSP={:#x}",
+        error_code, stack_frame.instruction_pointer.as_u64(), stack_frame.stack_pointer.as_u64()));
     serial_println!("-------------------------------------------------------------");
     serial_println!("-------- [EXCEPTION #GP: GENERAL PROTECTION FAULT] ----------");
     serial_println!("-------------------------------------------------------------");
@@ -184,6 +190,9 @@ extern "x86-interrupt" fn page_fault_handler(
     error_code: PageFaultErrorCode,
 ) {
     let fault_addr_raw = Cr2::read_raw();
+    use crate::emergency_println as serial_println;
+    crate::crash_log::capture(format_args!("PAGE FAULT code={:#x} CR2={:#x} RIP={:#x} RSP={:#x}",
+        error_code.bits(), fault_addr_raw, stack_frame.instruction_pointer.as_u64(), stack_frame.stack_pointer.as_u64()));
 
     serial_println!("-------------------------------------------------------------");
     serial_println!("--------------- [EXCEPTION #PF: PAGE FAULT] -----------------");

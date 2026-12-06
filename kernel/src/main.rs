@@ -4,7 +4,14 @@
 
 mod serial;
 mod rtc;
-mod fs;
+mod ramfs;
+mod vfs;
+mod fat32_fs;
+mod fat32;
+mod partitions;
+mod drive_manager;
+mod address_bar;
+mod clipboard;
 mod canvas;
 mod ps2;
 mod explorer;
@@ -15,6 +22,8 @@ mod timer;
 mod thread;
 mod scheduler;
 mod log;
+mod crash_record;
+mod crash_log;
 mod system_log;
 mod window_manager;
 mod acpi_power;
@@ -42,48 +51,41 @@ use crate::context::CpuContext;
 use crate::log::{log_error, log_info};
 
 use crate::canvas::{GuiCanvas, BACK_BUFFER, CURSOR_H, CURSOR_W};
-use crate::fs::{FsNode, MAX_NODES, RamFileSystem};
+use crate::vfs::{Vfs, NodeId};
 use crate::ps2::Ps2Controller;
 use crate::window_manager::WindowManager;
 
 // Keep all window buffers off the shared 16 KiB syscall stack used by the GUI.
 static mut DESKTOP: WindowManager = WindowManager::empty();
 
-// RamFileSystem chua [FsNode; 64] voi moi FsNode co content: [u8; 512]
-// => Khoang luong ~37 KB neu tao tren stack. Khai bao static voi gia tri khoi tao const
-// (toan bo du lieu o data section, khong bo nho stack) de tranh tran stack nhien gay Double Fault.
-static mut RAM_FS: RamFileSystem = RamFileSystem {
-    nodes: [FsNode::empty(); MAX_NODES],
-};
+// VFS and backend storage remain static: the GUI uses a 16 KiB syscall stack.
+static mut VFS: Vfs = Vfs::empty();
 
-fn ram_fs() -> &'static mut RamFileSystem {
-    unsafe { &mut RAM_FS }
+fn vfs() -> &'static mut Vfs {
+    unsafe { &mut *core::ptr::addr_of_mut!(VFS) }
 }
 
-fn init_ram_fs() {
+fn init_vfs() {
     unsafe {
-        RAM_FS.nodes[0].used = true;
-        RAM_FS.nodes[0].is_dir = true;
-        RAM_FS.nodes[0].set_name("Root");
-        RAM_FS.nodes[0].parent = 0;
-        let sys_id = RAM_FS.create_folder(0, "System").unwrap_or(0);
-        RAM_FS.create_folder(sys_id, "Drivers");
-        RAM_FS.create_folder(sys_id, "Boot");
-        let doc_id = RAM_FS.create_folder(0, "Documents").unwrap_or(0);
-        RAM_FS.create_file(
+        VFS.initialize();
+        let sys_id = VFS.create_folder(NodeId::ROOT, "System").unwrap_or(NodeId::ROOT);
+        VFS.create_folder(sys_id, "Drivers");
+        VFS.create_folder(sys_id, "Boot");
+        let doc_id = VFS.create_folder(NodeId::ROOT, "Documents").unwrap_or(NodeId::ROOT);
+        VFS.create_file(
             doc_id,
             "readme.txt",
-            b"Chao mung den voi MyRustOS!\nDay la trinh soan thao Easy Notepad.\nGo van ban va nhan Ctrl+S de luu lai.\nChuc ban co trai nghiem tuyet voi!",
+            b"Chao mung den voi MyRustOS!\nDay la trinh soan thao Easy Note.\nGo van ban va nhan Ctrl+S de luu lai.\nChuc ban co trai nghiem tuyet voi!",
         );
-        RAM_FS.create_file(
+        VFS.create_file(
             doc_id,
             "todo.txt",
-            b"- Nang cap GUI va Dirty-Rect\n- Them Easy Notepad\n- Ho tro phim tat Ctrl+S\n- Thu nghiem he thong file RAM",
+            b"- Nang cap GUI va Dirty-Rect\n- Them Easy Note\n- Ho tro phim tat Ctrl+S\n- Thu nghiem he thong file RAM",
         );
-        RAM_FS.create_folder(0, "Projects");
-        RAM_FS.create_folder(0, "Games");
-        RAM_FS.create_file(
-            0,
+        VFS.create_folder(NodeId::ROOT, "Projects");
+        VFS.create_folder(NodeId::ROOT, "Games");
+        VFS.create_file(
+            NodeId::ROOT,
             "welcome.txt",
             b"He dieu hanh MyRustOS (Rust Nightly no_std).\nNhan phim 'F' hoac click '+ File [F]' de tao file moi.\nNhan Enter de mo file vao Notepad!",
         );
@@ -383,7 +385,8 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
 
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
-    serial_println!("\n[KERNEL PANIC]: {}", info);
+    crash_log::capture(format_args!("PANIC: {}", info));
+    emergency_println!("\n[KERNEL PANIC]: {}", info);
     loop {
         x86_64::instructions::hlt();
     }
@@ -392,8 +395,8 @@ fn panic(info: &PanicInfo) -> ! {
 /// Chạy Easy Explorer GUI sau khi hết thread (Hướng 2).
 /// Hàm này không bao giờ trả về (vòng lặp PS/2 vô hạn).
 pub fn run_gui(boot_info: &'static mut BootInfo) -> ! {
-    // Khoi tao RAM FS (chu khong duoc goi vi PE test block o duoi switch_to_user khong bao chay)
-    init_ram_fs();
+    // Khoi tao VFS va du lieu RAMFS mac dinh.
+    init_vfs();
     #[cfg(feature = "log-self-test")]
     log::seed_viewer_test();
 
@@ -407,6 +410,7 @@ pub fn run_gui(boot_info: &'static mut BootInfo) -> ! {
         _ => None,
     };
     installer_gui::set_installer_image(installer_image);
+    crash_log::init();
 
     serial_println!("[OK] Khoi dong Easy Explorer GUI v1.4 (Desktop & Dragging)...");
 
@@ -416,7 +420,7 @@ pub fn run_gui(boot_info: &'static mut BootInfo) -> ! {
 
     let back_buf = unsafe { &mut *core::ptr::addr_of_mut!(BACK_BUFFER) };
     let mut canvas = GuiCanvas::new(vram, back_buf, info);
-    let fs = ram_fs();
+    let fs = vfs();
 
     let screen_w = canvas.info.width;
     let screen_h = canvas.info.height;

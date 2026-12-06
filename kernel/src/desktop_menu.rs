@@ -5,21 +5,29 @@ use crate::ps2::{InputEvent, KeyEvent};
 pub const TASK_START: usize = 104;
 pub const STATUS_WIDTH: usize = 240;
 const MENU_WIDTH: usize = 286;
-const LABELS_WITH_SETUP: [&str; 6] = [
-    "My Computer",
-    "Notepad",
-    "System Log",
-    "Install Easy OS",
-    "Restart",
-    "Shutdown",
+const MENU_TOP_PADDING: usize = 8;
+
+const ROWS: [MenuRow; 6] = [
+    MenuRow::Group("Hệ thống", Group::System),
+    MenuRow::Group("Tài liệu", Group::Notes),
+    MenuRow::Separator,
+    MenuRow::Item("Restart", Command::Power(Action::Restart)),
+    MenuRow::Separator,
+    MenuRow::Item("Shutdown", Command::Power(Action::Shutdown)),
 ];
-const LABELS_INSTALLED: [&str; 5] = [
-    "My Computer",
-    "Notepad",
-    "System Log",
-    "Restart",
-    "Shutdown",
+
+const SYSTEM_WITH_SETUP: [MenuRow; 3] = [
+    MenuRow::Item("My System", Command::Computer),
+    MenuRow::Item("System Log", Command::Logs),
+    MenuRow::Item("Install Easy OS", Command::Setup),
 ];
+
+const SYSTEM_INSTALLED: [MenuRow; 2] = [
+    MenuRow::Item("My System", Command::Computer),
+    MenuRow::Item("System Log", Command::Logs),
+];
+
+const NOTES: [MenuRow; 1] = [MenuRow::Item("Easy Note", Command::Notepad)];
 
 #[derive(Clone, Copy)]
 pub enum Command {
@@ -30,9 +38,46 @@ pub enum Command {
     Power(Action),
 }
 
+#[derive(Clone, Copy)]
+enum Group {
+    System,
+    Notes,
+}
+
+impl Group {
+    fn rows(self) -> &'static [MenuRow] {
+        match self {
+            Self::System if crate::installer_gui::is_setup_available() => &SYSTEM_WITH_SETUP,
+            Self::System => &SYSTEM_INSTALLED,
+            Self::Notes => &NOTES,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum MenuRow {
+    Group(&'static str, Group),
+    Item(&'static str, Command),
+    Separator,
+}
+
+impl MenuRow {
+    fn height(self) -> usize {
+        match self {
+            Self::Group(_, _) => 38,
+            Self::Item(_, _) => 38,
+            Self::Separator => 12,
+        }
+    }
+}
+
 pub struct DesktopMenu {
     open: bool,
     selected: usize,
+    submenu: Option<Group>,
+    submenu_selected: usize,
+    submenu_focused: bool,
+    last_mouse_x: usize,
     confirmation: Option<Action>,
     confirm_yes: bool,
     error: Option<&'static str>,
@@ -43,6 +88,10 @@ impl DesktopMenu {
         Self {
             open: false,
             selected: 0,
+            submenu: None,
+            submenu_selected: 0,
+            submenu_focused: false,
+            last_mouse_x: 0,
             confirmation: None,
             confirm_yes: false,
             error: None,
@@ -54,35 +103,22 @@ impl DesktopMenu {
     pub fn power_failed(&mut self, message: &'static str) {
         self.error = Some(message);
     }
-    fn has_setup() -> bool {
-        crate::installer_gui::is_setup_available()
-    }
-    fn labels() -> &'static [&'static str] {
-        if Self::has_setup() {
-            &LABELS_WITH_SETUP
-        } else {
-            &LABELS_INSTALLED
-        }
+    fn rows() -> &'static [MenuRow] {
+        &ROWS
     }
     fn menu_height() -> usize {
-        if Self::has_setup() {
-            338
-        } else {
-            300
-        }
-    }
-    fn power_start() -> usize {
-        if Self::has_setup() {
-            4
-        } else {
-            3
-        }
+        MENU_TOP_PADDING + Self::rows().iter().map(|row| row.height()).sum::<usize>() + 30
     }
     fn menu_y(height: usize) -> usize {
         height.saturating_sub(32 + 6 + Self::menu_height())
     }
+    /// Toa do y cua hang row (dem theo index trong rows, gom ca Group).
     fn row_y(y: usize, row: usize) -> usize {
-        y + 74 + row * 38 + if row >= Self::power_start() { 12 } else { 0 }
+        let mut cy = y + MENU_TOP_PADDING;
+        for i in 0..row {
+            cy += Self::rows()[i].height();
+        }
+        cy
     }
     fn dialog(width: usize, height: usize) -> (usize, usize) {
         (
@@ -90,24 +126,64 @@ impl DesktopMenu {
             height.saturating_sub(212) / 2,
         )
     }
-    fn choose(&mut self) -> Option<Command> {
+    fn submenu_rect(&self, width: usize, height: usize) -> (usize, usize, usize) {
+        let rows = self.submenu.unwrap().rows();
+        let h = MENU_TOP_PADDING * 2 + rows.iter().map(|row| row.height()).sum::<usize>();
+        let x = if 6 + MENU_WIDTH * 2 - 2 <= width {
+            6 + MENU_WIDTH - 2
+        } else {
+            width.saturating_sub(MENU_WIDTH)
+        };
+        let y =
+            Self::row_y(Self::menu_y(height), self.selected).min(height.saturating_sub(32 + 6 + h));
+        (x, y, h)
+    }
+    fn open_submenu(&mut self, group: Group, focused: bool) {
+        self.submenu = Some(group);
+        self.submenu_selected = 0;
+        self.submenu_focused = focused;
+    }
+    fn move_selection(&mut self, forward: bool) {
+        if self.submenu_focused {
+            let count = self.submenu.unwrap().rows().len();
+            self.submenu_selected =
+                (self.submenu_selected + if forward { 1 } else { count - 1 }) % count;
+            return;
+        }
+        let count = Self::rows().len();
+        loop {
+            self.selected = (self.selected + if forward { 1 } else { count - 1 }) % count;
+            if !matches!(Self::rows()[self.selected], MenuRow::Separator) {
+                break;
+            }
+        }
+        self.submenu = None;
+    }
+    fn activate(&mut self, cmd: Command) -> Option<Command> {
         self.open = false;
-        let has_setup = Self::has_setup();
-        let power_start = Self::power_start();
-        match self.selected {
-            0 => Some(Command::Computer),
-            1 => Some(Command::Notepad),
-            2 => Some(Command::Logs),
-            3 if has_setup => Some(Command::Setup),
-            index => {
-                self.confirmation = Some(if index == power_start {
-                    Action::Restart
-                } else {
-                    Action::Shutdown
-                });
-                self.confirm_yes = false;
+        self.submenu = None;
+        self.submenu_focused = false;
+        if let Command::Power(action) = cmd {
+            self.confirmation = Some(action);
+            self.confirm_yes = false;
+            None
+        } else {
+            Some(cmd)
+        }
+    }
+    fn choose(&mut self) -> Option<Command> {
+        let row = if self.submenu_focused {
+            self.submenu.unwrap().rows()[self.submenu_selected]
+        } else {
+            Self::rows()[self.selected]
+        };
+        match row {
+            MenuRow::Group(_, group) => {
+                self.open_submenu(group, true);
                 None
             }
+            MenuRow::Separator => None,
+            MenuRow::Item(_, cmd) => self.activate(cmd),
         }
     }
     pub fn handle(
@@ -160,6 +236,8 @@ impl DesktopMenu {
         if toggle {
             self.open = !self.open;
             self.selected = 0;
+            self.submenu = None;
+            self.submenu_focused = false;
             crate::serial_println!(
                 "[SYSTEM MENU] {}",
                 if self.open { "opened" } else { "closed" }
@@ -169,34 +247,111 @@ impl DesktopMenu {
         if !self.open {
             return (false, None);
         }
-        let labels = Self::labels();
+        let rows = Self::rows();
         let menu_h = Self::menu_height();
-        if self.selected >= labels.len() {
-            self.selected = labels.len() - 1;
+        if self.selected >= rows.len() {
+            self.selected = rows.len() - 1;
         }
         let y = Self::menu_y(height);
         match event {
-            InputEvent::Key(KeyEvent::Esc | KeyEvent::AltTab) => self.open = false,
-            InputEvent::Key(KeyEvent::Down) => self.selected = (self.selected + 1) % labels.len(),
-            InputEvent::Key(KeyEvent::Up) => {
-                self.selected = (self.selected + labels.len() - 1) % labels.len()
+            InputEvent::Key(KeyEvent::Esc) if self.submenu.is_some() => {
+                self.submenu = None;
+                self.submenu_focused = false;
             }
-            InputEvent::Key(KeyEvent::Home) => self.selected = 0,
-            InputEvent::Key(KeyEvent::End) => self.selected = labels.len() - 1,
+            InputEvent::Key(KeyEvent::Esc | KeyEvent::AltTab) => {
+                self.open = false;
+                self.submenu = None;
+                self.submenu_focused = false;
+            }
+            InputEvent::Key(KeyEvent::Down) => self.move_selection(true),
+            InputEvent::Key(KeyEvent::Up) => self.move_selection(false),
+            InputEvent::Key(KeyEvent::Right) => {
+                if let MenuRow::Group(_, group) = rows[self.selected] {
+                    if !self.submenu_focused {
+                        self.open_submenu(group, true);
+                    }
+                }
+            }
+            InputEvent::Key(KeyEvent::Left) => {
+                self.submenu = None;
+                self.submenu_focused = false;
+            }
+            InputEvent::Key(KeyEvent::Home) => {
+                if self.submenu_focused {
+                    self.submenu_selected = 0;
+                } else {
+                    self.selected = 0;
+                    self.submenu = None;
+                }
+            }
+            InputEvent::Key(KeyEvent::End) => {
+                if self.submenu_focused {
+                    self.submenu_selected = self.submenu.unwrap().rows().len() - 1;
+                } else {
+                    self.selected = rows.len() - 1;
+                    self.submenu = None;
+                }
+            }
             InputEvent::Key(KeyEvent::Enter) => return (true, self.choose()),
             InputEvent::MouseMove(mx, my) | InputEvent::MouseLeftClick(mx, my) => {
                 let click = matches!(event, InputEvent::MouseLeftClick(_, _));
+                let moving_toward_submenu = mx > self.last_mouse_x;
+                self.last_mouse_x = mx;
+                if let Some(group) = self.submenu {
+                    let (sx, sy, sh) = self.submenu_rect(width, height);
+                    if (sx..sx + MENU_WIDTH).contains(&mx) && (sy..sy + sh).contains(&my) {
+                        for (index, row) in group.rows().iter().enumerate() {
+                            let ry = sy + MENU_TOP_PADDING + index * 38;
+                            if (ry..ry + 34).contains(&my) {
+                                self.submenu_selected = index;
+                                self.submenu_focused = true;
+                                if click {
+                                    if let MenuRow::Item(_, cmd) = row {
+                                        return (true, self.activate(*cmd));
+                                    }
+                                }
+                            }
+                        }
+                        return (true, None);
+                    }
+                }
                 if (6..6 + MENU_WIDTH).contains(&mx) && (y..y + menu_h).contains(&my) {
-                    for row in 0..labels.len() {
-                        if (Self::row_y(y, row)..Self::row_y(y, row) + 34).contains(&my) {
+                    for row in 0..rows.len() {
+                        let ry = Self::row_y(y, row);
+                        let rh = match rows[row] {
+                            MenuRow::Group(_, _) => 34,
+                            MenuRow::Item(_, _) => 34,
+                            MenuRow::Separator => 0,
+                        };
+                        if (ry..ry + rh).contains(&my) {
+                            let changed = self.selected != row;
+                            // Keep the child open while crossing diagonally toward it.
+                            if changed && self.submenu.is_some() && moving_toward_submenu && !click
+                            {
+                                continue;
+                            }
                             self.selected = row;
-                            if click {
-                                return (true, self.choose());
+                            self.submenu_focused = false;
+                            match rows[row] {
+                                MenuRow::Group(_, group) => {
+                                    if changed || self.submenu.is_none() {
+                                        self.open_submenu(group, false);
+                                    }
+                                }
+                                MenuRow::Item(_, cmd) => {
+                                    self.submenu = None;
+                                    if click {
+                                        return (true, self.activate(cmd));
+                                    }
+                                }
+                                MenuRow::Separator => {}
                             }
                         }
                     }
                 } else if click {
                     self.open = false;
+                    self.submenu = None;
+                    self.submenu_focused = false;
                 }
             }
             _ => {}
@@ -268,7 +423,11 @@ impl DesktopMenu {
                 let out_r = ((acc_r + 8) / 16) as u8;
                 let out_g = ((acc_g + 8) / 16) as u8;
                 let out_b = ((acc_b + 8) / 16) as u8;
-                canvas.put_pixel((cx + px) as usize, (cy + py) as usize, (out_r, out_g, out_b));
+                canvas.put_pixel(
+                    (cx + px) as usize,
+                    (cy + py) as usize,
+                    (out_r, out_g, out_b),
+                );
             }
         }
     }
@@ -285,58 +444,77 @@ impl DesktopMenu {
         Self::draw_gemini_mai(canvas, 19, (y + 16) as isize, bg);
         canvas.draw_text(32, y + 8, "Easy OS", (255, 255, 255), bg);
     }
+    fn render_row(canvas: &mut GuiCanvas, x: usize, y: usize, row: MenuRow, selected: bool) {
+        let panel = (0x0F, 0x1E, 0x34);
+        let white = (0xF1, 0xF5, 0xF9);
+        let bg = if selected { (0x1E, 0x40, 0x6B) } else { panel };
+        match row {
+            MenuRow::Separator => {
+                canvas.fill_rect(x + 18, y + 5, MENU_WIDTH - 36, 1, (0x33, 0x41, 0x55));
+            }
+            MenuRow::Group(title, _) => {
+                canvas.fill_rect(x + 8, y, MENU_WIDTH - 16, 34, bg);
+                canvas.draw_text(x + 20, y + 10, title, (0xFB, 0xBF, 0x24), bg);
+                canvas.draw_text(x + MENU_WIDTH - 28, y + 10, ">", white, bg);
+            }
+            MenuRow::Item(label, cmd) => {
+                let is_shutdown = matches!(cmd, Command::Power(Action::Shutdown));
+                let accent = if is_shutdown {
+                    (0xFB, 0x71, 0x85)
+                } else if matches!(cmd, Command::Setup) {
+                    (0x34, 0xD3, 0x99)
+                } else {
+                    (0x7D, 0xD3, 0xFC)
+                };
+                canvas.fill_rect(x + 8, y, MENU_WIDTH - 16, 34, bg);
+                canvas.draw_border(x + 20, y + 10, 14, 14, accent);
+                if matches!(cmd, Command::Power(_)) {
+                    canvas.fill_rect(x + 26, y + 7, 2, 10, accent);
+                }
+                canvas.draw_text(
+                    x + 48,
+                    y + 10,
+                    label,
+                    if is_shutdown { accent } else { white },
+                    bg,
+                );
+            }
+        }
+    }
+
     pub fn render(&self, canvas: &mut GuiCanvas, width: usize, height: usize, unsaved: bool) {
         let panel = (0x0F, 0x1E, 0x34);
         let white = (0xF1, 0xF5, 0xF9);
         let muted = (0x94, 0xA3, 0xB8);
         if self.open {
-            let labels = Self::labels();
+            let rows = Self::rows();
             let menu_h = Self::menu_height();
-            let has_setup = Self::has_setup();
-            let power_start = Self::power_start();
-            let shutdown_row = labels.len() - 1;
             let y = Self::menu_y(height);
             canvas.fill_rect(10, y + 4, MENU_WIDTH, menu_h, (0x07, 0x0E, 0x18));
             canvas.fill_rect(6, y, MENU_WIDTH, menu_h, panel);
             canvas.draw_border(6, y, MENU_WIDTH, menu_h, (0x38, 0xBD, 0xF8));
             canvas.fill_rect(7, y + 1, MENU_WIDTH - 2, 3, (0x38, 0xBD, 0xF8));
-            Self::draw_gemini_mai(canvas, 27, (y + 30) as isize, panel);
-            canvas.draw_text(44, y + 20, "Easy OS", white, panel);
-            canvas.draw_text(44, y + 41, "SYSTEM MENU", muted, panel);
-            let sep_y = if has_setup { y + 222 } else { y + 184 };
-            canvas.fill_rect(20, sep_y, MENU_WIDTH - 28, 1, (0x33, 0x41, 0x55));
-            for (row, label) in labels.iter().enumerate() {
+            for (row, item) in rows.iter().enumerate() {
                 let ry = Self::row_y(y, row);
-                let bg = if row == self.selected {
-                    (0x1E, 0x40, 0x6B)
-                } else {
-                    panel
-                };
-                canvas.fill_rect(14, ry, MENU_WIDTH - 16, 34, bg);
-                let accent = if row == shutdown_row {
-                    (0xFB, 0x71, 0x85)
-                } else if has_setup && row == 3 {
-                    (0x34, 0xD3, 0x99)
-                } else {
-                    (0x7D, 0xD3, 0xFC)
-                };
-                canvas.draw_border(26, ry + 10, 14, 14, accent);
-                if row >= power_start {
-                    canvas.fill_rect(32, ry + 7, 2, 10, accent);
-                }
-                canvas.draw_text(
-                    54,
-                    ry + 10,
-                    label,
-                    if row == shutdown_row { accent } else { white },
-                    bg,
-                );
-                if row == self.selected {
-                    canvas.draw_text(264, ry + 10, ">", accent, bg);
+                Self::render_row(canvas, 6, ry, *item, row == self.selected);
+            }
+            let footer_y = y + menu_h - 30;
+            canvas.draw_text(24, footer_y, "F10 / Win: menu   Esc: dong", muted, panel);
+            if let Some(group) = self.submenu {
+                let (sx, sy, sh) = self.submenu_rect(width, height);
+                canvas.fill_rect(sx + 4, sy + 4, MENU_WIDTH, sh, (0x07, 0x0E, 0x18));
+                canvas.fill_rect(sx, sy, MENU_WIDTH, sh, panel);
+                canvas.draw_border(sx, sy, MENU_WIDTH, sh, (0x38, 0xBD, 0xF8));
+                for (index, row) in group.rows().iter().enumerate() {
+                    Self::render_row(
+                        canvas,
+                        sx,
+                        sy + MENU_TOP_PADDING + index * 38,
+                        *row,
+                        self.submenu_focused && self.submenu_selected == index,
+                    );
                 }
             }
-            let footer_y = if has_setup { y + 320 } else { y + 282 };
-            canvas.draw_text(24, footer_y, "F10 / Win: menu   Esc: dong", muted, panel);
         }
         if self.confirmation.is_some() || self.error.is_some() {
             let (x, y) = Self::dialog(width, height);
