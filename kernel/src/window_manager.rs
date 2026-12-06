@@ -13,7 +13,9 @@ use core::fmt::{self, Write};
 
 pub const MAX_WINDOWS: usize = 8;
 const TASKBAR_HEIGHT: usize = 32;
-const CLOCK_WIDTH: usize = 100;
+pub const CLOCK_WIDTH: usize = 100;
+pub const NET_ICON_WIDTH: usize = 38;
+const TRAY_WIDTH: usize = CLOCK_WIDTH + NET_ICON_WIDTH;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Kind {
@@ -84,6 +86,7 @@ pub struct WindowManager {
     power_request: Option<Action>,
     clock: crate::rtc::DateTime,
     clock_marker: u8,
+    last_tray: (bool, bool, crate::pcnet::ActivityLed),
 }
 
 impl WindowManager {
@@ -106,14 +109,15 @@ impl WindowManager {
             power_request: None,
             clock: crate::rtc::DateTime::empty(),
             clock_marker: 255,
+            last_tray: (false, false, crate::pcnet::ActivityLed::Idle),
         }
     }
 
-    pub fn init(&mut self, width: usize, height: usize, fs: &mut Vfs) {
+    pub fn init(&mut self, width: usize, height: usize, _fs: &mut Vfs) {
         self.screen_w = width;
         self.screen_h = height;
         self.clock = crate::rtc::now();
-        self.open(Kind::Explorer, None, fs);
+        self.last_tray = crate::network::tray_status();
     }
 
     fn open(&mut self, kind: Kind, source: Option<usize>, fs: &mut Vfs) {
@@ -324,7 +328,7 @@ impl WindowManager {
     }
 
     fn task_width(&self) -> usize {
-        (self.screen_w.saturating_sub(TASK_START + STATUS_WIDTH + CLOCK_WIDTH + 6) / self.count.max(1))
+        (self.screen_w.saturating_sub(TASK_START + STATUS_WIDTH + TRAY_WIDTH + 6) / self.count.max(1))
             .clamp(1, 144)
     }
 
@@ -378,7 +382,7 @@ impl WindowManager {
                 || matches!(event,InputEvent::MouseLeftClick(mx,my)|InputEvent::MouseRightClick(mx,my) if self.hit_window(mx,my)!=Some(slot));
             let window=self.windows[slot].as_mut().unwrap();
             if leave {window.app.address.close();}
-            if window.app.drives.modal() || (window.app.address.editing && matches!(event,InputEvent::Key(key) if !matches!(key,KeyEvent::AltTab|KeyEvent::AltF4|KeyEvent::SystemMenu))) {
+            if window.app.modal() || (window.app.address.editing && matches!(event,InputEvent::Key(key) if !matches!(key,KeyEvent::AltTab|KeyEvent::AltF4|KeyEvent::SystemMenu))) {
                 window.app.handle_event(event,fs,full,input,cursor);
                 *full=true;
                 return;
@@ -480,11 +484,16 @@ impl WindowManager {
                     let hovered = self.hit_window(mx, my);
                     let previous_hover = self.hovered;
                     self.hovered = hovered;
-                    // Notify the old window as well, so hover highlights clear on leaving.
+                    // Notify hovered window (or active scrollbar drag), and clear hover on others.
                     for slot in 0..MAX_WINDOWS {
-                        if Some(slot) == hovered || Some(slot) == previous_hover || Some(slot) == self.focused {
-                            if let Some(window) = self.windows[slot].as_mut() {
+                        if let Some(window) = self.windows[slot].as_mut() {
+                            if Some(slot) == hovered || window.app.is_dragging_scrollbar() {
                                 window.app.handle_event(event, fs, full, input, cursor);
+                            } else if (Some(slot) == previous_hover || Some(slot) == self.focused)
+                                && window.app.clear_all_hovers()
+                            {
+                                *full = true;
+                                self.repaint_all = true;
                             }
                         }
                     }
@@ -512,8 +521,30 @@ impl WindowManager {
             }
             InputEvent::MouseLeftClick(mx, my) => {
                 if my >= self.screen_h.saturating_sub(TASKBAR_HEIGHT) {
+                    if mx >= self.screen_w.saturating_sub(NET_ICON_WIDTH) {
+                        let slot = self
+                            .windows
+                            .iter()
+                            .position(|w| w.as_ref().map_or(false, |w| w.kind == Kind::Explorer));
+                        let slot = match slot {
+                            Some(s) => {
+                                self.focus(s);
+                                s
+                            }
+                            None => {
+                                self.open(Kind::Explorer, None, fs);
+                                self.focused.unwrap_or(0)
+                            }
+                        };
+                        if let Some(window) = self.windows[slot].as_mut() {
+                            window.app.open_my_network_pub();
+                        }
+                        self.repaint_all = true;
+                        *full = true;
+                        return;
+                    }
                     let width = self.task_width();
-                    if mx >= TASK_START && mx < self.screen_w.saturating_sub(STATUS_WIDTH + CLOCK_WIDTH) {
+                    if mx >= TASK_START && mx < self.screen_w.saturating_sub(STATUS_WIDTH + TRAY_WIDTH) {
                         let button = (mx - TASK_START) / width;
                         // Buttons use slot order, so taskbar positions remain stable while focusing.
                         if let Some(slot) = self
@@ -651,17 +682,45 @@ impl WindowManager {
         }
     }
 
-    pub fn poll_system_log(&mut self) -> bool {
+    pub fn poll_background(&mut self, mouse_x: usize, mouse_y: usize, fs: &mut Vfs) -> bool {
         let mut dirty = false;
-        for (slot, window) in self.windows.iter_mut().enumerate() {
-            if window.as_mut().map_or(false, |window| {
-                !window.minimized && window.app.poll_system_log()
-            }) {
-                dirty = true;
-                if self.focused != Some(slot) {
+        let mut pending_note_from = None;
+        let menus_open = self.menu.visible() || self.ctx_menu.visible();
+        let top_hover = if menus_open || self.dragging.is_some() {
+            None
+        } else {
+            self.hit_window(mouse_x, mouse_y)
+        };
+
+        for slot in 0..MAX_WINDOWS {
+            if let Some(window) = self.windows[slot].as_mut() {
+                if window.minimized {
+                    continue;
+                }
+                let mut win_dirty = window.app.poll_system_log();
+                if window.kind == Kind::Explorer {
+                    win_dirty |= window.app.sync_smb_state(fs);
+                    if window.app.notepad.is_some() {
+                        pending_note_from = Some(slot);
+                    }
+                }
+                if Some(slot) == top_hover {
+                    win_dirty |= window.app.poll_hover_scroll(fs);
+                } else if !window.app.is_dragging_scrollbar() && window.app.clear_all_hovers() {
+                    win_dirty = true;
                     self.repaint_all = true;
                 }
+                if win_dirty {
+                    dirty = true;
+                    if self.focused != Some(slot) {
+                        self.repaint_all = true;
+                    }
+                }
             }
+        }
+        if let Some(src_slot) = pending_note_from {
+            self.open(Kind::Notepad, Some(src_slot), fs);
+            dirty = true;
         }
         dirty
     }
@@ -691,8 +750,20 @@ impl WindowManager {
         self.repaint_all
     }
 
+    pub fn poll_net_tray(&mut self) -> bool {
+        let current = crate::network::tray_status();
+        if current == self.last_tray {
+            return false;
+        }
+        self.last_tray = current;
+        if self.ctx_menu.visible() {
+            self.repaint_all = true;
+        }
+        true
+    }
+
     pub fn render_clock_only(&self, canvas: &mut GuiCanvas) -> (usize, usize, usize, usize) {
-        let x = self.screen_w.saturating_sub(CLOCK_WIDTH);
+        let x = self.screen_w.saturating_sub(TRAY_WIDTH);
         let y = self.screen_h.saturating_sub(TASKBAR_HEIGHT);
         let bg = (0x0F, 0x17, 0x2A);
         canvas.fill_rect(x, y, CLOCK_WIDTH, TASKBAR_HEIGHT, bg);
@@ -705,6 +776,71 @@ impl WindowManager {
         canvas.draw_text(x + 20, y, time.text(), (255, 255, 255), bg);
         canvas.draw_text(x + 13, y + 16, date.text(), (0xCB, 0xD5, 0xE1), bg);
         (x, y, CLOCK_WIDTH, TASKBAR_HEIGHT)
+    }
+
+    pub fn render_net_tray_only(&self, canvas: &mut GuiCanvas) -> (usize, usize, usize, usize) {
+        let x = self.screen_w.saturating_sub(NET_ICON_WIDTH);
+        let y = self.screen_h.saturating_sub(TASKBAR_HEIGHT);
+        let bg = (0x0F, 0x17, 0x2A);
+        canvas.fill_rect(x, y, NET_ICON_WIDTH, TASKBAR_HEIGHT, bg);
+        canvas.fill_rect(x, y + 6, 1, 20, (0x33, 0x41, 0x55));
+
+        let (has_adapter, is_bound, led) = self.last_tray;
+        let bezel = if has_adapter { (0xCB, 0xD5, 0xE1) } else { (0x47, 0x55, 0x69) };
+        let stand = if has_adapter { (0x94, 0xA3, 0xB8) } else { (0x47, 0x55, 0x69) };
+        let screen = if is_bound { (0x02, 0x84, 0xC7) } else { (0x1E, 0x29, 0x3B) };
+
+        // Left computer monitor + stand
+        canvas.fill_rect(x + 3, y + 8, 11, 9, bezel);
+        canvas.fill_rect(x + 4, y + 9, 9, 7, screen);
+        if is_bound {
+            canvas.fill_rect(x + 5, y + 10, 4, 3, (0x38, 0xBD, 0xF8));
+        }
+        canvas.fill_rect(x + 7, y + 17, 3, 2, stand);
+        canvas.fill_rect(x + 5, y + 19, 7, 2, stand);
+
+        // Right computer monitor + stand
+        canvas.fill_rect(x + 25, y + 8, 11, 9, bezel);
+        canvas.fill_rect(x + 26, y + 9, 9, 7, screen);
+        if is_bound {
+            canvas.fill_rect(x + 27, y + 10, 4, 3, (0x38, 0xBD, 0xF8));
+        }
+        canvas.fill_rect(x + 29, y + 17, 3, 2, stand);
+        canvas.fill_rect(x + 27, y + 19, 7, 2, stand);
+
+        // Subtle cable connecting the two computers
+        let cable = if is_bound { (0x47, 0x55, 0x69) } else { (0x33, 0x41, 0x55) };
+        canvas.fill_rect(x + 8, y + 23, 23, 1, cable);
+        canvas.fill_rect(x + 8, y + 21, 1, 2, cable);
+        canvas.fill_rect(x + 30, y + 21, 1, 2, cable);
+
+        // Center circular LED dot between the 2 monitors (Green = TX, Blue = RX)
+        let (dot_main, dot_core) = match led {
+            crate::pcnet::ActivityLed::TxGreen => ((0x22, 0xC5, 0x5E), (0x86, 0xEF, 0xAC)),
+            crate::pcnet::ActivityLed::RxBlue => ((0x3B, 0x82, 0xF6), (0x93, 0xC5, 0xFD)),
+            crate::pcnet::ActivityLed::Idle => {
+                if is_bound {
+                    ((0x64, 0x74, 0x8B), (0x94, 0xA3, 0xB8))
+                } else {
+                    ((0x33, 0x41, 0x55), (0x47, 0x55, 0x69))
+                }
+            }
+        };
+        let cx = (x + 19) as isize;
+        let cy = (y + 13) as isize;
+        for dy in -3isize..=3 {
+            for dx in -3isize..=3 {
+                let r2 = dx * dx + dy * dy;
+                if r2 <= 2 {
+                    canvas.put_pixel((cx + dx) as usize, (cy + dy) as usize, dot_core);
+                } else if r2 <= 10 {
+                    canvas.put_pixel((cx + dx) as usize, (cy + dy) as usize, dot_main);
+                } else if r2 <= 13 {
+                    canvas.put_pixel((cx + dx) as usize, (cy + dy) as usize, (0x1E, 0x29, 0x3B));
+                }
+            }
+        }
+        (x, y, NET_ICON_WIDTH, TASKBAR_HEIGHT)
     }
 
     pub fn take_power_request(&mut self) -> Option<Action> {
@@ -844,7 +980,7 @@ impl WindowManager {
             .nth((STATUS_WIDTH - 16) / 8)
             .map_or(text.len(), |(i, _)| i);
         canvas.draw_text(
-            self.screen_w.saturating_sub(STATUS_WIDTH + CLOCK_WIDTH - 6),
+            self.screen_w.saturating_sub(STATUS_WIDTH + TRAY_WIDTH - 6),
             y + 9,
             &text[..end],
             if self.notice.is_empty() {
@@ -855,6 +991,7 @@ impl WindowManager {
             (0x0F, 0x17, 0x2A),
         );
         self.render_clock_only(canvas);
+        self.render_net_tray_only(canvas);
     }
 
     pub fn render_scene(

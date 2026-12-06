@@ -63,7 +63,7 @@ pub struct DriveManager {
     page_start: usize,
     rows: usize,
     last_click: Option<usize>,
-    scroll_drag: bool,
+    scroll: crate::scrollbar::ScrollState,
     hovered: Option<usize>,
     pane_hovered: bool,
     dialog: Option<Dialog>,
@@ -157,7 +157,7 @@ impl DriveManager {
             page_start: 0,
             rows: Self::rows(height),
             last_click: None,
-            scroll_drag: false,
+            scroll: crate::scrollbar::ScrollState::new(),
             hovered: None,
             pane_hovered: false,
             dialog: None,
@@ -226,25 +226,53 @@ impl DriveManager {
             self.status = e;
         }
     }
+    pub fn on_up(&mut self) {
+        self.scroll.on_up();
+    }
+    pub fn clear_hover(&mut self) -> bool {
+        let mut changed = self.scroll.clear_hover();
+        if self.hovered.is_some() || self.pane_hovered {
+            self.hovered = None;
+            self.pane_hovered = false;
+            changed = true;
+        }
+        changed
+    }
+    pub fn poll_hover(&mut self) -> bool {
+        if let Some(next) = self.scroll.poll_hover(self.page_start, self.total, self.rows) {
+            self.page_start = next;
+            self.last_click = None;
+            if let Err(e) = self.refresh() { self.status = e; }
+            true
+        } else {
+            false
+        }
+    }
     pub fn pointer_move(&mut self, mx: usize, my: usize, x: usize, y: usize, w: usize, h: usize) -> bool {
         let sidebar = crate::directory_tree::width(w);
         let in_pane = (x + 14 + sidebar..x + w - 14).contains(&mx)
             && (y + 112..y + h - 50).contains(&my);
-        if self.scroll_drag {
-            let start = crate::scrollbar::position(my, y + 114, h - 166, self.total, self.rows);
-            let pane_changed = self.pane_hovered != in_pane;
-            self.pane_hovered = in_pane;
-            if start == self.page_start { return pane_changed; }
+        let sb_x = x + w.saturating_sub(29);
+        let (moved, hover_changed) = self.scroll.on_move(
+            mx, my, sb_x, y + 114, h.saturating_sub(166), self.page_start, self.total, self.rows,
+        );
+        if let Some(start) = moved {
             self.page_start = start;
+            self.pane_hovered = in_pane;
             if let Err(e) = self.refresh() { self.status = e; }
             return true;
         }
-        let hovered = if (x + 14 + sidebar..x + w - 30).contains(&mx)
+        if self.scroll.dragging {
+            let pane_changed = self.pane_hovered != in_pane;
+            self.pane_hovered = in_pane;
+            return pane_changed || hover_changed;
+        }
+        let hovered = if (x + 14 + sidebar..sb_x.saturating_sub(1)).contains(&mx)
             && (y + 124..y + h - 50).contains(&my) {
             let index = self.page_start + (my - y - 124) / H;
             (index < self.total && index < self.page_start + self.rows).then_some(index)
         } else { None };
-        let changed = self.hovered != hovered || self.pane_hovered != in_pane;
+        let changed = self.hovered != hovered || self.pane_hovered != in_pane || hover_changed;
         self.hovered = hovered;
         self.pane_hovered = in_pane;
         changed
@@ -434,7 +462,7 @@ impl DriveManager {
             return Action::None;
         }
         match event {
-            InputEvent::MouseLeftUp(_, _) => { self.scroll_drag = false; }
+            InputEvent::MouseLeftUp(_, _) => { self.scroll.on_up(); }
             InputEvent::MouseMove(mx, my) => {
                 self.pointer_move(mx,my,x,y,w,h);
             }
@@ -487,12 +515,13 @@ impl DriveManager {
                 ))
             }
             InputEvent::MouseLeftClick(mx, my) => {
-                if (x + w - 28..x + w - 16).contains(&mx)
-                    && (y + 114..y + h - 52).contains(&my) {
-                    self.scroll_drag = true;
-                    let start = crate::scrollbar::position(my, y + 114, h - 166, self.total, self.rows);
+                let sb_x = x + w.saturating_sub(29);
+                if let Some(start) = self.scroll.on_click(
+                    mx, my, sb_x, y + 114, h.saturating_sub(166), self.page_start, self.total, self.rows,
+                ) {
                     self.page_start = start;
                     self.hovered = None;
+                    self.last_click = None;
                     if let Err(e) = self.refresh() { self.status = e; }
                     return Action::None;
                 }
@@ -600,7 +629,7 @@ impl DriveManager {
             }
         }
         let sidebar = crate::directory_tree::width(w);
-        let pane_border = if self.pane_hovered || self.scroll_drag {
+        let pane_border = if self.pane_hovered || self.scroll.active() {
             (0x3B, 0x82, 0xF6)
         } else {
             (0xCB, 0xD5, 0xE1)
@@ -644,8 +673,8 @@ impl DriveManager {
                 canvas.draw_text(x + 58 + sidebar, ry + 28, info.text(), fg, row_bg);
             }
         }
-        crate::scrollbar::draw(canvas, x + w - 28, y + 114, h - 166,
-            self.page_start, self.total, self.rows);
+        crate::scrollbar::draw_with_state(canvas, x + w.saturating_sub(29), y + 114, h.saturating_sub(166),
+            self.page_start, self.total, self.rows, self.scroll.hover);
         canvas.fill_rect(x + 2, y + h - 36, w - 4, 34, (0xE2, 0xE8, 0xF0));
         canvas.draw_text(x + 14, y + h - 27, status, ink, (0xE2, 0xE8, 0xF0));
     }

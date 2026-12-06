@@ -5,13 +5,80 @@ use crate::{
 };
 use core::{
     fmt::{self, Write},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
 };
 use spin::Mutex;
 use x86_64::structures::paging::OffsetPageTable;
 
 pub const MAX_PEERS: usize = 32;
 static NET_GENERATION: AtomicU64 = AtomicU64::new(1);
+static HAS_ADAPTER: AtomicBool = AtomicBool::new(false);
+static IS_BOUND: AtomicBool = AtomicBool::new(false);
+static SMB: Mutex<crate::smb::SmbClient> = Mutex::new(crate::smb::SmbClient::new());
+
+pub fn smb_request_shares(ip: [u8; 4]) {
+    SMB.lock().request_shares(ip, crate::timer::ticks());
+    bump_generation();
+}
+
+pub fn smb_request_dir(ip: [u8; 4], share: &str, subpath: &str) {
+    SMB.lock().request_dir(ip, share, subpath, crate::timer::ticks());
+    bump_generation();
+}
+
+pub fn smb_request_file(ip: [u8; 4], share: &str, subpath: &str) {
+    SMB.lock().request_file(ip, share, subpath, crate::timer::ticks());
+    bump_generation();
+}
+
+pub fn smb_save_credentials(ip: [u8; 4], user: &str, pass: &str) {
+    SMB.lock().save_credentials(ip, user, pass);
+}
+
+pub fn smb_cancel() {
+    SMB.lock().cancel();
+}
+
+pub fn smb_status() -> crate::smb::SmbStatus {
+    SMB.lock().status()
+}
+
+pub fn smb_target_ip() -> [u8; 4] {
+    SMB.lock().target_ip()
+}
+
+pub fn smb_share_count() -> usize {
+    SMB.lock().share_count
+}
+
+pub fn smb_share_at(idx: usize) -> Option<crate::smb::ShareEntry> {
+    let smb = SMB.lock();
+    (idx < smb.share_count).then(|| smb.shares[idx])
+}
+
+pub fn smb_entry_count() -> usize {
+    SMB.lock().entry_count
+}
+
+pub fn smb_entry_at(idx: usize) -> Option<crate::smb::RemoteDirEntry> {
+    let smb = SMB.lock();
+    (idx < smb.entry_count).then(|| smb.entries[idx])
+}
+
+pub fn smb_file_data(out: &mut [u8]) -> usize {
+    let smb = SMB.lock();
+    let n = smb.file_len.min(out.len());
+    out[..n].copy_from_slice(&smb.file_data[..n]);
+    n
+}
+
+pub fn tray_status() -> (bool, bool, crate::pcnet::ActivityLed) {
+    (
+        HAS_ADAPTER.load(Ordering::Relaxed),
+        IS_BOUND.load(Ordering::Relaxed),
+        crate::pcnet::activity_led(),
+    )
+}
 
 pub fn generation() -> u64 {
     NET_GENERATION.load(Ordering::Relaxed)
@@ -33,6 +100,7 @@ struct State {
     discovery_ticks: u32,
     discovery_id: u32,
     mask: [u8; 4],
+    router: [u8; 4],
     scan_cursor: u16,
     scan_poll_div: u8,
     last_second: Option<u32>,
@@ -51,6 +119,7 @@ static STATE: Mutex<State> = Mutex::new(State {
     discovery_ticks: 30,
     discovery_id: 0,
     mask: [0; 4],
+    router: [0; 4],
     scan_cursor: 0,
     scan_poll_div: 0,
     last_second: None,
@@ -90,6 +159,7 @@ pub fn init(mapper: &OffsetPageTable<'_>) {
                 ^ 0x45535901;
             state.card = Some(card);
             state.ticks = 4;
+            HAS_ADAPTER.store(true, Ordering::Relaxed);
             info(format_args!(
                 "PCnet ready MAC {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
                 m[0], m[1], m[2], m[3], m[4], m[5]
@@ -167,6 +237,7 @@ pub fn poll(now: Option<crate::rtc::DateTime>) -> bool {
         discovery_ticks,
         discovery_id,
         mask,
+        router,
         scan_cursor,
         scan_poll_div,
         last_second,
@@ -174,8 +245,17 @@ pub fn poll(now: Option<crate::rtc::DateTime>) -> bool {
         peer_count,
     } = &mut *state;
     let Some(card) = card else {
+        let mut smb = SMB.lock();
+        if smb.is_busy() {
+            let (_, smb_changed) = smb.poll_tx([0; 6], None, [0; 4], [0; 4], tx, crate::timer::ticks());
+            if smb_changed {
+                bump_generation();
+            }
+            return smb_changed;
+        }
         return false;
     };
+    let now_tick = crate::timer::ticks();
     let mut changed = false;
     if let Some(t) = now {
         let second = t.hour as u32 * 3600 + t.minute as u32 * 60 + t.second as u32;
@@ -190,6 +270,7 @@ pub fn poll(now: Option<crate::rtc::DateTime>) -> bool {
             *lease = lease.saturating_sub(elapsed);
             if *lease == 0 {
                 *bound = None;
+                IS_BOUND.store(false, Ordering::Relaxed);
                 *offered = None;
                 *ticks = 4;
                 *peer_count = 0;
@@ -207,6 +288,18 @@ pub fn poll(now: Option<crate::rtc::DateTime>) -> bool {
         if n == 0 {
             continue;
         }
+        if let Some(ip) = *bound {
+            let mut smb = SMB.lock();
+            if smb.is_busy() {
+                let (smb_tx, smb_changed) = smb.on_frame(&rx[..n], card.mac, ip, tx, now_tick);
+                if let Some(tx_len) = smb_tx {
+                    let _ = card.send(&tx[..tx_len]);
+                }
+                if smb_changed {
+                    changed = true;
+                }
+            }
+        }
         if let Some(reply) = netwire::dhcp_reply(&rx[..n], card.mac, *xid) {
             if reply.kind == 2 && bound.is_none() && offered.is_none() {
                 *offered = Some((reply.ip, reply.server));
@@ -222,8 +315,10 @@ pub fn poll(now: Option<crate::rtc::DateTime>) -> bool {
                 && reply.lease > 0
             {
                 *bound = Some(reply.ip);
+                IS_BOUND.store(true, Ordering::Relaxed);
                 *lease = reply.lease.min(86400);
                 *mask = reply.mask;
+                *router = reply.router;
                 *scan_cursor = 0;
                 *discovery_ticks = 30;
                 changed = true;
@@ -242,6 +337,7 @@ pub fn poll(now: Option<crate::rtc::DateTime>) -> bool {
                     changed = true;
                 }
                 *bound = None;
+                IS_BOUND.store(false, Ordering::Relaxed);
                 *offered = None;
                 *ticks = 0;
                 crate::log::log_warn("Network DHCP NAK; restarting discovery");
@@ -286,7 +382,19 @@ pub fn poll(now: Option<crate::rtc::DateTime>) -> bool {
         }
     }
     if let Some(ip) = *bound {
-        if *discovery_ticks >= 30 {
+        let smb_busy = {
+            let mut smb = SMB.lock();
+            let (smb_tx, smb_changed) =
+                smb.poll_tx(card.mac, Some(ip), *mask, *router, tx, now_tick);
+            if let Some(tx_len) = smb_tx {
+                let _ = card.send(&tx[..tx_len]);
+            }
+            if smb_changed {
+                changed = true;
+            }
+            smb.is_busy()
+        };
+        if !smb_busy && *discovery_ticks >= 30 {
             *discovery_id = discovery_id.wrapping_add(1);
             let n = crate::discovery::wsd_probe(tx, card.mac, ip, *discovery_id);
             let _ = card.send(&tx[..n]);
@@ -298,7 +406,7 @@ pub fn poll(now: Option<crate::rtc::DateTime>) -> bool {
             *scan_poll_div = 6;
             crate::serial_println!("[NET] LAN discovery: WSD Probe + NBSTAT query");
         }
-        if *scan_cursor < 254 && *mask != [0;4] {
+        if !smb_busy && *scan_cursor < 254 && *mask != [0;4] {
             *scan_poll_div = scan_poll_div.saturating_add(1);
             if *scan_poll_div >= 6 || now.is_some() {
                 *scan_poll_div = 0;

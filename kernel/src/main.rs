@@ -35,6 +35,7 @@ mod acpi_power;
 mod power;
 mod scrollbar;
 mod discovery;
+mod smb;
 mod desktop_menu;
 mod context_menu;
 mod block;
@@ -447,6 +448,7 @@ pub fn run_gui(boot_info: &'static mut BootInfo) -> ! {
     let mut need_window_redraw = false;
     let mut need_input_only_redraw = false;
     let mut need_clock_redraw = false;
+    let mut need_net_tray_redraw = false;
     let mut need_cursor_redraw = false;
 
     loop {
@@ -465,7 +467,8 @@ pub fn run_gui(boot_info: &'static mut BootInfo) -> ! {
 
         let clock_changed = explorer.poll_clock();
         let net_changed = network::poll(clock_changed.then(|| explorer.clock()));
-        if explorer.poll_system_log() || net_changed {
+        let tray_changed = explorer.poll_net_tray();
+        if explorer.poll_background(ps2.mouse_x, ps2.mouse_y, fs) || net_changed {
             need_window_redraw = true;
         }
         if clock_changed {
@@ -473,6 +476,13 @@ pub fn run_gui(boot_info: &'static mut BootInfo) -> ! {
                 need_window_redraw = true;
             } else {
                 need_clock_redraw = true;
+            }
+        }
+        if tray_changed {
+            if explorer.needs_full_repaint() {
+                need_window_redraw = true;
+            } else {
+                need_net_tray_redraw = true;
             }
         }
 
@@ -484,6 +494,7 @@ pub fn run_gui(boot_info: &'static mut BootInfo) -> ! {
             && !need_window_redraw
             && !need_input_only_redraw
             && !need_clock_redraw
+            && !need_net_tray_redraw
             && !need_cursor_redraw
         {
             unsafe { x86_64::instructions::interrupts::enable(); }
@@ -497,17 +508,20 @@ pub fn run_gui(boot_info: &'static mut BootInfo) -> ! {
             x86_64::instructions::interrupts::without_interrupts(|| {
                 let old_cur = canvas.restore_cursor_bg();
                 let (dx, dy, dw, dh) = explorer.render_scene(&mut canvas, fs);
-                let clock_rect = if need_clock_redraw && (dx, dy, dw, dh) != (0, 0, screen_w, screen_h) {
-                    Some(explorer.render_clock_only(&mut canvas))
-                } else {
-                    None
-                };
+                let full_scene = (dx, dy, dw, dh) == (0, 0, screen_w, screen_h);
+                let clock_rect = (need_clock_redraw && !full_scene)
+                    .then(|| explorer.render_clock_only(&mut canvas));
+                let tray_rect = (need_net_tray_redraw && !full_scene)
+                    .then(|| explorer.render_net_tray_only(&mut canvas));
                 canvas.draw_cursor(ps2.mouse_x, ps2.mouse_y);
 
                 // Copy vung thay doi len VRAM (Dirty-Rect)
                 canvas.present_rect(dx, dy, dw, dh);
                 if let Some((cx, cy, cw, ch)) = clock_rect {
                     canvas.present_rect(cx, cy, cw, ch);
+                }
+                if let Some((nx, ny, nw, nh)) = tray_rect {
+                    canvas.present_rect(nx, ny, nw, nh);
                 }
                 if let Some((ox, oy)) = old_cur {
                     canvas.present_rect(ox, oy, CURSOR_W, CURSOR_H);
@@ -517,6 +531,7 @@ pub fn run_gui(boot_info: &'static mut BootInfo) -> ! {
             need_window_redraw = false;
             need_input_only_redraw = false;
             need_clock_redraw = false;
+            need_net_tray_redraw = false;
             need_cursor_redraw = false;
         } else if need_input_only_redraw {
             // CHI ve lai dung o nhap chu hoac khung van ban khi dang go phim!
@@ -524,11 +539,15 @@ pub fn run_gui(boot_info: &'static mut BootInfo) -> ! {
                 let old_cur = canvas.restore_cursor_bg();
                 let (bx, by, bw, bh) = explorer.render_dialog_input_only(&mut canvas);
                 let clock_rect = need_clock_redraw.then(|| explorer.render_clock_only(&mut canvas));
+                let tray_rect = need_net_tray_redraw.then(|| explorer.render_net_tray_only(&mut canvas));
                 canvas.draw_cursor(ps2.mouse_x, ps2.mouse_y);
 
                 canvas.present_rect(bx, by, bw, bh);
                 if let Some((cx, cy, cw, ch)) = clock_rect {
                     canvas.present_rect(cx, cy, cw, ch);
+                }
+                if let Some((nx, ny, nw, nh)) = tray_rect {
+                    canvas.present_rect(nx, ny, nw, nh);
                 }
                 if let Some((ox, oy)) = old_cur {
                     canvas.present_rect(ox, oy, CURSOR_W, CURSOR_H);
@@ -537,19 +556,27 @@ pub fn run_gui(boot_info: &'static mut BootInfo) -> ! {
             });
             need_input_only_redraw = false;
             need_clock_redraw = false;
+            need_net_tray_redraw = false;
             need_cursor_redraw = false;
-        } else if need_clock_redraw {
+        } else if need_clock_redraw || need_net_tray_redraw {
             x86_64::instructions::interrupts::without_interrupts(|| {
                 let old_cur = canvas.restore_cursor_bg();
-                let (cx, cy, cw, ch) = explorer.render_clock_only(&mut canvas);
+                let clock_rect = need_clock_redraw.then(|| explorer.render_clock_only(&mut canvas));
+                let tray_rect = need_net_tray_redraw.then(|| explorer.render_net_tray_only(&mut canvas));
                 canvas.draw_cursor(ps2.mouse_x, ps2.mouse_y);
-                canvas.present_rect(cx, cy, cw, ch);
+                if let Some((cx, cy, cw, ch)) = clock_rect {
+                    canvas.present_rect(cx, cy, cw, ch);
+                }
+                if let Some((nx, ny, nw, nh)) = tray_rect {
+                    canvas.present_rect(nx, ny, nw, nh);
+                }
                 if let Some((ox, oy)) = old_cur {
                     canvas.present_rect(ox, oy, CURSOR_W, CURSOR_H);
                 }
                 canvas.present_rect(ps2.mouse_x, ps2.mouse_y, CURSOR_W, CURSOR_H);
             });
             need_clock_redraw = false;
+            need_net_tray_redraw = false;
             need_cursor_redraw = false;
         } else if need_cursor_redraw {
             // CHI copy dung 2 mienh 12x19 pixel khi di chuot!

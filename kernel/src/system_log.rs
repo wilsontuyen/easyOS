@@ -23,12 +23,19 @@ pub struct SystemLog {
     offset: usize,
     follow: bool,
     seen_revision: u64,
+    scroll: crate::scrollbar::ScrollState,
 }
 
 impl SystemLog {
     pub fn new() -> Self {
         log::log_info("System Log viewer opened");
-        Self { filter: None, offset: 0, follow: true, seen_revision: u64::MAX }
+        Self {
+            filter: None,
+            offset: 0,
+            follow: true,
+            seen_revision: u64::MAX,
+            scroll: crate::scrollbar::ScrollState::new(),
+        }
     }
 
     fn columns(width: usize) -> usize { (width.saturating_sub(326) / 9).max(1) }
@@ -80,8 +87,56 @@ impl SystemLog {
         self.offset = 0;
     }
 
+    pub fn handle_up(&mut self) {
+        self.scroll.on_up();
+    }
+
+    pub fn clear_hover(&mut self) -> bool {
+        self.scroll.clear_hover()
+    }
+
+    pub fn poll_hover(&mut self, w: usize, h: usize) -> bool {
+        let rows = Self::rows(w, h);
+        let mut page = const { log::LogPage::empty() };
+        log::read_page(self.filter, self.offset, rows, self.follow, &mut page);
+        if let Some(next) = self.scroll.poll_hover(page.start, page.matching, rows) {
+            self.follow = false;
+            self.offset = next;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn handle_move(&mut self, mx: usize, my: usize, x: usize, y: usize, w: usize, h: usize) -> bool {
+        let rows = Self::rows(w, h);
+        let mut page = const { log::LogPage::empty() };
+        log::read_page(self.filter, self.offset, rows, self.follow, &mut page);
+        let sb_x = x + w.saturating_sub(29);
+        let (moved, hover_changed) = self.scroll.on_move(
+            mx, my, sb_x, y + 104, h.saturating_sub(196), page.start, page.matching, rows,
+        );
+        if let Some(next) = moved {
+            self.follow = false;
+            self.offset = next;
+            return true;
+        }
+        hover_changed
+    }
+
     pub fn handle_click(&mut self, mx: usize, my: usize, x: usize, y: usize, w: usize, h: usize) -> bool {
         if mx < x || my < y || mx >= x + w || my >= y + h { return false; }
+        let rows = Self::rows(w, h);
+        let mut page = const { log::LogPage::empty() };
+        log::read_page(self.filter, self.offset, rows, self.follow, &mut page);
+        let sb_x = x + w.saturating_sub(29);
+        if let Some(next) = self.scroll.on_click(
+            mx, my, sb_x, y + 104, h.saturating_sub(196), page.start, page.matching, rows,
+        ) {
+            self.follow = false;
+            self.offset = next;
+            return false;
+        }
         let (rx, ry) = (mx - x, my - y);
         let key = if rx >= w.saturating_sub(28) && ry >= 5 && ry <= 27 {
             Some(KeyEvent::Esc)
@@ -147,7 +202,7 @@ impl SystemLog {
         for (index, entry) in page.entries[..page.count].iter().enumerate() {
             let row_y = y + 132 + index * Self::row_height(w);
             let background = if index % 2 == 0 { (0xF8, 0xFA, 0xFC) } else { white };
-            canvas.fill_rect(x + 18, row_y - 4, w - 36, Self::row_height(w), background);
+            canvas.fill_rect(x + 18, row_y - 4, w.saturating_sub(48), Self::row_height(w), background);
             let mut ts = Label::new();
             let t = entry.timestamp;
             let _ = write!(
@@ -175,6 +230,16 @@ impl SystemLog {
                 line += 1;
             }
         }
+        crate::scrollbar::draw_with_state(
+            canvas,
+            x + w.saturating_sub(29),
+            y + 104,
+            h.saturating_sub(196),
+            self.offset,
+            page.matching,
+            rows,
+            self.scroll.hover,
+        );
         Self::button(canvas, x + 14, y + h - 74, 120, "Prev [PgUp]", false);
         Self::button(canvas, x + 144, y + h - 74, 120, "Next [PgDn]", false);
         Self::button(canvas, x + w - 174, y + h - 74, 158,

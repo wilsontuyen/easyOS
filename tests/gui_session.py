@@ -192,7 +192,7 @@ class GuiSession:
         time.sleep(0.7)
         windows = self.windows()
         ordered = sorted(windows, key=lambda key: windows[key]["slot"])
-        width = min(144, max(1, (self.width - 104 - 340 - 6) // len(ordered)))
+        width = min(144, max(1, (self.width - 104 - 378 - 6) // len(ordered)))
         self.click(104 + ordered.index(ident) * width + width // 2, self.height - 16)
         deadline = time.monotonic() + 10
         while True:

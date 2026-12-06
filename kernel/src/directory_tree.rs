@@ -87,6 +87,7 @@ pub enum Action {
     Consumed,
     Disks,
     Network(Option<u8>),
+    OpenPeer(u8),
     Open(NodeId),
     OpenDrive(DriveRef),
     ExpandDrive(DriveRef),
@@ -107,7 +108,8 @@ pub struct DirectoryTree {
     start: usize,
     hovered: Option<usize>,
     pane_hovered: bool,
-    scroll_drag: bool,
+    scroll: crate::scrollbar::ScrollState,
+    last_peer_click: Option<u8>,
     last_selected: Option<Option<NodeId>>,
     last_vfs_gen: u64,
     last_drive_epoch: u64,
@@ -133,7 +135,8 @@ impl DirectoryTree {
             start: 0,
             hovered: None,
             pane_hovered: false,
-            scroll_drag: false,
+            scroll: crate::scrollbar::ScrollState::new(),
+            last_peer_click: None,
             last_selected: None,
             last_vfs_gen: 0,
             last_drive_epoch: 0,
@@ -148,7 +151,28 @@ impl DirectoryTree {
     }
 
     pub fn pointer_up(&mut self) {
-        self.scroll_drag = false;
+        self.scroll.on_up();
+    }
+
+    pub fn clear_hover(&mut self) -> bool {
+        let mut changed = self.scroll.clear_hover();
+        if self.hovered.is_some() || self.pane_hovered {
+            self.hovered = None;
+            self.pane_hovered = false;
+            changed = true;
+        }
+        changed
+    }
+
+    pub fn poll_hover(&mut self, win_h: usize) -> bool {
+        let rows = Self::page_rows(win_h);
+        if let Some(next) = self.scroll.poll_hover(self.start, self.total, rows) {
+            self.start = next;
+            self.dirty = true;
+            true
+        } else {
+            false
+        }
     }
 
     pub fn pointer_move(
@@ -167,18 +191,22 @@ impl DirectoryTree {
         let rows = Self::page_rows(h);
         let in_pane = (x + 14..x + 14 + width).contains(&mx)
             && (y + 112..y + h - 48).contains(&my);
-        if self.scroll_drag {
-            let next = crate::scrollbar::position(my, y + 114, h.saturating_sub(188), self.total, rows);
-            let pane_changed = self.pane_hovered != in_pane;
-            self.pane_hovered = in_pane;
-            if next == self.start {
-                return pane_changed;
-            }
+        let sb_x = x + 14 + width.saturating_sub(15);
+        let (moved, hover_changed) =
+            self.scroll
+                .on_move(mx, my, sb_x, y + 114, h.saturating_sub(188), self.start, self.total, rows);
+        if let Some(next) = moved {
             self.start = next;
+            self.pane_hovered = in_pane;
             self.dirty = true;
             return true;
         }
-        let hovered = if (x + 14..x + 14 + width.saturating_sub(14)).contains(&mx)
+        if self.scroll.dragging {
+            let pane_changed = self.pane_hovered != in_pane;
+            self.pane_hovered = in_pane;
+            return pane_changed || hover_changed;
+        }
+        let hovered = if (x + 14..sb_x).contains(&mx)
             && (y + 116..y + 116 + rows * ROW_H).contains(&my)
         {
             let global_idx = self.start + (my - (y + 116)) / ROW_H;
@@ -186,7 +214,7 @@ impl DirectoryTree {
         } else {
             None
         };
-        let changed = self.hovered != hovered || self.pane_hovered != in_pane;
+        let changed = self.hovered != hovered || self.pane_hovered != in_pane || hover_changed;
         self.hovered = hovered;
         self.pane_hovered = in_pane;
         changed
@@ -463,7 +491,7 @@ impl DirectoryTree {
 
     pub fn handle(&mut self, event: InputEvent, x: usize, y: usize, w: usize, h: usize) -> Action {
         if matches!(event, InputEvent::MouseLeftUp(_, _)) {
-            self.scroll_drag = false;
+            self.scroll.on_up();
             return Action::None;
         }
         let InputEvent::MouseLeftClick(mx, my) = event else {
@@ -474,15 +502,18 @@ impl DirectoryTree {
             || !(x + 14..x + 14 + width).contains(&mx)
             || !(y + 112..y + h - 48).contains(&my)
         {
+            self.last_peer_click = None;
             return Action::None;
         }
         let rows = Self::page_rows(h);
-        if (x + 14 + width.saturating_sub(14)..x + 14 + width).contains(&mx)
-            && (y + 114..y + h.saturating_sub(74)).contains(&my)
+        let sb_x = x + 14 + width.saturating_sub(15);
+        if let Some(next) =
+            self.scroll
+                .on_click(mx, my, sb_x, y + 114, h.saturating_sub(188), self.start, self.total, rows)
         {
-            self.scroll_drag = true;
-            self.start = crate::scrollbar::position(my, y + 114, h.saturating_sub(188), self.total, rows);
+            self.start = next;
             self.hovered = None;
+            self.last_peer_click = None;
             self.dirty = true;
             return Action::Consumed;
         }
@@ -511,6 +542,9 @@ impl DirectoryTree {
         let indent = row.depth.min(7) as usize * 10;
         let on_toggle = mx < x + 14 + indent + 24;
 
+        if !matches!(row.kind, RowKind::Peer(_)) {
+            self.last_peer_click = None;
+        }
         match row.kind {
             RowKind::MySystem => {
                 if on_toggle {
@@ -553,7 +587,13 @@ impl DirectoryTree {
             }
             RowKind::Peer(idx) => {
                 self.active_network = true;
-                Action::Network(Some(idx))
+                if self.last_peer_click == Some(idx) {
+                    self.last_peer_click = None;
+                    Action::OpenPeer(idx)
+                } else {
+                    self.last_peer_click = Some(idx);
+                    Action::Network(Some(idx))
+                }
             }
             RowKind::Node(id) => {
                 if on_toggle {
@@ -603,7 +643,7 @@ impl DirectoryTree {
         let branch_fg = (0x1D, 0x4E, 0xD8);
         let hi = (0xCF, 0xE4, 0xFC);
 
-        let border_fg = if self.pane_hovered || self.scroll_drag {
+        let border_fg = if self.pane_hovered || self.scroll.active() {
             (0x3B, 0x82, 0xF6)
         } else {
             (0xCB, 0xD5, 0xE1)
@@ -722,14 +762,15 @@ impl DirectoryTree {
             }
         }
 
-        crate::scrollbar::draw(
+        crate::scrollbar::draw_with_state(
             canvas,
-            x + width.saturating_sub(13),
+            x + width.saturating_sub(15),
             top + 2,
             h.saturating_sub(188),
             self.start,
             self.total,
             rows,
+            self.scroll.hover,
         );
         canvas.draw_text(x + 8, y + h - 72, "< Truoc", ink, bg);
         canvas.draw_text(

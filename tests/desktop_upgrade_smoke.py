@@ -4,11 +4,13 @@ import time
 
 def main():
     with GuiSession('desktop_upgrade_smoke', cdrom=True) as s:
+        assert not s.windows(), f'Desktop should start clean without auto-opened Explorer: {s.windows()}'
         before=s.shot('clock_before')
         time.sleep(1.2)
         after=s.shot('clock_after')
-        box=(s.width-100,s.height-32,s.width,s.height)
+        box=(s.width-138,s.height-32,s.width-38,s.height)
         assert before.crop(box).tobytes()!=after.crop(box).tobytes(), 'Clock stopped while idle'
+        s.click(68,60);s.click(68,60);s.wait_log('opened id=1')
         win=s.windows()[1];x,y=win['x'],win['y']
         # Tree rows: My System, Root, System, Documents, Projects, Games, Drive List.
         # "Documents" is row index 3 (y + 116 + 3*24 + 10).

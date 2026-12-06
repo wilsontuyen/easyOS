@@ -2,8 +2,50 @@
 use crate::pci;
 use core::{
     ptr::{addr_of, addr_of_mut, read_volatile, write_volatile},
-    sync::atomic::{fence, Ordering},
+    sync::atomic::{fence, AtomicU64, Ordering},
 };
+
+static LAST_TX_TICK: AtomicU64 = AtomicU64::new(u64::MAX);
+static LAST_RX_TICK: AtomicU64 = AtomicU64::new(u64::MAX);
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ActivityLed {
+    Idle,
+    TxGreen,
+    RxBlue,
+}
+
+pub fn activity_led() -> ActivityLed {
+    let now = crate::timer::ticks();
+    let last_tx = LAST_TX_TICK.load(Ordering::Relaxed);
+    let last_rx = LAST_RX_TICK.load(Ordering::Relaxed);
+    let tx_recent = last_tx != u64::MAX && now.saturating_sub(last_tx) < 24;
+    let rx_recent = last_rx != u64::MAX && now.saturating_sub(last_rx) < 24;
+    match (tx_recent, rx_recent) {
+        (false, false) => ActivityLed::Idle,
+        (true, true) => {
+            if (now / 6) % 2 == 0 {
+                ActivityLed::TxGreen
+            } else {
+                ActivityLed::RxBlue
+            }
+        }
+        (true, false) => {
+            if (now / 6) % 3 != 2 {
+                ActivityLed::TxGreen
+            } else {
+                ActivityLed::Idle
+            }
+        }
+        (false, true) => {
+            if (now / 6) % 3 != 2 {
+                ActivityLed::RxBlue
+            } else {
+                ActivityLed::Idle
+            }
+        }
+    }
+}
 use x86_64::{
     instructions::port::Port,
     structures::paging::{OffsetPageTable, Translate},
@@ -215,6 +257,7 @@ impl Card {
         }
         self.tx = (self.tx + 1) % N;
         self.sent += 1;
+        LAST_TX_TICK.store(crate::timer::ticks(), Ordering::Relaxed);
         self.set_csr(0, 0x8);
         Ok(())
     }
@@ -235,6 +278,7 @@ impl Card {
                     *b = read_volatile(pointer.add(i));
                 }
                 self.received += 1;
+                LAST_RX_TICK.store(crate::timer::ticks(), Ordering::Relaxed);
             } else {
                 self.dropped += 1;
             }

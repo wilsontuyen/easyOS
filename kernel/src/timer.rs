@@ -1,8 +1,16 @@
 use core::arch::global_asm;
+use core::sync::atomic::{AtomicU64, Ordering};
 use crate::context::{write_cr3, CpuContext};
 use crate::serial_println;
 use crate::scheduler;
 use x86_64::instructions::port::Port;
+
+static TICKS: AtomicU64 = AtomicU64::new(0);
+
+/// Monotonic 100 Hz PIT tick counter (1 tick = 10 ms).
+pub fn ticks() -> u64 {
+    TICKS.load(Ordering::Relaxed)
+}
 
 const PIC_CMD_MASTER: u16 = 0x20;
 const PIC_DATA_MASTER: u16 = 0x21;
@@ -181,6 +189,7 @@ pub fn verify_irq_registers() {
 /// reload CR3 neu can, tra ve con tro CpuContext cua luong moi (hoac 0 neu giu nguyen luong cu).
 #[no_mangle]
 pub extern "C" fn timer_rust_handler(regs: *const u64) -> *mut CpuContext {
+    TICKS.fetch_add(1, Ordering::Relaxed);
     unsafe {
         // Toan bo anh xa luong dang ngat chinh la mot CpuContext (xem layout o context.rs).
         let ctx = core::ptr::read(regs as *const CpuContext);
