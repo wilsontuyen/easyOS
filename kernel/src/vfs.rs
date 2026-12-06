@@ -1,5 +1,5 @@
 //! Filesystem-neutral namespace, generation-checked node handles and file I/O.
-use crate::{ata::Disk, fat32_fs::Fat32Fs, ramfs::RamFs};
+use crate::{ahci::DiskSource as Disk, fat32_fs::Fat32Fs, ramfs::RamFs};
 pub type Result<T> = core::result::Result<T, &'static str>;
 pub const NAME_CAPACITY: usize = 32;
 pub const MAX_DIRECTORY_ENTRIES: usize = 64;
@@ -204,7 +204,8 @@ impl Vfs {
     pub fn tree_generation(&self) -> u64 {
         self.tree_gen
     }
-    pub fn mounted_by_key(&self, disk: Disk, start: u32) -> Option<NodeId> {
+    pub fn mounted_by_key(&self, disk: impl Into<Disk>, start: u32) -> Option<NodeId> {
+        let disk = disk.into();
         let slot = self
             .mounts
             .iter()
@@ -513,11 +514,12 @@ impl Vfs {
     }
     pub fn mount_fat32(
         &mut self,
-        disk: Disk,
+        disk: impl Into<Disk>,
         start: u32,
         sectors: u32,
         prefix: &str,
     ) -> Result<NodeId> {
+        let disk = disk.into();
         if let Some(slot) = self
             .mounts
             .iter()
@@ -543,7 +545,7 @@ impl Vfs {
         }
         crate::serial_println!(
             "[FAT32] mounted disk={} start={} root={}",
-            disk.index,
+            disk.index(),
             start,
             root
         );

@@ -110,10 +110,15 @@ pub fn now() -> u64 {
         let t = crate::rtc::now();
         from_calendar(t.year, t.month, t.day, t.hour, t.minute, t.second)
     }
-    #[cfg(not(target_os = "none"))]
+    #[cfg(all(not(target_os = "none"), test))]
     {
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs())
+    }
+    #[cfg(all(not(target_os = "none"), not(test)))]
+    {
+        // Chỉ dùng khi build/check trên host (không phải target kernel none).
+        0
     }
 }

@@ -17,6 +17,8 @@ mod install_disk;
 mod ramfs;
 #[path = "../kernel/src/vfs.rs"]
 mod vfs;
+// The host fixture supplies an in-memory block device in place of hardware.
+mod ahci { pub type DiskSource = crate::ata::Disk; }
 mod ata {
     use crate::block::{BlockDevice, Sector};
     use std::{collections::BTreeMap, sync::Mutex};
@@ -35,6 +37,7 @@ mod ata {
         pub serial: [u8; 20],
     }
     impl Disk {
+        pub fn index(&self) -> u8 { self.index }
         pub fn new(index: u8) -> Self {
             let sectors = 40 * 2048;
             IMAGES.lock().unwrap().insert(

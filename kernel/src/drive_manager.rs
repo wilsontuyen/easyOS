@@ -1,5 +1,5 @@
 use crate::{
-    ata::{self, Disk},
+    ahci::DiskSource,
     canvas::GuiCanvas,
     explorer::draw_button,
     fat32::Volume,
@@ -35,7 +35,7 @@ impl Write for Text {
 }
 #[derive(Clone, Copy)]
 pub struct Drive {
-    pub disk: Disk,
+    pub disk: DiskSource,
     pub partition: Partition,
     pub code: Code,
 }
@@ -98,7 +98,7 @@ struct Dialog {
     error: &'static str,
 }
 pub struct DriveManager {
-    devices: [Option<Disk>; 4],
+    devices: [Option<DiskSource>; 4],
     items: [Option<Drive>; PAGE],
     pub total: usize,
     selected: usize,
@@ -113,8 +113,8 @@ pub struct DriveManager {
     pub status: &'static str,
 }
 fn raw(
-    devices: &[Option<Disk>; 4],
-    mut visit: impl FnMut(Disk, Partition, Option<Code>) -> Result<()>,
+    devices: &[Option<DiskSource>; 4],
+    mut visit: impl FnMut(DiskSource, Partition, Option<Code>) -> Result<()>,
 ) -> Result<()> {
     for disk in devices.iter().flatten() {
         let mut device = *disk;
@@ -128,7 +128,7 @@ fn raw(
     }
     Ok(())
 }
-fn named(devices: &[Option<Disk>; 4], mut visit: impl FnMut(Drive) -> Result<()>) -> Result<()> {
+fn named(devices: &[Option<DiskSource>; 4], mut visit: impl FnMut(Drive) -> Result<()>) -> Result<()> {
     let mut ordinal = 0u64;
     let mut reserved = [false; 256];
     let mut reserved_base = u64::MAX;
@@ -174,7 +174,7 @@ impl DriveManager {
     pub fn find_by_key(&self, disk_index: u8, start: u32) -> Option<Drive> {
         let mut found = None;
         let _ = named(&self.devices, |drive| {
-            if drive.disk.index == disk_index && drive.partition.start == start {
+            if drive.disk.index() == disk_index && drive.partition.start == start {
                 found = Some(drive);
             }
             Ok(())
@@ -184,20 +184,20 @@ impl DriveManager {
     pub fn visit_all(&self, visit: impl FnMut(Drive) -> Result<()>) -> Result<()> {
         named(&self.devices, visit)
     }
-    pub fn disk_by_index(&self, index: u8) -> Option<Disk> {
-        self.devices.iter().flatten().copied().find(|d| d.index == index)
+    pub fn disk_by_index(&self, index: u8) -> Option<DiskSource> {
+        self.devices.iter().flatten().copied().find(|d| d.index() == index)
     }
     pub fn sync_epoch(&mut self) {
         let now = partitions::drive_epoch();
         if self.epoch != now {
-            self.devices = ata::scan();
+            self.devices = crate::ahci::scan_disks();
             if let Err(e) = self.refresh() {
                 self.status = e;
             }
             self.epoch = partitions::drive_epoch();
         }
     }
-    pub fn new(mut devices: [Option<Disk>; 4], height: usize) -> Self {
+    pub fn new(mut devices: [Option<DiskSource>; 4], height: usize) -> Self {
         for dev in devices.iter_mut().flatten() {
             let _ = partitions::recover_tail(dev);
         }
@@ -349,7 +349,7 @@ impl DriveManager {
     }
     fn show_dialog(&mut self) {
         let Some(device) = self.devices.iter().position(Option::is_some) else {
-            self.status = "Khong phat hien o cung IDE.";
+            self.status = "Khong phat hien o cung IDE/SATA. Kiem tra o da gan va nhan [S] de quet lai.";
             return;
         };
         self.dialog = Some(Dialog {
@@ -410,10 +410,11 @@ impl DriveManager {
         let p = partitions::create(&mut disk, size, code)?;
         self.epoch = partitions::drive_epoch();
         crate::crash_log::init();
+        crate::display::flush_pending_mode();
         crate::serial_println!(
             "[DRIVE] created code={} disk={} start={} sectors={}",
             code.text(),
-            disk.index,
+            disk.index(),
             p.start,
             p.sectors
         );
@@ -422,7 +423,7 @@ impl DriveManager {
         let mut index = 0;
         let mut found = 0;
         named(&self.devices, |drive| {
-            if drive.disk.index == disk.index && drive.partition.start == p.start {
+            if drive.disk.index() == disk.index() && drive.partition.start == p.start {
                 found = index;
             }
             index += 1;
@@ -531,7 +532,7 @@ impl DriveManager {
             }
             InputEvent::Key(KeyEvent::Char('n' | 'N')) => self.show_dialog(),
             InputEvent::Key(KeyEvent::Char('s' | 'S')) => {
-                self.devices = ata::scan();
+                self.devices = crate::ahci::scan_disks();
                 for dev in self.devices.iter_mut().flatten() {
                     let _ = partitions::recover_tail(dev);
                 }
@@ -562,8 +563,8 @@ impl DriveManager {
             InputEvent::Key(KeyEvent::Esc) => return Action::Close,
             InputEvent::Key(KeyEvent::Char('r' | 'R')) => {
                 return Action::Properties(self.selected_drive().map_or_else(
-                    || self.devices.iter().flatten().next().map_or(0, |d| d.index),
-                    |d| d.disk.index,
+                    || self.devices.iter().flatten().next().map_or(0, |d| d.index()),
+                    |d| d.disk.index(),
                 ))
             }
             InputEvent::MouseLeftClick(mx, my) => {
@@ -582,7 +583,7 @@ impl DriveManager {
                     if (x + 14..x + 124).contains(&mx) {
                         self.show_dialog();
                     } else if (x + 128..x + 228).contains(&mx) {
-                        self.devices = ata::scan();
+                        self.devices = crate::ahci::scan_disks();
                         for dev in self.devices.iter_mut().flatten() {
                             let _ = partitions::recover_tail(dev);
                         }
@@ -592,7 +593,7 @@ impl DriveManager {
                             self.status = e;
                         }
                     } else if (x + 232..x + 337).contains(&mx) {
-                        return Action::Properties(self.selected_drive().map_or(0, |d| d.disk.index));
+                        return Action::Properties(self.selected_drive().map_or(0, |d| d.disk.index()));
                     } else if (x + 341..x + 436).contains(&mx) {
                         return Action::Ram;
                     } else if (x + 470..x + 570).contains(&mx) {
@@ -732,9 +733,9 @@ impl DriveManager {
                 let mut info = Text::new();
                 let _ = write!(
                     info,
-                    "{} MiB  |  IDE {}  |  LBA {}",
+                    "{} MiB  |  Disk {}  |  LBA {}",
                     d.partition.sectors / 2048,
-                    d.disk.index,
+                    d.disk.index(),
                     d.partition.start
                 );
                 canvas.draw_text(x + 58 + sidebar, ry + 28, info.text(), fg, row_bg);
@@ -757,8 +758,8 @@ impl DriveManager {
             let mut device = Text::new();
             let _ = write!(
                 device,
-                "O cung IDE {} (Trai/Phai de doi)",
-                self.devices[d.device].unwrap().index
+                "O cung #{} (Trai/Phai de doi)",
+                self.devices[d.device].unwrap().index()
             );
             let size = core::str::from_utf8(&d.size[..d.size_len]).unwrap_or("");
             let code = core::str::from_utf8(&d.code[..d.code_len]).unwrap_or("");

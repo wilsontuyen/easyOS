@@ -713,10 +713,10 @@ impl Volume {
             || name == ".."
             || name.ends_with([' ', '.'])
             || name
-                .bytes()
-                .any(|c| !c.is_ascii() || c < 32 || b"\"*/:<>?\\|".contains(&c))
+                .chars()
+                .any(|c| c.is_control() || "\"*/:<>?\\|".contains(c))
         {
-            return Err("Ten khong hop le (toi da 24 ky tu ASCII).");
+            return Err("Tên không hợp lệ (tối đa 24 byte UTF-8).");
         }
         Ok(())
     }
@@ -781,7 +781,10 @@ impl Volume {
         }
         let short = self.alias(disk, parent, name)?;
         self.writable(disk)?;
-        let lfn_slots = name.len().div_ceil(13) as u8;
+        let mut utf16 = [0u16; NAME_LEN];
+        let mut utf16_len = 0;
+        for unit in name.encode_utf16() { utf16[utf16_len] = unit; utf16_len += 1; }
+        let lfn_slots = utf16_len.div_ceil(13) as u8;
         let needed = lfn_slots as u32 + 1;
         let mut run = 0;
         let mut first = 0;
@@ -837,9 +840,9 @@ impl Volume {
                 .enumerate()
             {
                 let pos = (seq as usize - 1) * 13 + j;
-                let c = if pos < name.len() {
-                    name.as_bytes()[pos] as u16
-                } else if pos == name.len() {
+                let c = if pos < utf16_len {
+                    utf16[pos]
+                } else if pos == utf16_len {
                     0
                 } else {
                     0xffff

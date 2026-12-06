@@ -103,8 +103,11 @@ pub struct WindowManager {
     clock_marker: u8,
     last_tray: (bool, bool, crate::pcnet::ActivityLed),
     display_open: bool,
+    display_rescue: bool,
     display_selected: usize,
     display_request: Option<(usize, usize)>,
+    power_dialog_open: bool,
+    power_dialog_selected: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -137,8 +140,11 @@ impl WindowManager {
             clock_marker: 255,
             last_tray: (false, false, crate::pcnet::ActivityLed::Idle),
             display_open: false,
+            display_rescue: false,
             display_selected: 0,
             display_request: None,
+            power_dialog_open: false,
+            power_dialog_selected: 1,
         }
     }
 
@@ -364,8 +370,9 @@ impl WindowManager {
             .unwrap_or(0)
     }
 
-    fn open_display_settings(&mut self) {
+    fn open_display_settings(&mut self, rescue: bool) {
         self.display_open = true;
+        self.display_rescue = rescue;
         self.display_selected = self.current_resolution_index();
         self.repaint_all = true;
         self.notice = "";
@@ -378,6 +385,7 @@ impl WindowManager {
 
     fn close_display_settings(&mut self) {
         self.display_open = false;
+        self.display_rescue = false;
         self.repaint_all = true;
         crate::serial_println!("[DISPLAY] dong cai dat man hinh");
     }
@@ -392,11 +400,18 @@ impl WindowManager {
         self.display_request.take()
     }
 
-    pub fn finish_display_change(&mut self, result: Result<(), &'static str>, w: usize, h: usize) {
+    pub fn finish_display_change(
+        &mut self,
+        result: Result<(), &'static str>,
+        w: usize,
+        h: usize,
+        persisted: bool,
+    ) {
         self.repaint_all = true;
         if let Err(error) = result {
             self.notice = error;
             self.display_open = false;
+            self.display_rescue = false;
             crate::serial_println!("[DISPLAY] rejected {} x {}: {}", w, h, error);
             return;
         }
@@ -420,20 +435,33 @@ impl WindowManager {
             }
         }
         self.display_open = false;
-        self.notice = "Da doi do phan giai man hinh.";
-        crate::serial_println!("[DISPLAY] applied {} x {}", w, h);
+        self.display_rescue = false;
+        self.notice = if persisted {
+            "Da doi va luu do phan giai man hinh."
+        } else {
+            "Da doi do phan giai man hinh."
+        };
+        crate::serial_println!("[DISPLAY] applied {} x {} persisted={}", w, h, persisted);
     }
 
-    fn display_dialog_rect(screen_w: usize, screen_h: usize) -> (usize, usize) {
+    fn display_dialog_rect(screen_w: usize, screen_h: usize, rescue: bool) -> (usize, usize) {
+        let bw = if rescue { screen_w.min(800) } else { screen_w };
+        let bh = if rescue { screen_h.min(600) } else { screen_h };
         (
-            screen_w.saturating_sub(DISPLAY_DIALOG_W) / 2,
-            screen_h.saturating_sub(DISPLAY_DIALOG_H) / 2,
+            bw.saturating_sub(DISPLAY_DIALOG_W) / 2,
+            bh.saturating_sub(DISPLAY_DIALOG_H) / 2,
         )
     }
 
     /// Chi so preset o dong (mx, my) nhan vao, neu co.
-    fn display_hit_row(mx: usize, my: usize, screen_w: usize, screen_h: usize) -> Option<usize> {
-        let (x, y) = Self::display_dialog_rect(screen_w, screen_h);
+    fn display_hit_row(
+        mx: usize,
+        my: usize,
+        screen_w: usize,
+        screen_h: usize,
+        rescue: bool,
+    ) -> Option<usize> {
+        let (x, y) = Self::display_dialog_rect(screen_w, screen_h, rescue);
         for i in 0..DISPLAY_PRESETS.len() {
             let ry = y + 96 + i * 29;
             if (x + 18..x + 18 + 444).contains(&mx) && (ry..ry + 26).contains(&my) {
@@ -449,15 +477,16 @@ impl WindowManager {
         my: usize,
         screen_w: usize,
         screen_h: usize,
+        rescue: bool,
     ) -> Option<DisplayClick> {
-        let (x, y) = Self::display_dialog_rect(screen_w, screen_h);
+        let (x, y) = Self::display_dialog_rect(screen_w, screen_h, rescue);
         // Nut dong (X) o goc tren phai.
         if (x + DISPLAY_DIALOG_W - 30..x + DISPLAY_DIALOG_W - 6).contains(&mx)
             && (y + 5..y + 29).contains(&my)
         {
             return Some(DisplayClick::Close);
         }
-        if let Some(i) = Self::display_hit_row(mx, my, screen_w, screen_h) {
+        if let Some(i) = Self::display_hit_row(mx, my, screen_w, screen_h, rescue) {
             return Some(DisplayClick::Select(i));
         }
         // Nut Ap dung / Huy o duoi cung.
@@ -507,8 +536,13 @@ impl WindowManager {
 
             }
             InputEvent::MouseLeftClick(mx, my) => {
-                if let Some(action) = Self::display_click_action(mx, my, self.screen_w, self.screen_h)
-                {
+                if let Some(action) = Self::display_click_action(
+                    mx,
+                    my,
+                    self.screen_w,
+                    self.screen_h,
+                    self.display_rescue,
+                ) {
                     match action {
                         DisplayClick::Close | DisplayClick::Cancel => self.close_display_settings(),
                         DisplayClick::Apply => self.apply_display_resolution(full, self.display_selected),
@@ -529,8 +563,14 @@ impl WindowManager {
     }
 
     /// Ve hop thoai "Cai dat man hinh" len tren toan bo scene (overlay modal).
-    fn render_display_dialog(canvas: &mut GuiCanvas, screen_w: usize, screen_h: usize, selected: usize) {
-        let (x, y) = Self::display_dialog_rect(screen_w, screen_h);
+    fn render_display_dialog(
+        canvas: &mut GuiCanvas,
+        screen_w: usize,
+        screen_h: usize,
+        selected: usize,
+        rescue: bool,
+    ) {
+        let (x, y) = Self::display_dialog_rect(screen_w, screen_h, rescue);
         let panel = (0x0F, 0x1E, 0x34);
         let accent = (0x38, 0xBD, 0xF8);
         let white = (0xF1, 0xF5, 0xF9);
@@ -566,15 +606,178 @@ impl WindowManager {
 
         let btn_h = 32;
         let btn_y = y + 322;
+        let apply_label = "Áp dụng [Enter]";
+        let cancel_label = "Hủy [Esc]";
         canvas.fill_rect(x + 18, btn_y, 200, btn_h, (0x25, 0x63, 0xEB));
-        canvas.draw_text(x + 72, btn_y + 9, "Ap dung", white, (0x25, 0x63, 0xEB));
+        canvas.draw_text(x + 18 + (200 - GuiCanvas::text_width(apply_label)) / 2, btn_y + 9, apply_label, white, (0x25, 0x63, 0xEB));
         canvas.fill_rect(x + 242, btn_y, 200, btn_h, (0x33, 0x41, 0x55));
-        canvas.draw_text(x + 298, btn_y + 9, "Huy", white, (0x33, 0x41, 0x55));
+        canvas.draw_text(x + 242 + (200 - GuiCanvas::text_width(cancel_label)) / 2, btn_y + 9, cancel_label, white, (0x33, 0x41, 0x55));
 
         // Huong dan phim tat.
         let mut help = Label::new();
-        let _ = write!(help, "Len/Xuong: chon   Enter: Ap dung   Esc: Huy");
+        let _ = write!(help, "Len/Xuong: chon   Enter: Ap dung & Luu   Esc: Huy");
         canvas.draw_text(x + 18, y + 304, help.text(), muted, panel);
+    }
+
+    fn power_dialog_rect(screen_w: usize, screen_h: usize) -> (usize, usize, usize, usize) {
+        let dw = 464usize.min(screen_w.saturating_sub(16));
+        let dh = 236usize.min(screen_h.saturating_sub(16));
+        (
+            screen_w.saturating_sub(dw) / 2,
+            screen_h.saturating_sub(dh) / 2,
+            dw,
+            dh,
+        )
+    }
+
+    fn handle_power_dialog_event(&mut self, event: InputEvent, full: &mut bool, cursor: &mut bool) {
+        let (dx, dy, dw, _dh) = Self::power_dialog_rect(self.screen_w, self.screen_h);
+        match event {
+            InputEvent::MouseMove(_, _) => {
+                *cursor = true;
+            }
+            InputEvent::Key(KeyEvent::Esc | KeyEvent::AltF4) => {
+                self.power_dialog_open = false;
+                self.repaint_all = true;
+                *full = true;
+            }
+            InputEvent::Key(KeyEvent::Up | KeyEvent::Down | KeyEvent::Left | KeyEvent::Right) => {
+                self.power_dialog_selected = 1 - self.power_dialog_selected;
+                self.repaint_all = true;
+                *full = true;
+            }
+            InputEvent::Key(KeyEvent::Enter) => {
+                let action = if self.power_dialog_selected == 0 {
+                    Action::Restart
+                } else {
+                    Action::Shutdown
+                };
+                self.power_dialog_open = false;
+                self.power_request = Some(action);
+                self.repaint_all = true;
+                *full = true;
+            }
+            InputEvent::MouseLeftClick(mx, my) => {
+                if (dx + dw - 30..dx + dw - 6).contains(&mx) && (dy + 5..dy + 29).contains(&my) {
+                    self.power_dialog_open = false;
+                    self.repaint_all = true;
+                    *full = true;
+                    return;
+                }
+                for row in 0..2usize {
+                    let ry = dy + 72 + row * 40;
+                    if (dx + 20..dx + dw - 20).contains(&mx) && (ry..ry + 34).contains(&my) {
+                        if self.power_dialog_selected == row {
+                            self.power_dialog_open = false;
+                            self.power_request = Some(if row == 0 {
+                                Action::Restart
+                            } else {
+                                Action::Shutdown
+                            });
+                        } else {
+                            self.power_dialog_selected = row;
+                        }
+                        self.repaint_all = true;
+                        *full = true;
+                        return;
+                    }
+                }
+                if (dy + 188..dy + 222).contains(&my) {
+                    if (dx + 20..dx + 220).contains(&mx) {
+                        let action = if self.power_dialog_selected == 0 {
+                            Action::Restart
+                        } else {
+                            Action::Shutdown
+                        };
+                        self.power_dialog_open = false;
+                        self.power_request = Some(action);
+                        self.repaint_all = true;
+                        *full = true;
+                    } else if (dx + 244..dx + dw - 20).contains(&mx) {
+                        self.power_dialog_open = false;
+                        self.repaint_all = true;
+                        *full = true;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn render_power_dialog(
+        canvas: &mut GuiCanvas,
+        screen_w: usize,
+        screen_h: usize,
+        selected: usize,
+    ) {
+        let (x, y, w, h) = Self::power_dialog_rect(screen_w, screen_h);
+        let panel = (0x0F, 0x1E, 0x34);
+        let accent = (0x38, 0xBD, 0xF8);
+        let white = (0xF1, 0xF5, 0xF9);
+        let muted = (0x94, 0xA3, 0xB8);
+
+        canvas.fill_rect(x + 6, y + 6, w, h, (0x07, 0x0E, 0x18));
+        canvas.fill_rect(x, y, w, h, panel);
+        canvas.draw_border(x, y, w, h, accent);
+        canvas.fill_rect(x + 2, y + 2, w - 4, 32, (0x1E, 0x3A, 0x8A));
+        canvas.draw_text(
+            x + 14,
+            y + 9,
+            "Tat may / Khoi dong lai Easy OS (Alt + F4)",
+            white,
+            (0x1E, 0x3A, 0x8A),
+        );
+        canvas.fill_rect(x + w - 30, y + 5, 24, 24, (0xDC, 0x26, 0x26));
+        canvas.draw_text(x + w - 22, y + 8, "X", white, (0xDC, 0x26, 0x26));
+
+        canvas.draw_text(
+            x + 20,
+            y + 46,
+            "Ban muon Easy OS thuc hien thao tac nao?",
+            muted,
+            panel,
+        );
+
+        let options = [
+            ("Restart   -  Khoi dong lai may tinh", (0x02, 0x84, 0xC7)),
+            ("Shutdown  -  Tat nguon may tinh", (0xDC, 0x26, 0x26)),
+        ];
+        for (i, (label, badge_color)) in options.iter().enumerate() {
+            let ry = y + 72 + i * 40;
+            let is_sel = selected == i;
+            let row_bg = if is_sel {
+                (0x1E, 0x40, 0x6B)
+            } else {
+                (0x16, 0x26, 0x40)
+            };
+            let border = if is_sel { accent } else { (0x33, 0x41, 0x55) };
+            canvas.fill_rect(x + 20, ry, w - 40, 34, row_bg);
+            canvas.draw_border(x + 20, ry, w - 40, 34, border);
+            canvas.fill_rect(x + 32, ry + 11, 12, 12, *badge_color);
+            if is_sel {
+                canvas.fill_rect(x + 35, ry + 14, 6, 6, white);
+            }
+            canvas.draw_text(x + 54, ry + 9, label, white, row_bg);
+        }
+
+        canvas.draw_text(
+            x + 20,
+            y + 160,
+            "Len/Xuong: chon   |   Enter: Thuc hien   |   Esc: Huy",
+            muted,
+            panel,
+        );
+
+        canvas.fill_rect(x + 20, y + 188, 200, 32, (0x25, 0x63, 0xEB));
+        canvas.draw_text(
+            x + 48,
+            y + 197,
+            "Thuc hien [Enter]",
+            white,
+            (0x25, 0x63, 0xEB),
+        );
+        canvas.fill_rect(x + 244, y + 188, w.saturating_sub(264), 32, (0x33, 0x41, 0x55));
+        canvas.draw_text(x + 294, y + 197, "Huy [Esc]", white, (0x33, 0x41, 0x55));
     }
 
     fn task_width(&self) -> usize {
@@ -623,10 +826,30 @@ impl WindowManager {
             panic!("CRASH-SELF-TEST: deliberate panic for disk recovery test");
         }
         fs.clear_mount_pins();
+        if matches!(event, InputEvent::Key(KeyEvent::SystemMenuRescue)) {
+            self.display_open = false;
+            self.display_rescue = false;
+            self.power_dialog_open = false;
+            self.ctx_menu.close();
+            self.dragging = None;
+            if let Some(slot) = self.focused {
+                if let Some(win) = self.windows[slot].as_mut() {
+                    win.app.address.close();
+                }
+            }
+            self.menu.toggle_rescue();
+            self.repaint_all = true;
+            *full = true;
+            return;
+        }
         // Hop thoai cai dat man hinh la modal: PHAI kiem tra TRUOC xu ly cua so/menu
         // de chuan su an toan bo su kien chuot/ban phim khi hop thoai dang mo.
         if self.display_open {
             self.handle_display_event(event, fs, full, input, cursor);
+            return;
+        }
+        if self.power_dialog_open {
+            self.handle_power_dialog_event(event, full, cursor);
             return;
         }
         for window in self.windows.iter().flatten() {
@@ -634,11 +857,11 @@ impl WindowManager {
             if let Some(note)=&window.app.notepad {fs.pin_node(note.file_idx);}
         }
         if let Some(slot)=self.focused {
-            let leave=matches!(event,InputEvent::Key(KeyEvent::AltTab|KeyEvent::AltF4|KeyEvent::SystemMenu))
+            let leave=matches!(event,InputEvent::Key(KeyEvent::AltTab|KeyEvent::AltF4|KeyEvent::SystemMenu|KeyEvent::SystemMenuRescue))
                 || matches!(event,InputEvent::MouseLeftClick(mx,my)|InputEvent::MouseRightClick(mx,my) if self.hit_window(mx,my)!=Some(slot));
             let window=self.windows[slot].as_mut().unwrap();
             if leave {window.app.address.close();}
-            if window.app.modal() || (window.app.address.editing && matches!(event,InputEvent::Key(key) if !matches!(key,KeyEvent::AltTab|KeyEvent::AltF4|KeyEvent::SystemMenu))) {
+            if !self.menu.visible() && (window.app.modal() || (window.app.address.editing && matches!(event,InputEvent::Key(key) if !matches!(key,KeyEvent::AltTab|KeyEvent::AltF4|KeyEvent::SystemMenu|KeyEvent::SystemMenuRescue)))) {
                 window.app.handle_event(event,fs,full,input,cursor);
                 *full=true;
                 return;
@@ -687,7 +910,7 @@ impl WindowManager {
                     *full = true;
                     return;
                 }
-                ContextAction::DisplaySettings => self.open_display_settings(),
+                ContextAction::DisplaySettings => self.open_display_settings(false),
             }
             self.repaint_all = true;
             *full = true;
@@ -697,6 +920,7 @@ impl WindowManager {
             return;
         }
 
+        let was_rescue = self.menu.is_rescue();
         let (consumed, command) = self.menu.handle(event, self.screen_w, self.screen_h);
         if consumed {
             self.ctx_menu.close();
@@ -708,6 +932,7 @@ impl WindowManager {
                 Some(Command::Notepad) => self.open(Kind::Notepad, None, fs),
                 Some(Command::Logs) => self.open(Kind::Log, None, fs),
                 Some(Command::Setup) => self.open(Kind::Setup, None, fs),
+                Some(Command::DisplaySettings) => self.open_display_settings(was_rescue),
                 Some(Command::Power(action)) => self.power_request = Some(action),
                 None => {}
             }
@@ -890,6 +1115,17 @@ impl WindowManager {
             InputEvent::Key(KeyEvent::AltF4) => {
                 if let Some(slot) = self.focused {
                     self.close(slot);
+                    *full = true;
+                } else if self.count == 0 {
+                    self.menu.close_all();
+                    self.ctx_menu.close();
+                    self.power_dialog_open = true;
+                    self.power_dialog_selected = 1;
+                    self.repaint_all = true;
+                    *full = true;
+                    crate::serial_println!("[POWER DIALOG] opened via Alt+F4");
+                } else if let Some(slot) = self.order[..self.count].last().copied() {
+                    self.focus(slot);
                     *full = true;
                 }
                 return;
@@ -1263,7 +1499,12 @@ impl WindowManager {
         canvas: &mut GuiCanvas,
         fs: &mut Vfs,
     ) -> (usize, usize, usize, usize) {
-        if self.repaint_all || self.focused.is_none() || self.menu.visible() || self.ctx_menu.visible() || self.display_open
+        if self.repaint_all
+            || self.focused.is_none()
+            || self.menu.visible()
+            || self.ctx_menu.visible()
+            || self.display_open
+            || self.power_dialog_open
         {
             // Luôn xóa sạch toàn bộ framebuffer vật lý (canvas.info), chứ không chỉ
             // vùng màn hình logic (self.screen_w/self.screen_h). Nếu không, khi đổi
@@ -1308,6 +1549,15 @@ impl WindowManager {
                     canvas.info.width,
                     canvas.info.height,
                     self.display_selected,
+                    self.display_rescue,
+                );
+            }
+            if self.power_dialog_open {
+                Self::render_power_dialog(
+                    canvas,
+                    canvas.info.width,
+                    canvas.info.height,
+                    self.power_dialog_selected,
                 );
             }
             self.repaint_all = false;

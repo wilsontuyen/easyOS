@@ -17,6 +17,7 @@ mod install_disk;
 mod ramfs;
 #[path = "../kernel/src/vfs.rs"]
 mod vfs;
+mod ahci { pub type DiskSource = crate::ata::Disk; }
 mod ata {
     use crate::block::{BlockDevice, Sector};
     #[derive(Clone, Copy, PartialEq)]
@@ -26,6 +27,7 @@ mod ata {
         pub model: [u8; 40],
         pub serial: [u8; 20],
     }
+    impl Disk { pub fn index(&self) -> u8 { self.index } }
     impl BlockDevice for Disk {
         fn sectors(&self) -> u64 {
             self.sectors

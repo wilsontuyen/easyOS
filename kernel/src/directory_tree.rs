@@ -32,7 +32,7 @@ impl DriveRef {
         let len = text.len().min(CODE_LEN);
         code_bytes[..len].copy_from_slice(&text[..len]);
         Self {
-            disk_index: d.disk.index,
+            disk_index: d.disk.index(),
             code_len: len as u8,
             code_bytes,
             start: d.partition.start,
@@ -93,6 +93,7 @@ pub enum Action {
     ExpandDrive(DriveRef),
     ContextNode(NodeId, usize, usize),
     ContextDrive(DriveRef, usize, usize),
+    ContextPeer(u8, usize, usize),
 }
 
 pub struct DirectoryTree {
@@ -529,6 +530,7 @@ impl DirectoryTree {
             return match self.rows[local_idx].kind {
                 RowKind::Node(id) => Action::ContextNode(id, mx, my),
                 RowKind::Unmounted(dref) => Action::ContextDrive(dref, mx, my),
+                RowKind::Peer(idx) => Action::ContextPeer(idx, mx, my),
                 _ => Action::Consumed,
             };
         }
@@ -815,20 +817,18 @@ impl DirectoryTree {
     }
 
     fn clip(text: &str, max_chars: usize) -> &str {
-        let end = text
-            .char_indices()
-            .nth(max_chars)
-            .map_or(text.len(), |(i, _)| i);
+        let end = crate::text::cell_end(text, max_chars);
         &text[..end]
     }
 
     fn clip_computer<'a>(text: &str, max_chars: usize, out: &'a mut [u8; 40]) -> &'a str {
-        if text.chars().count() <= max_chars {
-            out[..text.len()].copy_from_slice(text.as_bytes());
-            return core::str::from_utf8(&out[..text.len()]).unwrap_or("[?]");
+        if crate::text::cells(text).count() <= max_chars && text.len() <= out.len() {
+            let n = crate::text::copy(text, out);
+            return core::str::from_utf8(&out[..n]).unwrap_or("[?]");
         }
         let inner = text.strip_prefix('[').and_then(|s| s.strip_suffix(']')).unwrap_or(text);
         let prefix = Self::clip(inner, max_chars.saturating_sub(5));
+        let prefix = &prefix[..crate::text::prefix_len(prefix, out.len() - 5)];
         out[0] = b'[';
         out[1..1+prefix.len()].copy_from_slice(prefix.as_bytes());
         out[1+prefix.len()..5+prefix.len()].copy_from_slice(b"...]");

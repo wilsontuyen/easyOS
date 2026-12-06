@@ -74,7 +74,7 @@ class GuiSession:
         self.errors.close()
 
     def log(self):
-        return self.serial.read_text(errors="replace")
+        return self.serial.read_text(encoding="utf-8", errors="replace")
 
     def healthy(self):
         log = self.log()

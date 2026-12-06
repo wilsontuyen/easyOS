@@ -1,5 +1,6 @@
 """Create/edit FAT32 data through Explorer and verify it after a QEMU power cycle."""
 from pathlib import Path
+import argparse
 import struct
 from gui_session import GuiSession
 
@@ -62,18 +63,35 @@ def directory(image, cluster):
     raise AssertionError('directory chain loop')
 
 def main():
+    global OUT
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--sata', action='store_true')
+    args = parser.parse_args()
+    if args.sata: OUT = ROOT / 'Logs' / 'ahci_fat32_explorer_smoke'
+    label = OUT.name
+    def disk_args(slot):
+        if args.sata:
+            return ['-machine', 'pc', '-device', 'ich9-ahci,id=sata',
+                    '-drive', f'file={disk},if=none,id=data,format=raw',
+                    '-device', f'ide-hd,drive=data,bus=sata.{slot}']
+        return ['-machine', 'pc', '-drive', f'file={disk},if=ide,index={slot},media=disk,format=raw']
+    def open_explorer(s):
+        if not s.windows():
+            s.key('f10'); s.key('right'); s.key('ret')
+            s.wait_log('kind=My System')
     OUT.mkdir(parents=True,exist_ok=True)
     disk = OUT / 'data.raw'
     prefix,suffix = fixture(disk)
-    extra = ['-drive',f'file={disk},if=ide,index=0,media=disk,format=raw']
-    with GuiSession('fat32_explorer_smoke/create',cdrom=True,extra_args=extra) as s:
+    extra = disk_args(0)
+    with GuiSession(label + '/create',cdrom=True,extra_args=extra) as s:
+        open_explorer(s)
         window = s.windows()[1]; x,y = window['x'],window['y']
         s.shot('drive_a1')
         s.click(x+250,y+140)
         assert '[FAT32] mounted' not in s.log(), 'single click opened drive'
         s.click(x+250,y+140)
         s.shot('after_double_click')
-        s.wait_log('[FAT32] mounted disk=0')
+        s.wait_log('[FAT32] mounted disk=' + ('4' if args.sata else '0'))
         s.shot('fat32_root')
         s.key('n'); type_text(s,'mydocs'); s.key('ret')
         s.wait_log('[FS] created folder name=mydocs')
@@ -104,11 +122,12 @@ def main():
     files = directory(image,root[0][1]); assert len(files) == 1 and files[0][0] == 'saved note.txt',files
     name,cluster,size = files[0]; assert size == 17
     assert image[(DATA+cluster-2)*512:(DATA+cluster-2)*512+size] == b'persisted content'
-    # Boot a fresh QEMU process, using the same persistent disk in a sparse IDE slot.
-    extra = ['-drive',f'file={disk},if=ide,index=1,media=disk,format=raw']
-    with GuiSession('fat32_explorer_smoke/reboot',cdrom=True,extra_args=extra) as s:
+    # Boot a fresh QEMU process, using the same persistent disk in a sparse controller port.
+    extra = disk_args(4 if args.sata else 1)
+    with GuiSession(label + '/reboot',cdrom=True,extra_args=extra) as s:
+        open_explorer(s)
         s.shot('a1_sparse_ide_slot')
-        s.key('ret'); s.wait_log('[FAT32] mounted disk=1')
+        s.key('ret'); s.wait_log('[FAT32] mounted disk=' + ('8' if args.sata else '1'))
         s.shot('root_after_reboot'); s.key('ret')
         s.shot('file_after_reboot'); s.key('ret')
         note = max(s.windows())
@@ -119,7 +138,7 @@ def main():
         s.key('backspace'); s.key('d'); s.shot('folder_deleted')
         s.key('backspace'); s.shot('back_to_drives'); s.healthy()
     assert directory(disk.read_bytes(),2) == []
-    print('PASS: A1 double-click; FAT32 folder/file creation, editor save, LFN rename, duplicate rejection; independent on-disk verification; power-cycle persistence; sparse IDE slot; file/folder deletion and drive navigation')
+    print('PASS: A1 double-click; FAT32 folder/file creation, editor save, LFN rename, duplicate rejection; independent on-disk verification; power-cycle persistence; sparse controller port; file/folder deletion and drive navigation')
     print('Artifacts: '+str(OUT))
 
 if __name__ == '__main__': main()

@@ -9,22 +9,24 @@ const MENU_TOP_PADDING: usize = 8;
 
 const ROWS: [MenuRow; 6] = [
     MenuRow::Group("Hệ thống", Group::System),
-    MenuRow::Group("Tài liệu", Group::Notes),
+    MenuRow::Group("Phụ trợ", Group::Notes),
     MenuRow::Separator,
     MenuRow::Item("Restart", Command::Power(Action::Restart)),
     MenuRow::Separator,
     MenuRow::Item("Shutdown", Command::Power(Action::Shutdown)),
 ];
 
-const SYSTEM_WITH_SETUP: [MenuRow; 3] = [
+const SYSTEM_WITH_SETUP: [MenuRow; 4] = [
     MenuRow::Item("My System", Command::Computer),
     MenuRow::Item("System Log", Command::Logs),
     MenuRow::Item("Install Easy OS", Command::Setup),
+    MenuRow::Item("Cài đặt màn hình", Command::DisplaySettings),
 ];
 
-const SYSTEM_INSTALLED: [MenuRow; 2] = [
+const SYSTEM_INSTALLED: [MenuRow; 3] = [
     MenuRow::Item("My System", Command::Computer),
     MenuRow::Item("System Log", Command::Logs),
+    MenuRow::Item("Cài đặt màn hình", Command::DisplaySettings),
 ];
 
 const NOTES: [MenuRow; 1] = [MenuRow::Item("Easy Note", Command::Notepad)];
@@ -35,6 +37,7 @@ pub enum Command {
     Notepad,
     Logs,
     Setup,
+    DisplaySettings,
     Power(Action),
 }
 
@@ -73,6 +76,7 @@ impl MenuRow {
 
 pub struct DesktopMenu {
     open: bool,
+    rescue_anchor: bool,
     selected: usize,
     submenu: Option<Group>,
     submenu_selected: usize,
@@ -87,6 +91,7 @@ impl DesktopMenu {
     pub const fn new() -> Self {
         Self {
             open: false,
+            rescue_anchor: false,
             selected: 0,
             submenu: None,
             submenu_selected: 0,
@@ -100,6 +105,35 @@ impl DesktopMenu {
     pub fn visible(&self) -> bool {
         self.open || self.confirmation.is_some() || self.error.is_some()
     }
+    pub fn is_rescue(&self) -> bool {
+        self.rescue_anchor
+    }
+    pub fn close_all(&mut self) {
+        self.open = false;
+        self.rescue_anchor = false;
+        self.submenu = None;
+        self.submenu_focused = false;
+        self.confirmation = None;
+        self.error = None;
+    }
+    pub fn toggle_rescue(&mut self) {
+        self.confirmation = None;
+        self.error = None;
+        if self.open && self.rescue_anchor {
+            self.open = false;
+            self.rescue_anchor = false;
+        } else {
+            self.open = true;
+            self.rescue_anchor = true;
+        }
+        self.selected = 0;
+        self.submenu = None;
+        self.submenu_focused = false;
+        crate::serial_println!(
+            "[SYSTEM MENU] {} (rescue)",
+            if self.open { "opened" } else { "closed" }
+        );
+    }
     pub fn power_failed(&mut self, message: &'static str) {
         self.error = Some(message);
     }
@@ -111,6 +145,19 @@ impl DesktopMenu {
     }
     fn menu_y(height: usize) -> usize {
         height.saturating_sub(32 + 6 + Self::menu_height())
+    }
+    fn menu_pos(&self, width: usize, height: usize) -> (usize, usize) {
+        if self.rescue_anchor {
+            let mh = Self::menu_height();
+            let safe_w = width.min(800);
+            let safe_h = height.min(600);
+            (
+                (safe_w.saturating_sub(MENU_WIDTH) / 2).max(6),
+                (safe_h.saturating_sub(mh) / 2).max(6),
+            )
+        } else {
+            (6, Self::menu_y(height))
+        }
     }
     /// Toa do y cua hang row (dem theo index trong rows, gom ca Group).
     fn row_y(y: usize, row: usize) -> usize {
@@ -129,13 +176,19 @@ impl DesktopMenu {
     fn submenu_rect(&self, width: usize, height: usize) -> (usize, usize, usize) {
         let rows = self.submenu.unwrap().rows();
         let h = MENU_TOP_PADDING * 2 + rows.iter().map(|row| row.height()).sum::<usize>();
-        let x = if 6 + MENU_WIDTH * 2 - 2 <= width {
-            6 + MENU_WIDTH - 2
+        let (mx, my) = self.menu_pos(width, height);
+        let bound_w = if self.rescue_anchor { width.min(800) } else { width };
+        let bound_h = if self.rescue_anchor {
+            height.min(600)
         } else {
-            width.saturating_sub(MENU_WIDTH)
+            height.saturating_sub(38)
         };
-        let y =
-            Self::row_y(Self::menu_y(height), self.selected).min(height.saturating_sub(32 + 6 + h));
+        let x = if mx + MENU_WIDTH * 2 - 2 <= bound_w {
+            mx + MENU_WIDTH - 2
+        } else {
+            bound_w.saturating_sub(MENU_WIDTH).max(6)
+        };
+        let y = Self::row_y(my, self.selected).min(bound_h.saturating_sub(h).max(6));
         (x, y, h)
     }
     fn open_submenu(&mut self, group: Group, focused: bool) {
@@ -235,6 +288,7 @@ impl DesktopMenu {
             || matches!(event, InputEvent::MouseLeftClick(x, y) if (6..98).contains(&x) && y >= height.saturating_sub(32));
         if toggle {
             self.open = !self.open;
+            self.rescue_anchor = false;
             self.selected = 0;
             self.submenu = None;
             self.submenu_focused = false;
@@ -252,7 +306,7 @@ impl DesktopMenu {
         if self.selected >= rows.len() {
             self.selected = rows.len() - 1;
         }
-        let y = Self::menu_y(height);
+        let (menu_x, y) = self.menu_pos(width, height);
         match event {
             InputEvent::Key(KeyEvent::Esc) if self.submenu.is_some() => {
                 self.submenu = None;
@@ -260,6 +314,7 @@ impl DesktopMenu {
             }
             InputEvent::Key(KeyEvent::Esc | KeyEvent::AltTab) => {
                 self.open = false;
+                self.rescue_anchor = false;
                 self.submenu = None;
                 self.submenu_focused = false;
             }
@@ -315,7 +370,7 @@ impl DesktopMenu {
                         return (true, None);
                     }
                 }
-                if (6..6 + MENU_WIDTH).contains(&mx) && (y..y + menu_h).contains(&my) {
+                if (menu_x..menu_x + MENU_WIDTH).contains(&mx) && (y..y + menu_h).contains(&my) {
                     for row in 0..rows.len() {
                         let ry = Self::row_y(y, row);
                         let rh = match rows[row] {
@@ -350,6 +405,7 @@ impl DesktopMenu {
                     }
                 } else if click {
                     self.open = false;
+                    self.rescue_anchor = false;
                     self.submenu = None;
                     self.submenu_focused = false;
                 }
@@ -489,17 +545,23 @@ impl DesktopMenu {
         if self.open {
             let rows = Self::rows();
             let menu_h = Self::menu_height();
-            let y = Self::menu_y(height);
-            canvas.fill_rect(10, y + 4, MENU_WIDTH, menu_h, (0x07, 0x0E, 0x18));
-            canvas.fill_rect(6, y, MENU_WIDTH, menu_h, panel);
-            canvas.draw_border(6, y, MENU_WIDTH, menu_h, (0x38, 0xBD, 0xF8));
-            canvas.fill_rect(7, y + 1, MENU_WIDTH - 2, 3, (0x38, 0xBD, 0xF8));
+            let (menu_x, y) = self.menu_pos(width, height);
+            canvas.fill_rect(menu_x + 4, y + 4, MENU_WIDTH, menu_h, (0x07, 0x0E, 0x18));
+            canvas.fill_rect(menu_x, y, MENU_WIDTH, menu_h, panel);
+            canvas.draw_border(menu_x, y, MENU_WIDTH, menu_h, (0x38, 0xBD, 0xF8));
+            canvas.fill_rect(menu_x + 1, y + 1, MENU_WIDTH - 2, 3, (0x38, 0xBD, 0xF8));
             for (row, item) in rows.iter().enumerate() {
                 let ry = Self::row_y(y, row);
-                Self::render_row(canvas, 6, ry, *item, row == self.selected);
+                Self::render_row(canvas, menu_x, ry, *item, row == self.selected);
             }
             let footer_y = y + menu_h - 30;
-            canvas.draw_text(24, footer_y, "F10 / Win: menu   Esc: dong", muted, panel);
+            canvas.draw_text(
+                menu_x + 14,
+                footer_y,
+                "Ctrl+Alt+LShift / F10   Esc: dong",
+                muted,
+                panel,
+            );
             if let Some(group) = self.submenu {
                 let (sx, sy, sh) = self.submenu_rect(width, height);
                 canvas.fill_rect(sx + 4, sy + 4, MENU_WIDTH, sh, (0x07, 0x0E, 0x18));

@@ -8,6 +8,58 @@ mod wire_regressions {
     use super::*;
 
     #[test]
+    fn vietnamese_paths_round_trip_and_utf16_surrogates_are_not_split() {
+        let path = "Phụ trợ\\Thư mục\\Báo cáo 😀.txt";
+        let mut wire = [0u8; 256];
+        let n = encode_utf16le(path.as_bytes(), false, &mut wire);
+        let expected: Vec<u8> = path.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        assert_eq!(&wire[..n], &expected);
+        let mut utf8 = [0; 128];
+        let n = decode_utf16le(&wire[..n], &mut utf8);
+        assert_eq!(core::str::from_utf8(&utf8[..n]).unwrap(), path);
+        assert_eq!(encode_utf16le("😀X".as_bytes(), false, &mut [0; 2]), 0);
+        assert_eq!(encode_utf16le("A😀X".as_bytes(), false, &mut [0; 4]), 2);
+    }
+
+    #[test]
+    fn vietnamese_share_and_nested_folder_are_encoded_on_wire() {
+        let mut client = SmbClient::new();
+        client.request_dir([10, 0, 2, 20], "Tài liệu", "Phụ trợ\\Thư mục", 0);
+        client.prepare_tree_connect();
+        let body = &client.tx_pdu[68..client.tx_pdu_len];
+        let n = u16::from_le_bytes(body[6..8].try_into().unwrap()) as usize;
+        let mut decoded = [0; 128];
+        let used = decode_utf16le(&body[8..8+n], &mut decoded);
+        assert_eq!(core::str::from_utf8(&decoded[..used]).unwrap(), "\\\\10.0.2.20\\Tài liệu");
+        client.prepare_create();
+        let body = &client.tx_pdu[68..client.tx_pdu_len];
+        let n = u16::from_le_bytes(body[46..48].try_into().unwrap()) as usize;
+        let used = decode_utf16le(&body[56..56+n], &mut decoded);
+        assert_eq!(core::str::from_utf8(&decoded[..used]).unwrap(), "Phụ trợ\\Thư mục");
+    }
+
+    #[test]
+    fn directory_reply_keeps_vietnamese_and_non_bmp_names() {
+        let name = "Thư mục 😀";
+        let raw: Vec<u8> = name.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let mut reply = vec![0u8; 64 + raw.len()];
+        reply[56..60].copy_from_slice(&0x10u32.to_le_bytes());
+        reply[60..64].copy_from_slice(&(raw.len() as u32).to_le_bytes());
+        reply[64..].copy_from_slice(&raw);
+        let mut entries = [RemoteDirEntry::EMPTY; MAX_REMOTE_ENTRIES];
+        assert_eq!(parse_file_directory_info(&reply, &mut entries), 1);
+        assert_eq!(entries[0].name_str(), name);
+    }
+
+    #[test]
+    fn excessive_utf8_paths_are_refused_instead_of_opening_a_truncated_name() {
+        let mut client = SmbClient::new();
+        client.request_dir([10, 0, 2, 20], "Tài liệu", &"ợ".repeat(54), 0);
+        assert!(matches!(client.status(), SmbStatus::Error(_)));
+        assert!(matches!(client.step, Step::Idle));
+    }
+
+    #[test]
     fn pipe_transceive_fields_match_ms_smb2_for_bind_and_enumeration() {
         let mut client = SmbClient::new();
         client.target_ip = [192,168,1,20];
@@ -106,7 +158,13 @@ pub struct RemoteDirEntry {
     pub name: [u8; MAX_SHARE_NAME],
     pub name_len: usize,
     pub is_dir: bool,
+    pub readonly: bool,
+    pub hidden: bool,
     pub size: u64,
+    pub alloc_size: u64,
+    pub created: u64,
+    pub accessed: u64,
+    pub modified: u64,
 }
 
 impl RemoteDirEntry {
@@ -114,12 +172,70 @@ impl RemoteDirEntry {
         name: [0; MAX_SHARE_NAME],
         name_len: 0,
         is_dir: false,
+        readonly: false,
+        hidden: false,
         size: 0,
+        alloc_size: 0,
+        created: 0,
+        accessed: 0,
+        modified: 0,
     };
 
     pub fn name_str(&self) -> &str {
         core::str::from_utf8(&self.name[..self.name_len]).unwrap_or("?")
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ShareFsInfo {
+    pub created: u64,
+    pub total_bytes: u64,
+    pub used_bytes: u64,
+    pub free_bytes: u64,
+    pub unit_bytes: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShareFsState {
+    Idle,
+    Loading,
+    Ready(ShareFsInfo),
+    Unavailable(&'static str),
+}
+
+/// Convert Windows FILETIME (100-ns ticks since 1601-01-01) to Unix seconds since 1970-01-01.
+pub fn filetime_to_unix(ft: u64) -> u64 {
+    const EPOCH_DIFF_100NS: u64 = 116_444_736_000_000_000;
+    if ft <= EPOCH_DIFF_100NS {
+        0
+    } else {
+        (ft - EPOCH_DIFF_100NS) / 10_000_000
+    }
+}
+
+/// Parse SMB2 `FileFsSizeInformation` (24 bytes, MS-FSCC 2.5.8).
+pub fn parse_file_fs_size_info(buf: &[u8], created: u64) -> Option<ShareFsInfo> {
+    if buf.len() < 24 {
+        return None;
+    }
+    let total_units = u64::from_le_bytes(buf[0..8].try_into().ok()?);
+    let avail_units = u64::from_le_bytes(buf[8..16].try_into().ok()?);
+    let spu = u32::from_le_bytes(buf[16..20].try_into().ok()?);
+    let bps = u32::from_le_bytes(buf[20..24].try_into().ok()?);
+    let unit_bytes = spu.checked_mul(bps)?;
+    if unit_bytes == 0 {
+        return None;
+    }
+    let total_bytes = total_units.saturating_mul(unit_bytes as u64);
+    let free_bytes = avail_units.saturating_mul(unit_bytes as u64).min(total_bytes);
+    let used_bytes = total_bytes.saturating_sub(free_bytes);
+    Some(ShareFsInfo {
+        created,
+        total_bytes,
+        used_bytes,
+        free_bytes,
+        unit_bytes,
+    })
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -453,28 +569,23 @@ pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
 // UTF-16LE, ASN.1 DER SPNEGO & NTLMv2 Helpers
 // ============================================================================
 
-fn encode_utf16le_ascii(src: &[u8], upper: bool, out: &mut [u8]) -> usize {
+fn encode_utf16le(src: &[u8], upper: bool, out: &mut [u8]) -> usize {
     let Ok(text) = core::str::from_utf8(src) else {
         return 0;
     };
     let mut pos = 0;
-    for ch in text.chars() {
+    'characters: for ch in text.chars() {
         let mut push = |c: char| {
+            if pos + c.len_utf16() * 2 > out.len() { return false; }
             for unit in c.encode_utf16(&mut [0u16; 2]).iter() {
-                if pos + 2 > out.len() {
-                    return;
-                }
                 out[pos..pos + 2].copy_from_slice(&unit.to_le_bytes());
                 pos += 2;
             }
+            true
         };
         if upper {
-            for c in ch.to_uppercase() {
-                push(c);
-            }
-        } else {
-            push(ch);
-        }
+            for c in ch.to_uppercase() { if !push(c) { break 'characters; } }
+        } else if !push(ch) { break; }
     }
     pos
 }
@@ -715,15 +826,15 @@ pub fn build_spnego_ntlm_auth(
         type3[60..64].copy_from_slice(&flags.to_le_bytes());
     } else {
         let mut dom_u16 = [0u8; 512];
-        let dom_len = encode_utf16le_ascii(domain, false, &mut dom_u16);
+        let dom_len = encode_utf16le(domain, false, &mut dom_u16);
         let mut user_u16 = [0u8; 512];
-        let user_len = encode_utf16le_ascii(username, false, &mut user_u16);
+        let user_len = encode_utf16le(username, false, &mut user_u16);
         let mut user_upper_u16 = [0u8; 512];
-        let user_upper_len = encode_utf16le_ascii(username, true, &mut user_upper_u16);
+        let user_upper_len = encode_utf16le(username, true, &mut user_upper_u16);
         let mut pass_u16 = [0u8; 512];
-        let pass_len = encode_utf16le_ascii(password, false, &mut pass_u16);
+        let pass_len = encode_utf16le(password, false, &mut pass_u16);
         let mut wks_u16 = [0u8; 32];
-        let wks_len = encode_utf16le_ascii(b"EASYOS", false, &mut wks_u16);
+        let wks_len = encode_utf16le(b"EASYOS", false, &mut wks_u16);
 
         let nt_hash = md4(&pass_u16[..pass_len]);
         let response_key_nt = hmac_md5_slices(
@@ -942,7 +1053,11 @@ pub fn parse_file_directory_info(
     let mut count = 0usize;
     while off + 64 <= buf.len() && count < out.len() {
         let next = u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]) as usize;
+        let cr_ft = u64::from_le_bytes(buf[off + 8..off + 16].try_into().unwrap_or([0; 8]));
+        let ac_ft = u64::from_le_bytes(buf[off + 16..off + 24].try_into().unwrap_or([0; 8]));
+        let mo_ft = u64::from_le_bytes(buf[off + 24..off + 32].try_into().unwrap_or([0; 8]));
         let eof = u64::from_le_bytes(buf[off + 40..off + 48].try_into().unwrap_or([0; 8]));
+        let alloc = u64::from_le_bytes(buf[off + 48..off + 56].try_into().unwrap_or([0; 8]));
         let attrs = u32::from_le_bytes([buf[off + 56], buf[off + 57], buf[off + 58], buf[off + 59]]);
         let name_bytes =
             u32::from_le_bytes([buf[off + 60], buf[off + 61], buf[off + 62], buf[off + 63]]) as usize;
@@ -955,7 +1070,13 @@ pub fn parse_file_directory_info(
                     name,
                     name_len,
                     is_dir: (attrs & 0x10) != 0,
+                    readonly: (attrs & 0x01) != 0,
+                    hidden: (attrs & 0x02) != 0,
                     size: eof,
+                    alloc_size: alloc,
+                    created: filetime_to_unix(cr_ft),
+                    accessed: filetime_to_unix(ac_ft),
+                    modified: filetime_to_unix(mo_ft),
                 };
                 count += 1;
             }
@@ -1112,6 +1233,7 @@ enum TaskKind {
     ListShares,
     ListDir,
     ReadFile,
+    QueryFsSize,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1127,6 +1249,7 @@ enum Step {
     RpcBind,
     RpcEnum,
     QueryDir,
+    QueryFsSize,
     ReadData,
     CloseFile,
     Done,
@@ -1142,6 +1265,7 @@ impl Step {
             Self::RpcBind => "RPC_BIND",
             Self::RpcEnum => "SHARE_ENUM",
             Self::QueryDir => "LIST_DIR",
+            Self::QueryFsSize => "FS_INFO",
             Self::ReadData => "READ",
             Self::CloseFile => "CLOSE",
             _ => "CONNECT",
@@ -1218,6 +1342,13 @@ pub struct SmbClient {
     pub share_count: usize,
     pub entries: [RemoteDirEntry; MAX_REMOTE_ENTRIES],
     pub entry_count: usize,
+    pub dir_created: u64,
+    pub dir_accessed: u64,
+    pub dir_modified: u64,
+    pub dir_readonly: bool,
+    pub share_fs_state: ShareFsState,
+    prev_ready_status: SmbStatus,
+    last_open_created: u64,
     pub file_data: [u8; FILE_PREVIEW_CAP],
     pub file_len: usize,
     creds: [SavedCred; 8],
@@ -1268,6 +1399,13 @@ impl SmbClient {
             share_count: 0,
             entries: [RemoteDirEntry::EMPTY; MAX_REMOTE_ENTRIES],
             entry_count: 0,
+            dir_created: 0,
+            dir_accessed: 0,
+            dir_modified: 0,
+            dir_readonly: false,
+            share_fs_state: ShareFsState::Idle,
+            prev_ready_status: SmbStatus::Idle,
+            last_open_created: 0,
             file_data: [0; FILE_PREVIEW_CAP],
             file_len: 0,
             creds: [SavedCred::EMPTY; 8],
@@ -1275,6 +1413,9 @@ impl SmbClient {
     }
 
     pub fn status(&self) -> SmbStatus {
+        if self.task == TaskKind::QueryFsSize && matches!(self.prev_ready_status, SmbStatus::ReadyShares | SmbStatus::ReadyDir) {
+            return self.prev_ready_status;
+        }
         self.status
     }
 
@@ -1295,8 +1436,8 @@ impl SmbClient {
     pub fn save_credentials(&mut self, ip: [u8; 4], username: &str, password: &str) {
         let ubytes = username.as_bytes();
         let pbytes = password.as_bytes();
-        let ulen = ubytes.len().min(MAX_CRED_LEN);
-        let plen = pbytes.len().min(MAX_CRED_LEN);
+        let ulen = crate::text::prefix_len(username, MAX_CRED_LEN);
+        let plen = crate::text::prefix_len(password, MAX_CRED_LEN);
         let slot = self
             .creds
             .iter()
@@ -1367,26 +1508,44 @@ impl SmbClient {
     }
 
     pub fn request_dir(&mut self, ip: [u8; 4], share: &str, subpath: &str, now_tick: u64) {
+        if !self.accept_path(share, subpath) { return; }
         self.task = TaskKind::ListDir;
         self.entry_count = 0;
         self.share.fill(0);
-        self.share_len = share.len().min(MAX_SHARE_NAME);
+        self.share_len = crate::text::prefix_len(share, MAX_SHARE_NAME);
         self.share[..self.share_len].copy_from_slice(&share.as_bytes()[..self.share_len]);
         self.subpath.fill(0);
-        self.subpath_len = subpath.len().min(MAX_PATH_LEN);
+        self.subpath_len = crate::text::prefix_len(subpath, MAX_PATH_LEN);
         self.subpath[..self.subpath_len].copy_from_slice(&subpath.as_bytes()[..self.subpath_len]);
         self.begin_connection(ip, false, now_tick);
     }
 
     pub fn request_file(&mut self, ip: [u8; 4], share: &str, subpath: &str, now_tick: u64) {
+        if !self.accept_path(share, subpath) { return; }
         self.task = TaskKind::ReadFile;
         self.file_len = 0;
         self.share.fill(0);
-        self.share_len = share.len().min(MAX_SHARE_NAME);
+        self.share_len = crate::text::prefix_len(share, MAX_SHARE_NAME);
         self.share[..self.share_len].copy_from_slice(&share.as_bytes()[..self.share_len]);
         self.subpath.fill(0);
-        self.subpath_len = subpath.len().min(MAX_PATH_LEN);
+        self.subpath_len = crate::text::prefix_len(subpath, MAX_PATH_LEN);
         self.subpath[..self.subpath_len].copy_from_slice(&subpath.as_bytes()[..self.subpath_len]);
+        self.begin_connection(ip, false, now_tick);
+    }
+
+    pub fn request_share_info(&mut self, ip: [u8; 4], share: &str, now_tick: u64) {
+        if !self.accept_path(share, "") { return; }
+        if matches!(self.status, SmbStatus::ReadyShares | SmbStatus::ReadyDir) {
+            self.prev_ready_status = self.status;
+        }
+        self.task = TaskKind::QueryFsSize;
+        self.share_fs_state = ShareFsState::Loading;
+        self.last_open_created = 0;
+        self.share.fill(0);
+        self.share_len = crate::text::prefix_len(share, MAX_SHARE_NAME);
+        self.share[..self.share_len].copy_from_slice(&share.as_bytes()[..self.share_len]);
+        self.subpath.fill(0);
+        self.subpath_len = 0;
         self.begin_connection(ip, false, now_tick);
     }
 
@@ -1394,6 +1553,15 @@ impl SmbClient {
         self.status = SmbStatus::Idle;
         self.step = Step::Idle;
         self.task = TaskKind::None;
+    }
+
+    fn accept_path(&mut self, share: &str, path: &str) -> bool {
+        if share.len() > MAX_SHARE_NAME || path.len() > MAX_PATH_LEN {
+            self.cancel();
+            self.status = SmbStatus::Error("Đường dẫn mạng vượt giới hạn bộ đệm UTF-8.");
+            return false;
+        }
+        true
     }
 
     fn write_smb2_header(&mut self, cmd: u16, body_len: usize) {
@@ -1558,7 +1726,7 @@ impl SmbClient {
             unc_len += sl;
         }
         let mut path_u16 = [0u8; 192];
-        let path_bytes = encode_utf16le_ascii(&unc[..unc_len], false, &mut path_u16);
+        let path_bytes = encode_utf16le(&unc[..unc_len], false, &mut path_u16);
 
         self.write_smb2_header(0x0003, 8 + path_bytes);
         let b = &mut self.tx_pdu[68..76 + path_bytes];
@@ -1574,7 +1742,7 @@ impl SmbClient {
         let mut name_u16 = [0u8; 320];
         let (desired_access, create_options, name_len) = match self.task {
             TaskKind::ListShares => {
-                let n = encode_utf16le_ascii(b"srvsvc", false, &mut name_u16);
+                let n = encode_utf16le(b"srvsvc", false, &mut name_u16);
                 (0x0012_019fu32, 0x0000_0000u32, n)
             }
             TaskKind::ListDir => {
@@ -1587,7 +1755,7 @@ impl SmbClient {
                     norm[nl] = if c == b'/' { b'\\' } else { c };
                     nl += 1;
                 }
-                let n = encode_utf16le_ascii(&norm[..nl], false, &mut name_u16);
+                let n = encode_utf16le(&norm[..nl], false, &mut name_u16);
                 (0x0010_0081u32, 0x0000_0001u32, n)
             }
             TaskKind::ReadFile => {
@@ -1600,9 +1768,10 @@ impl SmbClient {
                     norm[nl] = if c == b'/' { b'\\' } else { c };
                     nl += 1;
                 }
-                let n = encode_utf16le_ascii(&norm[..nl], false, &mut name_u16);
+                let n = encode_utf16le(&norm[..nl], false, &mut name_u16);
                 (0x0012_0089u32, 0x0000_0040u32, n)
             }
+            TaskKind::QueryFsSize => (0x0010_0080u32, 0x0000_0001u32, 0),
             TaskKind::None => (0, 0, 0),
         };
         let buf_alloc = name_len.max(2); // Root open requires NameLength=0 with >=1 pad byte
@@ -1674,7 +1843,7 @@ impl SmbClient {
         stub[p + 8..p + 12].copy_from_slice(&0u32.to_le_bytes());
         stub[p + 12..p + 16].copy_from_slice(&(char_count as u32).to_le_bytes());
         p += 16;
-        p += encode_utf16le_ascii(&srv_ascii[..2 + ip_len], false, &mut stub[p..]);
+        p += encode_utf16le(&srv_ascii[..2 + ip_len], false, &mut stub[p..]);
         stub[p..p + 2].fill(0); // NUL terminator
         p += 2;
         while p % 4 != 0 {
@@ -1737,6 +1906,18 @@ impl SmbClient {
         self.step = Step::ReadData;
     }
 
+    fn prepare_query_fs_size(&mut self) {
+        self.write_smb2_header(0x0010, 41);
+        let b = &mut self.tx_pdu[68..109];
+        b[0..2].copy_from_slice(&41u16.to_le_bytes());
+        b[2] = 2; // SMB2_0_INFO_FILESYSTEM
+        b[3] = 3; // FileFsSizeInformation
+        b[4..8].copy_from_slice(&64u32.to_le_bytes()); // OutputBufferLength
+        b[24..40].copy_from_slice(&self.file_id);
+        self.finalize_smb2();
+        self.step = Step::QueryFsSize;
+    }
+
     fn prepare_close(&mut self) {
         self.write_smb2_header(0x0006, 24);
         let b = &mut self.tx_pdu[68..92];
@@ -1763,8 +1944,22 @@ impl SmbClient {
                 self.begin_connection(ip, true, now_tick);
                 return;
             }
+            if self.task == TaskKind::QueryFsSize {
+                self.step = Step::Idle;
+                self.share_fs_state = ShareFsState::Unavailable("Khong du quyen doc dung luong chia se.");
+                self.status = self.prev_ready_status;
+                self.task = TaskKind::None;
+                return;
+            }
             self.step = Step::Idle;
             self.status = SmbStatus::AuthRequired;
+            return;
+        }
+        if self.task == TaskKind::QueryFsSize {
+            self.step = Step::Idle;
+            self.share_fs_state = ShareFsState::Unavailable("May chu khong tra ve thong tin dung luong.");
+            self.status = self.prev_ready_status;
+            self.task = TaskKind::None;
             return;
         }
         self.step = Step::Idle;
@@ -1924,12 +2119,32 @@ impl SmbClient {
                         self.fail_or_retry_auth(status, now_tick);
                         return true;
                     }
+                    let cr_ft = u64::from_le_bytes(
+                        self.rx_stream[68 + 16..68 + 24].try_into().unwrap_or([0; 8]),
+                    );
+                    let ac_ft = u64::from_le_bytes(
+                        self.rx_stream[68 + 24..68 + 32].try_into().unwrap_or([0; 8]),
+                    );
+                    let mo_ft = u64::from_le_bytes(
+                        self.rx_stream[68 + 32..68 + 40].try_into().unwrap_or([0; 8]),
+                    );
+                    let attrs = u32::from_le_bytes(
+                        self.rx_stream[68 + 56..68 + 60].try_into().unwrap_or([0; 4]),
+                    );
+                    self.last_open_created = filetime_to_unix(cr_ft);
+                    if self.task == TaskKind::ListDir {
+                        self.dir_created = self.last_open_created;
+                        self.dir_accessed = filetime_to_unix(ac_ft);
+                        self.dir_modified = filetime_to_unix(mo_ft);
+                        self.dir_readonly = (attrs & 0x01) != 0;
+                    }
                     self.file_id
                         .copy_from_slice(&self.rx_stream[68 + 64..68 + 80]);
                     match self.task {
                         TaskKind::ListShares => self.prepare_rpc_bind(),
                         TaskKind::ListDir => self.prepare_query_dir(),
                         TaskKind::ReadFile => self.prepare_read_file(),
+                        TaskKind::QueryFsSize => self.prepare_query_fs_size(),
                         TaskKind::None => self.prepare_close(),
                     }
                     return false;
@@ -2054,12 +2269,50 @@ impl SmbClient {
                     self.prepare_close();
                     return false;
                 }
+                Step::QueryFsSize => {
+                    if status == 0 && pdu_len >= 64 + 8 {
+                        let out_off = u16::from_le_bytes([
+                            self.rx_stream[68 + 2],
+                            self.rx_stream[68 + 3],
+                        ]) as usize;
+                        let out_len = u32::from_le_bytes(
+                            self.rx_stream[68 + 4..68 + 8].try_into().unwrap_or([0; 4]),
+                        ) as usize;
+                        if let Some(info_buf) =
+                            self.rx_stream.get(4 + out_off..4 + out_off + out_len)
+                        {
+                            if let Some(info) =
+                                parse_file_fs_size_info(info_buf, self.last_open_created)
+                            {
+                                self.share_fs_state = ShareFsState::Ready(info);
+                            } else {
+                                self.share_fs_state = ShareFsState::Unavailable(
+                                    "Du lieu dung luong chia se khong hop le.",
+                                );
+                            }
+                        } else {
+                            self.share_fs_state =
+                                ShareFsState::Unavailable("Phan hoi dung luong chia se bi cat.");
+                        }
+                    } else {
+                        self.share_fs_state = ShareFsState::Unavailable(
+                            "May chu khong cung cap thong tin dung luong chia se.",
+                        );
+                    }
+                    self.prepare_close();
+                    return false;
+                }
                 Step::CloseFile => {
                     self.step = Step::Done;
                     self.status = match self.task {
                         TaskKind::ListShares => SmbStatus::ReadyShares,
                         TaskKind::ListDir => SmbStatus::ReadyDir,
                         TaskKind::ReadFile => SmbStatus::ReadyFile,
+                        TaskKind::QueryFsSize => {
+                            let prev = self.prev_ready_status;
+                            self.task = TaskKind::None;
+                            prev
+                        }
                         TaskKind::None => SmbStatus::Idle,
                     };
                     return true;

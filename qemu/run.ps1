@@ -66,7 +66,12 @@ if ($Debug) {
 }
 
 # Xay dung lenh QEMU
+#
+# Mac dinh dung may pc/IDE de giu cau hinh thu nghiem truyen thong.
+# Kernel cung ho tro SATA/AHCI; chay tests/disk_installer_smoke.py --sata
+# de kiem tra cai dat va boot lai, hoac tests/ahci_probe_smoke.py cho Q35.
 $args = @(
+    "-machine", "pc",
     "-drive", "format=raw,file=$imgPath",
     "-serial", "stdio",
     "-m", "512M",

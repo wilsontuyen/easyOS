@@ -20,6 +20,7 @@ mod network;
 mod address_bar;
 mod clipboard;
 mod canvas;
+mod text;
 mod ps2;
 mod explorer;
 mod text_navigation;
@@ -42,6 +43,8 @@ mod desktop_menu;
 mod context_menu;
 mod block;
 mod ata;
+mod ahci;
+mod ahci_identify;
 mod install_disk;
 mod installer_gui;
 pub mod memory;
@@ -159,6 +162,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     display::init(boot_info, &mut mapper);
     power::init(boot_info);
     network::init(&mapper);
+    ahci::init(&mut mapper);
 
     // 5. Khởi chạy thử nghiệm Task 03B: IA-32e Compatibility Mode (Ring 3 32-bit)
     //    TAM THOI BO QUA de uu tien multitasking (ham nay la noreturn, chan tao thread).
@@ -436,6 +440,24 @@ pub fn run_gui(boot_info: &'static mut BootInfo) -> ! {
     let mut canvas = GuiCanvas::new(vram, back_buf, info);
     let fs = vfs();
 
+    if let Some((saved_w, saved_h)) = display::load_saved_mode() {
+        if (saved_w, saved_h) != (canvas.info.width, canvas.info.height) {
+            match display::set_mode(&mut canvas, saved_w, saved_h) {
+                Ok(()) => serial_println!(
+                    "[DISPLAY] restored saved resolution {} x {}",
+                    saved_w,
+                    saved_h
+                ),
+                Err(err) => serial_println!(
+                    "[DISPLAY] could not restore {} x {}: {}",
+                    saved_w,
+                    saved_h,
+                    err
+                ),
+            }
+        }
+    }
+
     let mut screen_w = canvas.info.width;
     let mut screen_h = canvas.info.height;
     let explorer = unsafe { &mut *core::ptr::addr_of_mut!(DESKTOP) };
@@ -471,7 +493,12 @@ pub fn run_gui(boot_info: &'static mut BootInfo) -> ! {
             if let Some((width, height)) = explorer.take_display_request() {
                 canvas.restore_cursor_bg();
                 let result = display::set_mode(&mut canvas, width, height);
-                explorer.finish_display_change(result, width, height);
+                let persisted = if result.is_ok() {
+                    display::save_mode(width, height)
+                } else {
+                    false
+                };
+                explorer.finish_display_change(result, width, height, persisted);
                 screen_w = canvas.info.width;
                 screen_h = canvas.info.height;
                 ps2.set_screen_size(screen_w, screen_h);

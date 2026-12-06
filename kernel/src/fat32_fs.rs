@@ -1,6 +1,6 @@
 //! FAT32 adapter implementing the same interface as RAMFS and future filesystems.
 use crate::{
-    ata::Disk,
+    ahci::DiskSource as Disk,
     block::{BlockDevice, Sector},
     fat32::{Entry, Volume},
     vfs::{FileSystem, Inode, Name, Result, Stat},

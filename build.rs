@@ -21,6 +21,7 @@ fn main() {
     println!("cargo:rerun-if-changed={}", kernel.display());
     println!("cargo:rerun-if-changed=build_support/iso.rs");
     println!("cargo:rerun-if-changed=tools/iso_boot");
+    println!("cargo:rerun-if-changed=tools/fonts/JetBrainsMono-OFL.txt");
     // This path intentionally never exists: every explicit build exports a new version,
     // including builds where the kernel itself is already cached.
     println!(

@@ -1,3 +1,5 @@
+#[path = "../kernel/src/text.rs"]
+mod text;
 #[path = "../kernel/src/discovery.rs"]
 mod discovery;
 #[path = "../kernel/src/netwire.rs"]
@@ -217,6 +219,49 @@ fn parses_smb2_directory_entries_and_sorts_folders_first() {
     assert_eq!(entries[1].name_str(), "notes.txt");
     assert!(!entries[1].is_dir);
     assert_eq!(entries[1].size, 128);
+}
+
+#[test]
+fn parses_smb2_filetime_attributes_and_fs_size_info() {
+    // 2026-12-07 00:00:00 UTC -> Unix 1_796_601_600 -> FILETIME
+    let unix_ts = 1_796_601_600u64;
+    let ft = 116_444_736_000_000_000u64 + unix_ts * 10_000_000;
+    assert_eq!(filetime_to_unix(ft), unix_ts);
+    assert_eq!(filetime_to_unix(0), 0);
+
+    let mut buf = vec![0u8; 64 + 16];
+    buf[8..16].copy_from_slice(&ft.to_le_bytes()); // CreationTime
+    buf[16..24].copy_from_slice(&(ft + 600_000_000).to_le_bytes()); // +60s
+    buf[24..32].copy_from_slice(&(ft + 120_000_000).to_le_bytes()); // +12s
+    buf[40..48].copy_from_slice(&4096u64.to_le_bytes()); // EndOfFile
+    buf[48..56].copy_from_slice(&8192u64.to_le_bytes()); // AllocationSize
+    buf[56..60].copy_from_slice(&0x23u32.to_le_bytes()); // ARCHIVE | HIDDEN | READONLY
+    buf[60..64].copy_from_slice(&16u32.to_le_bytes()); // "spec.txt"
+    for (i, ch) in b"spec.txt".iter().enumerate() {
+        buf[64 + i * 2] = *ch;
+    }
+    let mut entries = [RemoteDirEntry::EMPTY; MAX_REMOTE_ENTRIES];
+    assert_eq!(parse_file_directory_info(&buf, &mut entries), 1);
+    assert_eq!(entries[0].name_str(), "spec.txt");
+    assert!(entries[0].readonly);
+    assert!(entries[0].hidden);
+    assert_eq!(entries[0].size, 4096);
+    assert_eq!(entries[0].alloc_size, 8192);
+    assert_eq!(entries[0].created, unix_ts);
+    assert_eq!(entries[0].accessed, unix_ts + 60);
+    assert_eq!(entries[0].modified, unix_ts + 12);
+
+    let mut fs_buf = [0u8; 24];
+    fs_buf[0..8].copy_from_slice(&10_000u64.to_le_bytes()); // TotalAllocationUnits
+    fs_buf[8..16].copy_from_slice(&6_000u64.to_le_bytes()); // AvailableAllocationUnits
+    fs_buf[16..20].copy_from_slice(&8u32.to_le_bytes()); // 8 sectors / unit
+    fs_buf[20..24].copy_from_slice(&512u32.to_le_bytes()); // 512 B / sector
+    let info = parse_file_fs_size_info(&fs_buf, unix_ts).unwrap();
+    assert_eq!(info.unit_bytes, 4096);
+    assert_eq!(info.total_bytes, 40_960_000);
+    assert_eq!(info.free_bytes, 24_576_000);
+    assert_eq!(info.used_bytes, 16_384_000);
+    assert_eq!(info.created, unix_ts);
 }
 
 #[test]

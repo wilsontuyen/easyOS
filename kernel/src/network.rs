@@ -31,6 +31,25 @@ pub fn smb_request_file(ip: [u8; 4], share: &str, subpath: &str) {
     bump_generation();
 }
 
+pub fn smb_request_share_info(ip: [u8; 4], share: &str) {
+    SMB.lock().request_share_info(ip, share, crate::timer::ticks());
+    bump_generation();
+}
+
+pub fn smb_share_fs_state() -> crate::smb::ShareFsState {
+    SMB.lock().share_fs_state
+}
+
+pub fn smb_dir_meta() -> (u64, u64, u64, bool) {
+    let smb = SMB.lock();
+    (
+        smb.dir_created,
+        smb.dir_accessed,
+        smb.dir_modified,
+        smb.dir_readonly,
+    )
+}
+
 pub fn smb_save_credentials(ip: [u8; 4], user: &str, pass: &str) {
     SMB.lock().save_credentials(ip, user, pass);
 }

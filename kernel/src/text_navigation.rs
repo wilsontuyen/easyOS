@@ -3,8 +3,9 @@
 pub fn position(text: &[u8], columns: usize, index: usize) -> (usize, usize) {
     let columns = columns.max(1);
     let (mut row, mut column) = (0, 0);
-    for &byte in text.iter().take(index) {
-        if byte == b'\n' || column + 1 == columns {
+    let text = core::str::from_utf8(text).unwrap_or("");
+    for (_, ch) in crate::text::cell_indices(text).take_while(|&(i, _)| i < index) {
+        if ch == '\n' || column + 1 == columns {
             row += 1;
             column = 0;
         } else {
@@ -20,7 +21,8 @@ pub fn index_at(text: &[u8], columns: usize, target_row: usize, target_column: u
     let (mut row, mut column) = (0, 0);
     let mut closest = 0;
     let mut found_row = false;
-    for index in 0..=text.len() {
+    let text = core::str::from_utf8(text).unwrap_or("");
+    for (index, ch) in crate::text::cell_indices(text).chain(core::iter::once((text.len(), '\0'))) {
         if row > target_row || (row == target_row && column > target_column) {
             return closest;
         }
@@ -29,7 +31,7 @@ pub fn index_at(text: &[u8], columns: usize, target_row: usize, target_column: u
             closest = index;
         }
         if index < text.len() {
-            if text[index] == b'\n' || column + 1 == columns {
+            if ch == '\n' || column + 1 == columns {
                 row += 1;
                 column = 0;
             } else {
@@ -37,16 +39,26 @@ pub fn index_at(text: &[u8], columns: usize, target_row: usize, target_column: u
             }
         }
     }
-    if found_row { closest } else { text.len() }
+    if found_row {
+        closest
+    } else {
+        text.len()
+    }
 }
 
 pub fn line_start(text: &[u8], index: usize) -> usize {
-    text[..index.min(text.len())].iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1)
+    text[..index.min(text.len())]
+        .iter()
+        .rposition(|&b| b == b'\n')
+        .map_or(0, |i| i + 1)
 }
 
 pub fn line_end(text: &[u8], index: usize) -> usize {
     let index = index.min(text.len());
-    text[index..].iter().position(|&b| b == b'\n').map_or(text.len(), |i| index + i)
+    text[index..]
+        .iter()
+        .position(|&b| b == b'\n')
+        .map_or(text.len(), |i| index + i)
 }
 
 #[cfg(test)]
@@ -88,7 +100,10 @@ mod tests {
         assert_eq!((line_start(text, 2), line_end(text, 2)), (0, 4));
         assert_eq!((line_start(text, 5), line_end(text, 5)), (5, 5));
         assert_eq!((line_start(text, 7), line_end(text, 7)), (6, 8));
-        assert_eq!((line_start(text, text.len()), line_end(text, text.len())), (9, 9));
+        assert_eq!(
+            (line_start(text, text.len()), line_end(text, text.len())),
+            (9, 9)
+        );
     }
 
     #[test]

@@ -121,6 +121,19 @@ fn folders_long_names_save_remount_rename_delete_and_boundary() {
         &d.bytes[start + fat_size..start + 2 * fat_size]
     );
 }
+
+#[test]
+fn vietnamese_long_names_round_trip_on_disk_without_mojibake() {
+    let (mut d, v) = fixture();
+    let folder = v.create(&mut d, v.root, "Thư mục", true).unwrap();
+    let mut file = v.create(&mut d, folder.cluster, "Báo cáo.txt", false).unwrap();
+    v.write_file(&mut d, &mut file, "Tiếng Việt không BOM".as_bytes()).unwrap();
+    let remounted = fat32::Volume::mount(&mut d, 2048, 73728).unwrap();
+    let root = entries(remounted, &mut d, remounted.root);
+    assert!(root.iter().any(|e| e.name() == "Thư mục"));
+    let files = entries(remounted, &mut d, folder.cluster);
+    assert!(files.iter().any(|e| e.name() == "Báo cáo.txt"));
+}
 #[test]
 fn directory_growth_alias_collisions_duplicate_and_invalid_names() {
     let (mut d, v) = fixture();

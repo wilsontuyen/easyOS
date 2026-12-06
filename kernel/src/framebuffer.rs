@@ -1,16 +1,12 @@
 use bootloader_api::info::{FrameBufferInfo, PixelFormat};
 use core::{fmt, ptr};
-use noto_sans_mono_bitmap::{
-    get_raster, get_raster_width, FontWeight, RasterHeight, RasterizedChar,
-};
 use spin::Mutex;
 
 const LINE_SPACING: usize = 2;
 const LETTER_SPACING: usize = 0;
 const BORDER_PADDING: usize = 16;
-const CHAR_RASTER_HEIGHT: RasterHeight = RasterHeight::Size16;
-const CHAR_RASTER_WIDTH: usize = get_raster_width(FontWeight::Regular, CHAR_RASTER_HEIGHT);
-const BACKUP_CHAR: char = '?';
+const CHAR_RASTER_HEIGHT: usize = crate::text::FONT_HEIGHT;
+const CHAR_RASTER_WIDTH: usize = crate::text::FONT_WIDTH;
 
 pub static WRITER: Mutex<Option<FrameBufferWriter>> = Mutex::new(None);
 
@@ -54,9 +50,9 @@ impl FrameBufferWriter {
     }
 
     fn newline(&mut self) {
-        self.y_pos += CHAR_RASTER_HEIGHT.val() + LINE_SPACING;
+        self.y_pos += CHAR_RASTER_HEIGHT + LINE_SPACING;
         self.carriage_return();
-        if self.y_pos + CHAR_RASTER_HEIGHT.val() >= self.info.height {
+        if self.y_pos + CHAR_RASTER_HEIGHT >= self.info.height {
             self.clear();
         }
     }
@@ -74,17 +70,14 @@ impl FrameBufferWriter {
                 if new_xpos >= self.info.width - BORDER_PADDING {
                     self.newline();
                 }
-                let rendered = get_raster(c, FontWeight::Regular, CHAR_RASTER_HEIGHT)
-                    .unwrap_or_else(|| {
-                        get_raster(BACKUP_CHAR, FontWeight::Regular, CHAR_RASTER_HEIGHT).unwrap()
-                    });
-                self.write_rendered_char(rendered);
+                self.write_rendered_char(c);
             }
         }
     }
 
-    fn write_rendered_char(&mut self, rendered_char: RasterizedChar) {
-        for (y, row) in rendered_char.raster().iter().enumerate() {
+    fn write_rendered_char(&mut self, c: char) {
+        let glyph = crate::text::glyph_or_fallback(c);
+        for (y, row) in glyph.chunks_exact(CHAR_RASTER_WIDTH).enumerate() {
             for (x, &intensity) in row.iter().enumerate() {
                 if intensity > 0 {
                     // Pha trộn độ mịn (Anti-aliasing) của font chữ với màu nền
@@ -105,7 +98,7 @@ impl FrameBufferWriter {
                 }
             }
         }
-        self.x_pos += rendered_char.width() + LETTER_SPACING;
+        self.x_pos += CHAR_RASTER_WIDTH + LETTER_SPACING;
     }
 
     fn write_pixel(&mut self, x: usize, y: usize, r: u8, g: u8, b: u8) {
@@ -133,7 +126,7 @@ unsafe impl Sync for FrameBufferWriter {}
 
 impl fmt::Write for FrameBufferWriter {
     fn write_str(&mut self, s: &str) -> fmt::Result {
-        for c in s.chars() {
+        for c in crate::text::cells(s) {
             self.write_char(c);
         }
         Ok(())

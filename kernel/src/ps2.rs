@@ -16,6 +16,7 @@ pub enum KeyEvent {
     AltTab,
     AltF4,
     SystemMenu,
+    SystemMenuRescue,
     Enter,
     Backspace,
     Delete,
@@ -36,6 +37,9 @@ pub enum InputEvent {
 
 pub struct Ps2Controller {
     shift_pressed: bool,
+    left_shift_pressed: bool,
+    right_shift_pressed: bool,
+    sysmenu_combo_fired: bool,
     ctrl_pressed: bool,
     alt_pressed: bool,
     keyboard_extended: bool,
@@ -78,6 +82,9 @@ impl Ps2Controller {
     pub fn new(screen_w: usize, screen_h: usize) -> Self {
         let mut ctrl = Self {
             shift_pressed: false,
+            left_shift_pressed: false,
+            right_shift_pressed: false,
+            sysmenu_combo_fired: false,
             ctrl_pressed: false,
             alt_pressed: false,
             keyboard_extended: false,
@@ -440,14 +447,41 @@ impl Ps2Controller {
         }
         if code == 0x1D {
             self.ctrl_pressed = !released;
+            if !self.ctrl_pressed {
+                self.sysmenu_combo_fired = false;
+            } else if self.alt_pressed && self.left_shift_pressed && !self.sysmenu_combo_fired {
+                self.sysmenu_combo_fired = true;
+                crate::serial_println!("[KBD] Ctrl+Alt+LShift -> SystemMenuRescue");
+                return Some(KeyEvent::SystemMenuRescue);
+            }
             return None;
         }
         if code == 0x38 {
             self.alt_pressed = !released;
+            if !self.alt_pressed {
+                self.sysmenu_combo_fired = false;
+            } else if self.ctrl_pressed && self.left_shift_pressed && !self.sysmenu_combo_fired {
+                self.sysmenu_combo_fired = true;
+                crate::serial_println!("[KBD] Ctrl+Alt+LShift -> SystemMenuRescue");
+                return Some(KeyEvent::SystemMenuRescue);
+            }
             return None;
         }
-        if !extended && matches!(code, 0x2A | 0x36) {
-            self.shift_pressed = !released;
+        if !extended && code == 0x2A {
+            self.left_shift_pressed = !released;
+            self.shift_pressed = self.left_shift_pressed || self.right_shift_pressed;
+            if !self.left_shift_pressed {
+                self.sysmenu_combo_fired = false;
+            } else if self.ctrl_pressed && self.alt_pressed && !self.sysmenu_combo_fired {
+                self.sysmenu_combo_fired = true;
+                crate::serial_println!("[KBD] Ctrl+Alt+LShift -> SystemMenuRescue");
+                return Some(KeyEvent::SystemMenuRescue);
+            }
+            return None;
+        }
+        if !extended && code == 0x36 {
+            self.right_shift_pressed = !released;
+            self.shift_pressed = self.left_shift_pressed || self.right_shift_pressed;
             return None;
         }
         if released {

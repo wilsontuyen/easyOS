@@ -1,6 +1,6 @@
-//! Fatal path bypasses VFS, Logger and blocking locks. All I/O is bounded ATA PIO.
+//! Fatal path bypasses VFS, Logger and blocking locks. Bounded IDE/AHCI disk I/O.
 use crate::{
-    ata,
+    ahci::{self, DiskSource},
     block::Sector,
     crash_record::{self, Journal},
     partitions,
@@ -9,7 +9,7 @@ use core::fmt;
 use spin::Mutex;
 
 struct State {
-    target: Option<(ata::Disk, Journal)>,
+    target: Option<(DiskSource, Journal)>,
     buffer: Sector,
 }
 static STATE: Mutex<State> = Mutex::new(State {
@@ -23,14 +23,14 @@ pub fn init() {
         if state.target.is_some() {
             return;
         }
-        for mut disk in ata::scan().into_iter().flatten() {
-            let result = partitions::visit(&mut disk, |d: &mut ata::Disk, p| {
+        for mut disk in ahci::scan_disks().into_iter().flatten() {
+            let result = partitions::visit(&mut disk, |d: &mut DiskSource, p| {
                 if state.target.is_none() {
                     if let Some(journal) = Journal::probe(d, p, &mut state.buffer)? {
                         state.target = Some((*d, journal));
                         crate::serial_println!(
-                            "[CRASH] journal ready IDE {} partition {}",
-                            d.index,
+                            "[CRASH] journal ready disk {} partition {}",
+                            d.index(),
                             p.start
                         );
                         let mut text = crash_record::message(&state.buffer);

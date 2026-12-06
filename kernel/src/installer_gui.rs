@@ -3,7 +3,8 @@ use core::fmt::{self, Write};
 use core::sync::atomic::{AtomicBool, Ordering};
 use spin::Mutex;
 
-use crate::ata::{self, Disk};
+use crate::ahci::DiskSource;
+use crate::block::BlockDevice;
 use crate::canvas::GuiCanvas;
 use crate::install_disk::{
     Job, PartitionPlan, Phase, RowKind, DEFAULT_BOOT_SECTORS, MAX_ROWS, MIN_FAT32_MIB,
@@ -119,7 +120,7 @@ pub enum SetupOutcome {
 }
 
 pub struct DiskSetup {
-    disks: [Option<Disk>; 4],
+    disks: [Option<DiskSource>; 4],
     selected_disk: usize,
     plan: PartitionPlan,
     plan_error: Option<&'static str>,
@@ -153,12 +154,12 @@ impl DiskSetup {
         matches!(self.mode, Mode::Installing)
     }
 
-    fn current_disk(&self) -> Option<Disk> {
+    fn current_disk(&self) -> Option<DiskSource> {
         self.disks.get(self.selected_disk).and_then(|&d| d)
     }
 
     fn rescan_disks(&mut self) {
-        self.disks = ata::scan();
+        self.disks = crate::ahci::scan_disks();
         if self.disks[self.selected_disk].is_none() {
             if let Some(first) = self.disks.iter().position(Option::is_some) {
                 self.selected_disk = first;
@@ -172,9 +173,9 @@ impl DiskSetup {
         self.mode = Mode::Browse;
         let Some(mut disk) = self.current_disk() else {
             self.plan = PartitionPlan::empty();
-            self.plan_error = Some("Khong tim thay o cung IDE nao (ATA LBA28 64 MiB..128 GiB).");
+            self.plan_error = Some("Khong tim thay o IDE/SATA duoc ho tro.");
             self.selected_row = 0;
-            self.status = "Khong phat hien o cung IDE. Nhan [S] de quet lai.";
+            self.status = "Khong phat hien o cung IDE/SATA. Nhan [S] de quet lai.";
             return;
         };
         let img_len = installer_image().map(|b| b.len());
@@ -191,9 +192,9 @@ impl DiskSetup {
                 self.status = "San sang. Moi thay doi chi luu nhap cho den khi xac nhan XOA BO.";
                 serial_println!(
                     "[SETUP] disk={} model={} sectors={} parts={} boot_installed={}",
-                    disk.index,
+                    disk.index(),
                     disk.model_text(),
-                    disk.sectors,
+                    disk.sectors(),
                     self.plan.count,
                     self.plan.boot_installed
                 );
@@ -421,7 +422,7 @@ impl DiskSetup {
                 if let Some(disk) = self.current_disk() {
                     serial_println!(
                         "[SETUP] confirm target_disk={} target_part={}",
-                        disk.index,
+                        disk.index(),
                         target_part
                     );
                 }
@@ -467,7 +468,7 @@ impl DiskSetup {
             Ok(job) => {
                 serial_println!(
                     "[SETUP] install started disk={} target_part={} parts={}",
-                    disk.index,
+                    disk.index(),
                     target_part,
                     self.plan.count
                 );
@@ -503,6 +504,7 @@ impl DiskSetup {
                 if job.phase == Phase::Done {
                     crate::partitions::bump_drive_epoch();
                     crate::crash_log::init();
+                    crate::display::flush_pending_mode();
                     let target_part = job.target_index;
                     self.plan = job.plan;
                     self.job = None;
@@ -510,7 +512,7 @@ impl DiskSetup {
                     self.status = "Cai dat thanh cong! Hay thao dia ISO va khoi dong lai.";
                     serial_println!(
                         "[SETUP] install complete disk={} target_part={} parts={}",
-                        disk.index,
+                        disk.index(),
                         target_part,
                         self.plan.count
                     );
@@ -793,18 +795,24 @@ impl DiskSetup {
 
         let mut line = Line::new();
         if let Some(disk) = self.current_disk() {
-            let mib = disk.sectors / SECTORS_PER_MIB as u64;
-            let channel = match disk.index {
+            let mib = disk.sectors() / SECTORS_PER_MIB as u64;
+            let channel = match disk.index() {
                 0 => "IDE0 Master",
                 1 => "IDE0 Slave",
                 2 => "IDE1 Master",
-                _ => "IDE1 Slave",
+                3 => "IDE1 Slave",
+                _ => "SATA/AHCI",
+            };
+            let ahci_tag = match disk {
+                DiskSource::Ahci(_) => " [SATA]",
+                _ => "",
             };
             let _ = write!(
                 line,
-                "Disk #{} ({}) | {} | SN: {} | {} MiB",
-                disk.index,
+                "Disk #{} ({}){} | {} | SN: {} | {} MiB",
+                disk.index(),
                 channel,
+                ahci_tag,
                 disk.model_text(),
                 disk.serial_text(),
                 mib
@@ -812,7 +820,7 @@ impl DiskSetup {
         } else {
             let _ = write!(
                 line,
-                "Chua phat hien o cung IDE (chi ho tro ATA PIO LBA28, loai tru CD-ROM ATAPI)."
+                "Chua phat hien o cung IDE/SATA (chi ho tro ATA PIO LBA28 va SATA/AHCI)."
             );
         }
         canvas.draw_text(x + 14, y + 73, line.text(), ink, (0xE2, 0xE8, 0xF0));
@@ -1125,9 +1133,9 @@ impl DiskSetup {
                     let _ = write!(
                         line1,
                         "O dich: Disk #{} - {} ({} MiB)",
-                        disk.index,
+                        disk.index(),
                         disk.model_text(),
-                        disk.sectors / SECTORS_PER_MIB as u64
+                        disk.sectors() / SECTORS_PER_MIB as u64
                     );
                 }
                 canvas.draw_text(dx + 16, dy + 46, line1.text(), ink, white);
