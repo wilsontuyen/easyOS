@@ -8,7 +8,10 @@
 
 use crate::{
     net::{
-        device::{pci_scan_network, NetDevice, NetError, PciNetInfo, MAX_PCI_NET_DEVICES},
+        device::{
+            pci_scan_network, wait_link_up_ms, NetDevice, NetError, PciNetInfo,
+            MAX_PCI_NET_DEVICES,
+        },
         intel::IntelCard,
     },
     netwire::{self, FRAME_SIZE},
@@ -149,6 +152,13 @@ impl NicBackend {
             Self::Pcnet(c) => c,
         }
     }
+
+    fn hw_rev(&self) -> Option<u32> {
+        match self {
+            Self::Realtek(c) => Some(c.hw_rev),
+            _ => None,
+        }
+    }
 }
 
 struct State {
@@ -258,6 +268,65 @@ pub fn send_arp_probe(
     }
 }
 
+fn probe_candidate(
+    item: &PciNetInfo,
+    mapper: &mut OffsetPageTable<'_>,
+) -> Result<Option<NicBackend>, &'static str> {
+    match RealtekCard::probe_fuzzy(item, mapper) {
+        Ok(Some(c)) => Ok(Some(NicBackend::Realtek(c))),
+        Ok(None) => match IntelCard::probe_fuzzy(item, mapper) {
+            Ok(Some(c)) => Ok(Some(NicBackend::Intel(c))),
+            Ok(None) => Card::probe_fuzzy(item, mapper).map(|opt| opt.map(NicBackend::Pcnet)),
+            Err(e) => Err(e),
+        },
+        Err(e) => Err(e),
+    }
+}
+
+fn activate_backend(item: &PciNetInfo, mut backend: NicBackend, link_up: bool, is_fallback: bool) {
+    let m = backend.as_dev().mac_address();
+    let drv = backend.as_dev().driver_name();
+    let mut state = STATE.lock();
+    let t = crate::rtc::now();
+    state.xid = u32::from_be_bytes([m[2], m[3], m[4], m[5]])
+        ^ ((t.hour as u32 * 3600 + t.minute as u32 * 60 + t.second as u32) << 8)
+        ^ 0x45535901;
+    state.ticks = 4;
+    state.last_link_up = link_up;
+    if link_up {
+        state.arp_probe_sent = send_arp_probe(
+            backend.as_dev_mut(),
+            &mut state.tx,
+            STATIC_FALLBACK_IP,
+            STATIC_FALLBACK_GW,
+        );
+    }
+    state.card = Some(backend);
+    HAS_ADAPTER.store(true, Ordering::Relaxed);
+    IS_BOUND.store(link_up, Ordering::Relaxed);
+    let tag = if is_fallback { "Fallback" } else { "Selected" };
+    crate::serial_println!(
+        "[NET] {} {:02x}:{:02x}.{} {} MAC={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} link={}",
+        tag,
+        item.dev.bus,
+        item.dev.slot,
+        item.dev.function,
+        drv,
+        m[0], m[1], m[2], m[3], m[4], m[5],
+        if link_up { "UP" } else { "DOWN" }
+    );
+    info(format_args!(
+        "{} {:02x}:{:02x}.{} {} {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} link={}",
+        tag,
+        item.dev.bus,
+        item.dev.slot,
+        item.dev.function,
+        drv,
+        m[0], m[1], m[2], m[3], m[4], m[5],
+        if link_up { "UP" } else { "DOWN" }
+    ));
+}
+
 pub fn init(mapper: &mut OffsetPageTable<'_>) {
     let mut found = [PciNetInfo::empty(); MAX_PCI_NET_DEVICES];
     let count = pci_scan_network(&mut found);
@@ -266,8 +335,12 @@ pub fn init(mapper: &mut OffsetPageTable<'_>) {
         return;
     }
 
+    let mut eth_total = 0usize;
     for i in 0..count {
         let item = &found[i];
+        if item.is_ethernet() {
+            eth_total += 1;
+        }
         crate::serial_println!(
             "[PCI NET] {:02x}:{:02x}.{} class={:02x}:{:02x} vid:did={:04x}:{:04x} rev={:02x} bar0=0x{:08x} mmio={:?} io={:?} irq={}",
             item.dev.bus,
@@ -296,56 +369,79 @@ pub fn init(mapper: &mut OffsetPageTable<'_>) {
         ));
     }
 
+    let mut fallback_idx: Option<usize> = None;
+
     for i in 0..count {
         let item = &found[i];
         if !item.is_ethernet() {
             continue;
         }
-        let probed: Result<Option<NicBackend>, &'static str> =
-            match RealtekCard::probe_fuzzy(item, mapper) {
-                Ok(Some(c)) => Ok(Some(NicBackend::Realtek(c))),
-                Ok(None) => match IntelCard::probe_fuzzy(item, mapper) {
-                    Ok(Some(c)) => Ok(Some(NicBackend::Intel(c))),
-                    Ok(None) => Card::probe_fuzzy(item, mapper).map(|opt| opt.map(NicBackend::Pcnet)),
-                    Err(e) => Err(e),
-                },
-                Err(e) => Err(e),
-            };
-
-        match probed {
+        match probe_candidate(item, mapper) {
             Ok(Some(mut backend)) => {
-                let m = backend.as_dev().mac_address();
+                // Chờ ~220ms để PHY ổn định (hoặc tới 1800ms cho card rời kế tiếp nếu vừa tự đàm phán Gigabit;
+                // trả về ngay ở 0ms nếu BIOS đã có link=UP sẵn!).
+                let settle_ms = if eth_total > 1 && fallback_idx.is_some() {
+                    1800
+                } else {
+                    220
+                };
+                let link_up = wait_link_up_ms(backend.as_dev(), settle_ms);
                 let drv = backend.as_dev().driver_name();
-                let link_up = backend.as_dev().is_link_up();
-                let mut state = STATE.lock();
-                let t = crate::rtc::now();
-                state.xid = u32::from_be_bytes([m[2], m[3], m[4], m[5]])
-                    ^ ((t.hour as u32 * 3600 + t.minute as u32 * 60 + t.second as u32) << 8)
-                    ^ 0x45535901;
-                state.ticks = 4;
-                state.last_link_up = link_up;
-                if link_up {
-                    state.arp_probe_sent = send_arp_probe(
-                        backend.as_dev_mut(),
-                        &mut state.tx,
-                        STATIC_FALLBACK_IP,
-                        STATIC_FALLBACK_GW,
+                if let Some(hw) = backend.hw_rev() {
+                    crate::serial_println!(
+                        "[NET PROBE] {:02x}:{:02x}.{} {} ({:04x}:{:04x} hw_rev={:08x}) link={}",
+                        item.dev.bus,
+                        item.dev.slot,
+                        item.dev.function,
+                        drv,
+                        item.vendor_id,
+                        item.device_id,
+                        hw,
+                        if link_up { "UP" } else { "DOWN" }
                     );
+                    info(format_args!(
+                        "Probe {:02x}:{:02x}.{} {:04x}:{:04x} hw={:08x} link={}",
+                        item.dev.bus,
+                        item.dev.slot,
+                        item.dev.function,
+                        item.vendor_id,
+                        item.device_id,
+                        hw,
+                        if link_up { "UP" } else { "DOWN" }
+                    ));
+                } else {
+                    crate::serial_println!(
+                        "[NET PROBE] {:02x}:{:02x}.{} {} ({:04x}:{:04x}) link={}",
+                        item.dev.bus,
+                        item.dev.slot,
+                        item.dev.function,
+                        drv,
+                        item.vendor_id,
+                        item.device_id,
+                        if link_up { "UP" } else { "DOWN" }
+                    );
+                    info(format_args!(
+                        "Probe {:02x}:{:02x}.{} {} {:04x}:{:04x} link={}",
+                        item.dev.bus,
+                        item.dev.slot,
+                        item.dev.function,
+                        drv,
+                        item.vendor_id,
+                        item.device_id,
+                        if link_up { "UP" } else { "DOWN" }
+                    ));
                 }
-                state.card = Some(backend);
-                HAS_ADAPTER.store(true, Ordering::Relaxed);
-                info(format_args!(
-                    "{} ready MAC {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} link={}",
-                    drv,
-                    m[0],
-                    m[1],
-                    m[2],
-                    m[3],
-                    m[4],
-                    m[5],
-                    if link_up { "UP" } else { "DOWN" }
-                ));
-                return;
+
+                if link_up {
+                    activate_backend(item, backend, true, false);
+                    return;
+                }
+
+                // Card chưa cắm dây (link=DOWN): tắt ngay RE/TE & Bus Master để tiếp tục dò card PCI kế tiếp!
+                backend.as_dev_mut().stop(item.dev);
+                if fallback_idx.is_none() {
+                    fallback_idx = Some(i);
+                }
             }
             Ok(None) => {
                 warn(format_args!(
@@ -358,6 +454,15 @@ pub fn init(mapper: &mut OffsetPageTable<'_>) {
                 ));
             }
             Err(error) => crate::log::log_error(error),
+        }
+    }
+
+    // Nếu không có card nào cắm dây lúc khởi động, bật lại card hợp lệ đầu tiên làm dự phòng (chờ cắm cáp sau).
+    if let Some(fb) = fallback_idx {
+        let item = &found[fb];
+        if let Ok(Some(backend)) = probe_candidate(item, mapper) {
+            let link_up = backend.as_dev().is_link_up();
+            activate_backend(item, backend, link_up, true);
         }
     }
 }

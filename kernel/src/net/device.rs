@@ -30,10 +30,67 @@ pub trait NetDevice {
     fn driver_name(&self) -> &'static str;
     fn mac_address(&self) -> [u8; 6];
     fn is_link_up(&self) -> bool;
+    /// Tắt RE/TE và dừng Bus Master DMA khi chuyển sang dò tiếp card mạng PCI kế tiếp.
+    fn stop(&mut self, dev: pci::Device);
     fn transmit(&mut self, frame: &[u8]) -> Result<(), NetError>;
     fn receive(&mut self, buf: &mut [u8]) -> Result<usize, NetError>;
     fn rx_packets(&self) -> u64;
     fn tx_packets(&self) -> u64;
+}
+
+/// Đọc giá trị đếm hiện tại của PIT Channel 0 (tần số chuẩn 1.193182 MHz, chạy độc lập cả khi CLI).
+fn read_pit_count() -> u16 {
+    x86_64::instructions::interrupts::without_interrupts(|| unsafe {
+        Port::<u8>::new(0x43).write(0x00); // Latch counter 0
+        let lo = Port::<u8>::new(0x40).read() as u16;
+        let hi = Port::<u8>::new(0x40).read() as u16;
+        (hi << 8) | lo
+    })
+}
+
+/// Trễ chính xác ~`ms` mili-giây dựa trên bộ đếm phần cứng PIT 1.193 MHz (kèm giới hạn vòng lặp an toàn).
+pub fn delay_ms(ms: u32) {
+    const PIT_TICKS_PER_MS: u32 = 1193;
+    const PIT_MODULO: u16 = 11931; // 100 Hz reload value
+    for _ in 0..ms {
+        let mut prev = read_pit_count();
+        let mut accum = 0u32;
+        for _ in 0..200_000 {
+            let cur = read_pit_count();
+            let delta = if cur <= prev {
+                (prev - cur) as u32
+            } else {
+                (prev as u32 + PIT_MODULO as u32).saturating_sub(cur as u32)
+            };
+            prev = cur;
+            // Nếu PIT không đổi trên phần cứng lạ, fallback sang ~1us mỗi lần đọc cổng 0x80.
+            accum += if delta == 0 { 1 } else { delta.min(600) };
+            if accum >= PIT_TICKS_PER_MS {
+                break;
+            }
+            unsafe {
+                let _ = Port::<u8>::new(0x80).read();
+            }
+        }
+    }
+}
+
+/// Chờ tối đa `max_ms` mili-giây để PHY ổn định link; trả về `true` ngay lập tức nếu `is_link_up()` đã bật.
+pub fn wait_link_up_ms(dev: &dyn NetDevice, max_ms: u32) -> bool {
+    if dev.is_link_up() {
+        return true;
+    }
+    let step = 10u32;
+    let mut waited = 0u32;
+    while waited < max_ms {
+        let chunk = step.min(max_ms - waited);
+        delay_ms(chunk);
+        waited += chunk;
+        if dev.is_link_up() {
+            return true;
+        }
+    }
+    dev.is_link_up()
 }
 
 /// Thông tin một thiết bị PCI thuộc lớp mạng (`Class = 0x02`).

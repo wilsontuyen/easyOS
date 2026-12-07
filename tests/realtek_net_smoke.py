@@ -67,17 +67,30 @@ def test_e1000e_raw_arp_and_ping_without_dhcp():
     host_ip = bytes([10, 0, 2, 2])
     guest_ip = bytes([10, 0, 2, 15])
 
+    # Attach TWO Intel NICs simultaneously:
+    # - intel0 (addr=04.0, e1000 8086:100e): unplugged via QMP set_link(up=False) -> link=DOWN
+    # - intel1 (addr=05.0, e1000e 8086:10d3): connected to raw UDP socket -> link=UP
     args = [
+        "-S",
+        "-netdev",
+        "user,id=n_intel_down,restrict=on",
+        "-device",
+        "e1000,id=intel0,netdev=n_intel_down,addr=04.0,mac=52:54:00:80:86:00",
         "-netdev",
         f"socket,id=n0,udp=127.0.0.1:{host_port},localaddr=127.0.0.1:{qemu_port}",
         "-device",
-        "e1000e,netdev=n0,mac=52:54:00:80:86:01",
+        "e1000e,id=intel1,netdev=n0,addr=05.0,mac=52:54:00:80:86:01",
     ]
+
+    def unplug_intel0_then_boot(s: GuiSession):
+        s.qmp("set_link", name="intel0", up=False)
+        s.qmp("cont")
+
     try:
-        with GuiSession("fuzzy_net_e1000e_ping/run", cdrom=True, extra_args=args) as s:
-            s.wait_log("[PCI NET]")
-            assert "vid:did=8086:10d3" in s.log(), s.log()[-1500:]
-            s.wait_log("[NET] Intel GbE (8086:10d3) ready")
+        with GuiSession("fuzzy_net_e1000e_ping/run", cdrom=True, extra_args=args, on_qmp_ready=unplug_intel0_then_boot) as s:
+            s.wait_log("[NET PROBE] 00:04.0 Intel GbE (8086:100e) link=DOWN")
+            s.wait_log("[NET PROBE] 00:05.0 Intel GbE (8086:10d3) link=UP")
+            assert "[NET] Selected 00:05.0 Intel GbE MAC=52:54:00:80:86:01 link=UP" in s.log(), s.log()[-1500:]
             s.wait_log("[NET] ARP broadcast probe transmitted")
 
             # 1. Send ARP Request for 10.0.2.15 and verify ARP Reply from Easy OS!
@@ -130,20 +143,35 @@ def test_e1000e_raw_arp_and_ping_without_dhcp():
 
 
 def test_realtek_dhcp_and_system_log():
+    # Attach TWO Realtek NICs simultaneously:
+    # - nic0 (addr=04.0): cable unplugged via QMP set_link(up=False) before boot -> link=DOWN
+    # - nic1 (addr=05.0): cable plugged into user NAT backend -> link=UP
     args = [
+        "-S",
         "-netdev",
-        "user,id=n0",
+        "user,id=n_down,restrict=on",
         "-device",
-        "rtl8139,netdev=n0,mac=52:54:00:81:39:01",
+        "rtl8139,id=nic0,netdev=n_down,addr=04.0,mac=52:54:00:81:39:00",
+        "-netdev",
+        "user,id=n_up",
+        "-device",
+        "rtl8139,id=nic1,netdev=n_up,addr=05.0,mac=52:54:00:81:39:01",
     ]
-    with GuiSession("realtek_net_smoke/run", cdrom=True, extra_args=args) as s:
-        s.wait_log("[PCI NET]")
-        assert "vid:did=10ec:8139" in s.log(), s.log()[-1500:]
-        s.wait_log("[NET] Realtek RTL8139 (10ec:8139) ready")
-        s.wait_log("[NET] DHCP ACK")
-        assert "Network DHCP bound 10.0.2.15" in s.log(), s.log()[-1500:]
 
-        # Open System Log via F10 -> Right -> Down -> Enter to confirm PCI Net + RX #1 + DHCP logs
+    def unplug_nic0_then_boot(s: GuiSession):
+        s.qmp("set_link", name="nic0", up=False)
+        s.qmp("cont")
+
+    with GuiSession("realtek_net_smoke/run", cdrom=True, extra_args=args, on_qmp_ready=unplug_nic0_then_boot) as s:
+        s.wait_log("[NET PROBE] 00:04.0 RTL8139")
+        assert "00:04.0 RTL8139 (10ec:8139 hw_rev=74800000) link=DOWN" in s.log(), s.log()[-2000:]
+        s.wait_log("[NET PROBE] 00:05.0 RTL8139")
+        assert "00:05.0 RTL8139 (10ec:8139 hw_rev=74800000) link=UP" in s.log(), s.log()[-2000:]
+        assert "[NET] Selected 00:05.0 RTL8139 MAC=52:54:00:81:39:01 link=UP" in s.log(), s.log()[-2000:]
+        s.wait_log("[NET] DHCP ACK")
+        assert "Network DHCP bound 10.0.2.15" in s.log(), s.log()[-2000:]
+
+        # Open System Log via F10 -> Right -> Down -> Enter to confirm per-card Probe + Selected entries
         s.key("f10")
         s.key("right")
         s.key("down")

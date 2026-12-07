@@ -334,6 +334,12 @@ impl NetDevice for Card {
         (self.bcr(4) & 0x8000) != 0
     }
 
+    fn stop(&mut self, dev: pci::Device) {
+        self.set_csr(0, 0x0004); // STOP
+        let cmd = dev.read(0x04) as u16;
+        dev.command((cmd | 0x0400) & !0x0004);
+    }
+
     fn rx_packets(&self) -> u64 {
         self.received
     }

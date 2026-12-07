@@ -1,8 +1,8 @@
-//! Realtek PCI / PCIe Ethernet driver (polling, `#![no_std]`).
-//! Supports:
-//! - Realtek RTL8111 / RTL8168 / RTL8169 / RTL8101E / RTL8136 PCIe & PCI GbE/FE (C+ descriptor ring)
-//! - Realtek RTL8125 / RTL8126 PCIe 2.5GbE / 5GbE (descriptor ring + 0x90 TxPoll)
-//! - Realtek RTL8139 PCI 10/100 Fast Ethernet (4-slot TX + ring RX, including QEMU `-device rtl8139`)
+//! Realtek PCI / PCIe Ethernet driver (polling, `#![no_std]`, không dùng `alloc`).
+//! Hỗ trợ đồng thời cả hai thế hệ phần cứng:
+//! - Nhóm thế hệ cũ (`is_8168d_or_older`): RTL8169/8110, RTL8111B/C/CP/D/DP (`10EC:8168`), RTL8101E/02E/03E (`10EC:8136`)
+//! - Nhóm thế hệ mới (`!is_8168d_or_older`): RTL8111E/F/G/H (`10EC:8168`), RTL8105E/06E, RTL8125/8126 2.5G/5G
+//! - Dòng PCI 10/100 cổ điển: RTL8139 (`10EC:8139`, bao gồm QEMU `-device rtl8139`)
 
 use crate::{
     net::device::{wake_pci_d0, NetDevice, NetError, PciNetInfo},
@@ -149,6 +149,7 @@ pub struct RealtekCard {
     regs: RegSpace,
     pub kind: ChipKind,
     pub product_id: u16,
+    pub hw_rev: u32,
     pub mac: [u8; 6],
     rx_idx: usize,
     tx_idx: usize,
@@ -170,6 +171,29 @@ pub fn classify_pci_id(vendor: u16, product: u16, class: u8, subclass: u8) -> Op
         (0x10EC, _) | (0x1186, 0x4300) => Some(ChipKind::Rtl8168),
         _ => None,
     }
+}
+
+/// Phân loại thế hệ phần cứng Realtek GbE/FE dựa trên `TCR (0x40)`:
+/// Trả về `true` cho nhóm chip cũ (`RTL8169`, `RTL8111B/C/CP/D/DP`, `RTL8101E/02E/03E`)
+/// vốn KHÔNG có `MCU (0xD3)` / `MISC (0xF0)` và yêu cầu `RCR = 0x0000_E70E`.
+pub fn is_8168d_or_older_rev(product_id: u16, tcr: u32) -> bool {
+    let is_legacy_8169 = matches!(product_id, 0x8169 | 0x8167 | 0x8129 | 0x4300);
+    let hw_rev = tcr & 0x7C80_0000;
+    let hw_rev_sub = tcr & 0x7CF0_0000;
+    is_legacy_8169
+        || matches!(
+            hw_rev,
+            0x2800_0000 // RTL8111D / RTL8168D (bao gồm 0x2810_0000, 0x2830_0000)
+                | 0x2880_0000 // RTL8111DP / RTL8168DP
+                | 0x3000_0000 // RTL8111B / RTL8168B
+                | 0x3400_0000 // RTL8101E / RTL8102E / RTL8103E
+                | 0x3480_0000 // RTL8102E
+                | 0x3800_0000 // RTL8111B / RTL8168B
+                | 0x3880_0000 // RTL8168B
+                | 0x3C00_0000 // RTL8111C / RTL8168C
+                | 0x3C80_0000 // RTL8111CP / RTL8168CP
+        )
+        || hw_rev_sub == 0x2810_0000
 }
 
 fn find_realtek_nic() -> Option<(pci::Device, ChipKind, u16, u16)> {
@@ -247,7 +271,15 @@ fn find_mmio_bar(dev: pci::Device) -> Option<u64> {
     None
 }
 
-fn map_mmio(mapper: &mut OffsetPageTable<'_>, phys: u64, size: u64) -> Result<u64, &'static str> {
+fn map_mmio(
+    mapper: &mut OffsetPageTable<'_>,
+    dev: pci::Device,
+    phys: u64,
+    size: u64,
+) -> Result<u64, &'static str> {
+    // Dịch vùng ánh xạ ảo 64 KiB theo PCI BDF duy nhất (bus/slot/function) để mọi cấu hình đa card không đụng độ!
+    let bdf = ((dev.bus as u64) << 8) | ((dev.slot as u64) << 3) | (dev.function as u64);
+    let virt_base = MMIO_BASE + bdf * 0x10000;
     let start = phys & !4095;
     let end = (phys + size + 4095) & !4095;
     let flags = PageTableFlags::PRESENT
@@ -257,7 +289,7 @@ fn map_mmio(mapper: &mut OffsetPageTable<'_>, phys: u64, size: u64) -> Result<u6
         | PageTableFlags::NO_EXECUTE;
     let mut frames = crate::memory::FRAME_ALLOCATOR.lock();
     for offset in (0..end - start).step_by(4096) {
-        let page = Page::<Size4KiB>::containing_address(VirtAddr::new(MMIO_BASE + offset));
+        let page = Page::<Size4KiB>::containing_address(VirtAddr::new(virt_base + offset));
         let frame = PhysFrame::containing_address(PhysAddr::new(start + offset));
         if let Some(existing) = mapper.translate_addr(page.start_address()) {
             if existing != frame.start_address() {
@@ -272,7 +304,7 @@ fn map_mmio(mapper: &mut OffsetPageTable<'_>, phys: u64, size: u64) -> Result<u6
                 .flush();
         }
     }
-    Ok(MMIO_BASE + (phys - start))
+    Ok(virt_base + (phys - start))
 }
 
 fn dma_phys_contiguous(
@@ -310,27 +342,60 @@ fn dma_phys_contiguous(
     Ok(first)
 }
 
-/// Wake Ethernet PHY from IEEE 802.3 BMCR power-down if BIOS left it powered off.
-/// Leaves PHY untouched if already awake so an active link does not renegotiate.
-fn wake_phy_8168(regs: RegSpace) {
-    regs.w32(0x60, 0); // Read MDIO reg 0 (BMCR)
-    for _ in 0..20_000 {
+/// Đọc thanh ghi MII/GMII PHY qua `PHYAR (0x60)`: ghi bit 31 = 0, chờ phần cứng bật bit 31 lên 1.
+fn mdio_read_8168(regs: RegSpace, reg: u8) -> Option<u16> {
+    regs.w32(0x60, ((reg as u32) & 0x1F) << 16);
+    for _ in 0..30_000 {
         let val = regs.r32(0x60);
         if val & 0x8000_0000 != 0 {
-            let bmcr = (val & 0xFFFF) as u16;
-            if bmcr != 0xFFFF && (bmcr & 0x0800) != 0 {
-                let awake = (bmcr & !0x0800) | 0x1200; // Clear PowerDown, AutoNeg + Restart AN
-                regs.w32(0x60, 0x8000_0000 | (awake as u32));
-                for _ in 0..20_000 {
-                    if regs.r32(0x60) & 0x8000_0000 == 0 {
-                        break;
-                    }
-                    core::hint::spin_loop();
-                }
-            }
-            break;
+            io_delay(40);
+            return Some((val & 0xFFFF) as u16);
         }
         core::hint::spin_loop();
+    }
+    None
+}
+
+/// Ghi thanh ghi MII/GMII PHY qua `PHYAR (0x60)`: ghi bit 31 = 1, chờ phần cứng xóa bit 31 về 0.
+fn mdio_write_8168(regs: RegSpace, reg: u8, value: u16) -> bool {
+    regs.w32(0x60, 0x8000_0000 | (((reg as u32) & 0x1F) << 16) | (value as u32));
+    for _ in 0..30_000 {
+        if regs.r32(0x60) & 0x8000_0000 == 0 {
+            io_delay(40);
+            return true;
+        }
+        core::hint::spin_loop();
+    }
+    false
+}
+
+/// Đánh thức và cấu hình lại quảng bá tốc độ trên PHY của RTL8168/8111/8169:
+/// - Nếu BIOS đã bắt tay sẵn `link=UP` và đầy đủ quảng bá `ANAR`/`GBCR`, giữ nguyên đường truyền
+///   để `is_link_up()` báo `true` tức thì mà không làm rớt link 2 giây do ép đàm phán lại.
+/// - Nếu `link=DOWN` hoặc PHY đang `PowerDown`/bị bóp băng thông WoL: bật `ANAR` (`0x01E0`),
+///   `GBCR` (`0x0200`), xóa `PowerDown` (`0x0800`) và kích hoạt `Auto-Negotiation` (`0x1200`).
+fn wake_phy_8168(regs: RegSpace, product_id: u16) {
+    let already_linked = (regs.r8(0x6C) & 0x02) != 0;
+    let mut need_reneg = !already_linked;
+
+    if let Some(anar) = mdio_read_8168(regs, 4) {
+        if anar != 0xFFFF && (anar & 0x01E0) != 0x01E0 {
+            let _ = mdio_write_8168(regs, 4, anar | 0x01E0);
+            need_reneg = true;
+        }
+    }
+    if product_id != 0x8136 {
+        if let Some(gbcr) = mdio_read_8168(regs, 9) {
+            if gbcr != 0xFFFF && (gbcr & 0x0200) == 0 {
+                let _ = mdio_write_8168(regs, 9, gbcr | 0x0200);
+                need_reneg = true;
+            }
+        }
+    }
+    if let Some(bmcr) = mdio_read_8168(regs, 0) {
+        if bmcr != 0xFFFF && ((bmcr & 0x0800) != 0 || need_reneg) {
+            let _ = mdio_write_8168(regs, 0, (bmcr & !0x0800) | 0x1200);
+        }
     }
 }
 
@@ -371,7 +436,7 @@ impl RealtekCard {
                 if let Some(port) = find_io_bar(device) {
                     RegSpace::Io(port)
                 } else if let Some(phys) = find_mmio_bar(device) {
-                    RegSpace::Mmio(map_mmio(mapper, phys, 0x100)?)
+                    RegSpace::Mmio(map_mmio(mapper, device, phys, 0x100)?)
                 } else {
                     return Err("RTL8139: no valid PCI BAR");
                 }
@@ -379,7 +444,7 @@ impl RealtekCard {
             ChipKind::Rtl8168 | ChipKind::Rtl8125 => {
                 let span = if kind == ChipKind::Rtl8125 { 0x8000 } else { 0x1000 };
                 if let Some(phys) = find_mmio_bar(device) {
-                    RegSpace::Mmio(map_mmio(mapper, phys, span)?)
+                    RegSpace::Mmio(map_mmio(mapper, device, phys, span)?)
                 } else if kind != ChipKind::Rtl8125 {
                     if let Some(port) = find_io_bar(device) {
                         RegSpace::Io(port)
@@ -396,6 +461,7 @@ impl RealtekCard {
             regs,
             kind,
             product_id: product,
+            hw_rev: 0,
             mac: [0; 6],
             rx_idx: 0,
             tx_idx: 0,
@@ -413,10 +479,11 @@ impl RealtekCard {
         }
 
         crate::serial_println!(
-            "[NET] Realtek {} ({:04x}:{:04x}) ready PCI {}:{}:{} MAC={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} link={}",
+            "[NET] Realtek {} ({:04x}:{:04x} hw_rev={:08x}) ready PCI {:02x}:{:02x}.{} MAC={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} link={}",
             kind.label(),
             vendor,
             product,
+            card.hw_rev,
             device.bus,
             device.slot,
             device.function,
@@ -473,6 +540,7 @@ impl RealtekCard {
     ) -> Result<(), &'static str> {
         self.regs.w8(0x52, 0x00); // CONFIG1 = power on
         self.soft_reset()?;
+        self.hw_rev = self.regs.r32(0x40) & 0x7C80_0000;
         self.read_mac()?;
 
         let rx_phys = unsafe {
@@ -513,27 +581,37 @@ impl RealtekCard {
         cmd: u16,
     ) -> Result<(), &'static str> {
         let is_8125 = self.kind == ChipKind::Rtl8125;
-        let is_legacy_8169 = matches!(self.product_id, 0x8169 | 0x8167 | 0x8129 | 0x4300);
 
-        // Wake PLL/PM & exit OOB (Out-Of-Band WoL MCU) BEFORE reset so MAC/PHY hand control to OS!
-        self.regs.w8(0x50, 0xC0);
-        let pmch = self.regs.r8(0x6F);
-        self.regs.w8(0x6F, pmch | 0xC0);
-        self.regs.w8(0x50, 0x00);
-        if !is_legacy_8169 {
+        // 1. Reset mềm trước, sau đó đọc ngay TCR (0x40) để phân loại chính xác thế hệ silicon (hw_rev).
+        // Tuyệt đối chưa chạm vào 0x6F / 0xD3 / 0xF0 trước khi biết chip thuộc thế hệ nào!
+        self.soft_reset()?;
+        let tcr = self.regs.r32(0x40);
+        let hw_rev = tcr & 0x7C80_0000;
+        self.hw_rev = hw_rev;
+        let is_8168d_or_older = !is_8125 && is_8168d_or_older_rev(self.product_id, tcr);
+
+        // 2. Chỉ mở khóa PMCH (0x6F), MCU NOW_IS_OOB (0xD3) và MISC RXDV_GATED_EN (0xF0) trên nhóm chip đời mới!
+        // Tuyệt đối không đọc/ghi 0xD3 và 0xF0 trên RTL8111B/C/D hay RTL8169.
+        if !is_8168d_or_older {
+            self.regs.w8(0x50, 0xC0);
+            let pmch = self.regs.r8(0x6F);
+            self.regs.w8(0x6F, pmch | 0xC0);
+            self.regs.w8(0x50, 0x00);
+
             let mcu = self.regs.r8(0xD3);
             self.regs.w8(0xD3, mcu & !(1 << 7)); // Clear NOW_IS_OOB
-        }
-
-        self.soft_reset()?;
-        if !is_legacy_8169 {
-            let mcu = self.regs.r8(0xD3);
-            self.regs.w8(0xD3, mcu & !(1 << 7)); // Ensure NOW_IS_OOB stays clear post-reset
             let misc = self.regs.r32(0xF0);
             self.regs.w32(0xF0, misc & !(1 << 19)); // Clear RXDV_GATED_EN
+        } else {
+            // Trên nhóm chip cũ (RTL8111B/C/D, RTL8169), chỉ đánh thức nguồn chuẩn qua CONFIG1 (0x52).
+            self.regs.w8(0x50, 0xC0);
+            self.regs.w8(0x52, 0x00);
+            self.regs.w8(0x50, 0x00);
         }
+
+        // 3. Đánh thức PHY và bật đầy đủ quảng bá 10/100/1000Mbps + Auto-Negotiation qua MDIO PHYAR (0x60).
         if !is_8125 {
-            wake_phy_8168(self.regs);
+            wake_phy_8168(self.regs, self.product_id);
         }
         self.read_mac()?;
 
@@ -624,15 +702,16 @@ impl RealtekCard {
 
         device.command(cmd | 0x0407); // Enable Bus Master + Memory + I/O, keep INTx off
 
-        // Enable RE | TE BEFORE programming TCR and RCR (required by RTL8168/8169 silicon).
+        // 4. Bật RE | TE trước khi cấu hình TCR (0x40) và RCR (0x44) theo đúng thế hệ phần cứng:
         self.regs.w8(0x37, 0x0C);
         self.regs.w32(0x40, 0x0300_0700); // TCR: standard IFG, 1024B max DMA burst
-        if is_legacy_8169 {
+        if is_8168d_or_older {
+            // Nhóm RTL8111B/C/D, RTL8101E/02E/03E, RTL8169: phải đặt đủ RXFTH (7<<13) & MXDMA (7<<8).
+            // Tuyệt đối KHÔNG chạm vào 0xD3 hay 0xF0!
             self.regs.w32(0x44, 0x0000_E70E);
             self.regs.w16(0x3C, 0);
         } else {
-            // Preserve RTL8168 / RTL8136 / RTL8125 upper hardware bits (RX128_INT_EN / fetch tuning)
-            // instead of overwriting with RTL8169's 0xE000 FIFO threshold!
+            // Nhóm RTL8111E/F/G/H, RTL8105E/06E, RTL8125: giữ nguyên các bit cao mặc định của RCR.
             let rcr = self.regs.r32(0x44);
             self.regs.w32(0x44, (rcr & !0x0000_003F) | 0x0000_070E);
             if is_8125 {
@@ -640,8 +719,7 @@ impl RealtekCard {
             } else {
                 self.regs.w16(0x3C, 0);
             }
-            // Ungate RXDV_GATED_EN (MISC 0xF0 bit 19) & NOW_IS_OOB (MCU 0xD3 bit 7) AFTER RE|TE
-            // (matches Linux r8169 `rtl_disable_rxdvgate` — without this, RTL8168E..H & RTL8125 drop 100% of RX!).
+            // Mở khóa dứt điểm OOB & RXDV_GATED_EN sau khi bật RE|TE trên thế hệ mới.
             let mcu = self.regs.r8(0xD3);
             self.regs.w8(0xD3, mcu & !(1 << 7));
             let misc = self.regs.r32(0xF0);
@@ -816,6 +894,16 @@ impl RealtekCard {
             Some(if good { size - 4 } else { 0 })
         }
     }
+    pub fn shutdown(&mut self) {
+        self.regs.w8(0x37, 0x00);
+        if self.kind == ChipKind::Rtl8125 {
+            self.regs.w32(0x38, 0);
+        } else {
+            self.regs.w16(0x3C, 0);
+        }
+        let _ = self.regs.r8(0x37); // Flush posted MMIO writes
+        fence(Ordering::SeqCst);
+    }
 }
 
 impl NetDevice for RealtekCard {
@@ -834,6 +922,13 @@ impl NetDevice for RealtekCard {
             // RTL8168 / RTL8169 / RTL8125 PHYstatus (0x6C) bit 1 = LinkStatus (1 = Link Up)
             ChipKind::Rtl8168 | ChipKind::Rtl8125 => (self.regs.r8(0x6C) & 0x02) != 0,
         }
+    }
+
+    fn stop(&mut self, dev: pci::Device) {
+        // Dừng ngay RE/TE (kèm xả posted-write) và ngắt quyền Bus Master để nhường vòng DMA tĩnh.
+        self.shutdown();
+        let cmd = dev.read(0x04) as u16;
+        dev.command((cmd | 0x0400) & !0x0004);
     }
 
     fn rx_packets(&self) -> u64 {
@@ -873,5 +968,29 @@ mod tests {
         // Realtek Wi-Fi (subclass 0x80) and Realtek HD Audio (class 0x04) must NOT be claimed!
         assert_eq!(classify_pci_id(0x10EC, 0xC821, 0x02, 0x80), None);
         assert_eq!(classify_pci_id(0x10EC, 0x0887, 0x04, 0x03), None);
+    }
+
+    #[test]
+    fn distinguishes_rtl8111d_and_older_from_rtl8168e_f_g_h() {
+        // RTL8111D (XID 0x281 / 0x283 -> TCR 0x2810_0700 / 0x2800_0000), RTL8111B, RTL8111C, RTL8101E, RTL8169
+        assert!(is_8168d_or_older_rev(0x8168, 0x2810_0700));
+        assert!(is_8168d_or_older_rev(0x8168, 0x2800_0000));
+        assert!(is_8168d_or_older_rev(0x8168, 0x3000_0000));
+        assert!(is_8168d_or_older_rev(0x8136, 0x3400_0000));
+        assert!(is_8168d_or_older_rev(0x8168, 0x3800_0000));
+        assert!(is_8168d_or_older_rev(0x8168, 0x3880_0000));
+        assert!(is_8168d_or_older_rev(0x8168, 0x3C00_0000));
+        assert!(is_8169_legacy_check());
+
+        // Newer OOB/RXDV-gated chips: RTL8168E (0x2C10_0000), RTL8168F (0x4800_0000),
+        // RTL8168G (0x4C00_0000), RTL8168H (0x5410_0000)
+        assert!(!is_8168d_or_older_rev(0x8168, 0x2C10_0000));
+        assert!(!is_8168d_or_older_rev(0x8168, 0x4800_0000));
+        assert!(!is_8168d_or_older_rev(0x8168, 0x4C00_0000));
+        assert!(!is_8168d_or_older_rev(0x8168, 0x5410_0000));
+    }
+
+    fn is_8169_legacy_check() -> bool {
+        is_8168d_or_older_rev(0x8169, 0x0400_0000)
     }
 }

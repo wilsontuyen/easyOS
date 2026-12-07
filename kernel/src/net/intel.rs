@@ -17,7 +17,7 @@ use x86_64::{
     PhysAddr, VirtAddr,
 };
 
-const MMIO_INTEL: u64 = 0xffff_c000_0210_0000;
+const MMIO_INTEL: u64 = 0xffff_c002_0000_0000;
 const MMIO_SPAN: u64 = 0x20000; // 128 KiB (bao phủ tới vùng RAL0/RAH0 tại 0x5400)
 const RING_LEN: usize = 16; // 16 * 16 = 256 bytes (bội số của 128 bytes chuẩn RDLEN/TDLEN)
 const BUF_SIZE: usize = 2048;
@@ -134,7 +134,16 @@ pub struct IntelCard {
     pub sent: u64,
 }
 
-fn map_mmio(mapper: &mut OffsetPageTable<'_>, phys: u64, size: u64) -> Result<u64, &'static str> {
+fn map_mmio(
+    mapper: &mut OffsetPageTable<'_>,
+    dev: crate::pci::Device,
+    phys: u64,
+    size: u64,
+) -> Result<u64, &'static str> {
+    // Dịch địa chỉ ảo MMIO theo định danh PCI BDF duy nhất (bus/slot/function) để mọi cấu hình
+    // đa cổng Intel (kể cả card 2 cổng chung slot khác function 03:00.0 + 03:00.1) không bao giờ đụng độ!
+    let bdf = ((dev.bus as u64) << 8) | ((dev.slot as u64) << 3) | (dev.function as u64);
+    let virt_base = MMIO_INTEL + bdf * MMIO_SPAN;
     let start = phys & !4095;
     let end = (phys + size + 4095) & !4095;
     let flags = PageTableFlags::PRESENT
@@ -144,7 +153,7 @@ fn map_mmio(mapper: &mut OffsetPageTable<'_>, phys: u64, size: u64) -> Result<u6
         | PageTableFlags::NO_EXECUTE;
     let mut frames = crate::memory::FRAME_ALLOCATOR.lock();
     for offset in (0..end - start).step_by(4096) {
-        let page = Page::<Size4KiB>::containing_address(VirtAddr::new(MMIO_INTEL + offset));
+        let page = Page::<Size4KiB>::containing_address(VirtAddr::new(virt_base + offset));
         let frame = PhysFrame::containing_address(PhysAddr::new(start + offset));
         if let Some(existing) = mapper.translate_addr(page.start_address()) {
             if existing != frame.start_address() {
@@ -159,7 +168,7 @@ fn map_mmio(mapper: &mut OffsetPageTable<'_>, phys: u64, size: u64) -> Result<u6
                 .flush();
         }
     }
-    Ok(MMIO_INTEL + (phys - start))
+    Ok(virt_base + (phys - start))
 }
 
 fn virt_to_phys_contiguous(
@@ -265,10 +274,10 @@ impl IntelCard {
 
         wake_pci_d0(info.dev);
         let cmd = info.dev.read(0x04) as u16;
-        // Bật Memory Space + Bus Master, tắt INTx (chạy polling thuần túy).
-        info.dev.command((cmd | 0x0406) & !0x0001);
+        // Bật Memory Space (chưa bật Bus Master cho đến khi nạp xong ring buffer), tắt INTx.
+        info.dev.command((cmd | 0x0402) & !0x0005);
 
-        let mmio = map_mmio(mapper, mmio_phys, MMIO_SPAN)?;
+        let mmio = map_mmio(mapper, info.dev, mmio_phys, MMIO_SPAN)?;
         let mut card = Self {
             mmio,
             mac: [0; 6],
@@ -350,6 +359,9 @@ impl IntelCard {
         }
         fence(Ordering::SeqCst);
 
+        // Nạp xong descriptor rings mới bật PCI Bus Master để tránh DMA sớm.
+        info.dev.command((cmd | 0x0406) & !0x0001);
+
         // Nạp vòng RX (2048-byte buffer, tự cắt CRC 4 byte, nhận cả Broadcast + Multicast).
         card.w32(REG_RDBAL, rx_ring_phys as u32);
         card.w32(REG_RDBAH, (rx_ring_phys >> 32) as u32);
@@ -368,7 +380,7 @@ impl IntelCard {
         card.w32(REG_TCTL, TCTL_EN | TCTL_PSP | (0x0F << 4) | (0x40 << 12));
 
         crate::serial_println!(
-            "[NET] Intel GbE ({:04x}:{:04x}) ready PCI {}:{}:{} MAC={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} link={}",
+            "[NET] Intel GbE ({:04x}:{:04x}) ready PCI {:02x}:{:02x}.{} MAC={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} link={}",
             info.vendor_id,
             info.device_id,
             info.dev.bus,
@@ -384,6 +396,20 @@ impl IntelCard {
         );
         Ok(Some(card))
     }
+
+    /// Ngắt toàn bộ ngắt và dừng hẳn bộ máy RX/TX DMA của card Intel (kèm đọc xả posted-write PCIe)
+    /// trước khi nhường `INTEL_RX_RING` / `INTEL_TX_RING` tĩnh cho cổng mạng kế tiếp.
+    pub fn shutdown(&mut self) {
+        self.w32(REG_IMC, u32::MAX);
+        self.w32(REG_RCTL, 0);
+        self.w32(REG_TCTL, 0);
+        self.w32(REG_RDH, 0);
+        self.w32(REG_RDT, 0);
+        self.w32(REG_TDH, 0);
+        self.w32(REG_TDT, 0);
+        let _ = self.r32(REG_STATUS); // Flush PCIe posted MMIO writes to silicon
+        fence(Ordering::SeqCst);
+    }
 }
 
 impl NetDevice for IntelCard {
@@ -397,6 +423,12 @@ impl NetDevice for IntelCard {
 
     fn is_link_up(&self) -> bool {
         (self.r32(REG_STATUS) & 0x02) != 0
+    }
+
+    fn stop(&mut self, dev: crate::pci::Device) {
+        self.shutdown();
+        let cmd = dev.read(0x04) as u16;
+        dev.command((cmd | 0x0400) & !0x0004);
     }
 
     fn rx_packets(&self) -> u64 {

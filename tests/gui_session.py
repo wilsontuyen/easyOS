@@ -12,13 +12,14 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class GuiSession:
-    def __init__(self, label, log_self_test=False, allow_reboot=False, cdrom=False, extra_args=(), crash_self_test=False):
+    def __init__(self, label, log_self_test=False, allow_reboot=False, cdrom=False, extra_args=(), crash_self_test=False, on_qmp_ready=None):
         self.out = ROOT / "Logs" / label
         self.out.mkdir(parents=True, exist_ok=True)
         self.image = build_image(log_self_test=log_self_test, build_log=self.out / "build.log", crash_self_test=crash_self_test)
         self.allow_reboot = allow_reboot
         self.cdrom = cdrom
         self.extra_args = list(extra_args)
+        self.on_qmp_ready = on_qmp_ready
         if cdrom: self.image = self.image.parent / "easyos.iso"
         self.serial = self.out / "serial.log"
         self.serial.write_text("")
@@ -54,6 +55,8 @@ class GuiSession:
             self.stream = self.connection.makefile("rwb")
             assert "QMP" in json.loads(self.stream.readline())
             self.qmp("qmp_capabilities")
+            if self.on_qmp_ready is not None:
+                self.on_qmp_ready(self)
             self.wait_log("[KBD] ready:")
             initial = self.shot("desktop")
             self.width, self.height = initial.size
