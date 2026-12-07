@@ -459,7 +459,7 @@ pub fn run_gui(boot_info: &'static mut BootInfo) -> ! {
     serial_println!("[OK] Khoi dong Easy Explorer GUI v1.4 (Desktop & Dragging)...");
 
     let fb = boot_info.framebuffer.as_mut().expect("Khong co Framebuffer!");
-    let info = fb.info();
+    let info = display::current_boot_info(fb.info());
     let vram = fb.buffer_mut();
     // display::init validated and mapped this contiguous VGA aperture at boot.
     let vram = unsafe { core::slice::from_raw_parts_mut(vram.as_mut_ptr(), display::mapped_len(vram.len())) };

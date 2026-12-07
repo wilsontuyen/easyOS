@@ -645,6 +645,7 @@ impl GuiCanvas {
     // Copy toàn màn hình (chỉ dùng khi khởi động)
     pub fn present_full(&mut self) {
         self.vram[..self.active_len].copy_from_slice(&self.back_buf[..self.active_len]);
+        crate::display::flush_rect(0, 0, self.info.width, self.info.height);
     }
 
     // Copy CHỈ MỘT VÙNG HÌNH CHỮ NHẬT từ RAM lên VRAM (Dirty-Rect)
@@ -665,5 +666,6 @@ impl GuiCanvas {
                     .copy_from_slice(&self.back_buf[start_byte..end_byte]);
             }
         }
+        crate::display::flush_rect(x, y, max_x - x, max_y - y);
     }
 }

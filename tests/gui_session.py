@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class GuiSession:
-    def __init__(self, label, log_self_test=False, allow_reboot=False, cdrom=False, extra_args=(), crash_self_test=False, on_qmp_ready=None, english_default=False):
+    def __init__(self, label, log_self_test=False, allow_reboot=False, cdrom=False, extra_args=(), crash_self_test=False, on_qmp_ready=None, english_default=False, vga="std"):
         self.out = ROOT / "Logs" / label
         self.out.mkdir(parents=True, exist_ok=True)
         self.image = build_image(log_self_test=log_self_test, build_log=self.out / "build.log", crash_self_test=crash_self_test, english_default=english_default)
@@ -20,6 +20,7 @@ class GuiSession:
         self.cdrom = cdrom
         self.extra_args = list(extra_args)
         self.on_qmp_ready = on_qmp_ready
+        self.vga = vga
         if cdrom: self.image = self.image.parent / "easyos.iso"
         self.serial = self.out / "serial.log"
         self.serial.write_text("")
@@ -37,7 +38,7 @@ class GuiSession:
             str(ROOT / "qemu" / "qemu-system-x86_64.exe"),
             *media,
             *self.extra_args,
-            "-m", "256M", "-vga", "std", "-display", "none",
+            "-m", "256M", "-vga", self.vga, "-display", "none",
             *([] if self.allow_reboot else ["-no-reboot"]),
             "-serial", "file:" + str(self.serial), "-monitor", "none",
             "-qmp", "tcp:127.0.0.1:{},server=on,wait=off".format(port),

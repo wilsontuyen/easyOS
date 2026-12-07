@@ -1,11 +1,13 @@
-//! Bochs DISPI modes on QEMU standard VGA and VirtualBox VBoxVGA.
-//! Extends the bootloader's supervisor framebuffer mapping inside the VGA BAR.
+//! Bochs DISPI modes (QEMU standard VGA / VirtualBox VBoxVGA) and VMware SVGA II (`0x15AD:0x0405`).
+//! Extends the bootloader's supervisor framebuffer mapping inside the VGA BAR and flushes
+//! dirty rectangles through the VMware SVGA II command FIFO (`SVGA_CMD_UPDATE`).
 use crate::block::{BlockDevice, Sector};
 use crate::canvas::GuiCanvas;
 use crate::install_disk::{crc32, FatLayout};
 use crate::partitions::Partition;
 use bootloader_api::info::{FrameBufferInfo, PixelFormat};
-use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use core::ptr::{read_volatile, write_volatile};
+use core::sync::atomic::{fence, AtomicU16, AtomicU32, AtomicUsize, Ordering};
 use spin::Mutex;
 use x86_64::instructions::port::Port;
 use x86_64::structures::paging::{Mapper, Page, PageTableFlags, PhysFrame, Size4KiB, Translate};
@@ -14,6 +16,52 @@ use x86_64::{PhysAddr, VirtAddr};
 static MAPPED_LEN: AtomicUsize = AtomicUsize::new(0);
 static PENDING_MODE: AtomicU32 = AtomicU32::new(0);
 static BOOT_FB: Mutex<Option<FrameBufferInfo>> = Mutex::new(None);
+
+// Dedicated higher-half MMIO window for VMware SVGA II BAR2 command FIFO
+// (ahci=0xffff_c000_0000_0000, xhci=+0x0100_0000, realtek=+0x0200_0000, vmware_svga=+0x0300_0000).
+const VMWARE_FIFO_MMIO: u64 = 0xffff_c000_0300_0000;
+const VMWARE_FIFO_MAP_LIMIT: usize = 64 * 1024;
+
+const SVGA_ID_2: u32 = 0x9000_0002;
+const SVGA_ID_1: u32 = 0x9000_0001;
+const SVGA_ID_0: u32 = 0x9000_0000;
+
+const SVGA_REG_ID: u32 = 0;
+const SVGA_REG_ENABLE: u32 = 1;
+const SVGA_REG_WIDTH: u32 = 2;
+const SVGA_REG_HEIGHT: u32 = 3;
+const SVGA_REG_MAX_WIDTH: u32 = 4;
+const SVGA_REG_MAX_HEIGHT: u32 = 5;
+const SVGA_REG_BITS_PER_PIXEL: u32 = 7;
+const SVGA_REG_RED_MASK: u32 = 9;
+const SVGA_REG_BLUE_MASK: u32 = 11;
+const SVGA_REG_BYTES_PER_LINE: u32 = 12;
+const SVGA_REG_FB_OFFSET: u32 = 14;
+const SVGA_REG_VRAM_SIZE: u32 = 15;
+const SVGA_REG_CAPABILITIES: u32 = 17;
+const SVGA_REG_MEM_SIZE: u32 = 19;
+const SVGA_REG_CONFIG_DONE: u32 = 20;
+const SVGA_REG_SYNC: u32 = 21;
+const SVGA_REG_BUSY: u32 = 22;
+const SVGA_REG_MEM_REGS: u32 = 30;
+const SVGA_REG_TRACES: u32 = 45;
+
+const SVGA_CAP_EXTENDED_FIFO: u32 = 0x0000_8000;
+const SVGA_CAP_TRACES: u32 = 0x0004_0000;
+const SVGA_FIFO_CAP_RESERVE: u32 = 1 << 1;
+const SVGA_CMD_UPDATE: u32 = 1;
+
+// Byte offsets inside BAR2 command FIFO header (each register is a 32-bit dword).
+const FIFO_MIN: u32 = 0;
+const FIFO_MAX: u32 = 4;
+const FIFO_NEXT_CMD: u32 = 8;
+const FIFO_STOP: u32 = 12;
+const FIFO_CAPABILITIES: u32 = 16;
+const FIFO_RESERVED: u32 = 24;
+
+static VMWARE_IO_BASE: AtomicU16 = AtomicU16::new(0);
+static VMWARE_FIFO_READY: AtomicU32 = AtomicU32::new(0);
+static VMWARE_FIFO_BOUNDS: Mutex<(u32, u32)> = Mutex::new((0, 0));
 
 const CFG_MAGIC: &[u8; 8] = b"EASYCFG1";
 const CFG_BASE_OFFSET: u64 = 8; // Reserved sectors 8..10 inside Easy OS FAT32 volumes
@@ -174,6 +222,301 @@ fn write_mode_to_disk(width: u16, height: u16) -> bool {
     }
 }
 
+fn extend_framebuffer_mapping(
+    mapper: &mut x86_64::structures::paging::OffsetPageTable<'_>,
+    virtual_start: VirtAddr,
+    physical: u64,
+    current_len: usize,
+    video_bytes: usize,
+) -> Option<usize> {
+    let len = video_bytes.min(crate::canvas::MAX_BUFFER_SIZE);
+    if len <= current_len {
+        return Some(current_len);
+    }
+    let first = Page::<Size4KiB>::containing_address(virtual_start);
+    let last = Page::containing_address(virtual_start + len as u64 - 1);
+    let mut allocator = crate::memory::FRAME_ALLOCATOR.lock();
+    for page in Page::range_inclusive(first, last) {
+        let offset = page.start_address().as_u64() - first.start_address().as_u64();
+        let addr = PhysAddr::new(physical + offset);
+        if let Some(mapped) = mapper.translate_addr(page.start_address()) {
+            if mapped != addr {
+                return None;
+            }
+        } else {
+            let flags =
+                PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::NO_EXECUTE;
+            match unsafe {
+                mapper.map_to(
+                    page,
+                    PhysFrame::containing_address(addr),
+                    flags,
+                    &mut *allocator,
+                )
+            } {
+                Ok(flush) => flush.flush(),
+                Err(_) => return None,
+            }
+        }
+    }
+    MAPPED_LEN.store(len, Ordering::Release);
+    Some(len)
+}
+
+#[inline]
+unsafe fn svga_read(io_base: u16, reg: u32) -> u32 {
+    unsafe {
+        Port::<u32>::new(io_base).write(reg);
+        Port::<u32>::new(io_base + 1).read()
+    }
+}
+
+#[inline]
+unsafe fn svga_write(io_base: u16, reg: u32, val: u32) {
+    unsafe {
+        Port::<u32>::new(io_base).write(reg);
+        Port::<u32>::new(io_base + 1).write(val);
+    }
+}
+
+#[inline]
+unsafe fn fifo_read(byte_offset: u32) -> u32 {
+    unsafe { read_volatile((VMWARE_FIFO_MMIO + byte_offset as u64) as *const u32) }
+}
+
+#[inline]
+unsafe fn fifo_write(byte_offset: u32, val: u32) {
+    unsafe { write_volatile((VMWARE_FIFO_MMIO + byte_offset as u64) as *mut u32, val) }
+}
+
+unsafe fn vmware_negotiate_id(io_base: u16) -> Option<u32> {
+    for id in [SVGA_ID_2, SVGA_ID_1, SVGA_ID_0] {
+        unsafe {
+            svga_write(io_base, SVGA_REG_ID, id);
+            if svga_read(io_base, SVGA_REG_ID) == id {
+                return Some(id);
+            }
+        }
+    }
+    None
+}
+
+unsafe fn vmware_reset_fifo_ring(io_base: u16, fifo_min: u32, fifo_max: u32) {
+    unsafe {
+        let caps = svga_read(io_base, SVGA_REG_CAPABILITIES);
+        let num_regs = if caps & SVGA_CAP_EXTENDED_FIFO != 0 {
+            (svga_read(io_base, SVGA_REG_MEM_REGS) as usize).clamp(293, 2048)
+        } else {
+            293
+        };
+        fifo_write(FIFO_MIN, fifo_min);
+        fifo_write(FIFO_MAX, fifo_max);
+        fifo_write(FIFO_NEXT_CMD, fifo_min);
+        fifo_write(FIFO_STOP, fifo_min);
+        if num_regs > 6 && (fifo_read(FIFO_CAPABILITIES) & SVGA_FIFO_CAP_RESERVE) != 0 {
+            fifo_write(FIFO_RESERVED, 0); // Classic unreserved ring submission
+        }
+        fence(Ordering::SeqCst);
+        svga_write(io_base, SVGA_REG_CONFIG_DONE, 1);
+        if caps & SVGA_CAP_TRACES != 0 {
+            svga_write(io_base, SVGA_REG_TRACES, 0);
+        }
+    }
+}
+
+fn init_vmware(
+    device: crate::pci::Device,
+    fb: &mut bootloader_api::info::FrameBuffer,
+    mapper: &mut x86_64::structures::paging::OffsetPageTable<'_>,
+) -> bool {
+    // Enable PCI I/O Space + Memory Space + Bus Master.
+    device.command(device.read(4) as u16 | 0x07);
+    let bar0 = device.read(0x10);
+    let bar1 = device.read(0x14);
+    let bar2 = device.read(0x18);
+    if bar0 & 1 == 0 || (bar0 & !3) == 0 || bar1 & 7 != 0 || bar2 & 7 != 0 {
+        return false;
+    }
+    let io_base = (bar0 & !3) as u16;
+    let fb_phys = (bar1 & !15) as u64;
+    let fifo_phys = (bar2 & !15) as u64;
+    if fifo_phys == 0 || fifo_phys & 4095 != 0 {
+        return false;
+    }
+    let virtual_start = VirtAddr::from_ptr(fb.buffer());
+    if mapper.translate_addr(virtual_start) != Some(PhysAddr::new(fb_phys)) {
+        return false;
+    }
+
+    let Some(svga_id) = x86_64::instructions::interrupts::without_interrupts(|| unsafe {
+        vmware_negotiate_id(io_base)
+    }) else {
+        return false;
+    };
+
+    let (vram_bytes, fifo_total, caps, num_regs) =
+        x86_64::instructions::interrupts::without_interrupts(|| unsafe {
+            let vram = svga_read(io_base, SVGA_REG_VRAM_SIZE) as usize;
+            let mem = svga_read(io_base, SVGA_REG_MEM_SIZE) as usize;
+            let caps = svga_read(io_base, SVGA_REG_CAPABILITIES);
+            let regs = if caps & SVGA_CAP_EXTENDED_FIFO != 0 {
+                (svga_read(io_base, SVGA_REG_MEM_REGS) as usize).clamp(293, 2048)
+            } else {
+                293
+            };
+            (vram, mem, caps, regs)
+        });
+
+    let fifo_mapped = (fifo_total.min(VMWARE_FIFO_MAP_LIMIT)) & !4095;
+    // Align FIFO bounds to 20-byte multiples so 5-dword SVGA_CMD_UPDATE packets never split at wrap.
+    let fifo_min = ((num_regs * 4 + 19) / 20 * 20) as u32;
+    if fifo_mapped < fifo_min as usize + 400 {
+        return false;
+    }
+    let fifo_max = ((fifo_mapped - fifo_min as usize) / 20 * 20 + fifo_min as usize) as u32;
+
+    // Map BAR2 command FIFO into dedicated kernel MMIO space before process page tables are cloned.
+    {
+        let flags = PageTableFlags::PRESENT
+            | PageTableFlags::WRITABLE
+            | PageTableFlags::NO_CACHE
+            | PageTableFlags::WRITE_THROUGH
+            | PageTableFlags::NO_EXECUTE;
+        let mut allocator = crate::memory::FRAME_ALLOCATOR.lock();
+        for offset in (0..fifo_mapped as u64).step_by(4096) {
+            let page = Page::<Size4KiB>::containing_address(VirtAddr::new(VMWARE_FIFO_MMIO + offset));
+            let frame = PhysFrame::containing_address(PhysAddr::new(fifo_phys + offset));
+            if let Some(existing) = mapper.translate_addr(page.start_address()) {
+                if existing != frame.start_address() {
+                    return false;
+                }
+                continue;
+            }
+            if unsafe { mapper.map_to(page, frame, flags, &mut *allocator) }
+                .map(|flush| flush.flush())
+                .is_err()
+            {
+                return false;
+            }
+        }
+    }
+
+    let mapped = extend_framebuffer_mapping(
+        mapper,
+        virtual_start,
+        fb_phys,
+        fb.buffer().len(),
+        vram_bytes,
+    )
+    .unwrap_or(fb.buffer().len());
+
+    // Switch out of the bootloader's banked VBE state into native 32-bpp Linear Framebuffer mode.
+    let boot_w = fb.info().width;
+    let boot_h = fb.info().height;
+    let (pitch, fb_offset, pixel_format) =
+        x86_64::instructions::interrupts::without_interrupts(|| unsafe {
+            svga_write(io_base, SVGA_REG_CONFIG_DONE, 0);
+            svga_write(io_base, SVGA_REG_ENABLE, 0);
+            svga_write(io_base, SVGA_REG_WIDTH, boot_w as u32);
+            svga_write(io_base, SVGA_REG_HEIGHT, boot_h as u32);
+            svga_write(io_base, SVGA_REG_BITS_PER_PIXEL, 32);
+            svga_write(io_base, SVGA_REG_ENABLE, 1);
+            let pitch = svga_read(io_base, SVGA_REG_BYTES_PER_LINE) as usize;
+            let fb_offset = svga_read(io_base, SVGA_REG_FB_OFFSET) as usize;
+            let red_mask = svga_read(io_base, SVGA_REG_RED_MASK);
+            let blue_mask = svga_read(io_base, SVGA_REG_BLUE_MASK);
+            let fmt = if red_mask == 0xff && blue_mask == 0xff_0000 {
+                PixelFormat::Rgb
+            } else {
+                PixelFormat::Bgr
+            };
+            vmware_reset_fifo_ring(io_base, fifo_min, fifo_max);
+            (pitch, fb_offset, fmt)
+        });
+
+    if pitch >= boot_w * 4 && pitch % 4 == 0 && fb_offset == 0 && boot_h * pitch <= mapped {
+        let mut updated = fb.info();
+        updated.bytes_per_pixel = 4;
+        updated.stride = pitch / 4;
+        updated.byte_len = boot_h * pitch;
+        updated.pixel_format = pixel_format;
+        *BOOT_FB.lock() = Some(updated);
+    }
+
+    *VMWARE_FIFO_BOUNDS.lock() = (fifo_min, fifo_max);
+    VMWARE_IO_BASE.store(io_base, Ordering::Release);
+    VMWARE_FIFO_READY.store(1, Ordering::Release);
+
+    crate::serial_println!(
+        "[DISPLAY] adapter=VMware SVGA II id={:#x} io={:#x} caps={:#x} vram={} mapped={} fifo={}..{} boot={}x{} pitch={} offset={}",
+        svga_id,
+        io_base,
+        caps,
+        vram_bytes,
+        mapped,
+        fifo_min,
+        fifo_max,
+        boot_w,
+        boot_h,
+        pitch,
+        fb_offset
+    );
+    true
+}
+
+/// Push an `SVGA_CMD_UPDATE` dirty-rectangle notification when running on VMware SVGA II.
+/// No-op on QEMU std VGA, VirtualBox VBoxVGA, and bare-metal VBE/GOP framebuffers.
+pub fn flush_rect(x: usize, y: usize, w: usize, h: usize) {
+    if w == 0 || h == 0 || VMWARE_FIFO_READY.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let io_base = VMWARE_IO_BASE.load(Ordering::Acquire);
+    if io_base == 0 {
+        return;
+    }
+    x86_64::instructions::interrupts::without_interrupts(|| unsafe {
+        let min = fifo_read(FIFO_MIN);
+        let max = fifo_read(FIFO_MAX);
+        let next = fifo_read(FIFO_NEXT_CMD);
+        if min < 16 || max <= min + 20 || next < min || next + 20 > max || (next - min) % 4 != 0 {
+            return;
+        }
+        let after = if next + 20 >= max { min } else { next + 20 };
+
+        let mut spins = 0u32;
+        loop {
+            let stop = fifo_read(FIFO_STOP);
+            let full = if next < stop {
+                next + 20 >= stop
+            } else if next > stop {
+                after == stop
+            } else {
+                false
+            };
+            if !full {
+                break;
+            }
+            svga_write(io_base, SVGA_REG_SYNC, 1);
+            let _ = svga_read(io_base, SVGA_REG_BUSY);
+            spins += 1;
+            if spins > 100_000 {
+                return;
+            }
+            core::hint::spin_loop();
+        }
+
+        fifo_write(next, SVGA_CMD_UPDATE);
+        fifo_write(next + 4, x as u32);
+        fifo_write(next + 8, y as u32);
+        fifo_write(next + 12, w as u32);
+        fifo_write(next + 16, h as u32);
+        fence(Ordering::SeqCst);
+        fifo_write(FIFO_NEXT_CMD, after);
+        fence(Ordering::SeqCst);
+        svga_write(io_base, SVGA_REG_SYNC, 1);
+    });
+}
+
 /// Called before process page tables are cloned, using the existing kernel mapper.
 pub fn init(
     boot: &mut bootloader_api::BootInfo,
@@ -183,6 +526,11 @@ pub fn init(
         return;
     };
     *BOOT_FB.lock() = Some(fb.info());
+    if let Some(vmware_dev) = crate::pci::find(0x15ad, 0x0405) {
+        if init_vmware(vmware_dev, fb, mapper) {
+            return;
+        }
+    }
     if !available() {
         crate::serial_println!(
             "[DISPLAY] native VBE/GOP framebuffer={}x{} stride={} bpp={} byte_len={}",
@@ -212,47 +560,32 @@ pub fn init(
     // register reports the monitor count (usually 1), NOT video memory.
     let is_vbox = device.read(0) == 0xbeef_80ee;
     let video_bytes = if is_vbox { vbox_video_bytes() } else { read(10) as usize * 65536 };
-    let len = video_bytes.min(crate::canvas::MAX_BUFFER_SIZE);
     crate::serial_println!("[DISPLAY] adapter={} id={:04X} vram={} boot={}x{} mapped={}",
         if is_vbox {"VBoxVGA"} else {"QEMU VGA"}, read(0), video_bytes,
         fb.info().width, fb.info().height, fb.info().byte_len);
-    if len <= fb.buffer().len() { return; }
-    let first = Page::<Size4KiB>::containing_address(virtual_start);
-    let last = Page::containing_address(virtual_start + len as u64 - 1);
-    let mut allocator = crate::memory::FRAME_ALLOCATOR.lock();
-    for page in Page::range_inclusive(first, last) {
-        let offset = page.start_address().as_u64() - first.start_address().as_u64();
-        let addr = PhysAddr::new(physical + offset);
-        if let Some(mapped) = mapper.translate_addr(page.start_address()) {
-            if mapped != addr {
-                return;
-            }
-        } else {
-            let flags =
-                PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::NO_EXECUTE;
-            match unsafe {
-                mapper.map_to(
-                    page,
-                    PhysFrame::containing_address(addr),
-                    flags,
-                    &mut *allocator,
-                )
-            } {
-                Ok(flush) => flush.flush(),
-                Err(_) => return,
-            }
+    if let Some(len) = extend_framebuffer_mapping(
+        mapper,
+        virtual_start,
+        physical,
+        fb.buffer().len(),
+        video_bytes,
+    ) {
+        if len > fb.buffer().len() {
+            crate::serial_println!(
+                "[DISPLAY] framebuffer mapped bytes={} id={:x}",
+                len,
+                read(0)
+            );
         }
     }
-    MAPPED_LEN.store(len, Ordering::Release);
-    crate::serial_println!(
-        "[DISPLAY] framebuffer mapped bytes={} id={:x}",
-        len,
-        read(0)
-    );
 }
 
 pub fn mapped_len(original: usize) -> usize {
     original.max(MAPPED_LEN.load(Ordering::Acquire))
+}
+
+pub fn current_boot_info(fallback: FrameBufferInfo) -> FrameBufferInfo {
+    BOOT_FB.lock().unwrap_or(fallback)
 }
 
 fn read(index: u16) -> u16 {
@@ -289,9 +622,106 @@ fn vbox_video_bytes() -> usize {
     })
 }
 
+fn set_mode_vmware(
+    io_base: u16,
+    canvas: &mut GuiCanvas,
+    width: usize,
+    height: usize,
+) -> Result<(), &'static str> {
+    let base_len = width
+        .checked_mul(height)
+        .and_then(|v| v.checked_mul(4))
+        .ok_or("Độ phân giải vượt giới hạn bộ đệm.")?;
+    if base_len > canvas.vram.len() || base_len > canvas.back_buf.len() {
+        return Err("Chế độ này vượt khả năng framebuffer đã ánh xạ.");
+    }
+    let (fifo_min, fifo_max) = *VMWARE_FIFO_BOUNDS.lock();
+    if fifo_min == 0 || fifo_max <= fifo_min {
+        return Err("VMware SVGA II FIFO chưa sẵn sàng.");
+    }
+
+    x86_64::instructions::interrupts::without_interrupts(|| unsafe {
+        let max_w = svga_read(io_base, SVGA_REG_MAX_WIDTH) as usize;
+        let max_h = svga_read(io_base, SVGA_REG_MAX_HEIGHT) as usize;
+        if (max_w > 0 && width > max_w) || (max_h > 0 && height > max_h) {
+            return Err("Chế độ này vượt độ phân giải tối đa của VMware SVGA II.");
+        }
+
+        let old_w = svga_read(io_base, SVGA_REG_WIDTH);
+        let old_h = svga_read(io_base, SVGA_REG_HEIGHT);
+        let old_bpp = svga_read(io_base, SVGA_REG_BITS_PER_PIXEL);
+
+        svga_write(io_base, SVGA_REG_SYNC, 1);
+        for _ in 0..100_000 {
+            if svga_read(io_base, SVGA_REG_BUSY) == 0 {
+                break;
+            }
+            core::hint::spin_loop();
+        }
+        VMWARE_FIFO_READY.store(0, Ordering::Release);
+        svga_write(io_base, SVGA_REG_CONFIG_DONE, 0);
+        svga_write(io_base, SVGA_REG_ENABLE, 0);
+        svga_write(io_base, SVGA_REG_WIDTH, width as u32);
+        svga_write(io_base, SVGA_REG_HEIGHT, height as u32);
+        svga_write(io_base, SVGA_REG_BITS_PER_PIXEL, 32);
+        svga_write(io_base, SVGA_REG_ENABLE, 1);
+
+        let actual_w = svga_read(io_base, SVGA_REG_WIDTH) as usize;
+        let actual_h = svga_read(io_base, SVGA_REG_HEIGHT) as usize;
+        let actual_bpp = svga_read(io_base, SVGA_REG_BITS_PER_PIXEL);
+        let pitch = svga_read(io_base, SVGA_REG_BYTES_PER_LINE) as usize;
+        let fb_offset = svga_read(io_base, SVGA_REG_FB_OFFSET) as usize;
+        let total_bytes = height.saturating_mul(pitch);
+
+        if actual_w != width
+            || actual_h != height
+            || actual_bpp != 32
+            || fb_offset != 0
+            || pitch < width * 4
+            || pitch % 4 != 0
+            || total_bytes > canvas.vram.len()
+            || total_bytes > canvas.back_buf.len()
+        {
+            svga_write(io_base, SVGA_REG_ENABLE, 0);
+            svga_write(io_base, SVGA_REG_WIDTH, old_w);
+            svga_write(io_base, SVGA_REG_HEIGHT, old_h);
+            svga_write(io_base, SVGA_REG_BITS_PER_PIXEL, old_bpp);
+            svga_write(io_base, SVGA_REG_ENABLE, 1);
+            vmware_reset_fifo_ring(io_base, fifo_min, fifo_max);
+            VMWARE_FIFO_READY.store(1, Ordering::Release);
+            return Err("Card màn hình VMware SVGA II từ chối độ phân giải đã chọn.");
+        }
+
+        let red_mask = svga_read(io_base, SVGA_REG_RED_MASK);
+        let blue_mask = svga_read(io_base, SVGA_REG_BLUE_MASK);
+        let pixel_format = if red_mask == 0xff && blue_mask == 0xff_0000 {
+            PixelFormat::Rgb
+        } else {
+            PixelFormat::Bgr
+        };
+
+        vmware_reset_fifo_ring(io_base, fifo_min, fifo_max);
+        VMWARE_FIFO_READY.store(1, Ordering::Release);
+
+        canvas.saved_pos = None;
+        canvas.info.width = width;
+        canvas.info.height = height;
+        canvas.info.stride = pitch / 4;
+        canvas.info.bytes_per_pixel = 4;
+        canvas.info.pixel_format = pixel_format;
+        canvas.info.byte_len = total_bytes;
+        canvas.active_len = total_bytes;
+        Ok(())
+    })
+}
+
 pub fn set_mode(canvas: &mut GuiCanvas, width: usize, height: usize) -> Result<(), &'static str> {
     if width % 8 != 0 {
         return Err("Chiều rộng phải chia hết cho 8.");
+    }
+    let vmware_io = VMWARE_IO_BASE.load(Ordering::Acquire);
+    if vmware_io != 0 {
+        return set_mode_vmware(vmware_io, canvas, width, height);
     }
     if !available() {
         // Real PC GPU (Intel/AMD/NVIDIA VBE/GOP without Bochs DISPI ports):
