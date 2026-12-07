@@ -100,6 +100,7 @@ pub struct WindowManager {
     focused: Option<usize>,
     hovered: Option<usize>,
     dragging: Option<(usize, usize, usize)>,
+    caption_hover: Option<(usize, u8)>,
     selected_icon: DesktopIcon,
     next_id: u64,
     screen_w: usize,
@@ -137,6 +138,7 @@ impl WindowManager {
             focused: None,
             hovered: None,
             dragging: None,
+            caption_hover: None,
             selected_icon: DesktopIcon::None,
             next_id: 1,
             screen_w: 0,
@@ -588,15 +590,18 @@ impl WindowManager {
         let white = crate::theme::NEUTRAL_100;
         let muted = crate::theme::NEUTRAL_400;
 
-        canvas.fill_rect(x + 6, y + 6, DISPLAY_DIALOG_W, DISPLAY_DIALOG_H, crate::theme::SHADOW_DEEP);
-        canvas.fill_rect(x, y, DISPLAY_DIALOG_W, DISPLAY_DIALOG_H, panel);
-        canvas.draw_border(x, y, DISPLAY_DIALOG_W, DISPLAY_DIALOG_H, accent);
-        canvas.fill_rect(x + 2, y + 2, DISPLAY_DIALOG_W - 4, 32, crate::theme::ACCENT_DEEP);
-        canvas.draw_text(x + 14, y + 9, crate::i18n::tr("Cài đặt màn hình"), white, crate::theme::ACCENT_DEEP);
-
-        // Nut dong (X).
-        canvas.fill_rect(x + DISPLAY_DIALOG_W - 30, y + 5, 24, 24, crate::theme::CRITICAL);
-        canvas.draw_text(x + DISPLAY_DIALOG_W - 22, y + 8, "X", white, crate::theme::CRITICAL);
+        canvas.draw_dialog_card(
+            x,
+            y,
+            DISPLAY_DIALOG_W,
+            DISPLAY_DIALOG_H,
+            crate::theme::FLYOUT_DEEP,
+            white,
+            panel,
+            crate::theme::NEUTRAL_600,
+            crate::i18n::tr("Cài đặt màn hình"),
+            true,
+        );
 
         let mut line = Label::new();
         let _ = crate::tr_write!(line, "Độ phân giải hiện tại: {} x {}", screen_w, screen_h);
@@ -607,28 +612,30 @@ impl WindowManager {
         for (i, (w, h, label)) in DISPLAY_PRESETS.iter().enumerate() {
             let ry = y + 96 + i * 29;
             let is_current = *w == screen_w && *h == screen_h;
-            let bg = if selected == i { accent } else { panel };
+            let is_sel = selected == i;
+            let bg = if is_sel { crate::theme::FLYOUT_HOVER } else { panel };
             line.len = 0;
             let _ = write!(line, "{} {}", label, if is_current { crate::i18n::tr("(Hiện tại)") } else { "" });
-            canvas.fill_rect(x + 18, ry, 444, 26, bg);
-            // Chuyen lua chon (dan trang).
-            canvas.fill_rect(x + 30, ry + 9, 8, 8, if selected == i { white } else { panel });
-            canvas.draw_text(x + 44, ry + 6, line.text(), white, bg);
+            canvas.fill_round_rect(x + 18, ry, 444, 26, crate::theme::RADIUS_CONTROL, bg);
+            if is_sel {
+                canvas.fill_round_rect(x + 22, ry + 5, 3, 16, 1, accent);
+            }
+            canvas.draw_text(x + 36, ry + 5, line.text(), white, bg);
         }
 
         let btn_h = 32;
-        let btn_y = y + 322;
+        let btn_y = y + 318;
         let apply_label = crate::i18n::tr("Áp dụng [Enter]");
         let cancel_label = crate::i18n::tr("Hủy [Esc]");
-        canvas.fill_rect(x + 18, btn_y, 200, btn_h, crate::theme::ACCENT);
-        canvas.draw_text(x + 18 + (200 - GuiCanvas::text_width(apply_label)) / 2, btn_y + 9, crate::i18n::tr(apply_label), white, crate::theme::ACCENT);
-        canvas.fill_rect(x + 242, btn_y, 200, btn_h, crate::theme::NEUTRAL_700);
-        canvas.draw_text(x + 242 + (200 - GuiCanvas::text_width(cancel_label)) / 2, btn_y + 9, crate::i18n::tr(cancel_label), white, crate::theme::NEUTRAL_700);
+        canvas.fill_round_rect(x + 18, btn_y, 204, btn_h, crate::theme::RADIUS_CONTROL, crate::theme::ACCENT);
+        canvas.draw_text(x + 18 + 204usize.saturating_sub(GuiCanvas::text_width(apply_label)) / 2, btn_y + 8, apply_label, white, crate::theme::ACCENT);
+        canvas.fill_round_rect(x + 242, btn_y, 220, btn_h, crate::theme::RADIUS_CONTROL, crate::theme::FLYOUT_HOVER);
+        canvas.stroke_round_rect(x + 242, btn_y, 220, btn_h, crate::theme::RADIUS_CONTROL, crate::theme::NEUTRAL_600);
+        canvas.draw_text(x + 242 + 220usize.saturating_sub(GuiCanvas::text_width(cancel_label)) / 2, btn_y + 8, cancel_label, white, crate::theme::FLYOUT_HOVER);
 
-        // Huong dan phim tat.
         let mut help = Label::new();
         let _ = crate::tr_write!(help, "Lên/Xuống: chọn   Enter: Áp dụng & Lưu   Esc: Hủy");
-        canvas.draw_text(x + 18, y + 304, help.text(), muted, panel);
+        canvas.draw_text(x + 18, y + 298, help.text(), muted, panel);
     }
 
     fn power_dialog_rect(screen_w: usize, screen_h: usize) -> (usize, usize, usize, usize) {
@@ -728,19 +735,18 @@ impl WindowManager {
         let white = crate::theme::NEUTRAL_100;
         let muted = crate::theme::NEUTRAL_400;
 
-        canvas.fill_rect(x + 6, y + 6, w, h, crate::theme::SHADOW_DEEP);
-        canvas.fill_rect(x, y, w, h, panel);
-        canvas.draw_border(x, y, w, h, accent);
-        canvas.fill_rect(x + 2, y + 2, w - 4, 32, crate::theme::ACCENT_DEEP);
-        canvas.draw_text(
-            x + 14,
-            y + 9,
-            crate::i18n::tr("Tắt máy / Khởi động lại Easy OS (Alt + F4)"),
+        canvas.draw_dialog_card(
+            x,
+            y,
+            w,
+            h,
+            crate::theme::FLYOUT_DEEP,
             white,
-            crate::theme::ACCENT_DEEP,
+            panel,
+            crate::theme::NEUTRAL_600,
+            crate::i18n::tr("Tắt máy / Khởi động lại Easy OS (Alt + F4)"),
+            true,
         );
-        canvas.fill_rect(x + w - 30, y + 5, 24, 24, crate::theme::CRITICAL);
-        canvas.draw_text(x + w - 22, y + 8, "X", white, crate::theme::CRITICAL);
 
         canvas.draw_text(
             x + 20,
@@ -763,13 +769,13 @@ impl WindowManager {
                 crate::theme::FLYOUT_DEEP
             };
             let border = if is_sel { accent } else { crate::theme::NEUTRAL_700 };
-            canvas.fill_rect(x + 20, ry, w - 40, 34, row_bg);
-            canvas.draw_border(x + 20, ry, w - 40, 34, border);
-            canvas.fill_rect(x + 32, ry + 11, 12, 12, *badge_color);
+            canvas.fill_round_rect(x + 20, ry, w - 40, 34, crate::theme::RADIUS_CONTROL, row_bg);
+            canvas.stroke_round_rect(x + 20, ry, w - 40, 34, crate::theme::RADIUS_CONTROL, border);
             if is_sel {
-                canvas.fill_rect(x + 35, ry + 14, 6, 6, white);
+                canvas.fill_round_rect(x + 24, ry + 8, 3, 18, 1, *badge_color);
             }
-            canvas.draw_text(x + 54, ry + 9, crate::i18n::tr(label), white, row_bg);
+            canvas.fill_round_rect(x + 34, ry + 11, 12, 12, 3, *badge_color);
+            canvas.draw_text(x + 56, ry + 9, crate::i18n::tr(label), white, row_bg);
         }
 
         canvas.draw_text(
@@ -780,16 +786,26 @@ impl WindowManager {
             panel,
         );
 
-        canvas.fill_rect(x + 20, y + 188, 200, 32, crate::theme::ACCENT);
+        let exec_lbl = crate::i18n::tr("Thực hiện [Enter]");
+        let cancel_lbl = crate::i18n::tr("Hủy [Esc]");
+        canvas.fill_round_rect(x + 20, y + 188, 200, 32, crate::theme::RADIUS_CONTROL, crate::theme::ACCENT);
         canvas.draw_text(
-            x + 48,
-            y + 197,
-            crate::i18n::tr("Thực hiện [Enter]"),
+            x + 20 + 200usize.saturating_sub(GuiCanvas::text_width(exec_lbl)) / 2,
+            y + 196,
+            exec_lbl,
             white,
             crate::theme::ACCENT,
         );
-        canvas.fill_rect(x + 244, y + 188, w.saturating_sub(264), 32, crate::theme::NEUTRAL_700);
-        canvas.draw_text(x + 294, y + 197, crate::i18n::tr("Hủy [Esc]"), white, crate::theme::NEUTRAL_700);
+        let cw = w.saturating_sub(264);
+        canvas.fill_round_rect(x + 244, y + 188, cw, 32, crate::theme::RADIUS_CONTROL, crate::theme::FLYOUT_HOVER);
+        canvas.stroke_round_rect(x + 244, y + 188, cw, 32, crate::theme::RADIUS_CONTROL, crate::theme::NEUTRAL_600);
+        canvas.draw_text(
+            x + 244 + cw.saturating_sub(GuiCanvas::text_width(cancel_lbl)) / 2,
+            y + 196,
+            cancel_lbl,
+            white,
+            crate::theme::FLYOUT_HOVER,
+        );
     }
 
     fn task_width(&self) -> usize {
@@ -801,11 +817,29 @@ impl WindowManager {
         if (20..=116).contains(&mx) {
             match my {
                 20..=104 => DesktopIcon::MySystem,
-                302..=386 if installer_gui::is_setup_available() => DesktopIcon::InstallSetup,
+                116..=200 | 302..=386 if installer_gui::is_setup_available() => DesktopIcon::InstallSetup,
                 _ => DesktopIcon::None,
             }
         } else {
             DesktopIcon::None
+        }
+    }
+
+    fn caption_control_at(&self, slot: usize, mx: usize, my: usize) -> Option<u8> {
+        let window = self.windows[slot].as_ref()?;
+        let app = &window.app;
+        if !(app.win_y + 2..app.win_y + 30).contains(&my) || app.win_w < 90 {
+            return None;
+        }
+        let right = app.win_x + app.win_w;
+        if (right - 30..right - 2).contains(&mx) {
+            Some(2)
+        } else if (right - 58..right - 30).contains(&mx) {
+            Some(1)
+        } else if (right - 86..right - 58).contains(&mx) {
+            Some(0)
+        } else {
+            None
         }
     }
 
@@ -978,6 +1012,12 @@ impl WindowManager {
                     }
                 } else {
                     let hovered = self.hit_window(mx, my);
+                    let new_cap = hovered.and_then(|s| self.caption_control_at(s, mx, my).map(|c| (s, c)));
+                    if new_cap != self.caption_hover {
+                        self.caption_hover = new_cap;
+                        self.repaint_all = true;
+                        *full = true;
+                    }
                     let previous_hover = self.hovered;
                     self.hovered = hovered;
                     // Notify hovered window (or active scrollbar drag), and clear hover on others.
@@ -1063,14 +1103,13 @@ impl WindowManager {
                     let window = self.windows[slot].as_ref().unwrap();
                     let app = &window.app;
                     if my < app.win_y + 34 {
-                        let right = app.win_x + app.win_w;
-                        let buttons_y = (app.win_y + 4..app.win_y + 28).contains(&my);
-                        if buttons_y && (right - 28..right - 4).contains(&mx) {
-                            self.close(slot);
-                        } else if buttons_y && (right - 56..right - 32).contains(&mx) {
-                            self.toggle_maximize(slot);
-                        } else if buttons_y && (right - 84..right - 60).contains(&mx) {
-                            self.minimize(slot);
+                        if let Some(ctrl) = self.caption_control_at(slot, mx, my) {
+                            self.caption_hover = None;
+                            match ctrl {
+                                2 => self.close(slot),
+                                1 => self.toggle_maximize(slot),
+                                _ => self.minimize(slot),
+                            }
                         } else if window.restore_rect.is_none() {
                             self.dragging = Some((slot, mx - app.win_x, my - app.win_y));
                         }
@@ -1364,11 +1403,46 @@ impl WindowManager {
         self.repaint_all = true;
     }
 
-    fn decorate(canvas: &mut GuiCanvas, window: &Window, focused: bool) {
+    fn decorate(canvas: &mut GuiCanvas, window: &Window, focused: bool, hovered_ctrl: Option<u8>) {
         let app = &window.app;
         let background = if focused { crate::theme::TITLE_BG_ACTIVE } else { crate::theme::TITLE_BG_INACTIVE };
         let foreground = if focused { crate::theme::TITLE_TEXT } else { crate::theme::TITLE_TEXT_INACTIVE };
         canvas.fill_rect(app.win_x, app.win_y, app.win_w, crate::theme::TITLE_BAR_H, background);
+        canvas.fill_rect(
+            app.win_x,
+            app.win_y + crate::theme::TITLE_BAR_H - 1,
+            app.win_w,
+            1,
+            crate::theme::NEUTRAL_200,
+        );
+        // Small Fluent app glyph on the left of the title bar
+        let gx = app.win_x + 12;
+        let gy = app.win_y + 9;
+        match window.kind {
+            Kind::Explorer => {
+                canvas.fill_round_rect(gx, gy + 2, 16, 12, 2, crate::theme::ACCENT_MID);
+                canvas.fill_rect(gx + 2, gy + 4, 12, 7, crate::theme::ACCENT_LIGHT);
+                canvas.fill_rect(gx + 5, gy + 14, 6, 2, crate::theme::NEUTRAL_500);
+            }
+            Kind::Notepad => {
+                canvas.fill_round_rect(gx + 1, gy + 1, 14, 15, 2, crate::theme::TEAL_600);
+                canvas.fill_rect(gx + 4, gy + 5, 8, 1, crate::theme::WHITE);
+                canvas.fill_rect(gx + 4, gy + 8, 8, 1, crate::theme::WHITE);
+                canvas.fill_rect(gx + 4, gy + 11, 5, 1, crate::theme::WHITE);
+            }
+            Kind::Log => {
+                canvas.fill_round_rect(gx + 1, gy + 1, 14, 15, 2, crate::theme::NEUTRAL_700);
+                canvas.fill_rect(gx + 4, gy + 5, 3, 2, crate::theme::ACCENT_LIGHT);
+                canvas.fill_rect(gx + 8, gy + 5, 4, 2, crate::theme::NEUTRAL_300);
+                canvas.fill_rect(gx + 4, gy + 9, 3, 2, crate::theme::AMBER_400);
+                canvas.fill_rect(gx + 8, gy + 9, 4, 2, crate::theme::NEUTRAL_300);
+            }
+            Kind::Setup => {
+                canvas.fill_round_rect(gx, gy + 2, 16, 13, 2, crate::theme::ACCENT);
+                canvas.fill_rect(gx + 7, gy + 4, 2, 6, crate::theme::WHITE);
+                canvas.fill_rect(gx + 5, gy + 8, 6, 2, crate::theme::WHITE);
+            }
+        }
         let mut title = Label::new();
         let _ = write!(title, "{} #{}", window.kind.title(), window.id);
         if let Some(note) = &app.notepad {
@@ -1381,32 +1455,41 @@ impl WindowManager {
             );
         }
         let text = title.text();
-        let end = crate::text::cell_end(text, app.win_w.saturating_sub(112) / crate::text::FONT_WIDTH);
+        let end = crate::text::cell_end(text, app.win_w.saturating_sub(132) / crate::text::FONT_WIDTH);
         canvas.draw_text(
-            app.win_x + 14,
+            app.win_x + 34,
             app.win_y + 9,
             &text[..end],
             foreground,
             background,
         );
-        for (offset, control) in [(84, 0), (56, 1), (28, 2)] {
+        for (offset, control) in [(86, 0u8), (58, 1u8), (30, 2u8)] {
             let x = app.win_x + app.win_w - offset;
-            let y = app.win_y + 4;
-            let bg = background;
-            let fg = foreground;
-            canvas.fill_rect(x, y, 24, 24, bg);
+            let y = app.win_y + 3;
+            let is_hover = hovered_ctrl == Some(control);
+            let (bg, fg) = if is_hover && control == 2 {
+                (crate::theme::CAPTION_CLOSE_HOVER, crate::theme::WHITE)
+            } else if is_hover {
+                (crate::theme::CAPTION_HOVER, crate::theme::TITLE_TEXT)
+            } else {
+                (background, foreground)
+            };
+            if is_hover {
+                canvas.fill_round_rect(x, y, 26, 26, crate::theme::RADIUS_CONTROL, bg);
+            } else {
+                canvas.fill_rect(x, y, 26, 26, bg);
+            }
             match control {
-                0 => canvas.fill_rect(x + 6, y + 16, 12, 2, fg),
+                0 => canvas.fill_rect(x + 8, y + 13, 10, 1, fg),
                 1 if window.restore_rect.is_some() => {
-                    canvas.draw_border(x + 9, y + 5, 10, 10, fg);
-                    canvas.fill_rect(x + 5, y + 9, 10, 10, bg);
-                    canvas.draw_border(x + 5, y + 9, 10, 10, fg);
+                    canvas.draw_border(x + 10, y + 7, 9, 9, fg);
+                    canvas.fill_rect(x + 7, y + 10, 9, 9, bg);
+                    canvas.draw_border(x + 7, y + 10, 9, 9, fg);
                 }
                 1 => {
-                    canvas.draw_border(x + 6, y + 6, 12, 12, fg);
-                    canvas.fill_rect(x + 6, y + 6, 12, 2, fg);
+                    canvas.stroke_round_rect(x + 8, y + 8, 10, 10, 2, fg);
                 }
-                _ => canvas.draw_text(x + 8, y + 5, "X", fg, bg),
+                _ => canvas.draw_close_glyph(x, y, 26, fg),
             }
         }
         let stroke = if focused { crate::theme::WINDOW_STROKE_ACTIVE } else { crate::theme::WINDOW_STROKE };
@@ -1415,12 +1498,12 @@ impl WindowManager {
             canvas.stroke_round_rect(app.win_x, app.win_y, app.win_w, app.win_h, crate::theme::RADIUS_WINDOW, stroke);
         } else {
             canvas.draw_border(
-            app.win_x,
-            app.win_y,
-            app.win_w,
-            app.win_h,
-            stroke,
-        );
+                app.win_x,
+                app.win_y,
+                app.win_w,
+                app.win_h,
+                stroke,
+            );
         }
     }
 
@@ -1505,8 +1588,9 @@ impl WindowManager {
                 if window.minimized {
                     continue;
                 }
+                let cap_hover = self.caption_hover.and_then(|(s, c)| (s == slot).then_some(c));
                 Self::paint_window(canvas, window, fs, true);
-                Self::decorate(canvas, window, self.focused == Some(slot));
+                Self::decorate(canvas, window, self.focused == Some(slot), cap_hover);
             }
             self.taskbar(canvas);
             let unsaved = self
@@ -1538,9 +1622,11 @@ impl WindowManager {
             self.repaint_all = false;
             (0, 0, canvas.info.width, canvas.info.height)
         } else {
-            let window = self.windows[self.focused.unwrap()].as_mut().unwrap();
+            let foc_slot = self.focused.unwrap();
+            let cap_hover = self.caption_hover.and_then(|(s, c)| (s == foc_slot).then_some(c));
+            let window = self.windows[foc_slot].as_mut().unwrap();
             Self::paint_window(canvas, window, fs, false);
-            Self::decorate(canvas, window, true);
+            Self::decorate(canvas, window, true, cap_hover);
             (
                 window.app.win_x,
                 window.app.win_y,
@@ -1562,11 +1648,12 @@ impl WindowManager {
 
     pub fn render_dialog_input_only(&mut self, canvas: &mut GuiCanvas, fs: &mut Vfs) -> (usize, usize, usize, usize) {
         if let Some(slot) = self.focused {
+            let cap_hover = self.caption_hover.and_then(|(s, c)| (s == slot).then_some(c));
             let window = self.windows[slot].as_mut().unwrap();
             // The editor's status strip reaches into the rounded corners. Paint
             // fresh window pixels before compositing the saved background once.
             Self::paint_window(canvas, window, fs, false);
-            Self::decorate(canvas, window, true);
+            Self::decorate(canvas, window, true, cap_hover);
             (
                 window.app.win_x,
                 window.app.win_y,

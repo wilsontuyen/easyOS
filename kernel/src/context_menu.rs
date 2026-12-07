@@ -336,21 +336,19 @@ impl DesktopContextMenu {
 
         if let Some(icon) = self.properties {
             let (px, py) = Self::prop_rect(screen_w, screen_h);
-            canvas.fill_rect(px + 6, py + 6, PROP_W, PROP_H, crate::theme::SHADOW_DEEP);
-            canvas.fill_rect(px, py, PROP_W, PROP_H, crate::theme::NEUTRAL_50);
-            canvas.draw_border(px, py, PROP_W, PROP_H, crate::theme::ACCENT);
-            canvas.fill_rect(px + 2, py + 2, PROP_W - 4, 32, crate::theme::ACCENT_DEEP);
-
             let mut line = SmallLine::new();
             let _ = crate::tr_write!(line, "Thuộc tính: {}", Self::icon_title(icon));
-            canvas.draw_text(px + 14, py + 9, line.text(), crate::theme::WHITE, crate::theme::ACCENT_DEEP);
-            canvas.fill_rect(px + PROP_W - 30, py + 5, 24, 24, crate::theme::CRITICAL);
-            canvas.draw_text(
-                px + PROP_W - 22,
-                py + 8,
-                "X",
-                crate::theme::WHITE,
-                crate::theme::CRITICAL,
+            canvas.draw_dialog_card(
+                px,
+                py,
+                PROP_W,
+                PROP_H,
+                crate::theme::TITLE_BG_ACTIVE,
+                crate::theme::TITLE_TEXT,
+                crate::theme::NEUTRAL_50,
+                crate::theme::WINDOW_STROKE_ACTIVE,
+                line.text(),
+                true,
             );
 
             let ink = crate::theme::NEUTRAL_900;
@@ -393,14 +391,7 @@ impl DesktopContextMenu {
             }
 
             canvas.fill_rect(px + 18, py + 168, PROP_W - 36, 1, crate::theme::NEUTRAL_300);
-            canvas.fill_rect(px + PROP_W - 148, py + PROP_H - 44, 130, 30, crate::theme::ACCENT);
-            canvas.draw_text(
-                px + PROP_W - 126,
-                py + PROP_H - 36,
-                crate::i18n::tr("Đóng [Esc]"),
-                crate::theme::WHITE,
-                crate::theme::ACCENT,
-            );
+            canvas.draw_primary_button(px + PROP_W - 148, py + PROP_H - 44, 130, 30, "Đóng [Esc]");
         }
     }
 }

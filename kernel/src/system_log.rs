@@ -253,10 +253,17 @@ impl SystemLog {
     }
 
     fn button(canvas: &mut GuiCanvas, x: usize, y: usize, w: usize, label: &str, active: bool) {
-        let bg = if active { crate::theme::ACCENT } else { crate::theme::WHITE };
+        let bg = if active { crate::theme::ACCENT } else { crate::theme::CONTROL_BG };
+        let stroke = if active { crate::theme::ACCENT_STRONG } else { crate::theme::CONTROL_STROKE };
         canvas.fill_round_rect(x, y, w, 26, crate::theme::RADIUS_CONTROL, bg);
-        canvas.stroke_round_rect(x, y, w, 26, crate::theme::RADIUS_CONTROL, crate::theme::CONTROL_STROKE);
-        canvas.draw_text_clipped(x + 6, y + 5, crate::i18n::tr(label),
-            if active { crate::theme::WHITE } else { crate::theme::NEUTRAL_800 }, bg, w.saturating_sub(12));
+        canvas.stroke_round_rect(x, y, w, 26, crate::theme::RADIUS_CONTROL, stroke);
+        if !active && w > 8 {
+            canvas.fill_rect(x + 3, y + 25, w - 6, 1, crate::theme::CONTROL_STROKE_BOTTOM);
+        }
+        let txt = crate::i18n::tr(label);
+        let tw = GuiCanvas::text_width(txt);
+        let pad = if tw + 10 <= w { (w - tw) / 2 } else { 5 };
+        canvas.draw_text_clipped(x + pad, y + 5, txt,
+            if active { crate::theme::WHITE } else { crate::theme::NEUTRAL_800 }, bg, w.saturating_sub(pad + 4));
     }
 }

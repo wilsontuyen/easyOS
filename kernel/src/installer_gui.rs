@@ -1081,16 +1081,17 @@ impl DiskSetup {
             Mode::CreateSize { max_mib, .. } => {
                 let (dw, dh) = (440, 186);
                 let (dx, dy) = (x + (w - dw) / 2, y + (h - dh) / 2);
-                canvas.fill_rect(dx + 6, dy + 6, dw, dh, crate::theme::NEUTRAL_900);
-                canvas.fill_rect(dx, dy, dw, dh, white);
-                canvas.draw_border(dx, dy, dw, dh, crate::theme::ACCENT);
-                canvas.fill_rect(dx + 1, dy + 1, dw - 2, 32, crate::theme::ACCENT_STRONG);
-                canvas.draw_text(
-                    dx + 14,
-                    dy + 8,
-                    crate::i18n::tr("Tạo phân vùng FAT32 mới"),
-                    white,
+                canvas.draw_dialog_card(
+                    dx,
+                    dy,
+                    dw,
+                    dh,
                     crate::theme::ACCENT_STRONG,
+                    white,
+                    white,
+                    crate::theme::ACCENT,
+                    crate::i18n::tr("Tạo phân vùng FAT32 mới"),
+                    false,
                 );
                 let mut hint = Line::new();
                 let _ = crate::tr_write!(
@@ -1099,8 +1100,8 @@ impl DiskSetup {
                     MIN_FAT32_MIB, max_mib
                 );
                 canvas.draw_text(dx + 16, dy + 48, hint.text(), ink, white);
-                canvas.fill_rect(dx + 16, dy + 78, dw - 32, 34, crate::theme::NEUTRAL_50);
-                canvas.draw_border(dx + 16, dy + 78, dw - 32, 34, crate::theme::ACCENT);
+                canvas.fill_round_rect(dx + 16, dy + 78, dw - 32, 34, crate::theme::RADIUS_CONTROL, crate::theme::NEUTRAL_50);
+                canvas.stroke_round_rect(dx + 16, dy + 78, dw - 32, 34, crate::theme::RADIUS_CONTROL, crate::theme::ACCENT);
                 let val = core::str::from_utf8(&self.input[..self.input_len]).unwrap_or("");
                 canvas.draw_text(dx + 26, dy + 87, val, ink, crate::theme::NEUTRAL_50);
                 canvas.draw_text(
@@ -1116,16 +1117,17 @@ impl DiskSetup {
             Mode::ConfirmErase { target_part } => {
                 let (dw, dh) = (500, 248);
                 let (dx, dy) = (x + (w - dw) / 2, y + (h - dh) / 2);
-                canvas.fill_rect(dx + 6, dy + 6, dw, dh, crate::theme::NEUTRAL_900);
-                canvas.fill_rect(dx, dy, dw, dh, white);
-                canvas.draw_border(dx, dy, dw, dh, crate::theme::CRITICAL);
-                canvas.fill_rect(dx + 1, dy + 1, dw - 2, 32, crate::theme::CRITICAL_DARK);
-                canvas.draw_text(
-                    dx + 14,
-                    dy + 8,
-                    crate::i18n::tr("XÁC NHẬN GHI VÀ ĐỊNH DẠNG FAT32"),
-                    white,
+                canvas.draw_dialog_card(
+                    dx,
+                    dy,
+                    dw,
+                    dh,
                     crate::theme::CRITICAL_DARK,
+                    white,
+                    white,
+                    crate::theme::CRITICAL,
+                    crate::i18n::tr("XÁC NHẬN GHI VÀ ĐỊNH DẠNG FAT32"),
+                    false,
                 );
 
                 let mut line1 = Line::new();
@@ -1163,8 +1165,8 @@ impl DiskSetup {
                     white,
                 );
 
-                canvas.fill_rect(dx + 16, dy + 126, dw - 32, 36, crate::theme::CRITICAL_BG);
-                canvas.draw_border(dx + 16, dy + 126, dw - 32, 36, crate::theme::CRITICAL);
+                canvas.fill_round_rect(dx + 16, dy + 126, dw - 32, 36, crate::theme::RADIUS_CONTROL, crate::theme::CRITICAL_BG);
+                canvas.stroke_round_rect(dx + 16, dy + 126, dw - 32, 36, crate::theme::RADIUS_CONTROL, crate::theme::CRITICAL);
                 let typed = core::str::from_utf8(&self.input[..self.input_len]).unwrap_or("");
                 canvas.draw_text(dx + 28, dy + 136, typed, ink, crate::theme::CRITICAL_BG);
                 canvas.draw_text(
@@ -1189,27 +1191,28 @@ impl DiskSetup {
             Mode::Installing => {
                 let (dw, dh) = (480, 190);
                 let (dx, dy) = (x + (w - dw) / 2, y + (h - dh) / 2);
-                canvas.fill_rect(dx + 6, dy + 6, dw, dh, crate::theme::NEUTRAL_900);
-                canvas.fill_rect(dx, dy, dw, dh, white);
-                canvas.draw_border(dx, dy, dw, dh, crate::theme::ACCENT);
-                canvas.fill_rect(dx + 1, dy + 1, dw - 2, 32, crate::theme::ACCENT_STRONG);
-                canvas.draw_text(
-                    dx + 14,
-                    dy + 8,
-                    crate::i18n::tr("Đang cài đặt Easy OS..."),
-                    white,
+                canvas.draw_dialog_card(
+                    dx,
+                    dy,
+                    dw,
+                    dh,
                     crate::theme::ACCENT_STRONG,
+                    white,
+                    white,
+                    crate::theme::ACCENT,
+                    crate::i18n::tr("Đang cài đặt Easy OS..."),
+                    false,
                 );
                 let (pct, label) = self
                     .job
                     .as_ref()
                     .map_or((0, crate::i18n::tr("Đang chuẩn bị...")), |j| (j.percent(), j.label()));
                 canvas.draw_text(dx + 20, dy + 56, crate::i18n::tr(label), ink, white);
-                canvas.fill_rect(dx + 20, dy + 94, dw - 40, 28, crate::theme::NEUTRAL_200);
-                canvas.draw_border(dx + 20, dy + 94, dw - 40, 28, crate::theme::NEUTRAL_400);
+                canvas.fill_round_rect(dx + 20, dy + 94, dw - 40, 28, crate::theme::RADIUS_CONTROL, crate::theme::NEUTRAL_200);
+                canvas.stroke_round_rect(dx + 20, dy + 94, dw - 40, 28, crate::theme::RADIUS_CONTROL, crate::theme::NEUTRAL_400);
                 let fill_w = ((dw - 44) * pct) / 100;
                 if fill_w > 0 {
-                    canvas.fill_rect(dx + 22, dy + 96, fill_w, 24, crate::theme::ACCENT_MID);
+                    canvas.fill_round_rect(dx + 22, dy + 96, fill_w, 24, 3, crate::theme::ACCENT_MID);
                 }
                 let mut pct_line = Line::new();
                 let _ = crate::tr_write!(pct_line, "Tiến độ: {}%", pct);
@@ -1218,16 +1221,17 @@ impl DiskSetup {
             Mode::Done => {
                 let (dw, dh) = (480, 216);
                 let (dx, dy) = (x + (w - dw) / 2, y + (h - dh) / 2);
-                canvas.fill_rect(dx + 6, dy + 6, dw, dh, crate::theme::NEUTRAL_900);
-                canvas.fill_rect(dx, dy, dw, dh, white);
-                canvas.draw_border(dx, dy, dw, dh, crate::theme::SUCCESS);
-                canvas.fill_rect(dx + 1, dy + 1, dw - 2, 32, crate::theme::SUCCESS);
-                canvas.draw_text(
-                    dx + 14,
-                    dy + 8,
-                    crate::i18n::tr("CÀI ĐẶT EASY OS THÀNH CÔNG!"),
+                canvas.draw_dialog_card(
+                    dx,
+                    dy,
+                    dw,
+                    dh,
+                    crate::theme::SUCCESS,
+                    white,
                     white,
                     crate::theme::SUCCESS,
+                    crate::i18n::tr("CÀI ĐẶT EASY OS THÀNH CÔNG!"),
+                    false,
                 );
                 canvas.draw_text(
                     dx + 20,

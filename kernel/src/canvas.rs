@@ -519,6 +519,65 @@ impl GuiCanvas {
         }
     }
 
+    /// Paint a Fluent dialog card with soft drop shadow, rounded header bar,
+    /// rounded body, hairline border, title text and clean close glyph.
+    pub fn draw_dialog_card(
+        &mut self,
+        x: usize,
+        y: usize,
+        w: usize,
+        h: usize,
+        header_bg: Rgb,
+        header_fg: Rgb,
+        body_bg: Rgb,
+        stroke: Rgb,
+        title: &str,
+        show_close: bool,
+    ) {
+        self.drop_shadow(x, y, w, h);
+        let mut saved = [(0u8, 0u8, 0u8); CORNER_PIXELS];
+        self.save_corners(x, y, w, h, &mut saved);
+        self.fill_rect(x, y, w, h, body_bg);
+        let hdr_h = 34.min(h);
+        self.fill_rect(x, y, w, hdr_h, header_bg);
+        if body_bg != header_bg && h > hdr_h {
+            self.fill_rect(x, y + hdr_h, w, 1, crate::theme::NEUTRAL_300);
+        }
+        let title_max = if show_close { w.saturating_sub(54) } else { w.saturating_sub(28) };
+        self.draw_text_clipped(x + 16, y + 9, title, header_fg, header_bg, title_max);
+        if show_close && w >= 40 {
+            self.draw_close_glyph(x + w - 28, y + 5, 22, header_fg);
+        }
+        self.round_corners(x, y, w, h, &saved);
+        self.stroke_round_rect(x, y, w, h, CORNER_R, stroke);
+    }
+
+    /// Anti-aliased 10x10 diagonal cross centered inside a `size x size` button box.
+    pub fn draw_close_glyph(&mut self, bx: usize, by: usize, size: usize, fg: Rgb) {
+        let cx = (bx + size / 2) as isize;
+        let cy = (by + size / 2) as isize;
+        for d in -4isize..=4 {
+            for (px, py) in [(cx + d, cy + d), (cx + d, cy - d)] {
+                if px >= 0 && py >= 0 {
+                    self.put_pixel(px as usize, py as usize, fg);
+                    self.blend_pixel((px + 1) as usize, py as usize, fg, 110);
+                }
+            }
+        }
+    }
+
+    /// Primary accent button (rounded, subtle bottom border, centered text).
+    pub fn draw_primary_button(&mut self, x: usize, y: usize, w: usize, h: usize, label: &str) {
+        let bg = crate::theme::ACCENT;
+        self.fill_round_rect(x, y, w, h, crate::theme::RADIUS_CONTROL, bg);
+        self.stroke_round_rect(x, y, w, h, crate::theme::RADIUS_CONTROL, crate::theme::ACCENT_STRONG);
+        let txt = crate::i18n::tr(label);
+        let tw = Self::text_width(txt);
+        let tx = x + w.saturating_sub(tw) / 2;
+        let ty = y + h.saturating_sub(crate::text::FONT_HEIGHT) / 2;
+        self.draw_text_clipped(tx, ty, txt, crate::theme::WHITE, bg, w.saturating_sub(12));
+    }
+
     pub fn text_width(text: &str) -> usize {
         crate::text::cells(text).count() * crate::text::FONT_WIDTH
     }

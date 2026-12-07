@@ -580,9 +580,9 @@ impl DriveManager {
                 }
                 if (y + 39..y + 64).contains(&my) {
                     self.last_click = None;
-                    if (x + 14..x + 124).contains(&mx) {
+                    if (x + 14..x + 132).contains(&mx) {
                         self.show_dialog();
-                    } else if (x + 128..x + 228).contains(&mx) {
+                    } else if (x + 136..x + 234).contains(&mx) {
                         self.devices = crate::ahci::scan_disks();
                         for dev in self.devices.iter_mut().flatten() {
                             let _ = partitions::recover_tail(dev);
@@ -592,9 +592,9 @@ impl DriveManager {
                         if let Err(e) = self.refresh() {
                             self.status = e;
                         }
-                    } else if (x + 232..x + 337).contains(&mx) {
+                    } else if (x + 238..x + 356).contains(&mx) {
                         return Action::Properties(self.selected_drive().map_or(0, |d| d.disk.index()));
-                    } else if (x + 341..x + 436).contains(&mx) {
+                    } else if (x + 360..x + 466).contains(&mx) {
                         return Action::Ram;
                     } else if (x + 470..x + 570).contains(&mx) {
                         return Action::Close;
@@ -653,10 +653,10 @@ impl DriveManager {
         let bar = crate::theme::TOOLBAR_BG;
         canvas.fill_rect(x + 2, y + 34, w - 4, 34, bar);
         for (offset, width, label) in [
-            (14, 110, crate::i18n::tr("+ Ổ đĩa mới [N]")),
-            (128, 100, crate::i18n::tr("Quét lại [S]")),
-            (232, 105, crate::i18n::tr("Thuộc tính [R]")),
-            (341, 95, "< RAM [Bksp]"),
+            (14, 118, crate::i18n::tr("+ Ổ đĩa mới [N]")),
+            (136, 98, crate::i18n::tr("Quét lại [S]")),
+            (238, 118, crate::i18n::tr("Thuộc tính [R]")),
+            (360, 106, "< RAM [Bksp]"),
             (470, 100, crate::i18n::tr("Đóng [Esc]")),
         ] {
             draw_button(canvas, x + offset, y + 39, width, label);
@@ -751,10 +751,18 @@ impl DriveManager {
         if let Some(d) = &self.dialog {
             let (dx, dy, dw) = Self::dialog_rect(x, y, w, h);
             let panel = crate::theme::FLYOUT_BG;
-            canvas.fill_rect(dx + 4, dy + 4, dw, 286, crate::theme::SHADOW_DEEP);
-            canvas.fill_rect(dx, dy, dw, 286, panel);
-            canvas.draw_border(dx, dy, dw, 286, crate::theme::ACCENT_LIGHT);
-            canvas.draw_text(dx + 20, dy + 16, crate::i18n::tr("Tạo phân vùng FAT32 mới"), white, panel);
+            canvas.draw_dialog_card(
+                dx,
+                dy,
+                dw,
+                286,
+                crate::theme::FLYOUT_DEEP,
+                white,
+                panel,
+                crate::theme::NEUTRAL_600,
+                crate::i18n::tr("Tạo phân vùng FAT32 mới"),
+                false,
+            );
             let mut device = Text::new();
             let _ = crate::tr_write!(
                 device,
@@ -785,8 +793,8 @@ impl DriveManager {
                 } else {
                     crate::theme::NEUTRAL_500
                 };
-                canvas.fill_rect(dx + 130, ry, dw - 150, 32, crate::theme::NEUTRAL_800);
-                canvas.draw_border(dx + 130, ry, dw - 150, 32, color);
+                canvas.fill_round_rect(dx + 130, ry, dw - 150, 32, crate::theme::RADIUS_CONTROL, crate::theme::NEUTRAL_800);
+                canvas.stroke_round_rect(dx + 130, ry, dw - 150, 32, crate::theme::RADIUS_CONTROL, color);
                 canvas.draw_text(dx + 140, ry + 8, value, white, crate::theme::NEUTRAL_800);
             }
             canvas.draw_text(

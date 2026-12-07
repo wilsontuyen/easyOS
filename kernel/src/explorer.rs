@@ -234,7 +234,13 @@ pub enum ExplorerView {
 pub fn draw_button(canvas: &mut GuiCanvas, x: usize, y: usize, w: usize, label: &str) {
     canvas.fill_round_rect(x, y, w, 24, crate::theme::RADIUS_CONTROL, crate::theme::CONTROL_BG);
     canvas.stroke_round_rect(x, y, w, 24, crate::theme::RADIUS_CONTROL, crate::theme::CONTROL_STROKE);
-    canvas.draw_text_clipped(x + 8, y + 4, crate::i18n::tr(label), crate::theme::CONTROL_TEXT, crate::theme::CONTROL_BG, w.saturating_sub(16));
+    if w > 8 {
+        canvas.fill_rect(x + 3, y + 23, w - 6, 1, crate::theme::CONTROL_STROKE_BOTTOM);
+    }
+    let txt = crate::i18n::tr(label);
+    let tw = GuiCanvas::text_width(txt);
+    let pad = if tw + 12 <= w { (w - tw) / 2 } else { 6 };
+    canvas.draw_text_clipped(x + pad, y + 4, txt, crate::theme::CONTROL_TEXT, crate::theme::CONTROL_BG, w.saturating_sub(pad + 4));
 }
 
 fn format_file_size(size: usize, buf: &mut [u8; 16]) -> &str {
@@ -269,35 +275,37 @@ pub fn draw_desktop_icons(canvas: &mut GuiCanvas, selected_icon: DesktopIcon) {
         canvas.fill_round_rect_alpha(20, 20, 96, 84, crate::theme::RADIUS_CONTROL, crate::theme::WHITE, 28);
         canvas.stroke_round_rect_alpha(20, 20, 96, 84, crate::theme::RADIUS_CONTROL, crate::theme::WHITE, 70);
     }
-    // Vỏ màn hình Monitor
-    canvas.fill_rect(48, 28, 40, 28, crate::theme::NEUTRAL_700);
-    canvas.draw_border(48, 28, 40, 28, crate::theme::NEUTRAL_500);
+    // Vỏ màn hình Monitor (Fluent rounded tile)
+    canvas.fill_round_rect(46, 26, 44, 30, 4, crate::theme::NEUTRAL_700);
+    canvas.stroke_round_rect(46, 26, 44, 30, 4, crate::theme::NEUTRAL_400);
     // Màn hình hiển thị
-    canvas.fill_rect(51, 31, 34, 22, crate::theme::ACCENT_MID);
-    canvas.fill_rect(54, 34, 16, 12, crate::theme::ACCENT_LIGHT);
+    canvas.fill_round_rect(49, 29, 38, 24, 2, crate::theme::ACCENT_MID);
+    canvas.fill_round_rect(53, 33, 16, 12, 2, crate::theme::ACCENT_LIGHT);
     // Chân đế Monitor
-    canvas.fill_rect(65, 56, 6, 5, crate::theme::NEUTRAL_500);
-    canvas.fill_rect(58, 61, 20, 3, crate::theme::NEUTRAL_400);
+    canvas.fill_rect(65, 56, 6, 5, crate::theme::NEUTRAL_400);
+    canvas.fill_round_rect(57, 61, 22, 3, 1, crate::theme::NEUTRAL_300);
     // Tên Icon
     let label = crate::i18n::tr("Máy tính");
-    let label_x = 20 + 96usize.saturating_sub(GuiCanvas::text_width(crate::i18n::tr(label))) / 2;
-    canvas.draw_text_shadowed(label_x, 70, crate::i18n::tr(label), crate::theme::WHITE);
+    let label_x = 20 + 96usize.saturating_sub(GuiCanvas::text_width(label)) / 2;
+    canvas.draw_text_shadowed(label_x, 72, label, crate::theme::WHITE);
 
-    // 2. Icon 2: Easy Setup tại (20, 302) - chỉ hiển thị khi đang ở môi trường cài đặt (chưa cài lên ổ)
+    // 2. Icon 2: Easy Setup tại (20, 116) - thẳng hàng lưới dọc dưới "Máy tính"
     if installer_gui::is_setup_available() {
         let selected_setup = selected_icon == DesktopIcon::InstallSetup;
         if selected_setup {
-            canvas.fill_round_rect_alpha(20, 302, 96, 84, crate::theme::RADIUS_CONTROL, crate::theme::WHITE, 28);
-            canvas.stroke_round_rect_alpha(20, 302, 96, 84, crate::theme::RADIUS_CONTROL, crate::theme::WHITE, 70);
+            canvas.fill_round_rect_alpha(20, 116, 96, 84, crate::theme::RADIUS_CONTROL, crate::theme::WHITE, 28);
+            canvas.stroke_round_rect_alpha(20, 116, 96, 84, crate::theme::RADIUS_CONTROL, crate::theme::WHITE, 70);
         }
-        canvas.fill_rect(46, 310, 44, 34, crate::theme::NEUTRAL_700);
-        canvas.draw_border(46, 310, 44, 34, crate::theme::NEUTRAL_400);
-        canvas.fill_rect(50, 334, 36, 6, crate::theme::NEUTRAL_900);
-        canvas.fill_rect(53, 336, 6, 2, crate::theme::SUCCESS_MINT);
-        canvas.fill_rect(65, 315, 6, 10, crate::theme::ACCENT_LIGHT);
-        canvas.fill_rect(61, 323, 14, 3, crate::theme::ACCENT_LIGHT);
-        canvas.fill_rect(64, 326, 8, 3, crate::theme::ACCENT_LIGHT);
-        canvas.draw_text_shadowed(40, 358, crate::i18n::tr("Cài đặt"), crate::theme::WHITE);
+        canvas.fill_round_rect(46, 122, 44, 34, 4, crate::theme::NEUTRAL_700);
+        canvas.stroke_round_rect(46, 122, 44, 34, 4, crate::theme::NEUTRAL_400);
+        canvas.fill_round_rect(50, 146, 36, 6, 2, crate::theme::NEUTRAL_900);
+        canvas.fill_rect(53, 148, 8, 2, crate::theme::SUCCESS_MINT);
+        canvas.fill_rect(65, 127, 6, 10, crate::theme::ACCENT_LIGHT);
+        canvas.fill_rect(61, 135, 14, 3, crate::theme::ACCENT_LIGHT);
+        canvas.fill_rect(64, 138, 8, 3, crate::theme::ACCENT_LIGHT);
+        let setup_lbl = crate::i18n::tr("Cài đặt");
+        let setup_lx = 20 + 96usize.saturating_sub(GuiCanvas::text_width(setup_lbl)) / 2;
+        canvas.draw_text_shadowed(setup_lx, 166, setup_lbl, crate::theme::WHITE);
     }
     serial_println!("[GUI] draw_desktop_icons done");
 }
@@ -336,17 +344,17 @@ pub fn render_dialog_input_only(
     let box_w = dlg_w - 32;
     let box_h = 30;
 
-    canvas.fill_rect(box_x, box_y, box_w, box_h, crate::theme::NEUTRAL_100);
-    canvas.draw_border(box_x, box_y, box_w, box_h, crate::theme::BLUE_500);
+    canvas.fill_round_rect(box_x, box_y, box_w, box_h, crate::theme::RADIUS_CONTROL, crate::theme::NEUTRAL_50);
+    canvas.stroke_round_rect(box_x, box_y, box_w, box_h, crate::theme::RADIUS_CONTROL, crate::theme::ACCENT);
 
     let input_str = core::str::from_utf8(&input_buf[..input_len]).unwrap_or("");
-    canvas.draw_text(box_x + 8, box_y + 7, input_str, crate::theme::BLACK, crate::theme::NEUTRAL_100);
+    canvas.draw_text(box_x + 10, box_y + 7, input_str, crate::theme::BLACK, crate::theme::NEUTRAL_50);
     canvas.draw_text(
-        box_x + 8 + input_len * 9,
+        box_x + 10 + GuiCanvas::text_width(input_str),
         box_y + 7,
         "_",
         crate::theme::ACCENT,
-        crate::theme::NEUTRAL_100,
+        crate::theme::NEUTRAL_50,
     );
 
     (box_x, box_y, box_w, box_h)
@@ -975,7 +983,7 @@ pub fn render_easy_explorer(
                 (crate::theme::WHITE, crate::theme::NEUTRAL_800)
             };
 
-            canvas.fill_rect(list_x + 4, row_y, list_w.saturating_sub(20), 26, row_bg);
+            canvas.fill_round_rect(list_x + 4, row_y, list_w.saturating_sub(20), 26, crate::theme::RADIUS_CONTROL, row_bg);
 
             if is_dir {
                 let icon_bg = crate::theme::CAUTION;
@@ -1039,9 +1047,9 @@ pub fn render_easy_explorer(
         let dlg_x = win_x + (win_w - dlg_w) / 2;
         let dlg_y = win_y + (win_h - dlg_h) / 2;
 
-        canvas.fill_rect(dlg_x + 4, dlg_y + 4, dlg_w, dlg_h, crate::theme::BLACK);
-        canvas.fill_rect(dlg_x, dlg_y, dlg_w, dlg_h, crate::theme::WHITE);
-        canvas.draw_border(dlg_x, dlg_y, dlg_w, dlg_h, crate::theme::ACCENT);
+        canvas.drop_shadow(dlg_x, dlg_y, dlg_w, dlg_h);
+        canvas.fill_round_rect(dlg_x, dlg_y, dlg_w, dlg_h, crate::theme::RADIUS_WINDOW, crate::theme::WHITE);
+        canvas.stroke_round_rect(dlg_x, dlg_y, dlg_w, dlg_h, crate::theme::RADIUS_WINDOW, crate::theme::WINDOW_STROKE_ACTIVE);
 
         let title = match *mode {
             AppMode::CreatingFolder => crate::i18n::tr("Tạo thư mục mới (Enter = Lưu, Esc = Hủy):"),
@@ -1306,10 +1314,10 @@ pub fn render_disk_list(
     // Thanh co so
     canvas.fill_rect(win_x + 2, win_y + 34, win_w - 4, 34, crate::theme::TOOLBAR_BG);
     let btn_y = win_y + 39;
-    draw_button(canvas, win_x + 14, btn_y, 110, crate::i18n::tr("+ Ổ đĩa mới [N]"));
-    draw_button(canvas, win_x + 128, btn_y, 100, crate::i18n::tr("Quét lại [S]"));
-    draw_button(canvas, win_x + 232, btn_y, 105, crate::i18n::tr("Thuộc tính [R]"));
-    draw_button(canvas, win_x + 341, btn_y, 95, crate::i18n::tr("< Hệ thống RAM [Bksp]"));
+    draw_button(canvas, win_x + 14, btn_y, 118, crate::i18n::tr("+ Ổ đĩa mới [N]"));
+    draw_button(canvas, win_x + 136, btn_y, 98, crate::i18n::tr("Quét lại [S]"));
+    draw_button(canvas, win_x + 238, btn_y, 118, crate::i18n::tr("Thuộc tính [R]"));
+    draw_button(canvas, win_x + 360, btn_y, 106, crate::i18n::tr("< Hệ thống RAM [Bksp]"));
     draw_button(canvas, win_x + 470, btn_y, 100, crate::i18n::tr("Đóng [Esc]"));
 
     // Danh sach o dia
@@ -1393,11 +1401,11 @@ pub fn render_disk_partitions(
     // Thanh co so
     canvas.fill_rect(win_x + 2, win_y + 34, win_w - 4, 34, crate::theme::TOOLBAR_BG);
     let btn_y = win_y + 39;
-    draw_button(canvas, win_x + 14, btn_y, 100, crate::i18n::tr("Thuộc tính [R]"));
-    draw_button(canvas, win_x + 118, btn_y, 100, crate::i18n::tr("Định dạng [F]"));
-    draw_button(canvas, win_x + 222, btn_y, 95, crate::i18n::tr("Xóa [D]"));
-    draw_button(canvas, win_x + 321, btn_y, 100, crate::i18n::tr("< Ổ đĩa [Bksp]"));
-    draw_button(canvas, win_x + 425, btn_y, 100, crate::i18n::tr("Đóng [Esc]"));
+    draw_button(canvas, win_x + 14, btn_y, 118, crate::i18n::tr("Thuộc tính [R]"));
+    draw_button(canvas, win_x + 136, btn_y, 106, crate::i18n::tr("Định dạng [F]"));
+    draw_button(canvas, win_x + 246, btn_y, 82, crate::i18n::tr("Xóa [D]"));
+    draw_button(canvas, win_x + 332, btn_y, 110, crate::i18n::tr("< Ổ đĩa [Bksp]"));
+    draw_button(canvas, win_x + 446, btn_y, 100, crate::i18n::tr("Đóng [Esc]"));
 
     // Anh o dia duoc chon (Visual Disk Map)
     let bar_x = win_x + 14;
@@ -2967,9 +2975,9 @@ impl EasyExplorer {
             if let Some((mx, my, has_item, sel_row)) = self.item_menu {
                 const EW: usize = 198;
                 const EH: usize = 181;
-                canvas.fill_rect(mx + 4, my + 4, EW, EH, crate::theme::SHADOW);
-                canvas.fill_rect(mx, my, EW, EH, crate::theme::WHITE);
-                canvas.draw_border(mx, my, EW, EH, crate::theme::ACCENT);
+                canvas.drop_shadow(mx, my, EW, EH);
+                canvas.fill_round_rect(mx, my, EW, EH, crate::theme::RADIUS_WINDOW, crate::theme::WHITE);
+                canvas.stroke_round_rect(mx, my, EW, EH, crate::theme::RADIUS_WINDOW, crate::theme::NEUTRAL_300);
                 let labels = if has_item {
                     [crate::i18n::tr("Mở [Enter]"), crate::i18n::tr("Đổi tên [R]"), crate::i18n::tr("Xóa [D]"), crate::i18n::tr("Thuộc tính"), crate::i18n::tr("+ Tạo tệp [F]")]
                 } else {
@@ -2978,12 +2986,15 @@ impl EasyExplorer {
                 for (r, text) in labels.iter().enumerate() {
                     let ry = my + 8 + r * 33;
                     let (bg, fg) = if r == sel_row {
-                        (crate::theme::ACCENT, crate::theme::WHITE)
+                        (crate::theme::ACCENT_SUBTLE, crate::theme::NEUTRAL_900)
                     } else {
                         (crate::theme::WHITE, crate::theme::NEUTRAL_900)
                     };
-                    canvas.fill_rect(mx + 4, ry, EW - 8, 30, bg);
-                    canvas.draw_text(mx + 14, ry + 6, text, fg, bg);
+                    canvas.fill_round_rect(mx + 6, ry, EW - 12, 30, crate::theme::RADIUS_CONTROL, bg);
+                    if r == sel_row {
+                        canvas.fill_round_rect(mx + 8, ry + 7, 3, 16, 1, crate::theme::ACCENT);
+                    }
+                    canvas.draw_text(mx + 16, ry + 6, text, fg, bg);
                 }
             }
         }
@@ -2991,27 +3002,30 @@ impl EasyExplorer {
         if let Some((mx, my, _, sel_row)) = self.drive_menu {
             const DW: usize = 214;
             const DH: usize = 115;
-            canvas.fill_rect(mx + 4, my + 4, DW, DH, crate::theme::SHADOW);
-            canvas.fill_rect(mx, my, DW, DH, crate::theme::WHITE);
-            canvas.draw_border(mx, my, DW, DH, crate::theme::ACCENT);
+            canvas.drop_shadow(mx, my, DW, DH);
+            canvas.fill_round_rect(mx, my, DW, DH, crate::theme::RADIUS_WINDOW, crate::theme::WHITE);
+            canvas.stroke_round_rect(mx, my, DW, DH, crate::theme::RADIUS_WINDOW, crate::theme::NEUTRAL_300);
             let labels = [crate::i18n::tr("Mở [Enter]"), crate::i18n::tr("Phân vùng ổ cứng [R]"), crate::i18n::tr("Thuộc tính")];
             for (r, text) in labels.iter().enumerate() {
                 let ry = my + 8 + r * 33;
                 let (bg, fg) = if r == sel_row {
-                    (crate::theme::ACCENT, crate::theme::WHITE)
+                    (crate::theme::ACCENT_SUBTLE, crate::theme::NEUTRAL_900)
                 } else {
                     (crate::theme::WHITE, crate::theme::NEUTRAL_900)
                 };
-                canvas.fill_rect(mx + 4, ry, DW - 8, 30, bg);
-                canvas.draw_text(mx + 14, ry + 6, text, fg, bg);
+                canvas.fill_round_rect(mx + 6, ry, DW - 12, 30, crate::theme::RADIUS_CONTROL, bg);
+                if r == sel_row {
+                    canvas.fill_round_rect(mx + 8, ry + 7, 3, 16, 1, crate::theme::ACCENT);
+                }
+                canvas.draw_text(mx + 16, ry + 6, text, fg, bg);
             }
         }
         if let Some((mx, my, target, sel_row)) = self.net_menu {
             const NW: usize = 214;
             const NH: usize = 115;
-            canvas.fill_rect(mx + 4, my + 4, NW, NH, crate::theme::SHADOW);
-            canvas.fill_rect(mx, my, NW, NH, crate::theme::WHITE);
-            canvas.draw_border(mx, my, NW, NH, crate::theme::ACCENT);
+            canvas.drop_shadow(mx, my, NW, NH);
+            canvas.fill_round_rect(mx, my, NW, NH, crate::theme::RADIUS_WINDOW, crate::theme::WHITE);
+            canvas.stroke_round_rect(mx, my, NW, NH, crate::theme::RADIUS_WINDOW, crate::theme::NEUTRAL_300);
             let labels = match target {
                 NetMenuTarget::Computer(_) => [crate::i18n::tr("Mở chia sẻ [Enter]"), crate::i18n::tr("Quét lại LAN [S]"), crate::i18n::tr("Thuộc tính")],
                 NetMenuTarget::Share(_) => [crate::i18n::tr("Mở [Enter]"), crate::i18n::tr("Tài khoản [L]"), crate::i18n::tr("Thuộc tính")],
@@ -3021,12 +3035,15 @@ impl EasyExplorer {
             for (r, text) in labels.iter().enumerate() {
                 let ry = my + 8 + r * 33;
                 let (bg, fg) = if r == sel_row {
-                    (crate::theme::ACCENT, crate::theme::WHITE)
+                    (crate::theme::ACCENT_SUBTLE, crate::theme::NEUTRAL_900)
                 } else {
                     (crate::theme::WHITE, crate::theme::NEUTRAL_900)
                 };
-                canvas.fill_rect(mx + 4, ry, NW - 8, 30, bg);
-                canvas.draw_text(mx + 14, ry + 6, text, fg, bg);
+                canvas.fill_round_rect(mx + 6, ry, NW - 12, 30, crate::theme::RADIUS_CONTROL, bg);
+                if r == sel_row {
+                    canvas.fill_round_rect(mx + 8, ry + 7, 3, 16, 1, crate::theme::ACCENT);
+                }
+                canvas.draw_text(mx + 16, ry + 6, text, fg, bg);
             }
         }
         if self.properties.is_some() { self.render_properties_dialog(canvas, fs); }
@@ -3301,19 +3318,19 @@ impl EasyExplorer {
                                 return;
                             }
                             // Nut [He thong RAM]
-                            if (self.win_x + 341..self.win_x + 436).contains(&mx) {
+                            if (self.win_x + 360..self.win_x + 466).contains(&mx) {
                                 self.view_type = ExplorerView::Files;
                                 self.status_msg = "Đã quay lại hệ thống tệp RAM.";
                                 *need_window_redraw = true;
                                 return;
                             }
                             // Nut [Quet lai]
-                            if (self.win_x + 128..self.win_x + 228).contains(&mx) {
+                            if (self.win_x + 136..self.win_x + 234).contains(&mx) {
                                 self.rescan_disks();
                                 *need_window_redraw = true;
                                 return;
                             }
-                            if (self.win_x + 232..self.win_x + 337).contains(&mx) && self.disk_count > 0 {
+                            if (self.win_x + 238..self.win_x + 356).contains(&mx) && self.disk_count > 0 {
                                 self.load_partitions_for_disk(self.selected_disk);
                                 self.view_type = ExplorerView::DiskPartitions { disk_idx:self.selected_disk };
                                 self.last_disk_click = None;
@@ -3350,12 +3367,12 @@ impl EasyExplorer {
                         }
                         // Nut [Dong] / [O dia]
                         if my >= self.win_y + 39 && my <= self.win_y + 63 {
-                            if (self.win_x + 425..self.win_x + 525).contains(&mx) {
+                            if (self.win_x + 446..self.win_x + 546).contains(&mx) {
                                 self.is_visible = false;
                                 *need_window_redraw = true;
                                 return;
                             }
-                            if (self.win_x + 321..self.win_x + 421).contains(&mx) {
+                            if (self.win_x + 332..self.win_x + 442).contains(&mx) {
                                 self.view_type = ExplorerView::Disks;
                                 *need_window_redraw = true;
                                 return;
@@ -3818,11 +3835,6 @@ impl EasyExplorer {
         let val_x = x + 156;
         let val_w = w.saturating_sub(174);
 
-        canvas.fill_rect(x + 4, y + 4, w, h, crate::theme::SHADOW);
-        canvas.fill_rect(x, y, w, h, bg);
-        canvas.draw_border(x, y, w, h, crate::theme::ACCENT);
-        canvas.fill_rect(x + 2, y + 2, w - 4, 34, panel);
-
         let title = match np {
             NetItemProperties::Computer { .. } => crate::i18n::tr("Thuộc tính máy tính LAN"),
             NetItemProperties::Share { .. } => crate::i18n::tr("Thuộc tính chia sẻ mạng (SMB2)"),
@@ -3835,9 +3847,19 @@ impl EasyExplorer {
             }
             NetItemProperties::CurrentFolder { .. } => crate::i18n::tr("Thuộc tính thư mục mạng"),
         };
-        canvas.draw_text(x + 14, y + 9, title, white, panel);
-        canvas.fill_rect(x + w - 30, y + 5, 24, 24, crate::theme::CRITICAL);
-        canvas.draw_text(x + w - 22, y + 8, "X", white, crate::theme::CRITICAL);
+        let _ = (panel, white);
+        canvas.draw_dialog_card(
+            x,
+            y,
+            w,
+            h,
+            crate::theme::TITLE_BG_ACTIVE,
+            crate::theme::TITLE_TEXT,
+            bg,
+            crate::theme::WINDOW_STROKE_ACTIVE,
+            title,
+            true,
+        );
 
         match np {
             NetItemProperties::Computer { name, name_len, ip } => {
@@ -4209,8 +4231,7 @@ impl EasyExplorer {
             }
         }
 
-        canvas.fill_rect(x + w - 148, y + h - 44, 130, 30, crate::theme::ACCENT);
-        canvas.draw_text(x + w - 126, y + h - 36, crate::i18n::tr("Đóng [Esc]"), white, crate::theme::ACCENT);
+        canvas.draw_primary_button(x + w - 148, y + h - 44, 130, 30, "Đóng [Esc]");
     }
 
     fn render_drive_properties_dialog(&self, canvas: &mut GuiCanvas) {
@@ -4218,22 +4239,24 @@ impl EasyExplorer {
             return;
         };
         let (x, y, w, h) = self.properties_rect();
-        let panel = crate::theme::FLYOUT_BG;
-        let white = crate::theme::WHITE;
         let bg = crate::theme::NEUTRAL_50;
         let ink = crate::theme::NEUTRAL_900;
         let sub = crate::theme::NEUTRAL_600;
 
-        canvas.fill_rect(x + 4, y + 4, w, h, crate::theme::SHADOW);
-        canvas.fill_rect(x, y, w, h, bg);
-        canvas.draw_border(x, y, w, h, crate::theme::ACCENT);
-        canvas.fill_rect(x + 2, y + 2, w - 4, 34, panel);
-
         let mut hdr = PropertiesLine::new();
         let _ = crate::tr_write!(hdr, "Thuộc tính ổ đĩa <{}>", dp.drive.code.text());
-        canvas.draw_text_clipped(x + 14, y + 9, hdr.as_str(), white, panel, w.saturating_sub(54));
-        canvas.fill_rect(x + w - 30, y + 5, 24, 24, crate::theme::CRITICAL);
-        canvas.draw_text(x + w - 22, y + 8, "X", white, crate::theme::CRITICAL);
+        canvas.draw_dialog_card(
+            x,
+            y,
+            w,
+            h,
+            crate::theme::TITLE_BG_ACTIVE,
+            crate::theme::TITLE_TEXT,
+            bg,
+            crate::theme::WINDOW_STROKE_ACTIVE,
+            hdr.as_str(),
+            true,
+        );
 
         // Drive icon + header summary
         crate::drive_manager::draw_drive_icon(canvas, x + 18, y + 48);
@@ -4321,13 +4344,13 @@ impl EasyExplorer {
                 // Visual usage bar
                 let bar_w = w.saturating_sub(36);
                 let bar_y = y + 202;
-                canvas.fill_rect(x + 18, bar_y, bar_w, 16, crate::theme::NEUTRAL_200);
-                canvas.draw_border(x + 18, bar_y, bar_w, 16, crate::theme::NEUTRAL_400);
+                canvas.fill_round_rect(x + 18, bar_y, bar_w, 16, 4, crate::theme::NEUTRAL_200);
+                canvas.stroke_round_rect(x + 18, bar_y, bar_w, 16, 4, crate::theme::NEUTRAL_300);
                 let inner_w = bar_w.saturating_sub(2);
                 if used > 0 && total > 0 && inner_w > 0 {
                     let fill = (((used as u128 * inner_w as u128) / total as u128) as usize)
-                        .clamp(2, inner_w);
-                    canvas.fill_rect(x + 19, bar_y + 1, fill, 14, used_color);
+                        .clamp(4, inner_w);
+                    canvas.fill_round_rect(x + 19, bar_y + 1, fill, 14, 3, used_color);
                 }
 
                 let mut part_line = PropertiesLine::new();
@@ -4357,8 +4380,7 @@ impl EasyExplorer {
             }
         }
 
-        canvas.fill_rect(x + w - 148, y + h - 44, 130, 30, crate::theme::ACCENT);
-        canvas.draw_text(x + w - 126, y + h - 36, crate::i18n::tr("Đóng [Esc]"), white, crate::theme::ACCENT);
+        canvas.draw_primary_button(x + w - 148, y + h - 44, 130, 30, "Đóng [Esc]");
     }
 
     fn render_disk_details(&self, canvas: &mut GuiCanvas) {
@@ -4366,14 +4388,18 @@ impl EasyExplorer {
         let (x,y,w,h) = self.properties_rect();
         let bg = crate::theme::NEUTRAL_50;
         let ink = crate::theme::NEUTRAL_900;
-        let blue = crate::theme::ACCENT;
-        let white = crate::theme::WHITE;
-        canvas.fill_rect(x,y,w,h,bg);
-        canvas.draw_border(x,y,w,h,blue);
-        canvas.fill_rect(x+2,y+2,w-4,34,blue);
-        canvas.draw_text(x+14,y+9,crate::i18n::tr("Thuộc tính ổ đĩa"),white,blue);
-        canvas.fill_rect(x+w-30,y+5,24,24,crate::theme::CRITICAL);
-        canvas.draw_text(x+w-22,y+8,"X",white,crate::theme::CRITICAL);
+        canvas.draw_dialog_card(
+            x,
+            y,
+            w,
+            h,
+            crate::theme::TITLE_BG_ACTIVE,
+            crate::theme::TITLE_TEXT,
+            bg,
+            crate::theme::WINDOW_STROKE_ACTIVE,
+            crate::i18n::tr("Thuộc tính ổ đĩa"),
+            true,
+        );
         let mut line = PropertiesLine::new();
         let bus = if disk.index < 4 { "IDE / ATA LBA28" } else { "SATA / AHCI LBA48" };
         let _ = crate::tr_write!(line,"Thiết bị: Ổ đĩa {}  |  {}  |  512 byte/sector",disk.index,bus);
@@ -4393,8 +4419,7 @@ impl EasyExplorer {
             canvas.draw_text_clipped(x+18,y+216,line.as_str(),ink,bg,w-36);
         }
         canvas.draw_text(x+18,y+244,crate::i18n::tr("Đóng để xem danh sách phân vùng."),ink,bg);
-        canvas.fill_rect(x+w-148,y+h-44,130,30,blue);
-        canvas.draw_text(x+w-126,y+h-36,crate::i18n::tr("Đóng [Esc]"),white,blue);
+        canvas.draw_primary_button(x+w-148,y+h-44,130,30,"Đóng [Esc]");
     }
 
     fn render_properties_dialog(&self, canvas: &mut GuiCanvas, _fs: &Vfs) {
@@ -4403,18 +4428,21 @@ impl EasyExplorer {
             None => return,
         };
         let (x, y, w, h) = self.properties_rect();
-        let panel = crate::theme::FLYOUT_BG;
-        let white = crate::theme::WHITE;
         let bg = crate::theme::NEUTRAL_50;
         let ink = crate::theme::NEUTRAL_900;
         let sub = crate::theme::NEUTRAL_600;
-        canvas.fill_rect(x + 4, y + 4, w, h, crate::theme::SHADOW);
-        canvas.fill_rect(x, y, w, h, bg);
-        canvas.draw_border(x, y, w, h, crate::theme::ACCENT);
-        canvas.fill_rect(x + 2, y + 2, w - 4, 34, panel);
-        canvas.draw_text(x + 14, y + 9, crate::i18n::tr("Thuộc tính"), white, panel);
-        canvas.fill_rect(x + w - 30, y + 5, 24, 24, crate::theme::CRITICAL);
-        canvas.draw_text(x + w - 22, y + 8, "X", white, crate::theme::CRITICAL);
+        canvas.draw_dialog_card(
+            x,
+            y,
+            w,
+            h,
+            crate::theme::TITLE_BG_ACTIVE,
+            crate::theme::TITLE_TEXT,
+            bg,
+            crate::theme::WINDOW_STROKE_ACTIVE,
+            crate::i18n::tr("Thuộc tính"),
+            true,
+        );
 
         let ty = y + 48;
         canvas.draw_text(x + 18, ty, crate::i18n::tr("Tên:"), sub, bg);
@@ -4449,8 +4477,7 @@ impl EasyExplorer {
         canvas.draw_text(x + 18, ty + 196, crate::i18n::tr("Quyền:"), sub, bg);
         canvas.draw_text(x + 78, ty + 196, if props.meta.readonly { crate::i18n::tr("Chỉ đọc") } else { crate::i18n::tr("Đọc / Ghi") }, ink, bg);
 
-        canvas.fill_rect(x + w - 148, y + h - 44, 130, 30, crate::theme::ACCENT);
-        canvas.draw_text(x + w - 126, y + h - 36, crate::i18n::tr("Đóng [Esc]"), white, crate::theme::ACCENT);
+        canvas.draw_primary_button(x + w - 148, y + h - 44, 130, 30, "Đóng [Esc]");
 
     }
 
@@ -4977,14 +5004,21 @@ impl EasyExplorer {
         let (dx, dy, dw, dh) = self.net_login_rect();
         let panel = crate::theme::FLYOUT_BG;
         let white = crate::theme::WHITE;
-        canvas.fill_rect(dx + 4, dy + 4, dw, dh, crate::theme::SHADOW_DEEP);
-        canvas.fill_rect(dx, dy, dw, dh, panel);
-        canvas.draw_border(dx, dy, dw, dh, crate::theme::ACCENT_LIGHT);
-
         let mut hdr = Line { buf: [0; 96], len: 0 };
         let _ = crate::tr_write!(hdr, "Đăng nhập máy tính \\\\{}", self.net_peer_name_str());
         let hdr_str = core::str::from_utf8(&hdr.buf[..hdr.len]).unwrap_or(crate::i18n::tr("Đăng nhập mạng LAN"));
-        canvas.draw_text(dx + 20, dy + 16, hdr_str, white, panel);
+        canvas.draw_dialog_card(
+            dx,
+            dy,
+            dw,
+            dh,
+            crate::theme::FLYOUT_DEEP,
+            white,
+            panel,
+            crate::theme::NEUTRAL_600,
+            hdr_str,
+            false,
+        );
 
         let user_str = core::str::from_utf8(&self.net_login_user[..self.net_login_user_len]).unwrap_or("");
         let mut mask_buf = [b'*'; crate::smb::MAX_CRED_LEN];
@@ -4999,8 +5033,8 @@ impl EasyExplorer {
             let border = if active { crate::theme::ACCENT_LIGHT } else { crate::theme::NEUTRAL_500 };
             let bx = dx + 120;
             let bw = dw.saturating_sub(140);
-            canvas.fill_rect(bx, ry, bw, 32, crate::theme::NEUTRAL_800);
-            canvas.draw_border(bx, ry, bw, 32, border);
+            canvas.fill_round_rect(bx, ry, bw, 32, crate::theme::RADIUS_CONTROL, crate::theme::NEUTRAL_800);
+            canvas.stroke_round_rect(bx, ry, bw, 32, crate::theme::RADIUS_CONTROL, border);
               let count = bw.saturating_sub(28) / 7;
               let start = val.char_indices().rev().nth(count.saturating_sub(1)).map_or(0, |(i,_)| i);
               let visible = &val[start..];

@@ -60,7 +60,7 @@ def main():
             for x in range(ix, ix + 24)
         ]
         assert (0xF5, 0x9E, 0x0B) not in icon_pixels, "Old yellow folder color still present in drive icon!"
-        assert (0xCB, 0xD5, 0xE1) in icon_pixels, "Metallic silver top plate missing in drive icon"
+        assert ((0xCB, 0xD5, 0xE1) in icon_pixels or (0xD6, 0xD6, 0xD6) in icon_pixels), "Metallic silver top plate missing in drive icon"
         assert (0x10, 0xB9, 0x81) in icon_pixels or (0x6E, 0xE7, 0xB7) in icon_pixels, "Emerald LED missing in drive icon"
 
         disk_before = disk.read_bytes()
