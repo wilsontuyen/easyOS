@@ -15,6 +15,7 @@ mod drive_manager;
 mod directory_tree;
 mod pci;
 mod pcnet;
+mod realtek;
 mod netwire;
 mod network;
 mod address_bar;
@@ -22,6 +23,9 @@ mod clipboard;
 mod canvas;
 mod text;
 mod ps2;
+mod usb;
+mod xhci;
+mod usbhid;
 mod explorer;
 mod text_navigation;
 mod trace;
@@ -59,7 +63,8 @@ pub mod pe_loader;
 
 use core::panic::PanicInfo;
 use bootloader_api::{entry_point, BootInfo, BootloaderConfig};
-use x86_64::structures::paging::{FrameAllocator, Mapper};
+use x86_64::structures::paging::{FrameAllocator, Mapper, OffsetPageTable};
+use x86_64::{VirtAddr};
 use crate::context::CpuContext;
 use crate::log::{log_error, log_info};
 
@@ -67,6 +72,8 @@ use crate::canvas::{GuiCanvas, BACK_BUFFER, CURSOR_H, CURSOR_W};
 use crate::vfs::{Vfs, NodeId};
 use crate::ps2::Ps2Controller;
 use crate::window_manager::WindowManager;
+use crate::xhci::XhciController;
+use crate::usbhid::{poll_hid, hid_state, set_screen_size as hid_set_screen_size};
 
 // Keep all window buffers off the shared 16 KiB syscall stack used by the GUI.
 static mut DESKTOP: WindowManager = WindowManager::empty();
@@ -107,6 +114,11 @@ fn init_vfs() {
 
 /// Luu boot_info de co the khoi dong GUI sau khi het thread (huong 2)
 pub static mut SAVED_BOOT_INFO: Option<&'static mut BootInfo> = None;
+
+/// Dieu khien xHCI (USB 3.0 / 2.0 / 1.1) duoc khoi tao trong kernel_main va
+/// chia cho vong lap GUI qua static (run_gui duoc goi tu syscall_dispatcher,
+/// khong co truy cap thuan tuyen den `mapper` o day).
+static mut XHCI: Option<XhciController> = None;
 
 pub static BOOTLOADER_CONFIG: BootloaderConfig = {
     let mut config = BootloaderConfig::new_default();
@@ -161,12 +173,10 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     log_info("He thong bo nhao ao + Frame Allocator da khoi tao");
     display::init(boot_info, &mut mapper);
     power::init(boot_info);
-    network::init(&mapper);
+    network::init(&mut mapper);
     ahci::init(&mut mapper);
 
-    // 5. Khởi chạy thử nghiệm Task 03B: IA-32e Compatibility Mode (Ring 3 32-bit)
-    //    TAM THOI BO QUA de uu tien multitasking (ham nay la noreturn, chan tao thread).
-    //    Co the mo lai sau khi GUI o dinh.
+    // Lien ket phys_offset_virt truoc khi dung cho xHCI va cac khoi tao sau nay.
     let phys_offset_virt = match phys_mem_offset {
         Some(offset) => x86_64::VirtAddr::new(offset),
         None => {
@@ -174,6 +184,21 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
             loop { x86_64::instructions::hlt(); }
         }
     };
+
+    // 4b. Khoi tao USB xHCI (USB 3.0 / 2.0 / 1.1) cho ban phim + chuot USB.
+    //     xHCI chay o che do polling (khong can IRQ ngay luc dau), nen co the
+    //     khoi tao truoc khi bat ngat CPU (STI).
+    unsafe {
+        match crate::xhci::start(&mut mapper, phys_offset_virt) {
+            Ok(xhci) => {
+                XHCI = Some(xhci);
+                serial_println!("[xHCI] USB stack da khoi tao.");
+            }
+            Err(e) => serial_println!("[xHCI] Khoi tao that bai: {} (ban phim/chuot PS/2 van hoat dong)", e),
+        }
+    }
+
+    // 5. Khởi chạy thử nghiệm Task 03B: IA-32e Compatibility Mode (Ring 3 32-bit)
 
     #[cfg(feature = "context-self-test")]
     if cfg!(feature = "context-self-test") {
@@ -458,8 +483,19 @@ pub fn run_gui(boot_info: &'static mut BootInfo) -> ! {
         }
     }
 
+    // Luon lay kich thuoc SAU KHI khôi phuc che do man hinh de con tro chuot va Taskbar dong bo 100%!
     let mut screen_w = canvas.info.width;
     let mut screen_h = canvas.info.height;
+    hid_set_screen_size(screen_w, screen_h);
+    serial_println!(
+        "[DISPLAY] active GUI viewport={}x{} stride={} bpp={} active_len={}",
+        screen_w,
+        screen_h,
+        canvas.info.stride,
+        canvas.info.bytes_per_pixel,
+        canvas.active_len
+    );
+
     let explorer = unsafe { &mut *core::ptr::addr_of_mut!(DESKTOP) };
     syscall::init_gui_stack_guard();
     explorer.init(screen_w, screen_h, fs);
@@ -502,7 +538,48 @@ pub fn run_gui(boot_info: &'static mut BootInfo) -> ! {
                 screen_w = canvas.info.width;
                 screen_h = canvas.info.height;
                 ps2.set_screen_size(screen_w, screen_h);
+                hid_set_screen_size(screen_w, screen_h);
                 need_window_redraw = true;
+            }
+        }
+
+        // 2. Poll su kien tu USB HID (ban phim/chuot USB).
+        if let Some(xhci) = unsafe { XHCI.as_mut() } {
+            if let Some(event) = unsafe { poll_hid(xhci) } {
+                had_event = true;
+                match event {
+                    crate::ps2::InputEvent::MouseMove(mx, my)
+                    | crate::ps2::InputEvent::MouseLeftClick(mx, my)
+                    | crate::ps2::InputEvent::MouseRightClick(mx, my)
+                    | crate::ps2::InputEvent::MouseLeftUp(mx, my)
+                    | crate::ps2::InputEvent::MouseWheel(mx, my, _) => {
+                        ps2.mouse_x = mx;
+                        ps2.mouse_y = my;
+                    }
+                    _ => {}
+                }
+                explorer.handle_event(
+                    event,
+                    fs,
+                    &mut need_window_redraw,
+                    &mut need_input_only_redraw,
+                    &mut need_cursor_redraw,
+                );
+                if let Some((width, height)) = explorer.take_display_request() {
+                    canvas.restore_cursor_bg();
+                    let result = display::set_mode(&mut canvas, width, height);
+                    let persisted = if result.is_ok() {
+                        display::save_mode(width, height)
+                    } else {
+                        false
+                    };
+                    explorer.finish_display_change(result, width, height, persisted);
+                    screen_w = canvas.info.width;
+                    screen_h = canvas.info.height;
+                    ps2.set_screen_size(screen_w, screen_h);
+                    hid_set_screen_size(screen_w, screen_h);
+                    need_window_redraw = true;
+                }
             }
         }
 

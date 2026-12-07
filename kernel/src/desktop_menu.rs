@@ -214,6 +214,7 @@ impl DesktopMenu {
     }
     fn activate(&mut self, cmd: Command) -> Option<Command> {
         self.open = false;
+        self.rescue_anchor = false;
         self.submenu = None;
         self.submenu_focused = false;
         if let Command::Power(action) = cmd {

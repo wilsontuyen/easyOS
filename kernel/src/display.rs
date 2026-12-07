@@ -4,14 +4,16 @@ use crate::block::{BlockDevice, Sector};
 use crate::canvas::GuiCanvas;
 use crate::install_disk::{crc32, FatLayout};
 use crate::partitions::Partition;
-use bootloader_api::info::PixelFormat;
+use bootloader_api::info::{FrameBufferInfo, PixelFormat};
 use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use spin::Mutex;
 use x86_64::instructions::port::Port;
 use x86_64::structures::paging::{Mapper, Page, PageTableFlags, PhysFrame, Size4KiB, Translate};
 use x86_64::{PhysAddr, VirtAddr};
 
 static MAPPED_LEN: AtomicUsize = AtomicUsize::new(0);
 static PENDING_MODE: AtomicU32 = AtomicU32::new(0);
+static BOOT_FB: Mutex<Option<FrameBufferInfo>> = Mutex::new(None);
 
 const CFG_MAGIC: &[u8; 8] = b"EASYCFG1";
 const CFG_BASE_OFFSET: u64 = 8; // Reserved sectors 8..10 inside Easy OS FAT32 volumes
@@ -180,7 +182,16 @@ pub fn init(
     let Some(fb) = boot.framebuffer.as_mut() else {
         return;
     };
+    *BOOT_FB.lock() = Some(fb.info());
     if !available() {
+        crate::serial_println!(
+            "[DISPLAY] native VBE/GOP framebuffer={}x{} stride={} bpp={} byte_len={}",
+            fb.info().width,
+            fb.info().height,
+            fb.info().stride,
+            fb.info().bytes_per_pixel,
+            fb.info().byte_len
+        );
         return;
     }
     let Some(device) =
@@ -279,17 +290,49 @@ fn vbox_video_bytes() -> usize {
 }
 
 pub fn set_mode(canvas: &mut GuiCanvas, width: usize, height: usize) -> Result<(), &'static str> {
+    if width % 8 != 0 {
+        return Err("Chieu rong phai chia het cho 8.");
+    }
+    if !available() {
+        // Real PC GPU (Intel/AMD/NVIDIA VBE/GOP without Bochs DISPI ports):
+        // allow switching to any preset viewport fitting inside the native boot framebuffer
+        // (supports both 24bpp and 32bpp VBE/GOP modes as well as hardware stride padding).
+        let Some(boot_fb) = *BOOT_FB.lock() else {
+            return Err("Card man hinh chua ho tro doi do phan giai.");
+        };
+        if width > boot_fb.width || height > boot_fb.height {
+            return Err("Che do nay lon hon khung hinh VBE goc cua may that.");
+        }
+        let hw_len = canvas
+            .vram
+            .len()
+            .min(canvas.back_buf.len())
+            .min(boot_fb.byte_len);
+        let needed = height
+            .saturating_sub(1)
+            .saturating_mul(boot_fb.stride)
+            .saturating_add(width)
+            .saturating_mul(boot_fb.bytes_per_pixel);
+        if needed > hw_len {
+            return Err("Che do nay vuot kha nang framebuffer da anh xa.");
+        }
+        canvas.saved_pos = None;
+        canvas.back_buf[..hw_len].fill(0);
+        canvas.vram[..hw_len].fill(0);
+        canvas.info = boot_fb;
+        canvas.info.width = width;
+        canvas.info.height = height;
+        canvas.active_len = hw_len;
+        return Ok(());
+    }
     let len = width
         .checked_mul(height)
         .and_then(|v| v.checked_mul(4))
         .ok_or("Do phan giai vuot gioi han bo dem.")?;
-    if len > canvas.vram.len() || len > canvas.back_buf.len() || width % 8 != 0 {
+    if len > canvas.vram.len() || len > canvas.back_buf.len() {
         crate::serial_println!("[DISPLAY] capacity rejected {}x{} needed={} mapped={} buffer={}",
             width,height,len,canvas.vram.len(),canvas.back_buf.len());
         return Err("Che do nay vuot kha nang framebuffer da anh xa.");
-    }
-    if !available() {
-        return Err("Card man hinh chua ho tro doi do phan giai.");
     }
     x86_64::instructions::interrupts::without_interrupts(|| {
         let old = [

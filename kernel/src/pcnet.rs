@@ -8,6 +8,14 @@ use core::{
 static LAST_TX_TICK: AtomicU64 = AtomicU64::new(u64::MAX);
 static LAST_RX_TICK: AtomicU64 = AtomicU64::new(u64::MAX);
 
+pub fn note_tx() {
+    LAST_TX_TICK.store(crate::timer::ticks(), Ordering::Relaxed);
+}
+
+pub fn note_rx() {
+    LAST_RX_TICK.store(crate::timer::ticks(), Ordering::Relaxed);
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ActivityLed {
     Idle,
@@ -257,7 +265,7 @@ impl Card {
         }
         self.tx = (self.tx + 1) % N;
         self.sent += 1;
-        LAST_TX_TICK.store(crate::timer::ticks(), Ordering::Relaxed);
+        note_tx();
         self.set_csr(0, 0x8);
         Ok(())
     }
@@ -278,7 +286,7 @@ impl Card {
                     *b = read_volatile(pointer.add(i));
                 }
                 self.received += 1;
-                LAST_RX_TICK.store(crate::timer::ticks(), Ordering::Relaxed);
+                note_rx();
             } else {
                 self.dropped += 1;
             }

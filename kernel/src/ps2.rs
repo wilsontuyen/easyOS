@@ -43,9 +43,13 @@ pub struct Ps2Controller {
     ctrl_pressed: bool,
     alt_pressed: bool,
     keyboard_extended: bool,
+    set2_mode: bool,
+    set2_break: bool,
     keyboard_pause_bytes: u8,
     num_lock: bool,
     num_lock_down: bool,
+    caps_lock: bool,
+    caps_lock_down: bool,
     led_stage: u8,
     led_applied: u8,
     led_target: u8,
@@ -88,9 +92,13 @@ impl Ps2Controller {
             ctrl_pressed: false,
             alt_pressed: false,
             keyboard_extended: false,
+            set2_mode: false,
+            set2_break: false,
             keyboard_pause_bytes: 0,
             num_lock: true,
             num_lock_down: false,
+            caps_lock: false,
+            caps_lock_down: false,
             led_stage: 0,
             led_applied: 2,
             led_target: 2,
@@ -125,7 +133,10 @@ impl Ps2Controller {
         self.prev_left_btn
     }
 
-    /// Use native scan code set 1, with the controller's set-2 translation off.
+    /// Enable i8042 Set-2 -> Set-1 hardware translation (bit 6 = 0x40), which is
+    /// required by real PC BIOS USB Legacy (SMM) keyboard emulation as well as
+    /// standard AT/PS2 keyboards in QEMU and VirtualBox. If a controller refuses
+    /// bit 0x40 or emits Set-2 0xF0 break prefixes, software translation takes over.
     fn init_keyboard(&mut self) {
         unsafe {
             let mut cmd_port = Port::<u8>::new(0x64);
@@ -144,25 +155,69 @@ impl Ps2Controller {
 
             self.wait_write();
             cmd_port.write(0x20); // Read controller configuration.
-            let config = self.read_data();
+            let config = self.try_read_data().unwrap_or(0x47);
+            let desired = (config | 0x43) & !0x30; // IRQ1 + IRQ12 + Set2->Set1 translation ON, clocks ON
             self.wait_write();
             cmd_port.write(0x60);
             self.wait_write();
-            data_port.write((config | 0x03) & !0x40); // Enable both IRQs, no translation.
+            data_port.write(desired);
+
+            self.wait_write();
+            cmd_port.write(0x20);
+            let actual = self.try_read_data().unwrap_or(desired);
+            self.set2_mode = (actual & 0x40) == 0;
+
             self.wait_write();
             cmd_port.write(0xAE); // Enable keyboard clock.
 
-            // Every byte of a keyboard command has its own ACK.
-            for command in [0xF0, 0x01, 0xED, 0x02, 0xF4] {
+            // Select standard Scan Code Set 2 (translated to Set 1 by 0x40), set LEDs, and enable scanning.
+            // Only send the parameter byte (0x02) if the command byte (0xF0 / 0xED) returned ACK (0xFA),
+            // so BIOS USB SMM emulators that NAK 0xF0/0xED never receive a stray 0x02 command!
+            for (cmd, arg) in [(0xF0u8, Some(0x02u8)), (0xED, Some(0x02)), (0xF4, None)] {
+                while (cmd_port.read() & 0x01) != 0 {
+                    let _ = data_port.read();
+                }
                 self.wait_write();
-                data_port.write(command);
-                let reply = self.read_data();
-                if reply != 0xFA {
-                    crate::serial_println!("[KBD] init failed: command=0x{:02X}, reply=0x{:02X}", command, reply);
-                    return;
+                data_port.write(cmd);
+                let acked = match self.try_read_data() {
+                    Some(0xFA) => true,
+                    Some(reply) => {
+                        crate::serial_println!(
+                            "[KBD] note: command=0x{:02X}, reply=0x{:02X}",
+                            cmd,
+                            reply
+                        );
+                        false
+                    }
+                    None => false,
+                };
+                if acked {
+                    if let Some(param) = arg {
+                        self.wait_write();
+                        data_port.write(param);
+                        if let Some(reply) = self.try_read_data() {
+                            if reply != 0xFA {
+                                crate::serial_println!(
+                                    "[KBD] note: param=0x{:02X}, reply=0x{:02X}",
+                                    param,
+                                    reply
+                                );
+                            }
+                        }
+                    }
                 }
             }
-            crate::serial_println!("[KBD] ready: scan code set 1, translation off");
+            while (cmd_port.read() & 0x01) != 0 {
+                let _ = data_port.read();
+            }
+            PS2_QUEUE_HEAD = 0;
+            PS2_QUEUE_TAIL = 0;
+            PS2_QUEUE_COUNT = 0;
+            crate::serial_println!(
+                "[KBD] ready: i8042 cfg=0x{:02X} sw_set2={}",
+                actual,
+                self.set2_mode
+            );
         }
     }
 
@@ -198,7 +253,7 @@ impl Ps2Controller {
     fn wait_write(&self) {
         unsafe {
             let mut port = Port::<u8>::new(0x64);
-            for _ in 0..100_000 {
+            for _ in 0..500_000 {
                 if (port.read() & 0x02) == 0 {
                     return;
                 }
@@ -206,13 +261,24 @@ impl Ps2Controller {
         }
     }
 
-    fn wait_read(&self) {
+    fn wait_read(&self) -> bool {
         unsafe {
             let mut port = Port::<u8>::new(0x64);
-            for _ in 0..100_000 {
+            for _ in 0..500_000 {
                 if (port.read() & 0x01) != 0 {
-                    return;
+                    return true;
                 }
+            }
+            false
+        }
+    }
+
+    fn try_read_data(&self) -> Option<u8> {
+        unsafe {
+            if self.wait_read() {
+                Some(Port::<u8>::new(0x60).read())
+            } else {
+                None
             }
         }
     }
@@ -227,10 +293,7 @@ impl Ps2Controller {
     }
 
     fn read_data(&self) -> u8 {
-        unsafe {
-            self.wait_read();
-            Port::<u8>::new(0x60).read()
-        }
+        self.try_read_data().unwrap_or(0)
     }
 
     pub fn init_mouse(&mut self) {
@@ -282,6 +345,9 @@ impl Ps2Controller {
             while (cmd_port.read() & 0x01) != 0 {
                 let _ = data_port.read();
             }
+            PS2_QUEUE_HEAD = 0;
+            PS2_QUEUE_TAIL = 0;
+            PS2_QUEUE_COUNT = 0;
         }
     }
 
@@ -387,7 +453,7 @@ impl Ps2Controller {
         }
         // LED commands share the IRQ byte stream; ACKs must not steal keyboard
         // or mouse data. Advance at most one byte without waiting for a reply.
-        let desired = if self.num_lock { 2 } else { 0 };
+        let desired = (if self.num_lock { 2 } else { 0 }) | (if self.caps_lock { 4 } else { 0 });
         if self.led_stage == 0
             && self.led_applied != desired
             && !self.keyboard_extended
@@ -416,21 +482,70 @@ impl Ps2Controller {
         None
     }
 
-    fn decode_key(&mut self, scancode: u8) -> Option<KeyEvent> {
+    fn set2_to_set1(code: u8) -> Option<u8> {
+        // Standard AT Scan Code Set 2 -> Set 1 translation table
+        const MAP: [u8; 132] = [
+            0x00, 0x43, 0x00, 0x3F, 0x3D, 0x3B, 0x3C, 0x58, // 00..07 (F9, F5, F3, F1, F2, F12)
+            0x00, 0x44, 0x42, 0x40, 0x3E, 0x0F, 0x29, 0x00, // 08..0F (F10, F8, F6, F4, Tab, `)
+            0x00, 0x38, 0x2A, 0x00, 0x1D, 0x10, 0x02, 0x00, // 10..17 (Alt, LShift, Ctrl, Q, 1)
+            0x00, 0x00, 0x2C, 0x1F, 0x1E, 0x11, 0x03, 0x5B, // 18..1F (Z, S, A, W, 2, LWin)
+            0x00, 0x2E, 0x2D, 0x20, 0x12, 0x05, 0x04, 0x5C, // 20..27 (C, X, D, E, 4, 3, RWin)
+            0x00, 0x39, 0x2F, 0x21, 0x14, 0x13, 0x06, 0x5D, // 28..2F (Space, V, F, T, R, 5, Menu)
+            0x00, 0x31, 0x30, 0x23, 0x22, 0x15, 0x07, 0x00, // 30..37 (N, B, H, G, Y, 6)
+            0x00, 0x00, 0x32, 0x24, 0x16, 0x08, 0x09, 0x00, // 38..3F (M, J, U, 7, 8)
+            0x00, 0x33, 0x25, 0x17, 0x18, 0x0B, 0x0A, 0x00, // 40..47 (,, K, I, O, 0, 9)
+            0x00, 0x34, 0x35, 0x26, 0x27, 0x19, 0x0C, 0x00, // 48..4F (., /, L, ;, P, -)
+            0x00, 0x00, 0x28, 0x00, 0x1A, 0x0D, 0x00, 0x00, // 50..57 (', [, =)
+            0x3A, 0x36, 0x1C, 0x1B, 0x00, 0x2B, 0x00, 0x00, // 58..5F (Caps, RShift, Enter, ], \)
+            0x00, 0x56, 0x00, 0x00, 0x00, 0x00, 0x0E, 0x00, // 60..67 (ISO\, Backspace)
+            0x00, 0x4F, 0x00, 0x4B, 0x47, 0x00, 0x00, 0x00, // 68..6F (End/KP1, Left/KP4, Home/KP7)
+            0x52, 0x53, 0x50, 0x4C, 0x4D, 0x48, 0x01, 0x45, // 70..77 (Ins/KP0, Del/KP., Down/KP2, KP5, Right/KP6, Up/KP8, Esc, NumLock)
+            0x57, 0x4E, 0x51, 0x4A, 0x37, 0x49, 0x46, 0x00, // 78..7F (F11, KP+, PgDn/KP3, KP-, KP*, PgUp/KP9, ScrollLock)
+            0x00, 0x00, 0x00, 0x41,                         // 80..83 (0x83 = F7)
+        ];
+        MAP.get(code as usize).copied().filter(|&v| v != 0)
+    }
+
+    fn decode_key(&mut self, mut scancode: u8) -> Option<KeyEvent> {
         crate::serial_println!("[KBD] scancode=0x{:02X}", scancode);
-        // Pause has a six-byte sequence containing apparent Ctrl/NumLock codes.
+        // NOTE: Do NOT filter 0xAA here! In Scan Code Set 1, 0xAA == (0x2A | 0x80) is Left Shift release!
+        if matches!(scancode, 0x00 | 0xFA | 0xFE | 0xEE | 0xFF) {
+            self.keyboard_extended = false;
+            self.set2_break = false;
+            return None;
+        }
+        // Pause has a six-byte sequence (or eight-byte in Set 2) containing apparent Ctrl/NumLock codes.
         if self.keyboard_pause_bytes > 0 {
             self.keyboard_pause_bytes -= 1;
             return None;
         }
         if scancode == 0xE1 {
-            self.keyboard_pause_bytes = 5;
+            self.keyboard_pause_bytes = if self.set2_mode { 7 } else { 5 };
             self.keyboard_extended = false;
+            self.set2_break = false;
             return None;
         }
         if scancode == 0xE0 {
             self.keyboard_extended = true;
             return None;
+        }
+        // 0xF0 is the Scan Code Set 2 break prefix; auto-latch Set-2 translation if BIOS SMM bypassed 0x40.
+        if scancode == 0xF0 {
+            if !self.set2_mode {
+                self.set2_mode = true;
+                crate::serial_println!("[KBD] detected raw Set-2 stream (0xF0), enabling software Set2->Set1");
+            }
+            self.set2_break = true;
+            return None;
+        }
+        if self.set2_mode {
+            let brk = self.set2_break;
+            self.set2_break = false;
+            let Some(mapped) = Self::set2_to_set1(scancode) else {
+                self.keyboard_extended = false;
+                return None;
+            };
+            scancode = if brk { mapped | 0x80 } else { mapped };
         }
         let extended = self.keyboard_extended;
         self.keyboard_extended = false;
@@ -443,6 +558,14 @@ impl Ps2Controller {
                 crate::serial_println!("[KBD] NumLock={}", self.num_lock);
             }
             self.num_lock_down = !released;
+            return None;
+        }
+        if !extended && code == 0x3A {
+            if !released && !self.caps_lock_down {
+                self.caps_lock = !self.caps_lock;
+                crate::serial_println!("[KBD] CapsLock={}", self.caps_lock);
+            }
+            self.caps_lock_down = !released;
             return None;
         }
         if code == 0x1D {
@@ -557,7 +680,8 @@ impl Ps2Controller {
                     0x23 => 'h', 0x24 => 'j', 0x25 => 'k', 0x26 => 'l',
                     0x27 => if self.shift_pressed { ':' } else { ';' },
                     0x28 => if self.shift_pressed { '"' } else { '\'' },
-                    0x2B => if self.shift_pressed { '|' } else { '\\' },
+                    0x29 => if self.shift_pressed { '~' } else { '`' },
+                    0x2B | 0x56 => if self.shift_pressed { '|' } else { '\\' },
                     0x2C => 'z', 0x2D => 'x', 0x2E => 'c', 0x2F => 'v', 0x30 => 'b',
                     0x31 => 'n', 0x32 => 'm',
                     0x33 => if self.shift_pressed { '<' } else { ',' },
@@ -569,7 +693,7 @@ impl Ps2Controller {
                 if self.ctrl_pressed {
                     Some(KeyEvent::Ctrl(ascii.to_ascii_lowercase()))
                 } else {
-                    let final_char = if self.shift_pressed && ascii.is_ascii_lowercase() {
+                    let final_char = if (self.shift_pressed ^ self.caps_lock) && ascii.is_ascii_lowercase() {
                         (ascii as u8 - 32) as char
                     } else {
                         ascii
@@ -578,5 +702,95 @@ impl Ps2Controller {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dummy_ctrl() -> Ps2Controller {
+        Ps2Controller {
+            shift_pressed: false,
+            left_shift_pressed: false,
+            right_shift_pressed: false,
+            sysmenu_combo_fired: false,
+            ctrl_pressed: false,
+            alt_pressed: false,
+            keyboard_extended: false,
+            set2_mode: false,
+            set2_break: false,
+            keyboard_pause_bytes: 0,
+            num_lock: true,
+            num_lock_down: false,
+            caps_lock: false,
+            caps_lock_down: false,
+            led_stage: 0,
+            led_applied: 2,
+            led_target: 2,
+            led_wait: 0,
+            mouse_cycle: 0,
+            mouse_bytes: [0; 3],
+            mouse_x: 640,
+            mouse_y: 360,
+            screen_w: 1280,
+            screen_h: 720,
+            prev_left_btn: false,
+            prev_right_btn: false,
+            mouse_has_wheel: true,
+            mouse_explorer: false,
+            pending_wheel: 0,
+        }
+    }
+
+    #[test]
+    fn set1_left_shift_release_0xaa_unlatches_shift() {
+        let mut c = dummy_ctrl();
+        // Press Ctrl + Alt + LeftShift -> SystemMenuRescue, then release all three (0xAA, 0xB8, 0x9D)
+        assert_eq!(c.decode_key(0x1D), None);
+        assert_eq!(c.decode_key(0x38), None);
+        assert_eq!(c.decode_key(0x2A), Some(KeyEvent::SystemMenuRescue));
+        assert_eq!(c.decode_key(0xAA), None); // 0xAA MUST unlatch Left Shift!
+        assert_eq!(c.decode_key(0xB8), None);
+        assert_eq!(c.decode_key(0x9D), None);
+        assert!(!c.shift_pressed && !c.left_shift_pressed);
+        // Subsequent digits must NOT become '#' / '^'
+        assert_eq!(c.decode_key(0x04), Some(KeyEvent::Char('3')));
+        assert_eq!(c.decode_key(0x84), None);
+        assert_eq!(c.decode_key(0x07), Some(KeyEvent::Char('6')));
+        assert_eq!(c.decode_key(0x87), None);
+    }
+
+    #[test]
+    fn extended_fake_shift_0xe0_0xaa_does_not_stick_extended() {
+        let mut c = dummy_ctrl();
+        assert_eq!(c.decode_key(0xE0), None);
+        assert_eq!(c.decode_key(0x2A), None);
+        assert_eq!(c.decode_key(0xE0), None);
+        assert_eq!(c.decode_key(0x48), Some(KeyEvent::Up));
+        assert_eq!(c.decode_key(0xE0), None);
+        assert_eq!(c.decode_key(0xC8), None);
+        assert_eq!(c.decode_key(0xE0), None);
+        assert_eq!(c.decode_key(0xAA), None);
+        assert!(!c.keyboard_extended);
+        assert_eq!(c.decode_key(0x1E), Some(KeyEvent::Char('a')));
+    }
+
+    #[test]
+    fn software_set2_fallback_maps_letters_shifts_and_digits() {
+        let mut c = dummy_ctrl();
+        c.set2_mode = true;
+        // Set-2: Left Shift (0x12) + 'a' (0x1C) -> 'A', then release both (0xF0 0x1C, 0xF0 0x12)
+        assert_eq!(c.decode_key(0x12), None);
+        assert_eq!(c.decode_key(0x1C), Some(KeyEvent::Char('A')));
+        assert_eq!(c.decode_key(0xF0), None);
+        assert_eq!(c.decode_key(0x1C), None);
+        assert_eq!(c.decode_key(0xF0), None);
+        assert_eq!(c.decode_key(0x12), None);
+        // '3' in Set-2 is 0x26, Enter in Set-2 is 0x5A
+        assert_eq!(c.decode_key(0x26), Some(KeyEvent::Char('3')));
+        assert_eq!(c.decode_key(0xF0), None);
+        assert_eq!(c.decode_key(0x26), None);
+        assert_eq!(c.decode_key(0x5A), Some(KeyEvent::Enter));
     }
 }

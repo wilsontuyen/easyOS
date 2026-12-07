@@ -31,17 +31,27 @@ impl Disk {
     }
     fn command(self, lba: u64, command: u8) -> Result<(), &'static str> {
         if lba >= self.sectors { return Err("LBA vuot gioi han o dia."); }
-        // O ho tro LBA48 va LBA >= 2^28 sector duoc lenh EXT (0x27/0x34/0xea);
+        // O ho tro LBA48 va LBA >= 2^28 sector duoc lenh PIO EXT (0x24/0x34/0xea);
         // o LBA28 cu giu nguyen lenh 28 bit (0x20/0x30/0xe7).
         let ext = self.lba48 && lba >= 0x1000_0000;
-        let cmd = match command {
-            0x20 => 0x27, // READ DMA  -> READ DMA EXT
-            0x30 => 0x34, // WRITE DMA -> WRITE DMA EXT
-            0xe7 => 0xea, // FLUSH CACHE -> FLUSH CACHE EXT
-            c => c,
+        let cmd = if ext {
+            match command {
+                0x20 => 0x24, // READ SECTORS -> READ SECTORS EXT
+                0x30 => 0x34, // WRITE SECTORS -> WRITE SECTORS EXT
+                0xe7 => 0xea, // FLUSH CACHE -> FLUSH CACHE EXT
+                c => c,
+            }
+        } else {
+            command
+        };
+        let head_sel = if ext {
+            0x40 | ((self.index & 1) << 4)
+        } else {
+            0xe0 | ((self.index & 1) << 4) | ((lba >> 24) as u8 & 15)
         };
         unsafe {
             Port::<u8>::new(self.control()).write(2); // Polling: disable disk IRQs, not CPU interrupts.
+            Port::<u8>::new(self.base() + 6).write(head_sel); // Select target drive BEFORE polling status!
         }
         self.delay();
         // A previous failed command may leave ERR set; a new command clears it.
@@ -49,20 +59,16 @@ impl Disk {
             if unsafe { Port::<u8>::new(self.base() + 7).read() } & 0x80 == 0 {
                 unsafe {
                     if ext {
-                        // 48-bit LBA (ATA/ATAPI-6): hai lan truyen qua bo ghi lenh.
-                        Port::<u8>::new(self.base() + 6).write(0x40 | ((self.index & 1) << 4));
-                        Port::<u8>::new(self.base() + 1).write(0); // Features
-                        Port::<u8>::new(self.base() + 2).write(1); // Sector count lo (1 sector)
-                        Port::<u8>::new(self.base() + 3).write(lba as u8); // LBA 7:0
-                        Port::<u8>::new(self.base() + 4).write((lba >> 8) as u8); // LBA 15:8
-                        Port::<u8>::new(self.base() + 5).write((lba >> 16) as u8); // LBA 23:16
+                        // 48-bit LBA (ATA/ATAPI-6): high bytes first, then low bytes (HOB FIFO).
                         Port::<u8>::new(self.base() + 2).write(0); // Sector count hi
                         Port::<u8>::new(self.base() + 3).write((lba >> 24) as u8); // LBA 31:24
                         Port::<u8>::new(self.base() + 4).write((lba >> 32) as u8); // LBA 39:32
                         Port::<u8>::new(self.base() + 5).write((lba >> 40) as u8); // LBA 47:40
-                        Port::<u8>::new(self.base() + 6).write(0x40 | ((self.index & 1) << 4));
+                        Port::<u8>::new(self.base() + 2).write(1); // Sector count lo (1 sector)
+                        Port::<u8>::new(self.base() + 3).write(lba as u8); // LBA 7:0
+                        Port::<u8>::new(self.base() + 4).write((lba >> 8) as u8); // LBA 15:8
+                        Port::<u8>::new(self.base() + 5).write((lba >> 16) as u8); // LBA 23:16
                     } else {
-                        Port::<u8>::new(self.base() + 6).write(0xe0 | ((self.index & 1) << 4) | ((lba >> 24) as u8 & 15));
                         Port::<u8>::new(self.base() + 2).write(1);
                         Port::<u8>::new(self.base() + 3).write(lba as u8);
                         Port::<u8>::new(self.base() + 4).write((lba >> 8) as u8);

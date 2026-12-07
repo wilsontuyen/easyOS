@@ -1,6 +1,6 @@
 use bootloader_api::info::{FrameBufferInfo, PixelFormat};
 
-pub const MAX_BUFFER_SIZE: usize = 1920 * 1080 * 4;
+pub const MAX_BUFFER_SIZE: usize = 2560 * 1440 * 4;
 pub static mut BACK_BUFFER: [u8; MAX_BUFFER_SIZE] = [0; MAX_BUFFER_SIZE];
 
 pub const CURSOR_W: usize = 12;
@@ -38,8 +38,15 @@ pub struct GuiCanvas {
 }
 
 impl GuiCanvas {
-    pub fn new(vram: &'static mut [u8], back_buf: &'static mut [u8], info: FrameBufferInfo) -> Self {
+    pub fn new(vram: &'static mut [u8], back_buf: &'static mut [u8], mut info: FrameBufferInfo) -> Self {
         let active_len = vram.len().min(back_buf.len()).min(info.byte_len);
+        let row_bytes = info.stride.saturating_mul(info.bytes_per_pixel);
+        if row_bytes > 0 {
+            let drawable_h = (active_len / row_bytes).max(1);
+            if drawable_h < info.height {
+                info.height = drawable_h;
+            }
+        }
         Self {
             vram,
             back_buf,
