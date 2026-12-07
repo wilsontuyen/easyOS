@@ -14,6 +14,7 @@ mod partitions;
 mod drive_manager;
 mod directory_tree;
 mod pci;
+mod net;
 mod pcnet;
 mod realtek;
 mod netwire;

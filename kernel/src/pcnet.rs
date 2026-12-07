@@ -1,5 +1,8 @@
 //! AMD PCnet FAST III, PCI 1022:2000. WIO registers, SWSTYLE=2, bounded polling.
-use crate::pci;
+use crate::{
+    net::device::{NetDevice, NetError, PciNetInfo},
+    pci,
+};
 use core::{
     ptr::{addr_of, addr_of_mut, read_volatile, write_volatile},
     sync::atomic::{fence, AtomicU64, Ordering},
@@ -124,10 +127,25 @@ impl Card {
             Port::<u16>::new(self.port + 0x16).write(value);
         }
     }
+    pub fn probe_fuzzy(
+        info: &PciNetInfo,
+        mapper: &OffsetPageTable<'_>,
+    ) -> Result<Option<Self>, &'static str> {
+        if !info.is_ethernet() || info.vendor_id != 0x1022 {
+            return Ok(None);
+        }
+        Self::init_device(info.dev, mapper).map(Some)
+    }
+
+    #[allow(dead_code)]
     pub fn init(mapper: &OffsetPageTable<'_>) -> Result<Option<Self>, &'static str> {
         let Some(device) = pci::find(0x1022, 0x2000) else {
             return Ok(None);
         };
+        Self::init_device(device, mapper).map(Some)
+    }
+
+    fn init_device(device: pci::Device, mapper: &OffsetPageTable<'_>) -> Result<Self, &'static str> {
         let bar = device.read(16);
         if bar & 1 == 0 || bar & !3 > 0xffe0 || bar & !3 == 0 {
             return Err("PCnet: invalid I/O BAR");
@@ -242,7 +260,7 @@ impl Card {
             card.mac[4],
             card.mac[5]
         );
-        Ok(Some(card))
+        Ok(card)
     }
     pub fn send(&mut self, frame: &[u8]) -> Result<(), &'static str> {
         if !(14..=1514).contains(&frame.len()) {
@@ -298,6 +316,43 @@ impl Card {
             // Acknowledge pending causes; IENA stays clear.
             self.set_csr(0, self.csr(0) & 0x7f00);
             Some(if good { size - 4 } else { 0 })
+        }
+    }
+}
+
+impl NetDevice for Card {
+    fn driver_name(&self) -> &'static str {
+        "PCnet"
+    }
+
+    fn mac_address(&self) -> [u8; 6] {
+        self.mac
+    }
+
+    fn is_link_up(&self) -> bool {
+        // BCR4 (Link Status LED) bit 15 == LEDOUT on AMD Am79C973 (1 = Link Up)
+        (self.bcr(4) & 0x8000) != 0
+    }
+
+    fn rx_packets(&self) -> u64 {
+        self.received
+    }
+
+    fn tx_packets(&self) -> u64 {
+        self.sent
+    }
+
+    fn transmit(&mut self, frame: &[u8]) -> Result<(), NetError> {
+        if !(14..=1514).contains(&frame.len()) {
+            return Err(NetError::InvalidFrame);
+        }
+        self.send(frame).map_err(|_| NetError::TxBusy)
+    }
+
+    fn receive(&mut self, buf: &mut [u8]) -> Result<usize, NetError> {
+        match Card::receive(self, buf) {
+            Some(n) => Ok(n),
+            None => Err(NetError::WouldBlock),
         }
     }
 }

@@ -1,5 +1,16 @@
-//! Ethernet interface (Realtek PCIe/PCI & AMD PCnet), DHCP lease acquisition, ARP, NetBIOS/WSD & SMB2.
+//! Tầng mạng hợp nhất dựa trên `crate::net::device::NetDevice` (`#![no_std]`, không dùng `alloc`):
+//! - Bước 1 & 2: Quét PCI `Class = 0x02` (`pci_scan_network`) và nạp mờ (fuzzy) theo họ phần cứng
+//!   (Realtek PCIe/PCI GbE/2.5G/FE, Intel GbE `e1000/e1000e/I217/I218/I219`, AMD `PCnet`).
+//! - Bước 3: `poll_network(dev: &mut dyn NetDevice, ...)` log khung Ethernet thô nhận được
+//!   (MAC nguồn, MAC đích, EtherType, độ dài) + phát gói ARP Broadcast Probe kiểm tra đường truyền.
+//! - Bước 4: Phản hồi ARP & ICMP Echo Reply (Ping) ngay trên IP tĩnh mặc định `10.0.2.15`,
+//!   đồng thời tự động xin/nâng cấp IP thật qua DHCP khi cắm vào router LAN và hỗ trợ SMB2/WSD/NetBIOS.
+
 use crate::{
+    net::{
+        device::{pci_scan_network, NetDevice, NetError, PciNetInfo, MAX_PCI_NET_DEVICES},
+        intel::IntelCard,
+    },
     netwire::{self, FRAME_SIZE},
     pcnet::Card,
     realtek::RealtekCard,
@@ -12,6 +23,10 @@ use spin::Mutex;
 use x86_64::structures::paging::OffsetPageTable;
 
 pub const MAX_PEERS: usize = 32;
+pub const STATIC_FALLBACK_IP: [u8; 4] = [10, 0, 2, 15];
+pub const STATIC_FALLBACK_MASK: [u8; 4] = [255, 255, 255, 0];
+pub const STATIC_FALLBACK_GW: [u8; 4] = [10, 0, 2, 2];
+
 static NET_GENERATION: AtomicU64 = AtomicU64::new(1);
 static HAS_ADAPTER: AtomicBool = AtomicBool::new(false);
 static IS_BOUND: AtomicBool = AtomicBool::new(false);
@@ -112,52 +127,32 @@ pub fn bump_generation() {
     NET_GENERATION.fetch_add(1, Ordering::Relaxed);
 }
 
-enum NicDriver {
+enum NicBackend {
     Realtek(RealtekCard),
+    Intel(IntelCard),
     Pcnet(Card),
 }
 
-impl NicDriver {
-    fn mac(&self) -> [u8; 6] {
+impl NicBackend {
+    fn as_dev(&self) -> &dyn NetDevice {
         match self {
-            Self::Realtek(c) => c.mac,
-            Self::Pcnet(c) => c.mac,
+            Self::Realtek(c) => c,
+            Self::Intel(c) => c,
+            Self::Pcnet(c) => c,
         }
     }
-    fn short_name(&self) -> &'static str {
+
+    fn as_dev_mut(&mut self) -> &mut dyn NetDevice {
         match self {
-            Self::Realtek(c) => c.kind.label(),
-            Self::Pcnet(_) => "PCnet",
-        }
-    }
-    fn received(&self) -> u64 {
-        match self {
-            Self::Realtek(c) => c.received,
-            Self::Pcnet(c) => c.received,
-        }
-    }
-    fn sent(&self) -> u64 {
-        match self {
-            Self::Realtek(c) => c.sent,
-            Self::Pcnet(c) => c.sent,
-        }
-    }
-    fn send(&mut self, frame: &[u8]) -> Result<(), &'static str> {
-        match self {
-            Self::Realtek(c) => c.send(frame),
-            Self::Pcnet(c) => c.send(frame),
-        }
-    }
-    fn receive(&mut self, output: &mut [u8]) -> Option<usize> {
-        match self {
-            Self::Realtek(c) => c.receive(output),
-            Self::Pcnet(c) => c.receive(output),
+            Self::Realtek(c) => c,
+            Self::Intel(c) => c,
+            Self::Pcnet(c) => c,
         }
     }
 }
 
 struct State {
-    card: Option<NicDriver>,
+    card: Option<NicBackend>,
     rx: [u8; FRAME_SIZE],
     tx: [u8; FRAME_SIZE],
     xid: u32,
@@ -174,7 +169,11 @@ struct State {
     last_second: Option<u32>,
     peers: [([u8; 32], [u8; 4]); MAX_PEERS],
     peer_count: usize,
+    arp_probe_sent: bool,
+    raw_rx_logged: u8,
+    last_link_up: bool,
 }
+
 static STATE: Mutex<State> = Mutex::new(State {
     card: None,
     rx: [0; FRAME_SIZE],
@@ -193,11 +192,16 @@ static STATE: Mutex<State> = Mutex::new(State {
     last_second: None,
     peers: [([0; 32], [0; 4]); MAX_PEERS],
     peer_count: 0,
+    arp_probe_sent: false,
+    raw_rx_logged: 0,
+    last_link_up: false,
 });
+
 struct Text {
     bytes: [u8; 96],
     len: usize,
 }
+
 impl Write for Text {
     fn write_str(&mut self, s: &str) -> fmt::Result {
         if self.len + s.len() > 96 {
@@ -208,6 +212,7 @@ impl Write for Text {
         Ok(())
     }
 }
+
 fn info(args: fmt::Arguments<'_>) {
     let mut text = Text {
         bytes: [0; 96],
@@ -216,54 +221,152 @@ fn info(args: fmt::Arguments<'_>) {
     let _ = text.write_fmt(args);
     crate::log::log_info(core::str::from_utf8(&text.bytes[..text.len]).unwrap_or("Network event"));
 }
-pub fn init(mapper: &mut OffsetPageTable<'_>) {
-    match RealtekCard::init(mapper) {
-        Ok(Some(rtl)) => {
-            let mut state = STATE.lock();
-            let m = rtl.mac;
-            let label = rtl.kind.label();
-            let t = crate::rtc::now();
-            state.xid = u32::from_be_bytes([m[2], m[3], m[4], m[5]])
-                ^ ((t.hour as u32 * 3600 + t.minute as u32 * 60 + t.second as u32) << 8)
-                ^ 0x45535901;
-            state.card = Some(NicDriver::Realtek(rtl));
-            state.ticks = 4;
-            HAS_ADAPTER.store(true, Ordering::Relaxed);
-            info(format_args!(
-                "Realtek {} ready MAC {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
-                label, m[0], m[1], m[2], m[3], m[4], m[5]
-            ));
-            return;
-        }
-        Ok(None) => {}
-        Err(error) => crate::log::log_error(error),
-    }
 
-    match Card::init(mapper) {
-        Ok(Some(card)) => {
-            let mut state = STATE.lock();
-            let m = card.mac;
-            let t = crate::rtc::now();
-            state.xid = u32::from_be_bytes([m[2], m[3], m[4], m[5]])
-                ^ ((t.hour as u32 * 3600 + t.minute as u32 * 60 + t.second as u32) << 8)
-                ^ 0x45535901;
-            state.card = Some(NicDriver::Pcnet(card));
-            state.ticks = 4;
-            HAS_ADAPTER.store(true, Ordering::Relaxed);
-            info(format_args!(
-                "PCnet ready MAC {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
-                m[0], m[1], m[2], m[3], m[4], m[5]
-            ));
-        }
-        Ok(None) => crate::log::log_info("Network: no Realtek or AMD PCnet PCI adapter present"),
-        Err(error) => crate::log::log_error(error),
+fn warn(args: fmt::Arguments<'_>) {
+    let mut text = Text {
+        bytes: [0; 96],
+        len: 0,
+    };
+    let _ = text.write_fmt(args);
+    crate::log::log_warn(core::str::from_utf8(&text.bytes[..text.len]).unwrap_or("Network warning"));
+}
+
+/// Bước 3: Phát gói tin Broadcast ARP Request mẫu để kiểm tra phát tín hiệu thô trên dây mạng.
+pub fn send_arp_probe(
+    dev: &mut dyn NetDevice,
+    tx: &mut [u8; FRAME_SIZE],
+    src_ip: [u8; 4],
+    target_ip: [u8; 4],
+) -> bool {
+    let n = crate::discovery::arp_request(tx, dev.mac_address(), src_ip, target_ip);
+    if dev.transmit(&tx[..n]).is_ok() {
+        crate::serial_println!(
+            "[NET] ARP broadcast probe transmitted ({} bytes) {}.{}.{}.{} -> {}.{}.{}.{}",
+            n,
+            src_ip[0],
+            src_ip[1],
+            src_ip[2],
+            src_ip[3],
+            target_ip[0],
+            target_ip[1],
+            target_ip[2],
+            target_ip[3]
+        );
+        true
+    } else {
+        false
     }
 }
+
+pub fn init(mapper: &mut OffsetPageTable<'_>) {
+    let mut found = [PciNetInfo::empty(); MAX_PCI_NET_DEVICES];
+    let count = pci_scan_network(&mut found);
+    if count == 0 {
+        crate::log::log_info("Network: no PCI Class 0x02 controller present");
+        return;
+    }
+
+    for i in 0..count {
+        let item = &found[i];
+        crate::serial_println!(
+            "[PCI NET] {:02x}:{:02x}.{} class={:02x}:{:02x} vid:did={:04x}:{:04x} rev={:02x} bar0=0x{:08x} mmio={:?} io={:?} irq={}",
+            item.dev.bus,
+            item.dev.slot,
+            item.dev.function,
+            item.class_code,
+            item.subclass,
+            item.vendor_id,
+            item.device_id,
+            item.revision,
+            item.bar0,
+            item.mmio_base,
+            item.io_base,
+            item.irq
+        );
+        info(format_args!(
+            "PCI Net {:02x}:{:02x}.{} {:02x}:{:02x} {:04x}:{:04x} irq={}",
+            item.dev.bus,
+            item.dev.slot,
+            item.dev.function,
+            item.class_code,
+            item.subclass,
+            item.vendor_id,
+            item.device_id,
+            item.irq
+        ));
+    }
+
+    for i in 0..count {
+        let item = &found[i];
+        if !item.is_ethernet() {
+            continue;
+        }
+        let probed: Result<Option<NicBackend>, &'static str> =
+            match RealtekCard::probe_fuzzy(item, mapper) {
+                Ok(Some(c)) => Ok(Some(NicBackend::Realtek(c))),
+                Ok(None) => match IntelCard::probe_fuzzy(item, mapper) {
+                    Ok(Some(c)) => Ok(Some(NicBackend::Intel(c))),
+                    Ok(None) => Card::probe_fuzzy(item, mapper).map(|opt| opt.map(NicBackend::Pcnet)),
+                    Err(e) => Err(e),
+                },
+                Err(e) => Err(e),
+            };
+
+        match probed {
+            Ok(Some(mut backend)) => {
+                let m = backend.as_dev().mac_address();
+                let drv = backend.as_dev().driver_name();
+                let link_up = backend.as_dev().is_link_up();
+                let mut state = STATE.lock();
+                let t = crate::rtc::now();
+                state.xid = u32::from_be_bytes([m[2], m[3], m[4], m[5]])
+                    ^ ((t.hour as u32 * 3600 + t.minute as u32 * 60 + t.second as u32) << 8)
+                    ^ 0x45535901;
+                state.ticks = 4;
+                state.last_link_up = link_up;
+                if link_up {
+                    state.arp_probe_sent = send_arp_probe(
+                        backend.as_dev_mut(),
+                        &mut state.tx,
+                        STATIC_FALLBACK_IP,
+                        STATIC_FALLBACK_GW,
+                    );
+                }
+                state.card = Some(backend);
+                HAS_ADAPTER.store(true, Ordering::Relaxed);
+                info(format_args!(
+                    "{} ready MAC {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} link={}",
+                    drv,
+                    m[0],
+                    m[1],
+                    m[2],
+                    m[3],
+                    m[4],
+                    m[5],
+                    if link_up { "UP" } else { "DOWN" }
+                ));
+                return;
+            }
+            Ok(None) => {
+                warn(format_args!(
+                    "Unsupported Ethernet {:04x}:{:04x} at {:02x}:{:02x}.{}",
+                    item.vendor_id,
+                    item.device_id,
+                    item.dev.bus,
+                    item.dev.slot,
+                    item.dev.function
+                ));
+            }
+            Err(error) => crate::log::log_error(error),
+        }
+    }
+}
+
 pub fn summary(out: &mut [u8; 48]) -> Option<(&str, bool)> {
     let state = STATE.lock();
-    let card = state.card.as_ref()?;
-    let mac = card.mac();
-    let driver = card.short_name();
+    let dev = state.card.as_ref()?.as_dev();
+    let mac = dev.mac_address();
+    let driver = dev.driver_name();
     let mut text = Text {
         bytes: [0; 96],
         len: 0,
@@ -283,10 +386,17 @@ pub fn summary(out: &mut [u8; 48]) -> Option<(&str, bool)> {
             );
         }
         true
+    } else if dev.is_link_up() {
+        let _ = write!(
+            text,
+            "Net: 10.0.2.15 ({} DHCP...)",
+            driver
+        );
+        true
     } else {
         let _ = write!(
             text,
-            "Net: {} {:02x}:{:02x}:{:02x} (DHCP...)",
+            "Net: {} {:02x}:{:02x}:{:02x} (No link)",
             driver, mac[3], mac[4], mac[5]
         );
         false
@@ -295,112 +405,136 @@ pub fn summary(out: &mut [u8; 48]) -> Option<(&str, bool)> {
     out[..len].copy_from_slice(&text.bytes[..len]);
     core::str::from_utf8(&out[..len]).ok().map(|s| (s, bound))
 }
+
 pub fn peers(out: &mut [([u8; 32], [u8; 4])]) -> usize {
     let state = STATE.lock();
     let n = state.peer_count.min(out.len());
     out[..n].copy_from_slice(&state.peers[..n]);
     n
 }
+
 pub fn status_detail() -> Option<([u8; 6], Option<([u8; 4], [u8; 4])>, usize, bool)> {
     let state = STATE.lock();
-    let card = state.card.as_ref()?;
-    let ip_mask = state.bound.map(|ip| (ip, state.mask));
+    let dev = state.card.as_ref()?.as_dev();
+    let ip_mask = if let Some(ip) = state.bound {
+        Some((ip, state.mask))
+    } else if dev.is_link_up() {
+        Some((STATIC_FALLBACK_IP, STATIC_FALLBACK_MASK))
+    } else {
+        None
+    };
     let scanning = state.bound.is_some() && state.scan_cursor < 254;
-    Some((card.mac(), ip_mask, state.peer_count, scanning))
+    Some((dev.mac_address(), ip_mask, state.peer_count, scanning))
 }
+
 pub fn refresh_discovery() {
     let mut state = STATE.lock();
     state.discovery_ticks = 30;
     state.scan_cursor = 0;
     state.scan_poll_div = 6;
+    state.ticks = 4;
     bump_generation();
 }
-pub fn poll(now: Option<crate::rtc::DateTime>) -> bool {
-    let mut state = STATE.lock();
-    let State {
-        card,
-        rx,
-        tx,
-        xid,
-        offered,
-        bound,
-        lease,
-        ticks,
-        discovery_ticks,
-        discovery_id,
-        mask,
-        router,
-        scan_cursor,
-        scan_poll_div,
-        last_second,
-        peers,
-        peer_count,
-    } = &mut *state;
-    let Some(card) = card else {
-        let mut smb = SMB.lock();
-        if smb.is_busy() {
-            let (_, smb_changed) = smb.poll_tx([0; 6], None, [0; 4], [0; 4], tx, crate::timer::ticks());
-            if smb_changed {
-                bump_generation();
-            }
-            return smb_changed;
-        }
-        return false;
-    };
-    let now_tick = crate::timer::ticks();
+
+/// Bước 3 & Bước 4: Poll gói tin qua `&mut dyn NetDevice` (log raw frame, ARP + ICMP Ping 10.0.2.15 + DHCP + SMB2).
+#[allow(clippy::too_many_arguments)]
+fn poll_network(
+    dev: &mut dyn NetDevice,
+    rx: &mut [u8; FRAME_SIZE],
+    tx: &mut [u8; FRAME_SIZE],
+    xid: &mut u32,
+    offered: &mut Option<([u8; 4], [u8; 4])>,
+    bound: &mut Option<[u8; 4]>,
+    lease: &mut u32,
+    ticks: &mut u32,
+    discovery_ticks: &mut u32,
+    discovery_id: &mut u32,
+    mask: &mut [u8; 4],
+    router: &mut [u8; 4],
+    scan_cursor: &mut u16,
+    scan_poll_div: &mut u8,
+    peers: &mut [([u8; 32], [u8; 4]); MAX_PEERS],
+    peer_count: &mut usize,
+    arp_probe_sent: &mut bool,
+    raw_rx_logged: &mut u8,
+    last_link_up: &mut bool,
+    now: Option<crate::rtc::DateTime>,
+    now_tick: u64,
+) -> bool {
     let mut changed = false;
-    if let Some(t) = now {
-        let second = t.hour as u32 * 3600 + t.minute as u32 * 60 + t.second as u32;
-        let elapsed = match *last_second {
-            None => 1,
-            Some(prev) => ((second + 86400 - prev) % 86400).max(1),
-        };
-        *last_second = Some(second);
-        *ticks = ticks.saturating_add(elapsed);
-        *discovery_ticks = discovery_ticks.saturating_add(elapsed);
-        if bound.is_some() {
-            *lease = lease.saturating_sub(elapsed);
-            if *lease == 0 {
-                *bound = None;
-                IS_BOUND.store(false, Ordering::Relaxed);
-                *offered = None;
-                *ticks = 4;
-                *peer_count = 0;
-                *discovery_ticks = 30;
-                changed = true;
-                crate::log::log_warn("Network DHCP lease expired; reacquiring");
-            }
+    let link_up = dev.is_link_up();
+    if link_up != *last_link_up {
+        *last_link_up = link_up;
+        changed = true;
+        info(format_args!(
+            "{} link {}",
+            dev.driver_name(),
+            if link_up { "UP" } else { "DOWN" }
+        ));
+        if link_up {
+            *ticks = 4; // Gửi ngay DHCP DISCOVER khi vừa cắm dây mạng
         }
     }
+    if link_up && !*arp_probe_sent {
+        *arp_probe_sent = send_arp_probe(dev, tx, STATIC_FALLBACK_IP, STATIC_FALLBACK_GW);
+    }
+
+    let card_mac = dev.mac_address();
     // Fixed budget keeps a busy link from starving mouse/keyboard processing.
-    let card_mac = card.mac();
     for _ in 0..8 {
-        let Some(n) = card.receive(rx) else {
-            break;
+        let n = match dev.receive(rx) {
+            Ok(len) => len,
+            Err(NetError::WouldBlock) => break,
+            Err(_) => continue,
         };
-        if n == 0 {
+        if n < 14 {
             continue;
         }
-        if let Some(ip) = *bound {
+
+        // Bước 3: Log chi tiết gói tin Ethernet thô (giới hạn 16 gói đầu để không nghẽn serial/GUI).
+        if *raw_rx_logged < 16 {
+            *raw_rx_logged += 1;
+            let ethertype = u16::from_be_bytes([rx[12], rx[13]]);
+            crate::serial_println!(
+                "[NET RAW RX] #{} src={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} dst={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} ethertype=0x{:04x} len={}",
+                *raw_rx_logged,
+                rx[6], rx[7], rx[8], rx[9], rx[10], rx[11],
+                rx[0], rx[1], rx[2], rx[3], rx[4], rx[5],
+                ethertype,
+                n
+            );
+            if *raw_rx_logged == 1 {
+                info(format_args!(
+                    "RX #1 len={} type=0x{:04x} from {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+                    n, ethertype, rx[6], rx[7], rx[8], rx[9], rx[10], rx[11]
+                ));
+            }
+        }
+
+        // Bước 4: IP hoạt động cho ARP / ICMP Ping / SMB2: ưu tiên IP DHCP, dự phòng tĩnh 10.0.2.15!
+        let active_ip = (*bound).or_else(|| link_up.then_some(STATIC_FALLBACK_IP));
+
+        if let Some(ip) = active_ip {
             let mut smb = SMB.lock();
             if smb.is_busy() {
                 let (smb_tx, smb_changed) = smb.on_frame(&rx[..n], card_mac, ip, tx, now_tick);
                 if let Some(tx_len) = smb_tx {
-                    let _ = card.send(&tx[..tx_len]);
+                    let _ = dev.transmit(&tx[..tx_len]);
                 }
                 if smb_changed {
                     changed = true;
                 }
             }
         }
+
         if let Some(reply) = netwire::dhcp_reply(&rx[..n], card_mac, *xid) {
             if reply.kind == 2 && bound.is_none() && offered.is_none() {
                 *offered = Some((reply.ip, reply.server));
                 *ticks = 4;
                 crate::serial_println!(
                     "[NET] DHCP OFFER received rx={} tx={}",
-                    card.received(),
-                    card.sent()
+                    dev.rx_packets(),
+                    dev.tx_packets()
                 );
             } else if reply.kind == 5
                 && *offered == Some((reply.ip, reply.server))
@@ -421,8 +555,8 @@ pub fn poll(now: Option<crate::rtc::DateTime>) -> bool {
                 ));
                 crate::serial_println!(
                     "[NET] DHCP ACK rx={} tx={} lease={}",
-                    card.received(),
-                    card.sent(),
+                    dev.rx_packets(),
+                    dev.tx_packets(),
                     reply.lease
                 );
             } else if reply.kind == 6 && offered.is_some_and(|(_, server)| server == reply.server) {
@@ -435,92 +569,135 @@ pub fn poll(now: Option<crate::rtc::DateTime>) -> bool {
                 *ticks = 0;
                 crate::log::log_warn("Network DHCP NAK; restarting discovery");
             }
-        } else if let Some(ip) = *bound {
-            if let Some((peer_mac,peer_ip)) = crate::discovery::arp_neighbor(&rx[..n],card_mac,ip,*mask) {
-                let n = crate::discovery::nbstat_query(tx,card_mac,ip,peer_mac,peer_ip);
-                let _ = card.send(&tx[..n]);
-                crate::serial_println!("[NET] ARP neighbor {}.{}.{}.{}; unicast NBSTAT",peer_ip[0],peer_ip[1],peer_ip[2],peer_ip[3]);
-            } else if let Some(n) = netwire::arp_reply(&rx[..n], card_mac, ip, tx) {
-                let _ = card.send(&tx[..n]);
-            } else if let Some(n) = netwire::icmp_echo_reply(&rx[..n], card_mac, ip, tx) {
-                let _ = card.send(&tx[..n]);
+        } else if let Some(ip) = active_ip {
+            let active_mask = if bound.is_some() { *mask } else { STATIC_FALLBACK_MASK };
+            if bound.is_some() {
+                if let Some((peer_mac, peer_ip)) =
+                    crate::discovery::arp_neighbor(&rx[..n], card_mac, ip, active_mask)
+                {
+                    let len = crate::discovery::nbstat_query(tx, card_mac, ip, peer_mac, peer_ip);
+                    let _ = dev.transmit(&tx[..len]);
+                    crate::serial_println!(
+                        "[NET] ARP neighbor {}.{}.{}.{}; unicast NBSTAT",
+                        peer_ip[0], peer_ip[1], peer_ip[2], peer_ip[3]
+                    );
+                    continue;
+                }
+            }
+            if let Some(len) = netwire::arp_reply(&rx[..n], card_mac, ip, tx) {
+                let _ = dev.transmit(&tx[..len]);
+                crate::serial_println!(
+                    "[NET] ARP reply sent for {}.{}.{}.{}",
+                    ip[0], ip[1], ip[2], ip[3]
+                );
+            } else if let Some(len) = netwire::icmp_echo_reply(&rx[..n], card_mac, ip, tx) {
+                let _ = dev.transmit(&tx[..len]);
                 crate::serial_println!("[NET] ICMP echo reply");
-            } else if let Some(n) = netwire::nbns_reply(&rx[..n], card_mac, ip, tx) {
-                let _ = card.send(&tx[..n]);
+            } else if let Some(len) = netwire::nbns_reply(&rx[..n], card_mac, ip, tx) {
+                let _ = dev.transmit(&tx[..len]);
                 crate::serial_println!("[NET] NetBIOS name query answered");
-            } else if let Some(n) = netwire::nbstat_reply(&rx[..n], card_mac, ip, tx) {
-                let _ = card.send(&tx[..n]);
+            } else if let Some(len) = netwire::nbstat_reply(&rx[..n], card_mac, ip, tx) {
+                let _ = dev.transmit(&tx[..len]);
                 crate::serial_println!("[NET] NetBIOS node status answered");
             } else if let Some((name, peer_ip)) = crate::discovery::node_status(&rx[..n])
                 .or_else(|| crate::discovery::announcement(&rx[..n]))
-                .or_else(|| crate::discovery::windows_host(&rx[..n], *discovery_id)) {
-                if peer_ip == ip || peer_ip == [0;4] || peer_ip[0] >= 224 { continue; }
+                .or_else(|| crate::discovery::windows_host(&rx[..n], *discovery_id))
+            {
+                if peer_ip == ip || peer_ip == [0; 4] || peer_ip[0] >= 224 {
+                    continue;
+                }
                 let wsd = crate::discovery::windows_host(&rx[..n], *discovery_id).is_some();
                 if let Some(slot) = peers[..*peer_count].iter().position(|(_, p)| *p == peer_ip) {
-                    // Keep the NetBIOS name when a later WSD response only supplies an IP.
-                    if !wsd && peers[slot].0 != name { peers[slot] = (name, peer_ip); changed = true; }
+                    if !wsd && peers[slot].0 != name {
+                        peers[slot] = (name, peer_ip);
+                        changed = true;
+                    }
                 } else if *peer_count < peers.len() {
                     peers[*peer_count] = (name, peer_ip);
                     *peer_count += 1;
                     changed = true;
-                    info(format_args!("LAN computer {} at {}.{}.{}.{}",
+                    info(format_args!(
+                        "LAN computer {} at {}.{}.{}.{}",
                         core::str::from_utf8(&name).unwrap_or("?").trim_end_matches('\0'),
-                        peer_ip[0],peer_ip[1],peer_ip[2],peer_ip[3]));
+                        peer_ip[0],
+                        peer_ip[1],
+                        peer_ip[2],
+                        peer_ip[3]
+                    ));
                 }
                 if wsd {
-                    let n = crate::discovery::nbstat_query(tx,card_mac,ip,rx[6..12].try_into().unwrap(),peer_ip);
-                    let _ = card.send(&tx[..n]);
+                    let len = crate::discovery::nbstat_query(
+                        tx,
+                        card_mac,
+                        ip,
+                        rx[6..12].try_into().unwrap(),
+                        peer_ip,
+                    );
+                    let _ = dev.transmit(&tx[..len]);
                 }
             }
         }
     }
+
+    let active_ip_for_smb = (*bound).or_else(|| link_up.then_some(STATIC_FALLBACK_IP));
+    let smb_busy = if let Some(ip) = active_ip_for_smb {
+        let m = if bound.is_some() { *mask } else { STATIC_FALLBACK_MASK };
+        let gw = if bound.is_some() { *router } else { STATIC_FALLBACK_GW };
+        let mut smb = SMB.lock();
+        let (smb_tx, smb_changed) = smb.poll_tx(card_mac, Some(ip), m, gw, tx, now_tick);
+        if let Some(tx_len) = smb_tx {
+            let _ = dev.transmit(&tx[..tx_len]);
+        }
+        if smb_changed {
+            changed = true;
+        }
+        smb.is_busy()
+    } else {
+        false
+    };
+
     if let Some(ip) = *bound {
-        let smb_busy = {
-            let mut smb = SMB.lock();
-            let (smb_tx, smb_changed) =
-                smb.poll_tx(card_mac, Some(ip), *mask, *router, tx, now_tick);
-            if let Some(tx_len) = smb_tx {
-                let _ = card.send(&tx[..tx_len]);
-            }
-            if smb_changed {
-                changed = true;
-            }
-            smb.is_busy()
-        };
         if !smb_busy && *discovery_ticks >= 30 {
             *discovery_id = discovery_id.wrapping_add(1);
-            let n = crate::discovery::wsd_probe(tx, card_mac, ip, *discovery_id);
-            let _ = card.send(&tx[..n]);
-            let dest = crate::discovery::broadcast(ip,*mask).unwrap_or([255;4]);
-            let n = crate::discovery::nbstat_query(tx, card_mac, ip, [255;6], dest);
-            let _ = card.send(&tx[..n]);
+            let len = crate::discovery::wsd_probe(tx, card_mac, ip, *discovery_id);
+            let _ = dev.transmit(&tx[..len]);
+            let dest = crate::discovery::broadcast(ip, *mask).unwrap_or([255; 4]);
+            let len = crate::discovery::nbstat_query(tx, card_mac, ip, [255; 6], dest);
+            let _ = dev.transmit(&tx[..len]);
             *discovery_ticks = 0;
-            if *scan_cursor >= 254 { *scan_cursor = 0; }
+            if *scan_cursor >= 254 {
+                *scan_cursor = 0;
+            }
             *scan_poll_div = 6;
             crate::serial_println!("[NET] LAN discovery: WSD Probe + NBSTAT query");
         }
-        if !smb_busy && *scan_cursor < 254 && *mask != [0;4] {
+        if !smb_busy && *scan_cursor < 254 && *mask != [0; 4] {
             *scan_poll_div = scan_poll_div.saturating_add(1);
             if *scan_poll_div >= 6 || now.is_some() {
                 *scan_poll_div = 0;
                 for _ in 0..8 {
-                    if *scan_cursor >= 254 { break; }
-                    if let Some(target) = crate::discovery::scan_target(ip,*mask,*scan_cursor) {
-                        let n = crate::discovery::arp_request(tx,card_mac,ip,target);
-                        if card.send(&tx[..n]).is_err() { break; }
+                    if *scan_cursor >= 254 {
+                        break;
+                    }
+                    if let Some(target) = crate::discovery::scan_target(ip, *mask, *scan_cursor) {
+                        let len = crate::discovery::arp_request(tx, card_mac, ip, target);
+                        if dev.transmit(&tx[..len]).is_err() {
+                            break;
+                        }
                     }
                     *scan_cursor += 1;
                 }
                 if *scan_cursor == 254 {
                     changed = true;
-                    info(format_args!("LAN scan complete: {} computers found",*peer_count));
+                    info(format_args!("LAN scan complete: {} computers found", *peer_count));
                 }
             }
         }
     }
-    if bound.is_none() && *ticks >= 4 {
-        let n = netwire::dhcp_request(tx, card_mac, *xid, *offered);
-        if card.send(&tx[..n]).is_ok() {
+
+    if bound.is_none() && link_up && *ticks >= 4 {
+        let len = netwire::dhcp_request(tx, card_mac, *xid, *offered);
+        if dev.transmit(&tx[..len]).is_ok() {
             *ticks = 0;
             crate::serial_println!(
                 "[NET] DHCP {} queued tx={}",
@@ -529,10 +706,101 @@ pub fn poll(now: Option<crate::rtc::DateTime>) -> bool {
                 } else {
                     "DISCOVER"
                 },
-                card.sent()
+                dev.tx_packets()
             );
         }
     }
+
+    IS_BOUND.store(bound.is_some() || link_up, Ordering::Relaxed);
+    changed
+}
+
+pub fn poll(now: Option<crate::rtc::DateTime>) -> bool {
+    let mut state = STATE.lock();
+    let State {
+        card,
+        rx,
+        tx,
+        xid,
+        offered,
+        bound,
+        lease,
+        ticks,
+        discovery_ticks,
+        discovery_id,
+        mask,
+        router,
+        scan_cursor,
+        scan_poll_div,
+        last_second,
+        peers,
+        peer_count,
+        arp_probe_sent,
+        raw_rx_logged,
+        last_link_up,
+    } = &mut *state;
+    let Some(backend) = card else {
+        let mut smb = SMB.lock();
+        if smb.is_busy() {
+            let (_, smb_changed) =
+                smb.poll_tx([0; 6], None, [0; 4], [0; 4], tx, crate::timer::ticks());
+            if smb_changed {
+                bump_generation();
+            }
+            return smb_changed;
+        }
+        return false;
+    };
+
+    let now_tick = crate::timer::ticks();
+    let mut expired_change = false;
+    if let Some(t) = now {
+        let second = t.hour as u32 * 3600 + t.minute as u32 * 60 + t.second as u32;
+        let elapsed = match *last_second {
+            None => 1,
+            Some(prev) => ((second + 86400 - prev) % 86400).max(1),
+        };
+        *last_second = Some(second);
+        *ticks = ticks.saturating_add(elapsed);
+        *discovery_ticks = discovery_ticks.saturating_add(elapsed);
+        if bound.is_some() {
+            *lease = lease.saturating_sub(elapsed);
+            if *lease == 0 {
+                *bound = None;
+                *offered = None;
+                *ticks = 4;
+                *peer_count = 0;
+                *discovery_ticks = 30;
+                expired_change = true;
+                crate::log::log_warn("Network DHCP lease expired; reacquiring");
+            }
+        }
+    }
+
+    let changed = poll_network(
+        backend.as_dev_mut(),
+        rx,
+        tx,
+        xid,
+        offered,
+        bound,
+        lease,
+        ticks,
+        discovery_ticks,
+        discovery_id,
+        mask,
+        router,
+        scan_cursor,
+        scan_poll_div,
+        peers,
+        peer_count,
+        arp_probe_sent,
+        raw_rx_logged,
+        last_link_up,
+        now,
+        now_tick,
+    ) || expired_change;
+
     if changed {
         bump_generation();
     }

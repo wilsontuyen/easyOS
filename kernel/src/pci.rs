@@ -1,6 +1,6 @@
 //! PCI configuration mechanism 1. No BAR probing/reassignment or MMIO mapping.
 use x86_64::instructions::port::Port;
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub struct Device {
     pub bus: u8,
     pub slot: u8,

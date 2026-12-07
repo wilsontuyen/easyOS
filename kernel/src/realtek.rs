@@ -4,7 +4,10 @@
 //! - Realtek RTL8125 / RTL8126 PCIe 2.5GbE / 5GbE (descriptor ring + 0x90 TxPoll)
 //! - Realtek RTL8139 PCI 10/100 Fast Ethernet (4-slot TX + ring RX, including QEMU `-device rtl8139`)
 
-use crate::{pci, pcnet};
+use crate::{
+    net::device::{wake_pci_d0, NetDevice, NetError, PciNetInfo},
+    pci, pcnet,
+};
 use core::{
     ptr::{addr_of, addr_of_mut, read_volatile, write_volatile},
     sync::atomic::{fence, Ordering},
@@ -145,6 +148,7 @@ impl RegSpace {
 pub struct RealtekCard {
     regs: RegSpace,
     pub kind: ChipKind,
+    pub product_id: u16,
     pub mac: [u8; 6],
     rx_idx: usize,
     tx_idx: usize,
@@ -198,40 +202,6 @@ fn io_delay(loops: usize) {
         unsafe {
             let _ = Port::<u8>::new(0x80).read();
         }
-    }
-}
-
-/// Wake PCI Power Management capability from D1/D2/D3hot into D0 if needed.
-fn wake_pci_d0(dev: pci::Device) {
-    let status = (dev.read(0x04) >> 16) as u16;
-    if status & 0x0010 == 0 {
-        return;
-    }
-    let mut cap = (dev.read(0x34) & 0xFC) as u8;
-    for _ in 0..16 {
-        if cap < 0x40 {
-            break;
-        }
-        let header = dev.read(cap);
-        let cap_id = (header & 0xFF) as u8;
-        if cap_id == 0x01 {
-            let pmcsr = dev.read(cap + 4);
-            if pmcsr & 0x03 != 0 {
-                let d0 = (pmcsr & !0x03) | 0x8000;
-                x86_64::instructions::interrupts::without_interrupts(|| unsafe {
-                    let addr = 0x8000_0000u32
-                        | (dev.bus as u32) << 16
-                        | (dev.slot as u32) << 11
-                        | (dev.function as u32) << 8
-                        | ((cap + 4) as u32 & 0xFC);
-                    Port::<u32>::new(0xCF8).write(addr);
-                    Port::<u32>::new(0xCFC).write(d0);
-                });
-                io_delay(15_000);
-            }
-            break;
-        }
-        cap = ((header >> 8) & 0xFC) as u8;
     }
 }
 
@@ -365,10 +335,31 @@ fn wake_phy_8168(regs: RegSpace) {
 }
 
 impl RealtekCard {
+    pub fn probe_fuzzy(
+        info: &PciNetInfo,
+        mapper: &mut OffsetPageTable<'_>,
+    ) -> Result<Option<Self>, &'static str> {
+        let Some(kind) = classify_pci_id(info.vendor_id, info.device_id, info.class_code, info.subclass) else {
+            return Ok(None);
+        };
+        Self::init_device(info.dev, kind, info.vendor_id, info.device_id, mapper).map(Some)
+    }
+
+    #[allow(dead_code)]
     pub fn init(mapper: &mut OffsetPageTable<'_>) -> Result<Option<Self>, &'static str> {
         let Some((device, kind, vendor, product)) = find_realtek_nic() else {
             return Ok(None);
         };
+        Self::init_device(device, kind, vendor, product, mapper).map(Some)
+    }
+
+    fn init_device(
+        device: pci::Device,
+        kind: ChipKind,
+        vendor: u16,
+        product: u16,
+        mapper: &mut OffsetPageTable<'_>,
+    ) -> Result<Self, &'static str> {
         wake_pci_d0(device);
 
         let cmd = device.read(4) as u16;
@@ -404,6 +395,7 @@ impl RealtekCard {
         let mut card = Self {
             regs,
             kind,
+            product_id: product,
             mac: [0; 6],
             rx_idx: 0,
             tx_idx: 0,
@@ -421,7 +413,7 @@ impl RealtekCard {
         }
 
         crate::serial_println!(
-            "[NET] Realtek {} ({:04x}:{:04x}) ready PCI {}:{}:{} MAC={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+            "[NET] Realtek {} ({:04x}:{:04x}) ready PCI {}:{}:{} MAC={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} link={}",
             kind.label(),
             vendor,
             product,
@@ -433,9 +425,10 @@ impl RealtekCard {
             card.mac[2],
             card.mac[3],
             card.mac[4],
-            card.mac[5]
+            card.mac[5],
+            card.is_link_up()
         );
-        Ok(Some(card))
+        Ok(card)
     }
 
     fn soft_reset(&self) -> Result<(), &'static str> {
@@ -520,14 +513,25 @@ impl RealtekCard {
         cmd: u16,
     ) -> Result<(), &'static str> {
         let is_8125 = self.kind == ChipKind::Rtl8125;
+        let is_legacy_8169 = matches!(self.product_id, 0x8169 | 0x8167 | 0x8129 | 0x4300);
 
-        // Wake PLL/PM before reset so PHY and MAC clocks run cleanly after warm/cold boot.
+        // Wake PLL/PM & exit OOB (Out-Of-Band WoL MCU) BEFORE reset so MAC/PHY hand control to OS!
         self.regs.w8(0x50, 0xC0);
         let pmch = self.regs.r8(0x6F);
         self.regs.w8(0x6F, pmch | 0xC0);
         self.regs.w8(0x50, 0x00);
+        if !is_legacy_8169 {
+            let mcu = self.regs.r8(0xD3);
+            self.regs.w8(0xD3, mcu & !(1 << 7)); // Clear NOW_IS_OOB
+        }
 
         self.soft_reset()?;
+        if !is_legacy_8169 {
+            let mcu = self.regs.r8(0xD3);
+            self.regs.w8(0xD3, mcu & !(1 << 7)); // Ensure NOW_IS_OOB stays clear post-reset
+            let misc = self.regs.r32(0xF0);
+            self.regs.w32(0xF0, misc & !(1 << 19)); // Clear RXDV_GATED_EN
+        }
         if !is_8125 {
             wake_phy_8168(self.regs);
         }
@@ -623,13 +627,26 @@ impl RealtekCard {
         // Enable RE | TE BEFORE programming TCR and RCR (required by RTL8168/8169 silicon).
         self.regs.w8(0x37, 0x0C);
         self.regs.w32(0x40, 0x0300_0700); // TCR: standard IFG, 1024B max DMA burst
-        if is_8125 {
+        if is_legacy_8169 {
+            self.regs.w32(0x44, 0x0000_E70E);
+            self.regs.w16(0x3C, 0);
+        } else {
+            // Preserve RTL8168 / RTL8136 / RTL8125 upper hardware bits (RX128_INT_EN / fetch tuning)
+            // instead of overwriting with RTL8169's 0xE000 FIFO threshold!
             let rcr = self.regs.r32(0x44);
             self.regs.w32(0x44, (rcr & !0x0000_003F) | 0x0000_070E);
-            self.regs.w32(0x38, 0);
-        } else {
-            self.regs.w32(0x44, 0x0000_E70E); // RCR: no RX FIFO threshold, 1024B/unlimited DMA, AB|AM|APM
-            self.regs.w16(0x3C, 0);
+            if is_8125 {
+                self.regs.w32(0x38, 0);
+            } else {
+                self.regs.w16(0x3C, 0);
+            }
+            // Ungate RXDV_GATED_EN (MISC 0xF0 bit 19) & NOW_IS_OOB (MCU 0xD3 bit 7) AFTER RE|TE
+            // (matches Linux r8169 `rtl_disable_rxdvgate` — without this, RTL8168E..H & RTL8125 drop 100% of RX!).
+            let mcu = self.regs.r8(0xD3);
+            self.regs.w8(0xD3, mcu & !(1 << 7));
+            let misc = self.regs.r32(0xF0);
+            self.regs.w32(0xF0, misc & !(1 << 19));
+            io_delay(2_000);
         }
         Ok(())
     }
@@ -797,6 +814,47 @@ impl RealtekCard {
                 self.regs.w16(0x3E, 0x0015);
             }
             Some(if good { size - 4 } else { 0 })
+        }
+    }
+}
+
+impl NetDevice for RealtekCard {
+    fn driver_name(&self) -> &'static str {
+        self.kind.label()
+    }
+
+    fn mac_address(&self) -> [u8; 6] {
+        self.mac
+    }
+
+    fn is_link_up(&self) -> bool {
+        match self.kind {
+            // RTL8139 MSR (0x58) bit 2 = inverse LinkB (0 = Link Up, 1 = Link Down)
+            ChipKind::Rtl8139 => (self.regs.r8(0x58) & 0x04) == 0,
+            // RTL8168 / RTL8169 / RTL8125 PHYstatus (0x6C) bit 1 = LinkStatus (1 = Link Up)
+            ChipKind::Rtl8168 | ChipKind::Rtl8125 => (self.regs.r8(0x6C) & 0x02) != 0,
+        }
+    }
+
+    fn rx_packets(&self) -> u64 {
+        self.received
+    }
+
+    fn tx_packets(&self) -> u64 {
+        self.sent
+    }
+
+    fn transmit(&mut self, frame: &[u8]) -> Result<(), NetError> {
+        if !(14..=1514).contains(&frame.len()) {
+            return Err(NetError::InvalidFrame);
+        }
+        self.send(frame).map_err(|_| NetError::TxBusy)
+    }
+
+    fn receive(&mut self, buf: &mut [u8]) -> Result<usize, NetError> {
+        match RealtekCard::receive(self, buf) {
+            Some(n) => Ok(n),
+            None => Err(NetError::WouldBlock),
         }
     }
 }
