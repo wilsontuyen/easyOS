@@ -78,13 +78,13 @@ impl AhciDisk {
     }
     fn execute(self, command: u8, lba: u64, data: bool, writing: bool) -> Result<(), &'static str> {
         if FAILED.load(Ordering::Relaxed) & (1 << self.port) != 0 {
-            return Err("AHCI: disk disabled after I/O error; reboot required.");
+            return Err("AHCI: ổ đĩa bị vô hiệu hóa sau lỗi I/O; cần khởi động lại.");
         }
         if self.read_reg(CMD) & (ST | FRE) != (ST | FRE) {
-            return Err("AHCI: port stopped after I/O error; reboot required.");
+            return Err("AHCI: cổng đã dừng sau lỗi I/O; cần khởi động lại.");
         }
         if self.read_reg(CI) != 0 || self.read_reg(0x34) != 0 {
-            return Err("AHCI: command still active.");
+            return Err("AHCI: lệnh vẫn đang chạy.");
         }
         self.wait(TFD, 0x88, 0)?;
         unsafe {
@@ -132,12 +132,12 @@ impl AhciDisk {
                 self.read_reg(TFD)
             );
             let _ = self.stop();
-            return Err("AHCI: command failed or timed out; reboot required.");
+            return Err("AHCI: lệnh thất bại hoặc hết thời gian chờ; cần khởi động lại.");
         }
         if data && unsafe { ptr::read_volatile((self.virt + 4) as *const u32) } != 512 {
             FAILED.fetch_or(1 << self.port, Ordering::Relaxed);
             let _ = self.stop();
-            return Err("AHCI: incomplete sector transfer; reboot required.");
+            return Err("AHCI: truyền sector chưa hoàn tất; cần khởi động lại.");
         }
         Ok(())
     }
@@ -160,7 +160,7 @@ impl BlockDevice for AhciDisk {
     }
     fn read(&mut self, lba: u64, b: &mut Sector) -> Result<(), &'static str> {
         if lba >= self.sector_count {
-            return Err("AHCI: LBA out of range.");
+            return Err("AHCI: LBA vượt giới hạn ổ đĩa.");
         }
         let _guard = IO.try_lock().ok_or("AHCI: disk in use.")?;
         self.execute(0x25, lba, true, false)?;
@@ -171,14 +171,14 @@ impl BlockDevice for AhciDisk {
     }
     fn write(&mut self, lba: u64, b: &Sector) -> Result<(), &'static str> {
         if lba >= self.sector_count {
-            return Err("AHCI: LBA out of range.");
+            return Err("AHCI: LBA vượt giới hạn ổ đĩa.");
         }
         let _guard = IO.try_lock().ok_or("AHCI: disk in use.")?;
         if FAILED.load(Ordering::Relaxed) & (1 << self.port) != 0 {
-            return Err("AHCI: disk disabled after I/O error.");
+            return Err("AHCI: ổ đĩa bị vô hiệu hóa sau lỗi I/O.");
         }
         if self.read_reg(CI) != 0 || self.read_reg(0x34) != 0 {
-            return Err("AHCI: disk busy.");
+            return Err("AHCI: ổ đĩa đang bận.");
         }
         for (i, byte) in b.iter().enumerate() {
             unsafe {
@@ -298,7 +298,7 @@ fn init_controller(mapper: &mut OffsetPageTable<'static>) -> Result<(), &'static
     // BAR5 is a 32-bit memory BAR. PCI offset 0x28 is NOT its high dword.
     let bar = device.read(0x24);
     if bar & 7 != 0 || bar & !15 == 0 {
-        return Err("AHCI: invalid BAR5.");
+        return Err("AHCI: BAR5 không hợp lệ.");
     }
     let phys = (bar & !15) as u64;
     let start = phys & !4095;
@@ -348,7 +348,7 @@ fn init_controller(mapper: &mut OffsetPageTable<'static>) -> Result<(), &'static
             .ok_or("AHCI: DMA memory unmapped.")?
             .as_u64();
         if dma_phys & 4095 != 0 || (cap & (1 << 31) == 0 && dma_phys + 4095 > u32::MAX as u64) {
-            return Err("AHCI: DMA address unsupported.");
+            return Err("AHCI: địa chỉ DMA không được hỗ trợ.");
         }
         let disk = AhciDisk {
             port,

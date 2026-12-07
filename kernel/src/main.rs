@@ -22,6 +22,8 @@ mod network;
 mod address_bar;
 mod clipboard;
 mod canvas;
+mod theme;
+mod i18n;
 mod text;
 mod ps2;
 mod usb;
@@ -96,19 +98,19 @@ fn init_vfs() {
         VFS.create_file(
             doc_id,
             "readme.txt",
-            b"Chao mung den voi MyRustOS!\nDay la trinh soan thao Easy Note.\nGo van ban va nhan Ctrl+S de luu lai.\nChuc ban co trai nghiem tuyet voi!",
+            "Chào mừng đến với Easy OS!\nĐây là trình soạn thảo Ghi chú.\nGõ văn bản và nhấn Ctrl+S để lưu lại.\nChúc bạn có trải nghiệm tuyệt vời!".as_bytes(),
         );
         VFS.create_file(
             doc_id,
             "todo.txt",
-            b"- Nang cap GUI va Dirty-Rect\n- Them Easy Note\n- Ho tro phim tat Ctrl+S\n- Thu nghiem he thong file RAM",
+            "- Nâng cấp giao diện và vùng vẽ lại\n- Thêm trình soạn thảo Ghi chú\n- Hỗ trợ phím tắt Ctrl+S\n- Thử nghiệm hệ thống tệp RAM".as_bytes(),
         );
         VFS.create_folder(NodeId::ROOT, "Projects");
         VFS.create_folder(NodeId::ROOT, "Games");
         VFS.create_file(
             NodeId::ROOT,
             "welcome.txt",
-            b"He dieu hanh MyRustOS (Rust Nightly no_std).\nNhan phim 'F' hoac click '+ File [F]' de tao file moi.\nNhan Enter de mo file vao Notepad!",
+            "Hệ điều hành Easy OS (Rust Nightly no_std).\nNhấn phím F hoặc nhấp '+ Tệp [F]' để tạo tệp mới.\nNhấn Enter để mở tệp trong Ghi chú!".as_bytes(),
         );
     }
 }
@@ -656,7 +658,7 @@ pub fn run_gui(boot_info: &'static mut BootInfo) -> ! {
             // CHI ve lai dung o nhap chu hoac khung van ban khi dang go phim!
             x86_64::instructions::interrupts::without_interrupts(|| {
                 let old_cur = canvas.restore_cursor_bg();
-                let (bx, by, bw, bh) = explorer.render_dialog_input_only(&mut canvas);
+                let (bx, by, bw, bh) = explorer.render_dialog_input_only(&mut canvas, fs);
                 let clock_rect = need_clock_redraw.then(|| explorer.render_clock_only(&mut canvas));
                 let tray_rect = need_net_tray_redraw.then(|| explorer.render_net_tray_only(&mut canvas));
                 canvas.draw_cursor(ps2.mouse_x, ps2.mouse_y);

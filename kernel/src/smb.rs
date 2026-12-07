@@ -1964,12 +1964,12 @@ impl SmbClient {
         }
         self.step = Step::Idle;
         self.status = match nt_status {
-            0 => SmbStatus::Error("Phan hoi SMB2 bi thieu du lieu."),
-            0xc000_000d => SmbStatus::Error("May chu tu choi tham so yeu cau SMB2."),
-            0xc000_00bb => SmbStatus::Error("May chu khong ho tro thao tac SMB2 nay."),
-            0xc000_00cc => SmbStatus::Error("Khong tim thay thu muc chia se tren may LAN."),
-            0xc000_0034 | 0xc000_003a => SmbStatus::Error("Khong tim thay duong dan tren may LAN."),
-            _ => SmbStatus::Error("May tinh LAN tra ve loi giao thuc SMB2."),
+            0 => SmbStatus::Error("Phản hồi SMB2 bị thiếu dữ liệu."),
+            0xc000_000d => SmbStatus::Error("Máy chủ từ chối tham số yêu cầu SMB2."),
+            0xc000_00bb => SmbStatus::Error("Máy chủ không hỗ trợ thao tác SMB2 này."),
+            0xc000_00cc => SmbStatus::Error("Không tìm thấy thư mục chia sẻ trên máy LAN."),
+            0xc000_0034 | 0xc000_003a => SmbStatus::Error("Không tìm thấy đường dẫn trên máy LAN."),
+            _ => SmbStatus::Error("Máy tính LAN trả về lỗi giao thức SMB2."),
         };
     }
 
@@ -1980,7 +1980,7 @@ impl SmbClient {
                 | (self.rx_stream[3] as usize);
             if pdu_len < 64 || 4 + pdu_len > RX_STREAM_CAP {
                 self.step = Step::Idle;
-                self.status = SmbStatus::Error("Phan hoi SMB2 khong hop le.");
+                self.status = SmbStatus::Error("Phản hồi SMB2 không hợp lệ.");
                 return true;
             }
             if self.rx_stream_len < 4 + pdu_len {
@@ -1988,7 +1988,7 @@ impl SmbClient {
             }
             if &self.rx_stream[4..8] != b"\xfeSMB" {
                 self.step = Step::Idle;
-                self.status = SmbStatus::Error("May tinh khong ho tro giao thuc SMB2.");
+                self.status = SmbStatus::Error("Máy tính không hỗ trợ giao thức SMB2.");
                 return true;
             }
             let status = u32::from_le_bytes([
@@ -2031,7 +2031,7 @@ impl SmbClient {
                     .fold(0u8, |acc, (a, b)| acc | (a ^ b));
                 if flags & 8 == 0 || mismatch != 0 {
                     self.step = Step::Idle;
-                    self.status = SmbStatus::Error("Chu ky phan hoi SMB2 khong hop le.");
+                    self.status = SmbStatus::Error("Chữ ký phản hồi SMB2 không hợp lệ.");
                     return true;
                 }
             }
@@ -2049,7 +2049,7 @@ impl SmbClient {
                 Step::Negotiate => {
                     if status != 0 || pdu_len < 72 {
                         self.step = Step::Idle;
-                        self.status = SmbStatus::Error("Khong thuong luong duoc SMB2.");
+                        self.status = SmbStatus::Error("Không thương lượng được SMB2.");
                         return true;
                     }
                     self.dialect = u16::from_le_bytes([self.rx_stream[72], self.rx_stream[73]]);
@@ -2076,12 +2076,12 @@ impl SmbClient {
                         .get(4 + sec_off..(4 + sec_off + sec_len).min(smb_end))
                     else {
                         self.step = Step::Idle;
-                        self.status = SmbStatus::Error("Goi thach thuc NTLM khong hop le.");
+                        self.status = SmbStatus::Error("Gói xác thực NTLM không hợp lệ.");
                         return true;
                     };
                     let Some(chal) = parse_ntlm_challenge(blob) else {
                         self.step = Step::Idle;
-                        self.status = SmbStatus::Error("Khong doc duoc thach thuc NTLM.");
+                        self.status = SmbStatus::Error("Không đọc được gói xác thực NTLM.");
                         return true;
                     };
                     self.prepare_session_setup2(&chal, mac, now_tick);
@@ -2166,12 +2166,12 @@ impl SmbClient {
                     ) as usize;
                     let Some(rpc) = self.rx_stream.get(4 + out_off..4 + out_off + out_len) else {
                         self.step = Step::Idle;
-                        self.status = SmbStatus::Error("Phan hoi RPC Bind bi cat cut.");
+                        self.status = SmbStatus::Error("Phản hồi RPC Bind bị cắt ngắn.");
                         return true;
                     };
                     if rpc.len() < 16 || rpc[2] != 12 {
                         self.step = Step::Idle;
-                        self.status = SmbStatus::Error("May tinh tu choi ket noi dich vu SRVSVC.");
+                        self.status = SmbStatus::Error("Máy tính từ chối kết nối dịch vụ SRVSVC.");
                         return true;
                     }
                     self.prepare_rpc_share_enum();
@@ -2194,7 +2194,7 @@ impl SmbClient {
                     ) as usize;
                     let Some(rpc) = self.rx_stream.get(4 + out_off..4 + out_off + out_len) else {
                         self.step = Step::Idle;
-                        self.status = SmbStatus::Error("Du lieu danh sach share khong hop le.");
+                        self.status = SmbStatus::Error("Dữ liệu danh sách chia sẻ không hợp lệ.");
                         return true;
                     };
                     let mut rpos = 0usize;
@@ -2221,7 +2221,7 @@ impl SmbClient {
                         return false;
                     } else {
                         self.step = Step::Idle;
-                        self.status = SmbStatus::Error("Khong phan tich duoc danh sach share.");
+                        self.status = SmbStatus::Error("Không phân tích được danh sách chia sẻ.");
                         return true;
                     }
                 }
@@ -2360,7 +2360,7 @@ impl SmbClient {
 
         if (seg.flags & 0x04) != 0 {
             self.step = Step::Idle;
-            self.status = SmbStatus::Error("May tinh tu choi ket noi chia se (cong SMB 445 dong).");
+            self.status = SmbStatus::Error("Máy tính từ chối kết nối chia sẻ (cổng SMB 445 đóng).");
             return (None, true);
         }
 
@@ -2518,12 +2518,12 @@ impl SmbClient {
         }
         let Some(our_ip) = our_ip else {
             self.step = Step::Idle;
-            self.status = SmbStatus::Error("Chua co dia chi IP (DHCP chua ket noi).");
+            self.status = SmbStatus::Error("Chưa có địa chỉ IP (DHCP chưa kết nối).");
             return (None, true);
         };
         if self.target_ip == our_ip {
             self.step = Step::Idle;
-            self.status = SmbStatus::Error("May cuc bo [Easy OS] chua bat dich vu chia se SMB.");
+            self.status = SmbStatus::Error("Máy cục bộ [Easy OS] chưa bật dịch vụ chia sẻ SMB.");
             return (None, true);
         }
 
@@ -2546,9 +2546,9 @@ impl SmbClient {
                 self.step = Step::Idle;
                 self.status = match self.step {
                     _ if self.peer_mac == [0; 6] => {
-                        SmbStatus::Error("Khong phan giai duoc ARP toi may tinh LAN.")
+                        SmbStatus::Error("Không phân giải được ARP tới máy tính LAN.")
                     }
-                    _ => SmbStatus::Error("Het thoi gian cho phan hoi chia se SMB (cong 445)."),
+                    _ => SmbStatus::Error("Hết thời gian chờ phản hồi chia sẻ SMB (cổng 445)."),
                 };
                 return (None, true);
             }

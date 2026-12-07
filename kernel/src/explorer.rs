@@ -103,18 +103,18 @@ impl PartitionEntry {
     pub fn type_text(&self) -> &'static str {
         match self.part_type {
             0x0b | 0x0c => "FAT32",
-            0x05 | 0x0f => "Mo rong",
+            0x05 | 0x0f => crate::i18n::tr("Mở rộng"),
             0x07 => "NTFS / exFAT",
             0x83 => "Linux",
             0xef => "EFI",
-            _ => "Khac",
+            _ => crate::i18n::tr("Khác"),
         }
     }
     pub fn status_text(&self) -> &'static str {
         if self.existing_fat32 {
-            "Da dinh dang"
+            crate::i18n::tr("Đã định dạng")
         } else {
-            "Chua dinh dang"
+            crate::i18n::tr("Chưa định dạng")
         }
     }
 }
@@ -232,9 +232,9 @@ pub enum ExplorerView {
 }
 
 pub fn draw_button(canvas: &mut GuiCanvas, x: usize, y: usize, w: usize, label: &str) {
-    canvas.fill_rect(x, y, w, 24, (0xFF, 0xFF, 0xFF));
-    canvas.draw_border(x, y, w, 24, (0x94, 0xA3, 0xB8));
-    canvas.draw_text(x + 8, y + 4, label, (0x0F, 0x17, 0x2A), (0xFF, 0xFF, 0xFF));
+    canvas.fill_round_rect(x, y, w, 24, crate::theme::RADIUS_CONTROL, crate::theme::CONTROL_BG);
+    canvas.stroke_round_rect(x, y, w, 24, crate::theme::RADIUS_CONTROL, crate::theme::CONTROL_STROKE);
+    canvas.draw_text_clipped(x + 8, y + 4, crate::i18n::tr(label), crate::theme::CONTROL_TEXT, crate::theme::CONTROL_BG, w.saturating_sub(16));
 }
 
 fn format_file_size(size: usize, buf: &mut [u8; 16]) -> &str {
@@ -264,44 +264,40 @@ fn format_file_size(size: usize, buf: &mut [u8; 16]) -> &str {
 pub fn draw_desktop_icons(canvas: &mut GuiCanvas, selected_icon: DesktopIcon) {
     serial_println!("[GUI] draw_desktop_icons start");
     // 1. Icon 1: My System tại (20, 20)
-    let (bg1, border1) = if selected_icon == DesktopIcon::MySystem {
-        ((0x1E, 0x3A, 0x5F), (0x38, 0xBD, 0xF8))
-    } else {
-        ((0x18, 0x28, 0x38), (0x18, 0x28, 0x38))
-    };
     serial_println!("[GUI] icon1 fill_rect");
-    canvas.fill_rect(20, 20, 96, 84, bg1);
     if selected_icon == DesktopIcon::MySystem {
-        canvas.draw_border(20, 20, 96, 84, border1);
+        canvas.fill_round_rect_alpha(20, 20, 96, 84, crate::theme::RADIUS_CONTROL, crate::theme::WHITE, 28);
+        canvas.stroke_round_rect_alpha(20, 20, 96, 84, crate::theme::RADIUS_CONTROL, crate::theme::WHITE, 70);
     }
     // Vỏ màn hình Monitor
-    canvas.fill_rect(48, 28, 40, 28, (0x33, 0x41, 0x55));
-    canvas.draw_border(48, 28, 40, 28, (0x64, 0x74, 0x8B));
+    canvas.fill_rect(48, 28, 40, 28, crate::theme::NEUTRAL_700);
+    canvas.draw_border(48, 28, 40, 28, crate::theme::NEUTRAL_500);
     // Màn hình hiển thị
-    canvas.fill_rect(51, 31, 34, 22, (0x02, 0x84, 0xC7));
-    canvas.fill_rect(54, 34, 16, 12, (0x38, 0xBD, 0xF8));
+    canvas.fill_rect(51, 31, 34, 22, crate::theme::ACCENT_MID);
+    canvas.fill_rect(54, 34, 16, 12, crate::theme::ACCENT_LIGHT);
     // Chân đế Monitor
-    canvas.fill_rect(65, 56, 6, 5, (0x64, 0x74, 0x8B));
-    canvas.fill_rect(58, 61, 20, 3, (0x94, 0xA3, 0xB8));
+    canvas.fill_rect(65, 56, 6, 5, crate::theme::NEUTRAL_500);
+    canvas.fill_rect(58, 61, 20, 3, crate::theme::NEUTRAL_400);
     // Tên Icon
-    let label = "My System";
-    let label_x = 20 + 96usize.saturating_sub(GuiCanvas::text_width(label)) / 2;
-    canvas.draw_text(label_x, 70, label, (0xFF, 0xFF, 0xFF), bg1);
+    let label = crate::i18n::tr("Máy tính");
+    let label_x = 20 + 96usize.saturating_sub(GuiCanvas::text_width(crate::i18n::tr(label))) / 2;
+    canvas.draw_text_shadowed(label_x, 70, crate::i18n::tr(label), crate::theme::WHITE);
 
     // 2. Icon 2: Easy Setup tại (20, 302) - chỉ hiển thị khi đang ở môi trường cài đặt (chưa cài lên ổ)
     if installer_gui::is_setup_available() {
         let selected_setup = selected_icon == DesktopIcon::InstallSetup;
-        let bg_setup = if selected_setup { (0x1E, 0x3A, 0x5F) } else { (0x18, 0x28, 0x38) };
-        canvas.fill_rect(20, 302, 96, 84, bg_setup);
-        if selected_setup { canvas.draw_border(20, 302, 96, 84, (0x38, 0xBD, 0xF8)); }
-        canvas.fill_rect(46, 310, 44, 34, (0x33, 0x41, 0x55));
-        canvas.draw_border(46, 310, 44, 34, (0x94, 0xA3, 0xB8));
-        canvas.fill_rect(50, 334, 36, 6, (0x0F, 0x17, 0x2A));
-        canvas.fill_rect(53, 336, 6, 2, (0x34, 0xD3, 0x99));
-        canvas.fill_rect(65, 315, 6, 10, (0x38, 0xBD, 0xF8));
-        canvas.fill_rect(61, 323, 14, 3, (0x38, 0xBD, 0xF8));
-        canvas.fill_rect(64, 326, 8, 3, (0x38, 0xBD, 0xF8));
-        canvas.draw_text(28, 358, "Easy Setup", (0xFF, 0xFF, 0xFF), bg_setup);
+        if selected_setup {
+            canvas.fill_round_rect_alpha(20, 302, 96, 84, crate::theme::RADIUS_CONTROL, crate::theme::WHITE, 28);
+            canvas.stroke_round_rect_alpha(20, 302, 96, 84, crate::theme::RADIUS_CONTROL, crate::theme::WHITE, 70);
+        }
+        canvas.fill_rect(46, 310, 44, 34, crate::theme::NEUTRAL_700);
+        canvas.draw_border(46, 310, 44, 34, crate::theme::NEUTRAL_400);
+        canvas.fill_rect(50, 334, 36, 6, crate::theme::NEUTRAL_900);
+        canvas.fill_rect(53, 336, 6, 2, crate::theme::SUCCESS_MINT);
+        canvas.fill_rect(65, 315, 6, 10, crate::theme::ACCENT_LIGHT);
+        canvas.fill_rect(61, 323, 14, 3, crate::theme::ACCENT_LIGHT);
+        canvas.fill_rect(64, 326, 8, 3, crate::theme::ACCENT_LIGHT);
+        canvas.draw_text_shadowed(40, 358, crate::i18n::tr("Cài đặt"), crate::theme::WHITE);
     }
     serial_println!("[GUI] draw_desktop_icons done");
 }
@@ -314,7 +310,7 @@ pub fn draw_desktop(
     selected_icon: DesktopIcon,
 ) {
     serial_println!("[GUI] draw_desktop start");
-    canvas.fill_rect(0, 0, screen_w, screen_h, (0x18, 0x28, 0x38));
+    canvas.fill_wallpaper(0, 0, screen_w, screen_h);
     serial_println!("[GUI] fill_rect done");
     draw_desktop_icons(canvas, selected_icon);
     serial_println!("[GUI] draw_desktop_icons done");
@@ -340,17 +336,17 @@ pub fn render_dialog_input_only(
     let box_w = dlg_w - 32;
     let box_h = 30;
 
-    canvas.fill_rect(box_x, box_y, box_w, box_h, (0xF1, 0xF5, 0xF9));
-    canvas.draw_border(box_x, box_y, box_w, box_h, (0x3B, 0x82, 0xF6));
+    canvas.fill_rect(box_x, box_y, box_w, box_h, crate::theme::NEUTRAL_100);
+    canvas.draw_border(box_x, box_y, box_w, box_h, crate::theme::BLUE_500);
 
     let input_str = core::str::from_utf8(&input_buf[..input_len]).unwrap_or("");
-    canvas.draw_text(box_x + 8, box_y + 7, input_str, (0x00, 0x00, 0x00), (0xF1, 0xF5, 0xF9));
+    canvas.draw_text(box_x + 8, box_y + 7, input_str, crate::theme::BLACK, crate::theme::NEUTRAL_100);
     canvas.draw_text(
         box_x + 8 + input_len * 9,
         box_y + 7,
         "_",
-        (0x25, 0x63, 0xEB),
-        (0xF1, 0xF5, 0xF9),
+        crate::theme::ACCENT,
+        crate::theme::NEUTRAL_100,
     );
 
     (box_x, box_y, box_w, box_h)
@@ -396,8 +392,8 @@ impl EasyNotepad {
         win_h: usize,
     ) -> Result<Self,&'static str> {
         let node = fs.stat(file_idx)?;
-        if node.is_dir{return Err("Khong the soan thao thu muc.");}
-        if node.size>EDITOR_BUFFER_SIZE as u64{return Err("Tap tin vuot bo dem 512 byte cua Easy Note.");}
+        if node.is_dir{return Err("Không thể soạn thảo thư mục.");}
+        if node.size>EDITOR_BUFFER_SIZE as u64{return Err("Tệp vượt bộ đệm 512 byte của Ghi chú.");}
         let mut title = [0u8; MAX_NAME_LEN];
         title[..node.name.text().len()].copy_from_slice(node.name.text().as_bytes());
 
@@ -409,13 +405,13 @@ impl EasyNotepad {
             while copied < buffer_len {
                 let n = file.read(&mut buffer[copied..buffer_len])?;
                 if n == 0 {
-                    return Err("Tap tin ket thuc som khi doc.");
+                    return Err("Tệp kết thúc sớm khi đọc.");
                 }
                 copied += n;
             }
         }
 
-        core::str::from_utf8(&buffer[..buffer_len]).map_err(|_| "Tập tin không phải văn bản UTF-8 hợp lệ.")?;
+        core::str::from_utf8(&buffer[..buffer_len]).map_err(|_| "Tệp không phải văn bản UTF-8 hợp lệ.")?;
         if buffer[..buffer_len].starts_with(&[0xef, 0xbb, 0xbf]) {
             buffer.copy_within(3..buffer_len, 0);
             buffer_len -= 3;
@@ -432,7 +428,7 @@ impl EasyNotepad {
             scroll: crate::scrollbar::ScrollState::new(),
             preferred_column: None,
             selection_anchor: None,
-            status_msg: "San sang. Nhan Ctrl+S de luu, [Dong]/Esc de quay lai.",
+            status_msg: "Sẵn sàng. Nhấn Ctrl+S để lưu, [Đóng]/Esc để quay lại.",
             is_modified: false,
             win_x,
             win_y,
@@ -445,7 +441,7 @@ impl EasyNotepad {
 
     pub fn save(&mut self, fs: &mut Vfs) {
         if !fs.stat(self.file_idx).is_ok_and(|meta|!meta.is_dir) {
-            self.status_msg = "File da bi xoa/thay the. Noi dung chua duoc luu.";
+            self.status_msg = "Tệp đã bị xóa/thay thế. Nội dung chưa được lưu.";
             return;
         }
         if let Err(err) = fs.write_file(self.file_idx, &self.buffer[..self.buffer_len]) {
@@ -453,7 +449,7 @@ impl EasyNotepad {
             return;
         }
         self.is_modified = false;
-        self.status_msg = "Đã lưu file thành công! (Ctrl+S)";
+        self.status_msg = "Đã lưu tệp thành công! (Ctrl+S)";
     }
 
     fn text_columns(&self) -> usize {
@@ -537,14 +533,14 @@ impl EasyNotepad {
             KeyEvent::Ctrl('v') => crate::clipboard::with_text(|text| {
                 let removed=selection.map_or(0,|(start,end)|end-start);
                 if self.buffer_len-removed+text.len()>EDITOR_BUFFER_SIZE {
-                    self.status_msg="Clipboard vuot gioi han tap tin (512 byte).";
+                    self.status_msg="Bộ nhớ tạm vượt giới hạn tệp (512 byte).";
                     return NotepadAction::RedrawFullWindow;
                 }
                 self.delete_selection();
                 self.buffer.copy_within(self.cursor_pos..self.buffer_len,self.cursor_pos+text.len());
                 self.buffer[self.cursor_pos..self.cursor_pos+text.len()].copy_from_slice(text.as_bytes());
                 self.buffer_len+=text.len();self.cursor_pos+=text.len();self.is_modified=true;
-                self.status_msg="Da dan noi dung tu clipboard.";
+                self.status_msg="Đã dán nội dung từ bộ nhớ tạm.";
                 NotepadAction::RedrawTextOnly
             }),
             KeyEvent::Esc => {
@@ -655,7 +651,7 @@ impl EasyNotepad {
                     self.status_msg = "Đang chỉnh sửa...";
                     NotepadAction::RedrawTextOnly
                 } else {
-                    self.status_msg = "Da dat gioi han 512 bytes!";
+                    self.status_msg = "Đã đạt giới hạn 512 byte!";
                     NotepadAction::RedrawTextOnly
                 }
             }
@@ -757,47 +753,47 @@ impl EasyNotepad {
         let win_w = self.win_w;
         let win_h = self.win_h;
 
-        canvas.fill_rect(win_x, win_y, win_w, win_h, (0xF8, 0xFA, 0xFC));
-        canvas.draw_border(win_x, win_y, win_w, win_h, (0x0F, 0x76, 0x6E));
+        canvas.fill_rect(win_x, win_y, win_w, win_h, crate::theme::NEUTRAL_50);
+        canvas.draw_border(win_x, win_y, win_w, win_h, crate::theme::TEAL_700);
 
         // Thanh tiêu đề màu xanh ngọc
-        canvas.fill_rect(win_x, win_y, win_w, 34, (0x0F, 0x76, 0x6E));
+        canvas.fill_rect(win_x, win_y, win_w, 34, crate::theme::TEAL_700);
         let fname = core::str::from_utf8(&self.title[..self.title_len]).unwrap_or("Untitled.txt");
         let mut title_buf = [0u8; 64];
         let mut cur = 0;
-        let prefix = b"Easy Note - ";
+        let prefix = crate::i18n::tr("Ghi chú - ").as_bytes();
         title_buf[cur..cur + prefix.len()].copy_from_slice(prefix);
         cur += prefix.len();
         let fname_bytes = fname.as_bytes();
-        let cp_len = crate::text::prefix_len(fname, title_buf.len() - cur - 10);
+        let cp_len = crate::text::prefix_len(fname, title_buf.len() - cur - crate::i18n::tr(" (*Chưa lưu)").len());
         title_buf[cur..cur + cp_len].copy_from_slice(&fname_bytes[..cp_len]);
         cur += cp_len;
         if self.is_modified {
-            let mod_tag = b" (*Chua luu)";
+            let mod_tag = crate::i18n::tr(" (*Chưa lưu)").as_bytes();
             title_buf[cur..cur + mod_tag.len()].copy_from_slice(mod_tag);
             cur += mod_tag.len();
         }
-        let full_title = core::str::from_utf8(&title_buf[..cur]).unwrap_or("Easy Note");
-        canvas.draw_text(win_x + 14, win_y + 9, full_title, (0xFF, 0xFF, 0xFF), (0x0F, 0x76, 0x6E));
+        let full_title = core::str::from_utf8(&title_buf[..cur]).unwrap_or(crate::i18n::tr("Ghi chú"));
+        canvas.draw_text(win_x + 14, win_y + 9, full_title, crate::theme::WHITE, crate::theme::TEAL_700);
 
         // Nút Close [X] màu đỏ góc trên bên phải
         let close_x = win_x + win_w - 28;
         let close_y = win_y + 5;
-        canvas.fill_rect(close_x, close_y, 22, 22, (0xDC, 0x26, 0x26));
-        canvas.draw_text(close_x + 6, close_y + 3, "X", (0xFF, 0xFF, 0xFF), (0xDC, 0x26, 0x26));
+        canvas.fill_rect(close_x, close_y, 22, 22, crate::theme::CRITICAL);
+        canvas.draw_text(close_x + 6, close_y + 3, "X", crate::theme::WHITE, crate::theme::CRITICAL);
 
         // Thanh công cụ
-        canvas.fill_rect(win_x + 2, win_y + 34, win_w - 4, 34, (0xE2, 0xE8, 0xF0));
+        canvas.fill_rect(win_x + 2, win_y + 34, win_w - 4, 34, crate::theme::NEUTRAL_200);
         let btn_y = win_y + 39;
-        draw_button(canvas, win_x + 14, btn_y, 130, "[Lưu] (Ctrl+S)");
-        draw_button(canvas, win_x + 154, btn_y, 110, "[Đóng] (Esc)");
+        draw_button(canvas, win_x + 14, btn_y, 130, crate::i18n::tr("[Lưu] (Ctrl+S)"));
+        draw_button(canvas, win_x + 154, btn_y, 110, crate::i18n::tr("[Đóng] (Esc)"));
 
         // Thông tin dung lượng file
         let mut size_buf = [0u8; 16];
         let sz_str = format_file_size(self.buffer_len, &mut size_buf);
-        canvas.draw_text(win_x + 280, win_y + 44, "Dung lượng: ", (0x47, 0x55, 0x69), (0xE2, 0xE8, 0xF0));
-        canvas.draw_text(win_x + 368, win_y + 44, sz_str, (0x0F, 0x76, 0x6E), (0xE2, 0xE8, 0xF0));
-        canvas.draw_text(win_x + 420, win_y + 44, "/ 512 B", (0x64, 0x74, 0x8B), (0xE2, 0xE8, 0xF0));
+        canvas.draw_text(win_x + 280, win_y + 44, crate::i18n::tr("Dung lượng: "), crate::theme::NEUTRAL_600, crate::theme::NEUTRAL_200);
+        canvas.draw_text(win_x + 368, win_y + 44, sz_str, crate::theme::TEAL_700, crate::theme::NEUTRAL_200);
+        canvas.draw_text(win_x + 420, win_y + 44, "/ 512 B", crate::theme::NEUTRAL_500, crate::theme::NEUTRAL_200);
 
         // Vẽ nội dung văn bản và thanh trạng thái
         self.render_text_area_only(canvas);
@@ -815,8 +811,8 @@ impl EasyNotepad {
         let box_w = win_w - 28;
         let box_h = win_h - 114;
 
-        canvas.fill_rect(box_x, box_y, box_w, box_h, (0xFF, 0xFF, 0xFF));
-        canvas.draw_border(box_x, box_y, box_w, box_h, (0x94, 0xA3, 0xB8));
+        canvas.fill_rect(box_x, box_y, box_w, box_h, crate::theme::WHITE);
+        canvas.draw_border(box_x, box_y, box_w, box_h, crate::theme::NEUTRAL_400);
 
         let columns = self.text_columns();
         let visible_rows = self.text_rows();
@@ -829,9 +825,9 @@ impl EasyNotepad {
                 let cur_y = box_y + 12 + (row - self.scroll_row) * TEXT_LINE_HEIGHT;
                 let selected = selection.map_or(false, |(start, end)| i >= start && i < end);
                 let (foreground, background) = if selected {
-                    ((0xFF, 0xFF, 0xFF), (0x25, 0x63, 0xEB))
+                    (crate::theme::WHITE, crate::theme::ACCENT)
                 } else {
-                    ((0x0F, 0x17, 0x2A), (0xFF, 0xFF, 0xFF))
+                    (crate::theme::NEUTRAL_900, crate::theme::WHITE)
                 };
                 if selected {
                     canvas.fill_rect(cur_x, cur_y, TEXT_CHAR_WIDTH, TEXT_LINE_HEIGHT, background);
@@ -841,7 +837,7 @@ impl EasyNotepad {
                     canvas.draw_text(cur_x, cur_y, ch.encode_utf8(&mut encoded), foreground, background);
                 }
                 if i == self.cursor_pos {
-                    canvas.fill_rect(cur_x, cur_y + 1, 2, 16, (0x0F, 0x76, 0x6E));
+                    canvas.fill_rect(cur_x, cur_y + 1, 2, 16, crate::theme::TEAL_700);
                 }
             }
             if i < self.buffer_len {
@@ -867,13 +863,12 @@ impl EasyNotepad {
         );
 
         let status_y = win_y + win_h - 34;
-        canvas.fill_rect(win_x + 2, status_y, win_w - 4, 32, (0xE2, 0xE8, 0xF0));
+        canvas.fill_rect(win_x + 2, status_y, win_w - 4, 32, crate::theme::NEUTRAL_200);
         canvas.draw_text(
             win_x + 14,
-            status_y + 8,
-            self.status_msg,
-            (0x0F, 0x17, 0x2A),
-            (0xE2, 0xE8, 0xF0),
+            status_y + 8, crate::i18n::tr(self.status_msg),
+            crate::theme::NEUTRAL_900,
+            crate::theme::NEUTRAL_200,
         );
 
         (box_x, box_y, box_w, win_h - 76)
@@ -905,11 +900,11 @@ pub fn render_easy_explorer(
     win_w: usize,
     win_h: usize,
 ) {
-    canvas.fill_rect(win_x, win_y, win_w, win_h, (0xF4, 0xF6, 0xF8));
-    canvas.draw_border(win_x, win_y, win_w, win_h, (0x2B, 0x57, 0x9A));
+    canvas.fill_rect(win_x, win_y, win_w, win_h, crate::theme::WINDOW_BG);
+    canvas.draw_border(win_x, win_y, win_w, win_h, crate::theme::ACCENT_DARK);
 
     // Thanh tiêu đề màu xanh (có thể kéo thả)
-    canvas.fill_rect(win_x, win_y, win_w, 34, (0x2B, 0x57, 0x9A));
+    canvas.fill_rect(win_x, win_y, win_w, 34, crate::theme::ACCENT_DARK);
     let mut name_buf = [0u8; 40];
     let name_len = crate::netwire::write_display_name(&mut name_buf);
     let title = core::str::from_utf8(&name_buf[..name_len]).unwrap_or("[Easy OS]");
@@ -917,25 +912,25 @@ pub fn render_easy_explorer(
         win_x + 14,
         win_y + 9,
         title,
-        (0xFF, 0xFF, 0xFF),
-        (0x2B, 0x57, 0x9A),
+        crate::theme::WHITE,
+        crate::theme::ACCENT_DARK,
     );
 
     // Nút Close [X] góc trên bên phải
     let close_x = win_x + win_w - 28;
     let close_y = win_y + 5;
-    canvas.fill_rect(close_x, close_y, 22, 22, (0xDC, 0x26, 0x26));
-    canvas.draw_text(close_x + 6, close_y + 3, "X", (0xFF, 0xFF, 0xFF), (0xDC, 0x26, 0x26));
+    canvas.fill_rect(close_x, close_y, 22, 22, crate::theme::CRITICAL);
+    canvas.draw_text(close_x + 6, close_y + 3, "X", crate::theme::WHITE, crate::theme::CRITICAL);
 
     // Thanh công cụ gồm 6 nút (có + File [F])
-    canvas.fill_rect(win_x + 2, win_y + 34, win_w - 4, 34, (0xE1, 0xE6, 0xEB));
+    canvas.fill_rect(win_x + 2, win_y + 34, win_w - 4, 34, crate::theme::TOOLBAR_BG);
     let btn_y = win_y + 39;
-    draw_button(canvas, win_x + 14, btn_y, 110, "+ Thu muc [N]");
-    draw_button(canvas, win_x + 128, btn_y, 100, "+ File [F]");
-    draw_button(canvas, win_x + 232, btn_y, 105, "Doi ten [R]");
-    draw_button(canvas, win_x + 341, btn_y, 85, "Xoa [D]");
-    draw_button(canvas, win_x + 430, btn_y, 95, "Mo [Enter]");
-    draw_button(canvas, win_x + 529, btn_y, 125, "< Lui [Bksp]");
+    draw_button(canvas, win_x + 14, btn_y, 110, crate::i18n::tr("+ Thư mục [N]"));
+    draw_button(canvas, win_x + 128, btn_y, 100, crate::i18n::tr("+ Tệp [F]"));
+    draw_button(canvas, win_x + 232, btn_y, 105, crate::i18n::tr("Đổi tên [R]"));
+    draw_button(canvas, win_x + 341, btn_y, 85, crate::i18n::tr("Xóa [D]"));
+    draw_button(canvas, win_x + 430, btn_y, 95, crate::i18n::tr("Mở [Enter]"));
+    draw_button(canvas, win_x + 529, btn_y, 125, crate::i18n::tr("< Lùi [Bksp]"));
 
     address.render(canvas,fs,current_dir,win_x,win_y,win_w);
 
@@ -946,20 +941,20 @@ pub fn render_easy_explorer(
     let list_w = win_w - 28 - sidebar;
     let list_h = win_h - 160;
     let pane_border = if pane_hovered {
-        (0x3B, 0x82, 0xF6)
+        crate::theme::BLUE_500
     } else {
-        (0xCB, 0xD5, 0xE1)
+        crate::theme::NEUTRAL_300
     };
-    canvas.fill_rect(list_x, list_y, list_w, list_h, (0xFF, 0xFF, 0xFF));
+    canvas.fill_rect(list_x, list_y, list_w, list_h, crate::theme::WHITE);
     canvas.draw_border(list_x, list_y, list_w, list_h, pane_border);
 
     if children_count == 0 {
         canvas.draw_text(
             list_x + 20,
             list_y + 20,
-            "(Thu muc trong - Dung nut '+ Thu muc [N]' hoac '+ File [F]')",
-            (0x94, 0xA3, 0xB8),
-            (0xFF, 0xFF, 0xFF),
+            crate::i18n::tr("(Thư mục trống - Dùng nút '+ Thư mục [N]' hoặc '+ Tệp [F]')"),
+            crate::theme::NEUTRAL_400,
+            crate::theme::WHITE,
         );
     } else {
         let mut sz_buf = [0u8; 16];
@@ -973,25 +968,25 @@ pub fn render_easy_explorer(
             let is_hovered = hovered_idx == Some(i);
 
             let (row_bg, text_fg) = if is_selected {
-                ((0x25, 0x63, 0xEB), (0xFF, 0xFF, 0xFF))
+                (crate::theme::ACCENT, crate::theme::WHITE)
             } else if is_hovered {
-                ((0xDB, 0xEA, 0xFE), (0x1E, 0x29, 0x3B))
+                (crate::theme::ACCENT_SUBTLE, crate::theme::NEUTRAL_800)
             } else {
-                ((0xFF, 0xFF, 0xFF), (0x1E, 0x29, 0x3B))
+                (crate::theme::WHITE, crate::theme::NEUTRAL_800)
             };
 
             canvas.fill_rect(list_x + 4, row_y, list_w.saturating_sub(20), 26, row_bg);
 
             if is_dir {
-                let icon_bg = (0xF5, 0x9E, 0x0B);
+                let icon_bg = crate::theme::CAUTION;
                 canvas.fill_rect(list_x + 14, row_y + 5, 18, 14, icon_bg);
                 canvas.fill_rect(list_x + 14, row_y + 3, 8, 3, icon_bg);
             } else {
-                let icon_bg = (0x38, 0xBD, 0xF8);
+                let icon_bg = crate::theme::ACCENT_LIGHT;
                 canvas.fill_rect(list_x + 15, row_y + 3, 15, 17, icon_bg);
-                canvas.fill_rect(list_x + 18, row_y + 6, 9, 2, (0xFF, 0xFF, 0xFF));
-                canvas.fill_rect(list_x + 18, row_y + 10, 9, 2, (0xFF, 0xFF, 0xFF));
-                canvas.fill_rect(list_x + 18, row_y + 14, 6, 2, (0xFF, 0xFF, 0xFF));
+                canvas.fill_rect(list_x + 18, row_y + 6, 9, 2, crate::theme::WHITE);
+                canvas.fill_rect(list_x + 18, row_y + 10, 9, 2, crate::theme::WHITE);
+                canvas.fill_rect(list_x + 18, row_y + 14, 6, 2, crate::theme::WHITE);
             }
 
             canvas.draw_text(
@@ -1005,11 +1000,11 @@ pub fn render_easy_explorer(
             if !is_dir {
                 let size = metadata.size as usize;
                 let sz_str = format_file_size(size, &mut sz_buf);
-                let tag_fg = if is_selected { (0xBA, 0xE6, 0xFD) } else { (0x64, 0x74, 0x8B) };
+                let tag_fg = if is_selected { crate::theme::SKY_200 } else { crate::theme::NEUTRAL_500 };
                 canvas.draw_text(list_x + list_w - 100, row_y + 5, sz_str, tag_fg, row_bg);
             } else {
-                let tag_fg = if is_selected { (0xFE, 0xF0, 0x8A) } else { (0x94, 0xA3, 0xB8) };
-                canvas.draw_text(list_x + list_w - 100, row_y + 5, "<Thư mục>", tag_fg, row_bg);
+                let tag_fg = if is_selected { crate::theme::YELLOW_200 } else { crate::theme::NEUTRAL_400 };
+                canvas.draw_text(list_x + list_w - 100, row_y + 5, crate::i18n::tr("<Thư mục>"), tag_fg, row_bg);
             }
         }
     }
@@ -1029,13 +1024,12 @@ pub fn render_easy_explorer(
 
     // Thanh trạng thái
     let status_y = win_y + win_h - 36;
-    canvas.fill_rect(win_x + 2, status_y, win_w - 4, 34, (0xE2, 0xE8, 0xF0));
+    canvas.fill_rect(win_x + 2, status_y, win_w - 4, 34, crate::theme::NEUTRAL_200);
     canvas.draw_text(
         win_x + 14,
-        status_y + 9,
-        status_msg,
-        (0x0F, 0x17, 0x2A),
-        (0xE2, 0xE8, 0xF0),
+        status_y + 9, crate::i18n::tr(status_msg),
+        crate::theme::NEUTRAL_900,
+        crate::theme::NEUTRAL_200,
     );
 
     // Hộp thoại Popup tạo mới / đổi tên
@@ -1045,18 +1039,18 @@ pub fn render_easy_explorer(
         let dlg_x = win_x + (win_w - dlg_w) / 2;
         let dlg_y = win_y + (win_h - dlg_h) / 2;
 
-        canvas.fill_rect(dlg_x + 4, dlg_y + 4, dlg_w, dlg_h, (0x00, 0x00, 0x00));
-        canvas.fill_rect(dlg_x, dlg_y, dlg_w, dlg_h, (0xFF, 0xFF, 0xFF));
-        canvas.draw_border(dlg_x, dlg_y, dlg_w, dlg_h, (0x25, 0x63, 0xEB));
+        canvas.fill_rect(dlg_x + 4, dlg_y + 4, dlg_w, dlg_h, crate::theme::BLACK);
+        canvas.fill_rect(dlg_x, dlg_y, dlg_w, dlg_h, crate::theme::WHITE);
+        canvas.draw_border(dlg_x, dlg_y, dlg_w, dlg_h, crate::theme::ACCENT);
 
         let title = match *mode {
-            AppMode::CreatingFolder => "Tao thu muc moi (Enter = Luu, Esc = Huy):",
-            AppMode::CreatingFile => "Tao file van ban moi (vi du note.txt):",
-            AppMode::Renaming => "Doi ten (Enter = Luu, Esc = Huy):",
-            AppMode::RenamingComputer => "Doi ten may tinh (Enter = Luu, Esc = Huy):",
+            AppMode::CreatingFolder => crate::i18n::tr("Tạo thư mục mới (Enter = Lưu, Esc = Hủy):"),
+            AppMode::CreatingFile => crate::i18n::tr("Tạo tệp văn bản mới (ví dụ note.txt):"),
+            AppMode::Renaming => crate::i18n::tr("Đổi tên (Enter = Lưu, Esc = Hủy):"),
+            AppMode::RenamingComputer => crate::i18n::tr("Đổi tên máy tính (Enter = Lưu, Esc = Hủy):"),
             AppMode::Normal => "",
         };
-        canvas.draw_text(dlg_x + 16, dlg_y + 16, title, (0x1E, 0x29, 0x3B), (0xFF, 0xFF, 0xFF));
+        canvas.draw_text(dlg_x + 16, dlg_y + 16, title, crate::theme::NEUTRAL_800, crate::theme::WHITE);
 
         render_dialog_input_only(canvas, win_x, win_y, win_w, win_h, input_buf, input_len);
     }
@@ -1080,9 +1074,9 @@ fn render_disk_row(
     is_selected: bool,
 ) {
     let (row_bg, text_fg) = if is_selected {
-        ((0x25, 0x63, 0xEB), (0xFF, 0xFF, 0xFF))
+        (crate::theme::ACCENT, crate::theme::WHITE)
     } else {
-        ((0xFF, 0xFF, 0xFF), (0x1E, 0x29, 0x3B))
+        (crate::theme::WHITE, crate::theme::NEUTRAL_800)
     };
     canvas.fill_rect(x + 4, y, w - 8, DISK_ROW_H.saturating_sub(4), row_bg);
 
@@ -1112,7 +1106,7 @@ fn render_disk_row(
         title_buf[cur..cur + 1].copy_from_slice(b")");
         cur += 1;
     }
-    let title = core::str::from_utf8(&title_buf[..cur]).unwrap_or("O dia");
+    let title = core::str::from_utf8(&title_buf[..cur]).unwrap_or(crate::i18n::tr("Ổ đĩa"));
     canvas.draw_text(x + 44, y + 6, title, text_fg, row_bg);
 
     // Dung luong (chuyen so sang buf, khong su dung format!)
@@ -1147,21 +1141,21 @@ fn render_disk_row(
         sz_cur += sl;
     }
     let sz_text = core::str::from_utf8(&size_buf[..sz_cur]).unwrap_or("");
-    canvas.draw_text(x + 44, y + 26, sz_text, (0x47, 0x55, 0x69), row_bg);
+    canvas.draw_text(x + 44, y + 26, sz_text, crate::theme::NEUTRAL_600, row_bg);
 
     // Trang thai
     canvas.draw_text(
         x + w - 140,
         y + 6,
-        "San sang",
-        (0x0D, 0x94, 0x88),
+        crate::i18n::tr("Sẵn sàng"),
+        crate::theme::TEAL_600,
         row_bg,
     );
     canvas.draw_text(
         x + w - 140,
         y + 26,
         "ATA LBA28",
-        (0x64, 0x74, 0x8B),
+        crate::theme::NEUTRAL_500,
         row_bg,
     );
 }
@@ -1177,24 +1171,24 @@ fn render_partition_row(
     idx: usize,
 ) {
     let (row_bg, text_fg) = if is_selected {
-        ((0x25, 0x63, 0xEB), (0xFF, 0xFF, 0xFF))
+        (crate::theme::ACCENT, crate::theme::WHITE)
     } else {
-        ((0xFF, 0xFF, 0xFF), (0x1E, 0x29, 0x3B))
+        (crate::theme::WHITE, crate::theme::NEUTRAL_800)
     };
     canvas.fill_rect(x + 4, y, w - 8, DISK_ROW_H.saturating_sub(4), row_bg);
 
     // Icon phan vung
     let icon_x = x + 14;
     let icon_y = y + 4;
-    let part_color = if part.existing_fat32 { (0x0D, 0x94, 0x88) } else { (0xF5, 0x9E, 0x0B) };
+    let part_color = if part.existing_fat32 { crate::theme::TEAL_600 } else { crate::theme::CAUTION };
     canvas.fill_rect(icon_x, icon_y, 20, 16, part_color);
-    canvas.fill_rect(icon_x + 6, icon_y + 4, 8, 8, (0xFF, 0xFF, 0xFF));
-    canvas.fill_rect(icon_x + 8, icon_y + 12, 4, 2, (0x1E, 0x29, 0x3B));
+    canvas.fill_rect(icon_x + 6, icon_y + 4, 8, 8, crate::theme::WHITE);
+    canvas.fill_rect(icon_x + 8, icon_y + 12, 4, 2, crate::theme::NEUTRAL_800);
 
     // Ten phan vung (ho tro so thu tu nhieu chu so: Phan vung 1 .. Phan vung 1000+)
     let mut title_buf = [0u8; 64];
     let mut cur = 0;
-    let prefix = b"Phan vung ";
+    let prefix = crate::i18n::tr("Phân vùng ").as_bytes();
     title_buf[cur..cur + prefix.len()].copy_from_slice(prefix);
     cur += prefix.len();
     write_usize_ascii(idx + 1, &mut title_buf, &mut cur);
@@ -1208,7 +1202,7 @@ fn render_partition_row(
         title_buf[cur] = b']';
         cur += 1;
     }
-    let title = core::str::from_utf8(&title_buf[..cur]).unwrap_or("Phan vung");
+    let title = core::str::from_utf8(&title_buf[..cur]).unwrap_or(crate::i18n::tr("Phân vùng"));
     canvas.draw_text(x + 44, y + 6, title, text_fg, row_bg);
 
     // Loai + dung luong
@@ -1242,14 +1236,14 @@ fn render_partition_row(
     info_buf[icur..icur + 5].copy_from_slice(mib_str);
     icur += 5;
     let info_text = core::str::from_utf8(&info_buf[..icur]).unwrap_or("");
-    canvas.draw_text(x + 44, y + 26, info_text, (0x47, 0x55, 0x69), row_bg);
+    canvas.draw_text(x + 44, y + 26, info_text, crate::theme::NEUTRAL_600, row_bg);
 
     // Trang thai
     let st = part.status_text();
     let st_color = if part.existing_fat32 {
-        (0x0D, 0x94, 0x88)
+        crate::theme::TEAL_600
     } else {
-        (0xB9, 0x1C, 0x1C)
+        crate::theme::CRITICAL_DARK
     };
     canvas.draw_text(x + w - 140, y + 6, st, st_color, row_bg);
     // Bat dau phan vung (LBA)
@@ -1275,7 +1269,7 @@ fn render_partition_row(
         x + w - 140,
         y + 26,
         core::str::from_utf8(&start_buf[..out_len]).unwrap_or("0"),
-        (0x64, 0x74, 0x8B),
+        crate::theme::NEUTRAL_500,
         row_bg,
     );
 }
@@ -1292,47 +1286,47 @@ pub fn render_disk_list(
     win_h: usize,
     status_msg: &str,
 ) {
-    canvas.fill_rect(win_x, win_y, win_w, win_h, (0xF4, 0xF6, 0xF8));
-    canvas.draw_border(win_x, win_y, win_w, win_h, (0x2B, 0x57, 0x9A));
+    canvas.fill_rect(win_x, win_y, win_w, win_h, crate::theme::WINDOW_BG);
+    canvas.draw_border(win_x, win_y, win_w, win_h, crate::theme::ACCENT_DARK);
 
     // Thanh tieu de
-    canvas.fill_rect(win_x, win_y, win_w, 34, (0x2B, 0x57, 0x9A));
+    canvas.fill_rect(win_x, win_y, win_w, 34, crate::theme::ACCENT_DARK);
     canvas.draw_text(
         win_x + 14,
         win_y + 9,
-        "Easy Explorer - O dia & Thiet bi",
-        (0xFF, 0xFF, 0xFF),
-        (0x2B, 0x57, 0x9A),
+        crate::i18n::tr("Trình quản lý tệp - Ổ đĩa & Thiết bị"),
+        crate::theme::WHITE,
+        crate::theme::ACCENT_DARK,
     );
     let close_x = win_x + win_w - 28;
     let close_y = win_y + 5;
-    canvas.fill_rect(close_x, close_y, 22, 22, (0xDC, 0x26, 0x26));
-    canvas.draw_text(close_x + 6, close_y + 3, "X", (0xFF, 0xFF, 0xFF), (0xDC, 0x26, 0x26));
+    canvas.fill_rect(close_x, close_y, 22, 22, crate::theme::CRITICAL);
+    canvas.draw_text(close_x + 6, close_y + 3, "X", crate::theme::WHITE, crate::theme::CRITICAL);
 
     // Thanh co so
-    canvas.fill_rect(win_x + 2, win_y + 34, win_w - 4, 34, (0xE1, 0xE6, 0xEB));
+    canvas.fill_rect(win_x + 2, win_y + 34, win_w - 4, 34, crate::theme::TOOLBAR_BG);
     let btn_y = win_y + 39;
-    draw_button(canvas, win_x + 14, btn_y, 110, "+ O dia moi [N]");
-    draw_button(canvas, win_x + 128, btn_y, 100, "Quet lai [S]");
-    draw_button(canvas, win_x + 232, btn_y, 105, "Thuoc tinh [R]");
-    draw_button(canvas, win_x + 341, btn_y, 95, "< He thong RAM [Bksp]");
-    draw_button(canvas, win_x + 470, btn_y, 100, "Đóng [Esc]");
+    draw_button(canvas, win_x + 14, btn_y, 110, crate::i18n::tr("+ Ổ đĩa mới [N]"));
+    draw_button(canvas, win_x + 128, btn_y, 100, crate::i18n::tr("Quét lại [S]"));
+    draw_button(canvas, win_x + 232, btn_y, 105, crate::i18n::tr("Thuộc tính [R]"));
+    draw_button(canvas, win_x + 341, btn_y, 95, crate::i18n::tr("< Hệ thống RAM [Bksp]"));
+    draw_button(canvas, win_x + 470, btn_y, 100, crate::i18n::tr("Đóng [Esc]"));
 
     // Danh sach o dia
     let list_x = win_x + 14;
     let list_y = win_y + DISK_LIST_Y_OFFSET;
     let list_w = win_w - 28;
     let list_h = win_h - DISK_LIST_Y_OFFSET - 50;
-    canvas.fill_rect(list_x, list_y, list_w, list_h, (0xFF, 0xFF, 0xFF));
-    canvas.draw_border(list_x, list_y, list_w, list_h, (0xCB, 0xD5, 0xE1));
+    canvas.fill_rect(list_x, list_y, list_w, list_h, crate::theme::WHITE);
+    canvas.draw_border(list_x, list_y, list_w, list_h, crate::theme::NEUTRAL_300);
 
     if disk_count == 0 {
         canvas.draw_text(
             list_x + 20,
             list_y + 40,
-            "(Khong phat hien o cung IDE nao - Nhan [S] de quet lai)",
-            (0x94, 0xA3, 0xB8),
-            (0xFF, 0xFF, 0xFF),
+            crate::i18n::tr("(Không phát hiện ổ cứng IDE nào - Nhấn [S] để quét lại)"),
+            crate::theme::NEUTRAL_400,
+            crate::theme::WHITE,
         );
     } else {
         for i in 0..disk_count {
@@ -1345,13 +1339,12 @@ pub fn render_disk_list(
 
     // Thanh trang thai
     let status_y = win_y + win_h - 36;
-    canvas.fill_rect(win_x + 2, status_y, win_w - 4, 34, (0xE2, 0xE8, 0xF0));
+    canvas.fill_rect(win_x + 2, status_y, win_w - 4, 34, crate::theme::NEUTRAL_200);
     canvas.draw_text(
         win_x + 14,
-        status_y + 9,
-        status_msg,
-        (0x0F, 0x17, 0x2A),
-        (0xE2, 0xE8, 0xF0),
+        status_y + 9, crate::i18n::tr(status_msg),
+        crate::theme::NEUTRAL_900,
+        crate::theme::NEUTRAL_200,
     );
 }
 
@@ -1367,14 +1360,14 @@ pub fn render_disk_partitions(
     win_w: usize,
     win_h: usize,
 ) {
-    canvas.fill_rect(win_x, win_y, win_w, win_h, (0xF4, 0xF6, 0xF8));
-    canvas.draw_border(win_x, win_y, win_w, win_h, (0x2B, 0x57, 0x9A));
+    canvas.fill_rect(win_x, win_y, win_w, win_h, crate::theme::WINDOW_BG);
+    canvas.draw_border(win_x, win_y, win_w, win_h, crate::theme::ACCENT_DARK);
 
     // Thanh tieu de
-    canvas.fill_rect(win_x, win_y, win_w, 34, (0x2B, 0x57, 0x9A));
+    canvas.fill_rect(win_x, win_y, win_w, 34, crate::theme::ACCENT_DARK);
     let mut title_buf = [0u8; 64];
     let mut cur = 0;
-    let prefix = b"O dia #";
+    let prefix = crate::i18n::tr("Ổ đĩa #").as_bytes();
     title_buf[cur..cur + prefix.len()].copy_from_slice(prefix);
     cur += prefix.len();
     if disk.index >= 10 { title_buf[cur] = b'0' + disk.index / 10; cur += 1; }
@@ -1383,36 +1376,36 @@ pub fn render_disk_partitions(
     title_buf[cur..cur + 3].copy_from_slice(b" - ");
     cur += 3;
     let model = disk.model_text();
-    let suffix = b" - Cac phan vung";
+    let suffix = crate::i18n::tr(" - Các phân vùng").as_bytes();
     let m_len = model.as_bytes().len().min(title_buf.len() - cur - suffix.len());
     title_buf[cur..cur + m_len].copy_from_slice(&model.as_bytes()[..m_len]);
     cur += m_len;
     title_buf[cur..cur + suffix.len()].copy_from_slice(suffix);
     cur += suffix.len();
-    let title = core::str::from_utf8(&title_buf[..cur]).unwrap_or("O dia");
-    canvas.draw_text(win_x + 14, win_y + 9, title, (0xFF, 0xFF, 0xFF), (0x2B, 0x57, 0x9A));
+    let title = core::str::from_utf8(&title_buf[..cur]).unwrap_or(crate::i18n::tr("Ổ đĩa"));
+    canvas.draw_text(win_x + 14, win_y + 9, title, crate::theme::WHITE, crate::theme::ACCENT_DARK);
 
     let close_x = win_x + win_w - 28;
     let close_y = win_y + 5;
-    canvas.fill_rect(close_x, close_y, 22, 22, (0xDC, 0x26, 0x26));
-    canvas.draw_text(close_x + 6, close_y + 3, "X", (0xFF, 0xFF, 0xFF), (0xDC, 0x26, 0x26));
+    canvas.fill_rect(close_x, close_y, 22, 22, crate::theme::CRITICAL);
+    canvas.draw_text(close_x + 6, close_y + 3, "X", crate::theme::WHITE, crate::theme::CRITICAL);
 
     // Thanh co so
-    canvas.fill_rect(win_x + 2, win_y + 34, win_w - 4, 34, (0xE1, 0xE6, 0xEB));
+    canvas.fill_rect(win_x + 2, win_y + 34, win_w - 4, 34, crate::theme::TOOLBAR_BG);
     let btn_y = win_y + 39;
-    draw_button(canvas, win_x + 14, btn_y, 100, "Thuoc tinh [R]");
-    draw_button(canvas, win_x + 118, btn_y, 100, "Dinh dang [F]");
-    draw_button(canvas, win_x + 222, btn_y, 95, "Xoa [D]");
-    draw_button(canvas, win_x + 321, btn_y, 100, "< O dia [Bksp]");
-    draw_button(canvas, win_x + 425, btn_y, 100, "Đóng [Esc]");
+    draw_button(canvas, win_x + 14, btn_y, 100, crate::i18n::tr("Thuộc tính [R]"));
+    draw_button(canvas, win_x + 118, btn_y, 100, crate::i18n::tr("Định dạng [F]"));
+    draw_button(canvas, win_x + 222, btn_y, 95, crate::i18n::tr("Xóa [D]"));
+    draw_button(canvas, win_x + 321, btn_y, 100, crate::i18n::tr("< Ổ đĩa [Bksp]"));
+    draw_button(canvas, win_x + 425, btn_y, 100, crate::i18n::tr("Đóng [Esc]"));
 
     // Anh o dia duoc chon (Visual Disk Map)
     let bar_x = win_x + 14;
     let bar_y = win_y + 78;
     let bar_w = win_w.saturating_sub(28);
     let bar_h = 34;
-    canvas.fill_rect(bar_x, bar_y, bar_w, bar_h, (0xCB, 0xD5, 0xE1));
-    canvas.draw_border(bar_x, bar_y, bar_w, bar_h, (0x64, 0x74, 0x8B));
+    canvas.fill_rect(bar_x, bar_y, bar_w, bar_h, crate::theme::NEUTRAL_300);
+    canvas.draw_border(bar_x, bar_y, bar_w, bar_h, crate::theme::NEUTRAL_500);
 
     let total = disk.sectors.max(1);
     let usable_px = bar_w.saturating_sub(2);
@@ -1424,9 +1417,9 @@ pub fn render_disk_partitions(
             .max(24)
             .min(usable_px as u64) as usize;
         if seg_w > 0 {
-            canvas.fill_rect(cur_px, bar_y + 1, seg_w, bar_h - 2, (0x1E, 0x3A, 0x8A));
+            canvas.fill_rect(cur_px, bar_y + 1, seg_w, bar_h - 2, crate::theme::ACCENT_DEEP);
             if seg_w >= 44 {
-                canvas.draw_text(cur_px + 6, bar_y + 8, "Boot", (0xFF, 0xFF, 0xFF), (0x1E, 0x3A, 0x8A));
+                canvas.draw_text(cur_px + 6, bar_y + 8, crate::i18n::tr("Khởi động"), crate::theme::WHITE, crate::theme::ACCENT_DEEP);
             }
             cur_px += seg_w;
         }
@@ -1445,39 +1438,39 @@ pub fn render_disk_partitions(
                 continue;
             }
             let (seg_color, short_lbl) = if p.start < page.boot_sectors {
-                ((0xDC, 0x26, 0x26), "Xung dot")
+                (crate::theme::CRITICAL, crate::i18n::tr("Xung đột"))
             } else if p.existing_fat32 {
-                ((0x0D, 0x94, 0x88), "FAT32")
+                (crate::theme::TEAL_600, "FAT32")
             } else if p.part_type == 0x0c {
-                ((0x02, 0x84, 0xC7), "FAT32*")
+                (crate::theme::ACCENT_MID, "FAT32*")
             } else {
-                ((0xD9, 0x77, 0x06), "Khac")
+                (crate::theme::CAUTION_DARK, crate::i18n::tr("Khác"))
             };
             canvas.fill_rect(cur_px, bar_y + 1, seg_w, bar_h - 2, seg_color);
             if page.page_start + i == selected_part {
-                canvas.draw_border(cur_px, bar_y + 1, seg_w, bar_h - 2, (0xFD, 0xE0, 0x47));
+                canvas.draw_border(cur_px, bar_y + 1, seg_w, bar_h - 2, crate::theme::YELLOW_300);
             } else if cur_px + seg_w < bar_x + 1 + usable_px {
-                canvas.fill_rect(cur_px + seg_w - 1, bar_y + 1, 1, bar_h - 2, (0xFF, 0xFF, 0xFF));
+                canvas.fill_rect(cur_px + seg_w - 1, bar_y + 1, 1, bar_h - 2, crate::theme::WHITE);
             }
             if seg_w >= 54 {
-                canvas.draw_text(cur_px + 6, bar_y + 8, short_lbl, (0xFF, 0xFF, 0xFF), seg_color);
+                canvas.draw_text(cur_px + 6, bar_y + 8, short_lbl, crate::theme::WHITE, seg_color);
             }
             cur_px += seg_w;
         }
     } else if part_count > 0 {
         let rem_px = (bar_x + 1 + usable_px).saturating_sub(cur_px);
         let used_px = ((page.used_sectors * rem_px as u64) / total).clamp(64, rem_px as u64) as usize;
-        canvas.fill_rect(cur_px, bar_y + 1, used_px, bar_h - 2, (0x0D, 0x94, 0x88));
+        canvas.fill_rect(cur_px, bar_y + 1, used_px, bar_h - 2, crate::theme::TEAL_600);
         let mut bar_lbl = [0u8; 48];
         let mut bl = 0;
         write_usize_ascii(part_count, &mut bar_lbl, &mut bl);
-        let tag = b" phan vung (PgUp/PgDn)";
+        let tag = crate::i18n::tr(" phân vùng (PgUp/PgDn)").as_bytes();
         let cp = tag.len().min(bar_lbl.len() - bl);
         bar_lbl[bl..bl + cp].copy_from_slice(&tag[..cp]);
         bl += cp;
         if used_px >= 160 {
             if let Ok(s) = core::str::from_utf8(&bar_lbl[..bl]) {
-                canvas.draw_text(cur_px + 8, bar_y + 8, s, (0xFF, 0xFF, 0xFF), (0x0D, 0x94, 0x88));
+                canvas.draw_text(cur_px + 8, bar_y + 8, s, crate::theme::WHITE, crate::theme::TEAL_600);
             }
         }
     }
@@ -1488,19 +1481,19 @@ pub fn render_disk_partitions(
     let list_w = win_w - 28;
     // Height is relative to the window, independent of its desktop position.
     let list_h = win_h.saturating_sub(128 + 50);
-    canvas.fill_rect(list_x, list_y, list_w, list_h, (0xFF, 0xFF, 0xFF));
-    canvas.draw_border(list_x, list_y, list_w, list_h, (0xCB, 0xD5, 0xE1));
+    canvas.fill_rect(list_x, list_y, list_w, list_h, crate::theme::WHITE);
+    canvas.draw_border(list_x, list_y, list_w, list_h, crate::theme::NEUTRAL_300);
 
     // Header cot
     let rows = disk_partition_rows(win_h);
-    canvas.fill_rect(list_x + 1, list_y + 1, list_w - 2, 26, (0xE2, 0xE8, 0xF0));
+    canvas.fill_rect(list_x + 1, list_y + 1, list_w - 2, 26, crate::theme::NEUTRAL_200);
     let mut hdr_buf = [0u8; 64];
     let mut hl = 0;
-    let hprefix = b"Ten phan vung (";
+    let hprefix = crate::i18n::tr("Tên phân vùng (").as_bytes();
     hdr_buf[..hprefix.len()].copy_from_slice(hprefix);
     hl += hprefix.len();
     write_usize_ascii(part_count, &mut hdr_buf, &mut hl);
-    let hmid = b" PV - Trang ";
+    let hmid = crate::i18n::tr(" PV - Trang ").as_bytes();
     hdr_buf[hl..hl + hmid.len()].copy_from_slice(hmid);
     hl += hmid.len();
     write_usize_ascii(page.page_start / rows + 1, &mut hdr_buf, &mut hl);
@@ -1509,19 +1502,19 @@ pub fn render_disk_partitions(
     write_usize_ascii(part_count.div_ceil(rows).max(1), &mut hdr_buf, &mut hl);
     hdr_buf[hl] = b')';
     hl += 1;
-    let hdr_text = core::str::from_utf8(&hdr_buf[..hl]).unwrap_or("Ten phan vung");
-    canvas.draw_text(list_x + 12, list_y + 5, hdr_text, (0x0F, 0x17, 0x2A), (0xE2, 0xE8, 0xF0));
-    canvas.draw_text(list_x + list_w - 300, list_y + 5, "Loai", (0x0F, 0x17, 0x2A), (0xE2, 0xE8, 0xF0));
-    canvas.draw_text(list_x + list_w - 200, list_y + 5, "Dung luong", (0x0F, 0x17, 0x2A), (0xE2, 0xE8, 0xF0));
-    canvas.draw_text(list_x + list_w - 100, list_y + 5, "Trang thai", (0x0F, 0x17, 0x2A), (0xE2, 0xE8, 0xF0));
+    let hdr_text = core::str::from_utf8(&hdr_buf[..hl]).unwrap_or(crate::i18n::tr("Tên phân vùng"));
+    canvas.draw_text(list_x + 12, list_y + 5, hdr_text, crate::theme::NEUTRAL_900, crate::theme::NEUTRAL_200);
+    canvas.draw_text(list_x + list_w - 300, list_y + 5, crate::i18n::tr("Loại"), crate::theme::NEUTRAL_900, crate::theme::NEUTRAL_200);
+    canvas.draw_text(list_x + list_w - 200, list_y + 5, crate::i18n::tr("Dung lượng"), crate::theme::NEUTRAL_900, crate::theme::NEUTRAL_200);
+    canvas.draw_text(list_x + list_w - 100, list_y + 5, crate::i18n::tr("Trạng thái"), crate::theme::NEUTRAL_900, crate::theme::NEUTRAL_200);
 
     if part_count == 0 {
         canvas.draw_text(
             list_x + 20,
             list_y + 44,
-            "(O dia chua co phan vung nao)",
-            (0x94, 0xA3, 0xB8),
-            (0xFF, 0xFF, 0xFF),
+            crate::i18n::tr("(Ổ đĩa chưa có phân vùng nào)"),
+            crate::theme::NEUTRAL_400,
+            crate::theme::WHITE,
         );
     } else {
         for i in 0..page.len {
@@ -1554,13 +1547,13 @@ pub fn render_disk_partitions(
 
     // Thanh trang thai
     let status_y = win_y + win_h - 36;
-    canvas.fill_rect(win_x + 2, status_y, win_w - 4, 34, (0xE2, 0xE8, 0xF0));
+    canvas.fill_rect(win_x + 2, status_y, win_w - 4, 34, crate::theme::NEUTRAL_200);
     canvas.draw_text(
         win_x + 14,
         status_y + 9,
-        "Enter/Xem: Thuoc tinh phan vung   |   Nut phai: Menu chuc nang   |   Backspace: Quay lai danh sach o dia",
-        (0x0F, 0x17, 0x2A),
-        (0xE2, 0xE8, 0xF0),
+        crate::i18n::tr("Enter/Xem: Thuộc tính phân vùng   |   Nút phải: Menu chức năng   |   Backspace: Quay lại danh sách ổ đĩa"),
+        crate::theme::NEUTRAL_900,
+        crate::theme::NEUTRAL_200,
     );
 }
 
@@ -1758,7 +1751,7 @@ impl core::fmt::Write for PropertiesLine {
 
 /// Format a validated filesystem timestamp, retaining unknown dates as unknown.
 fn format_ts(seconds: u64, buf: &mut [u8; 32]) -> &str {
-    if seconds == 0 { return "Chưa có thông tin"; }
+    if seconds == 0 { return crate::i18n::tr("Chưa có thông tin"); }
     let (year, month, day, hour, minute, second) = crate::timestamp::calendar(seconds);
     let values = [day as u16, month as u16, year, hour as u16, minute as u16, second as u16];
     let mut pos = 0;
@@ -1843,7 +1836,7 @@ impl EasyExplorer {
             mode: AppMode::Normal,
             input_buf: [0u8; MAX_NAME_LEN],
             input_len: 0,
-            status_msg: "Bam dup / Enter: Mo FAT32   |   R: Phan vung   |   Backspace: RAM",
+            status_msg: "Nhấp đúp / Enter: Mở FAT32   |   R: Phân vùng   |   Backspace: RAM",
             win_x,
             win_y,
             win_w,
@@ -1900,9 +1893,9 @@ impl EasyExplorer {
             self.selected_disk = disk_count - 1;
         }
         if disk_count == 0 {
-            self.status_msg = "Khong phat hien o cung IDE/SATA nao.";
+            self.status_msg = "Không phát hiện ổ cứng IDE/SATA nào.";
         } else {
-            self.status_msg = "Da quet lai cac o dia.";
+            self.status_msg = "Đã quét lại các ổ đĩa.";
         }
     }
 
@@ -1934,13 +1927,13 @@ impl EasyExplorer {
                     if clamped_start != page_start {
                         if let Ok(reloaded) = stream_disk_partition_page(&mut disk, clamped_start, rows) {
                             self.current_part_page = Some(reloaded);
-                            self.status_msg = "Da doc bang phan vung.";
+                            self.status_msg = "Đã đọc bảng phân vùng.";
                             return;
                         }
                     }
                 }
                 self.current_part_page = Some(page);
-                self.status_msg = "Da doc bang phan vung.";
+                self.status_msg = "Đã đọc bảng phân vùng.";
             }
             Err(err) => {
                 self.current_part_page = None;
@@ -1979,13 +1972,13 @@ impl EasyExplorer {
         self.selected_idx = 0;
         self.list_start = 0;
         self.address.close();
-        self.status_msg = "Da mo thu muc.";
+        self.status_msg = "Đã mở thư mục.";
     }
 
     fn follow_address(&mut self,fs:&mut Vfs)->Result<(),&'static str>{
         let path=self.address.text();
         if let Some(after)=path.strip_prefix('<'){
-            let end=after.find('>').ok_or("Duong dan o dia phai co dang <A1>/thu muc.")?;
+            let end=after.find('>').ok_or("Đường dẫn ổ đĩa phải có dạng <A1>/thư mục.")?;
             let prefix=&path[..end+2];
             if fs.mounted_root(prefix).is_none(){
                 let code=crate::partitions::Code::parse(&after[..end])?;
@@ -1994,7 +1987,7 @@ impl EasyExplorer {
             }
         }
         let directory=fs.lookup_path(self.current_dir,path)?;
-        if !fs.stat(directory)?.is_dir{return Err("Duong dan tro den tap tin, khong phai thu muc.");}
+        if !fs.stat(directory)?.is_dir{return Err("Đường dẫn trỏ đến tệp, không phải thư mục.");}
         self.enter_directory(directory,fs);
         crate::serial_println!("[PATH] navigated node={}",directory);
         Ok(())
@@ -2008,7 +2001,7 @@ impl EasyExplorer {
 
     fn begin_rename(&mut self,target:NodeId,fs:&Vfs){
         match fs.stat(target){
-            Ok(meta)=>{self.mode=AppMode::Renaming;self.input_buf.fill(0);let name=meta.name.text();self.input_buf[..name.len()].copy_from_slice(name.as_bytes());self.input_len=name.len();self.status_msg="Dang doi ten...";},
+            Ok(meta)=>{self.mode=AppMode::Renaming;self.input_buf.fill(0);let name=meta.name.text();self.input_buf[..name.len()].copy_from_slice(name.as_bytes());self.input_len=name.len();self.status_msg="Đang đổi tên...";},
             Err(err)=>self.status_msg=err,
         }
     }
@@ -2020,7 +2013,7 @@ impl EasyExplorer {
         let n = crate::netwire::copy_computer_name(&mut tmp).min(MAX_NAME_LEN - 1);
         self.input_buf[..n].copy_from_slice(&tmp[..n]);
         self.input_len = n;
-        self.status_msg = "Nhap ten may tinh moi (Enter = Luu, Esc = Huy)...";
+        self.status_msg = "Nhập tên máy tính mới (Enter = Lưu, Esc = Hủy)...";
     }
     pub(crate) fn begin_rename_computer_pub(&mut self) {
         self.begin_rename_computer();
@@ -2030,7 +2023,7 @@ impl EasyExplorer {
         if fs.is_root(self.current_dir) {
             self.view_type = ExplorerView::Disks;
             self.last_disk_click = None;
-            self.status_msg = "Bam dup / Enter: Mo FAT32   |   R: Phan vung";
+            self.status_msg = "Nhấp đúp / Enter: Mở FAT32   |   R: Phân vùng";
         } else {
             match fs.parent(self.current_dir){Ok(parent)=>self.enter_directory(parent,fs),Err(err)=>self.status_msg=err}
         }
@@ -2039,7 +2032,7 @@ impl EasyExplorer {
     fn mount_drive(fs: &mut Vfs, drive: Drive) -> Result<NodeId, &'static str> {
         let mut label = [0; crate::partitions::CODE_LEN + 2];
         let len = drive.code.label(&mut label);
-        let label = core::str::from_utf8(&label[..len]).map_err(|_| "Ma o dia khong hop le.")?;
+        let label = core::str::from_utf8(&label[..len]).map_err(|_| "Mã ổ đĩa không hợp lệ.")?;
         fs.mount_fat32(
             drive.disk,
             drive.partition.start,
@@ -2053,7 +2046,7 @@ impl EasyExplorer {
             Ok(root) => {
                 self.enter_directory(root, fs);
                 self.view_type = ExplorerView::Files;
-                self.status_msg = "FAT32: N tao thu muc, F tao file, Ctrl+S luu xuong dia.";
+                self.status_msg = "FAT32: N tạo thư mục, F tạo tệp, Ctrl+S lưu xuống đĩa.";
             }
             Err(err) => {
                 self.status_msg = err;
@@ -2067,7 +2060,7 @@ impl EasyExplorer {
         if let Some(drive) = self.drives.selected_drive() {
             self.open_drive(drive, fs);
         } else {
-            self.status_msg = "Chua chon o dia FAT32.";
+            self.status_msg = "Chưa chọn ổ đĩa FAT32.";
         }
     }
 
@@ -2082,7 +2075,7 @@ impl EasyExplorer {
         self.mode = AppMode::Normal;
         self.address.close();
         self.input_len = 0;
-        self.status_msg = "Thu muc da bi xoa/thay the. Da quay ve Root.";
+        self.status_msg = "Thư mục đã bị xóa/thay thế. Đã quay về Gốc.";
         true
     }
 
@@ -2320,7 +2313,7 @@ impl EasyExplorer {
                     match notepad.handle_mouse_click(mx, my, fs) {
                         NotepadAction::Close => {
                             self.notepad = None;
-                            self.status_msg = "Da dong Easy Notepad, quay lai Easy Explorer.";
+                            self.status_msg = "Đã đóng Ghi chú, quay lại Trình quản lý tệp.";
                             *need_window_redraw = true;
                         }
                         NotepadAction::RedrawFullWindow => {
@@ -2336,7 +2329,7 @@ impl EasyExplorer {
                     match notepad.handle_key(key, fs) {
                         NotepadAction::Close => {
                             self.notepad = None;
-                            self.status_msg = "Da dong Easy Notepad, quay lai Easy Explorer.";
+                            self.status_msg = "Đã đóng Ghi chú, quay lại Trình quản lý tệp.";
                             *need_window_redraw = true;
                         }
                         NotepadAction::RedrawFullWindow => {
@@ -2402,7 +2395,7 @@ impl EasyExplorer {
                     if let Some(idx) = peer {
                         self.selected_peer = idx as usize;
                     }
-                    self.status_msg = "Bam dup / Enter: Mo may tinh xem thu muc share  |  S: Quet lai  |  N: Doi ten";
+                    self.status_msg = "Nhấp đúp / Enter: Mở máy tính xem thư mục chia sẻ  |  S: Quét lại  |  N: Đổi tên";
                     *need_window_redraw = true;
                     return;
                 },
@@ -2424,7 +2417,7 @@ impl EasyExplorer {
                     if let Some(drive) = dref.to_drive(&self.drives) {
                         self.open_drive(drive, fs);
                     } else {
-                        self.status_msg = "Khong tim thay o dia.";
+                        self.status_msg = "Không tìm thấy ổ đĩa.";
                     }
                     *need_window_redraw = true; return;
                 },
@@ -2438,7 +2431,7 @@ impl EasyExplorer {
                             }
                         }
                     } else {
-                        self.status_msg = "Khong tim thay o dia.";
+                        self.status_msg = "Không tìm thấy ổ đĩa.";
                     }
                     *need_window_redraw = true; return;
                 },
@@ -2446,7 +2439,7 @@ impl EasyExplorer {
                     if let Some(drive) = dref.to_drive(&self.drives) {
                         self.open_drive_menu(drive, mx, my);
                     } else {
-                        self.status_msg = "Khong tim thay o dia.";
+                        self.status_msg = "Không tìm thấy ổ đĩa.";
                     }
                     *need_window_redraw = true; return;
                 },
@@ -2633,7 +2626,7 @@ impl EasyExplorer {
                                 self.mode = AppMode::CreatingFolder;
                                 self.input_buf = [0; MAX_NAME_LEN];
                                 self.input_len = 0;
-                                self.status_msg = "Dang nhap ten thu muc moi...";
+                                self.status_msg = "Đang nhập tên thư mục mới...";
                                 *need_window_redraw = true;
                                 return;
                             }
@@ -2644,7 +2637,7 @@ impl EasyExplorer {
                                 let def_name = b"note.txt";
                                 self.input_buf[..def_name.len()].copy_from_slice(def_name);
                                 self.input_len = def_name.len();
-                                self.status_msg = "Dang nhap ten file van ban (.txt)...";
+                                self.status_msg = "Đang nhập tên tệp văn bản (.txt)...";
                                 *need_window_redraw = true;
                                 return;
                             }
@@ -2662,7 +2655,7 @@ impl EasyExplorer {
                                 if children_count > 0 {
                                     let target = children[self.selected_idx];
                                     self.status_msg = match fs.delete_node(target) {
-                                        Ok(()) => "Da xoa thanh cong!",
+                                        Ok(()) => "Đã xóa thành công!",
                                         Err(err) => err,
                                     };
                                     *need_window_redraw = true;
@@ -2720,9 +2713,9 @@ impl EasyExplorer {
                                     self.selected_idx = clicked_row;
                                     let target = children[clicked_row];
                                     if fs.stat(target).is_ok_and(|m|m.is_dir) {
-                                        self.status_msg = "Da chon thu muc. Click them lan nua de mo!";
+                                        self.status_msg = "Đã chọn thư mục. Nhấp thêm lần nữa để mở!";
                                     } else {
-                                        self.status_msg = "Da chon file .txt. Click them lan nua de mo Notepad!";
+                                        self.status_msg = "Đã chọn tệp .txt. Nhấp thêm lần nữa để mở Ghi chú!";
                                     }
                                 }
                                 *need_window_redraw = true;
@@ -2785,7 +2778,7 @@ impl EasyExplorer {
                             self.mode = AppMode::CreatingFolder;
                             self.input_buf = [0; MAX_NAME_LEN];
                             self.input_len = 0;
-                            self.status_msg = "Dang nhap ten thu muc moi...";
+                            self.status_msg = "Đang nhập tên thư mục mới...";
                             *need_window_redraw = true;
                         }
                         KeyEvent::Char('f') | KeyEvent::Char('F') => {
@@ -2794,7 +2787,7 @@ impl EasyExplorer {
                             let def_name = b"note.txt";
                             self.input_buf[..def_name.len()].copy_from_slice(def_name);
                             self.input_len = def_name.len();
-                            self.status_msg = "Dang nhap ten file van ban (.txt)...";
+                            self.status_msg = "Đang nhập tên tệp văn bản (.txt)...";
                             *need_window_redraw = true;
                         }
                         KeyEvent::Char('r') | KeyEvent::Char('R') => {
@@ -2808,7 +2801,7 @@ impl EasyExplorer {
                             if children_count > 0 {
                                 let target = children[self.selected_idx];
                                 self.status_msg = match fs.delete_node(target) {
-                                    Ok(()) => "Da xoa thanh cong!",
+                                    Ok(()) => "Đã xóa thành công!",
                                     Err(err) => err,
                                 };
                                 *need_window_redraw = true;
@@ -2836,7 +2829,7 @@ impl EasyExplorer {
                                 match self.mode {
                                     AppMode::CreatingFolder => {
                                         if fs.create_folder(self.current_dir, name_str).is_none() {
-                                            self.status_msg = fs.last_error.unwrap_or("Khong tao duoc thu muc.");
+                                            self.status_msg = fs.last_error.unwrap_or("Không tạo được thư mục.");
                                             *need_window_redraw = true;
                                             return;
                                         }
@@ -2844,11 +2837,11 @@ impl EasyExplorer {
                                     }
                                     AppMode::CreatingFile => {
                                         if fs.create_file(self.current_dir, name_str, b"").is_none() {
-                                            self.status_msg = fs.last_error.unwrap_or("Khong tao duoc tap tin.");
+                                            self.status_msg = fs.last_error.unwrap_or("Không tạo được tệp.");
                                             *need_window_redraw = true;
                                             return;
                                         }
-                                        self.status_msg = "Da tao file van ban moi thanh cong!";
+                                        self.status_msg = "Đã tạo tệp văn bản mới thành công!";
                                     }
                                     AppMode::Renaming => {
                                         if children_count > 0 {
@@ -2865,7 +2858,7 @@ impl EasyExplorer {
                                         match crate::netwire::set_computer_name(name_str) {
                                             Ok(()) => {
                                                 crate::network::bump_generation();
-                                                self.status_msg = "Da doi ten may tinh thanh cong!";
+                                                self.status_msg = "Đã đổi tên máy tính thành công!";
                                             }
                                             Err(err) => {
                                                 self.status_msg = err;
@@ -2974,20 +2967,20 @@ impl EasyExplorer {
             if let Some((mx, my, has_item, sel_row)) = self.item_menu {
                 const EW: usize = 198;
                 const EH: usize = 181;
-                canvas.fill_rect(mx + 4, my + 4, EW, EH, (0x0A, 0x10, 0x18));
-                canvas.fill_rect(mx, my, EW, EH, (0xFF, 0xFF, 0xFF));
-                canvas.draw_border(mx, my, EW, EH, (0x25, 0x63, 0xEB));
+                canvas.fill_rect(mx + 4, my + 4, EW, EH, crate::theme::SHADOW);
+                canvas.fill_rect(mx, my, EW, EH, crate::theme::WHITE);
+                canvas.draw_border(mx, my, EW, EH, crate::theme::ACCENT);
                 let labels = if has_item {
-                    ["Mo [Enter]", "Doi ten [R]", "Xoa [D]", "Thuộc tính", "+ Tao File [F]"]
+                    [crate::i18n::tr("Mở [Enter]"), crate::i18n::tr("Đổi tên [R]"), crate::i18n::tr("Xóa [D]"), crate::i18n::tr("Thuộc tính"), crate::i18n::tr("+ Tạo tệp [F]")]
                 } else {
-                    ["+ Thu muc [N]", "+ File moi [F]", "< Thu muc cha", "Thuộc tính", "Lam moi"]
+                    [crate::i18n::tr("+ Thư mục [N]"), crate::i18n::tr("+ Tệp mới [F]"), crate::i18n::tr("< Thư mục cha"), crate::i18n::tr("Thuộc tính"), crate::i18n::tr("Làm mới")]
                 };
                 for (r, text) in labels.iter().enumerate() {
                     let ry = my + 8 + r * 33;
                     let (bg, fg) = if r == sel_row {
-                        ((0x25, 0x63, 0xEB), (0xFF, 0xFF, 0xFF))
+                        (crate::theme::ACCENT, crate::theme::WHITE)
                     } else {
-                        ((0xFF, 0xFF, 0xFF), (0x0F, 0x17, 0x2A))
+                        (crate::theme::WHITE, crate::theme::NEUTRAL_900)
                     };
                     canvas.fill_rect(mx + 4, ry, EW - 8, 30, bg);
                     canvas.draw_text(mx + 14, ry + 6, text, fg, bg);
@@ -2998,16 +2991,16 @@ impl EasyExplorer {
         if let Some((mx, my, _, sel_row)) = self.drive_menu {
             const DW: usize = 214;
             const DH: usize = 115;
-            canvas.fill_rect(mx + 4, my + 4, DW, DH, (0x0A, 0x10, 0x18));
-            canvas.fill_rect(mx, my, DW, DH, (0xFF, 0xFF, 0xFF));
-            canvas.draw_border(mx, my, DW, DH, (0x25, 0x63, 0xEB));
-            let labels = ["Mo [Enter]", "Phan vung o cung [R]", "Thuộc tính"];
+            canvas.fill_rect(mx + 4, my + 4, DW, DH, crate::theme::SHADOW);
+            canvas.fill_rect(mx, my, DW, DH, crate::theme::WHITE);
+            canvas.draw_border(mx, my, DW, DH, crate::theme::ACCENT);
+            let labels = [crate::i18n::tr("Mở [Enter]"), crate::i18n::tr("Phân vùng ổ cứng [R]"), crate::i18n::tr("Thuộc tính")];
             for (r, text) in labels.iter().enumerate() {
                 let ry = my + 8 + r * 33;
                 let (bg, fg) = if r == sel_row {
-                    ((0x25, 0x63, 0xEB), (0xFF, 0xFF, 0xFF))
+                    (crate::theme::ACCENT, crate::theme::WHITE)
                 } else {
-                    ((0xFF, 0xFF, 0xFF), (0x0F, 0x17, 0x2A))
+                    (crate::theme::WHITE, crate::theme::NEUTRAL_900)
                 };
                 canvas.fill_rect(mx + 4, ry, DW - 8, 30, bg);
                 canvas.draw_text(mx + 14, ry + 6, text, fg, bg);
@@ -3016,21 +3009,21 @@ impl EasyExplorer {
         if let Some((mx, my, target, sel_row)) = self.net_menu {
             const NW: usize = 214;
             const NH: usize = 115;
-            canvas.fill_rect(mx + 4, my + 4, NW, NH, (0x0A, 0x10, 0x18));
-            canvas.fill_rect(mx, my, NW, NH, (0xFF, 0xFF, 0xFF));
-            canvas.draw_border(mx, my, NW, NH, (0x25, 0x63, 0xEB));
+            canvas.fill_rect(mx + 4, my + 4, NW, NH, crate::theme::SHADOW);
+            canvas.fill_rect(mx, my, NW, NH, crate::theme::WHITE);
+            canvas.draw_border(mx, my, NW, NH, crate::theme::ACCENT);
             let labels = match target {
-                NetMenuTarget::Computer(_) => ["Mo chia se [Enter]", "Quet lai LAN [S]", "Thuộc tính"],
-                NetMenuTarget::Share(_) => ["Mo [Enter]", "Tai khoan [L]", "Thuộc tính"],
-                NetMenuTarget::Entry(_) => ["Mo [Enter]", "Tai lai [S]", "Thuộc tính"],
-                NetMenuTarget::CurrentFolder => ["Tai lai [S]", "< Lui [Bksp]", "Thuộc tính"],
+                NetMenuTarget::Computer(_) => [crate::i18n::tr("Mở chia sẻ [Enter]"), crate::i18n::tr("Quét lại LAN [S]"), crate::i18n::tr("Thuộc tính")],
+                NetMenuTarget::Share(_) => [crate::i18n::tr("Mở [Enter]"), crate::i18n::tr("Tài khoản [L]"), crate::i18n::tr("Thuộc tính")],
+                NetMenuTarget::Entry(_) => [crate::i18n::tr("Mở [Enter]"), crate::i18n::tr("Tải lại [S]"), crate::i18n::tr("Thuộc tính")],
+                NetMenuTarget::CurrentFolder => [crate::i18n::tr("Tải lại [S]"), crate::i18n::tr("< Lùi [Bksp]"), crate::i18n::tr("Thuộc tính")],
             };
             for (r, text) in labels.iter().enumerate() {
                 let ry = my + 8 + r * 33;
                 let (bg, fg) = if r == sel_row {
-                    ((0x25, 0x63, 0xEB), (0xFF, 0xFF, 0xFF))
+                    (crate::theme::ACCENT, crate::theme::WHITE)
                 } else {
-                    ((0xFF, 0xFF, 0xFF), (0x0F, 0x17, 0x2A))
+                    (crate::theme::WHITE, crate::theme::NEUTRAL_900)
                 };
                 canvas.fill_rect(mx + 4, ry, NW - 8, 30, bg);
                 canvas.draw_text(mx + 14, ry + 6, text, fg, bg);
@@ -3166,11 +3159,11 @@ impl EasyExplorer {
                     ExplorerView::DiskPartitions { .. } => {
                         self.view_type = ExplorerView::Disks;
                         *need_window_redraw = true;
-                        self.status_msg = "Da quay lai danh sach o dia.";
+                        self.status_msg = "Đã quay lại danh sách ổ đĩa.";
                     }
                     ExplorerView::Disks => {
                         self.view_type = ExplorerView::Files;
-                        self.status_msg = "Da quay lai he thong tap tin RAM.";
+                        self.status_msg = "Đã quay lại hệ thống tệp RAM.";
                         *need_window_redraw = true;
                     }
                     ExplorerView::Files => {}
@@ -3253,7 +3246,7 @@ impl EasyExplorer {
                     ExplorerView::DiskPartitions { disk_idx: _ } => {
                         if let Some(page) = self.current_part_page.as_ref() {
                             if self.selected_partition < page.total {
-                                self.status_msg = "Da chon phan vung - Nhan R de tai lai.";
+                                self.status_msg = "Đã chọn phân vùng - Nhấn R để tải lại.";
                                 *need_window_redraw = true;
                             }
                         }
@@ -3283,7 +3276,7 @@ impl EasyExplorer {
                         let start = self.selected_partition / rows * rows;
                         self.load_partition_page_at(disk_idx, start);
                         *need_window_redraw = true;
-                        self.status_msg = "Da tai lai bang phan vung.";
+                        self.status_msg = "Đã tải lại bảng phân vùng.";
                     }
                     ExplorerView::Files => {}
                 }
@@ -3310,7 +3303,7 @@ impl EasyExplorer {
                             // Nut [He thong RAM]
                             if (self.win_x + 341..self.win_x + 436).contains(&mx) {
                                 self.view_type = ExplorerView::Files;
-                                self.status_msg = "Da quay lai he thong tap tin RAM.";
+                                self.status_msg = "Đã quay lại hệ thống tệp RAM.";
                                 *need_window_redraw = true;
                                 return;
                             }
@@ -3412,13 +3405,13 @@ impl EasyExplorer {
                             if row < self.disk_count {
                                 self.selected_disk = row;
                                 self.disk_details_open = true;
-                                self.status_msg = "Thuoc tinh o dia.";
+                                self.status_msg = "Thuộc tính ổ đĩa.";
                                 *need_window_redraw = true;
                                 return;
                             }
                         }
                         if self.disk_count > 0 {
-                            self.status_msg = "O dia da chon - Nhan Enter de xem phan vung.";
+                            self.status_msg = "Ổ đĩa đã chọn - Nhấn Enter để xem phân vùng.";
                             *need_window_redraw = true;
                         }
                     }
@@ -3428,9 +3421,9 @@ impl EasyExplorer {
                             if offset < page.len {
                                 let p = page.items[offset];
                                 self.status_msg = if p.existing_fat32 {
-                                    "Phan vung FAT32 - Da dinh dang"
+                                    "Phân vùng FAT32 - Đã định dạng"
                                 } else {
-                                    "Phan vung - Chua dinh dang"
+                                    "Phân vùng - Chưa định dạng"
                                 };
                                 *need_window_redraw = true;
                             }
@@ -3468,7 +3461,7 @@ impl EasyExplorer {
                 2 if children_count > 0 => {
                     let target = children[self.selected_idx];
                     self.status_msg = match fs.delete_node(target) {
-                        Ok(()) => "Da xoa thanh cong!",
+                        Ok(()) => "Đã xóa thành công!",
                         Err(err) => err,
                     };
                 }
@@ -3482,7 +3475,7 @@ impl EasyExplorer {
                     let def_name = b"note.txt";
                     self.input_buf[..def_name.len()].copy_from_slice(def_name);
                     self.input_len = def_name.len();
-                    self.status_msg = "Dang nhap ten file van ban (.txt)...";
+                    self.status_msg = "Đang nhập tên tệp văn bản (.txt)...";
                 }
                 _ => {}
             }
@@ -3492,7 +3485,7 @@ impl EasyExplorer {
                     self.mode = AppMode::CreatingFolder;
                     self.input_buf = [0; MAX_NAME_LEN];
                     self.input_len = 0;
-                    self.status_msg = "Dang nhap ten thu muc moi...";
+                    self.status_msg = "Đang nhập tên thư mục mới...";
                 }
                 1 => {
                     self.mode = AppMode::CreatingFile;
@@ -3500,7 +3493,7 @@ impl EasyExplorer {
                     let def_name = b"note.txt";
                     self.input_buf[..def_name.len()].copy_from_slice(def_name);
                     self.input_len = def_name.len();
-                    self.status_msg = "Dang nhap ten file van ban (.txt)...";
+                    self.status_msg = "Đang nhập tên tệp văn bản (.txt)...";
                 }
                 2 => self.go_parent(fs),
                 3 => {
@@ -3515,7 +3508,7 @@ impl EasyExplorer {
                     self.open_properties(self.current_dir, fs);
                 }
                 _ => {
-                    self.status_msg = "Da lam moi danh sach.";
+                    self.status_msg = "Đã làm mới danh sách.";
                 }
             }
         }
@@ -3602,7 +3595,7 @@ impl EasyExplorer {
             created,
             space,
         });
-        self.status_msg = "Dang xem thuoc tinh o dia.";
+        self.status_msg = "Đang xem thuộc tính ổ đĩa.";
     }
 
     fn properties_rect(&self) -> (usize, usize, usize, usize) {
@@ -3817,71 +3810,71 @@ impl EasyExplorer {
             return;
         };
         let (x, y, w, h) = self.properties_rect();
-        let panel = (0x0F, 0x1E, 0x34);
-        let white = (0xFF, 0xFF, 0xFF);
-        let bg = (0xF8, 0xFA, 0xFC);
-        let ink = (0x0F, 0x17, 0x2A);
-        let sub = (0x47, 0x55, 0x69);
+        let panel = crate::theme::FLYOUT_BG;
+        let white = crate::theme::WHITE;
+        let bg = crate::theme::NEUTRAL_50;
+        let ink = crate::theme::NEUTRAL_900;
+        let sub = crate::theme::NEUTRAL_600;
         let val_x = x + 156;
         let val_w = w.saturating_sub(174);
 
-        canvas.fill_rect(x + 4, y + 4, w, h, (0x0A, 0x10, 0x18));
+        canvas.fill_rect(x + 4, y + 4, w, h, crate::theme::SHADOW);
         canvas.fill_rect(x, y, w, h, bg);
-        canvas.draw_border(x, y, w, h, (0x25, 0x63, 0xEB));
+        canvas.draw_border(x, y, w, h, crate::theme::ACCENT);
         canvas.fill_rect(x + 2, y + 2, w - 4, 34, panel);
 
         let title = match np {
-            NetItemProperties::Computer { .. } => "Thuoc tinh may tinh LAN",
-            NetItemProperties::Share { .. } => "Thuoc tinh chia se mang (SMB2)",
+            NetItemProperties::Computer { .. } => crate::i18n::tr("Thuộc tính máy tính LAN"),
+            NetItemProperties::Share { .. } => crate::i18n::tr("Thuộc tính chia sẻ mạng (SMB2)"),
             NetItemProperties::Entry { entry, .. } => {
                 if entry.is_dir {
-                    "Thuoc tinh thu muc mang"
+                    crate::i18n::tr("Thuộc tính thư mục mạng")
                 } else {
-                    "Thuoc tinh tap tin mang"
+                    crate::i18n::tr("Thuộc tính tệp mạng")
                 }
             }
-            NetItemProperties::CurrentFolder { .. } => "Thuoc tinh thu muc mang",
+            NetItemProperties::CurrentFolder { .. } => crate::i18n::tr("Thuộc tính thư mục mạng"),
         };
         canvas.draw_text(x + 14, y + 9, title, white, panel);
-        canvas.fill_rect(x + w - 30, y + 5, 24, 24, (0xDC, 0x26, 0x26));
-        canvas.draw_text(x + w - 22, y + 8, "X", white, (0xDC, 0x26, 0x26));
+        canvas.fill_rect(x + w - 30, y + 5, 24, 24, crate::theme::CRITICAL);
+        canvas.draw_text(x + w - 22, y + 8, "X", white, crate::theme::CRITICAL);
 
         match np {
             NetItemProperties::Computer { name, name_len, ip } => {
                 let nstr = core::str::from_utf8(&name[..*name_len]).unwrap_or("LAN-PC");
-                canvas.fill_rect(x + 18, y + 50, 22, 15, (0x02, 0x84, 0xC7));
-                canvas.fill_rect(x + 20, y + 52, 18, 11, (0xE0, 0xF2, 0xFE));
-                canvas.fill_rect(x + 25, y + 66, 8, 3, (0x64, 0x74, 0x8B));
+                canvas.fill_rect(x + 18, y + 50, 22, 15, crate::theme::ACCENT_MID);
+                canvas.fill_rect(x + 20, y + 52, 18, 11, crate::theme::ACCENT_TINT);
+                canvas.fill_rect(x + 25, y + 66, 8, 3, crate::theme::NEUTRAL_500);
                 let mut line = PropertiesLine::new();
                 let _ = write!(line, "[{}]", nstr);
                 canvas.draw_text_clipped(x + 50, y + 51, line.as_str(), ink, bg, w.saturating_sub(68));
-                canvas.fill_rect(x + 18, y + 80, w.saturating_sub(36), 1, (0xCB, 0xD5, 0xE1));
+                canvas.fill_rect(x + 18, y + 80, w.saturating_sub(36), 1, crate::theme::NEUTRAL_300);
 
-                canvas.draw_text(x + 18, y + 96, "Ten may tinh:", sub, bg);
+                canvas.draw_text(x + 18, y + 96, crate::i18n::tr("Tên máy tính:"), sub, bg);
                 canvas.draw_text_clipped(val_x, y + 96, nstr, ink, bg, val_w);
 
-                canvas.draw_text(x + 18, y + 124, "Loai thiet bi:", sub, bg);
-                canvas.draw_text_clipped(val_x, y + 124, "May tinh Windows / LAN", ink, bg, val_w);
+                canvas.draw_text(x + 18, y + 124, crate::i18n::tr("Loại thiết bị:"), sub, bg);
+                canvas.draw_text_clipped(val_x, y + 124, crate::i18n::tr("Máy tính Windows / LAN"), ink, bg, val_w);
 
                 line.len = 0;
                 let _ = write!(line, "{}.{}.{}.{}", ip[0], ip[1], ip[2], ip[3]);
-                canvas.draw_text(x + 18, y + 152, "Dia chi IPv4:", sub, bg);
+                canvas.draw_text(x + 18, y + 152, crate::i18n::tr("Địa chỉ IPv4:"), sub, bg);
                 canvas.draw_text_clipped(val_x, y + 152, line.as_str(), ink, bg, val_w);
 
                 line.len = 0;
                 let _ = write!(line, "\\\\{}", nstr);
-                canvas.draw_text(x + 18, y + 180, "Đường dẫn UNC:", sub, bg);
+                canvas.draw_text(x + 18, y + 180, crate::i18n::tr("Đường dẫn UNC:"), sub, bg);
                 canvas.draw_text_clipped(val_x, y + 180, line.as_str(), ink, bg, val_w);
 
-                canvas.draw_text(x + 18, y + 208, "Giao thuc:", sub, bg);
+                canvas.draw_text(x + 18, y + 208, crate::i18n::tr("Giao thức:"), sub, bg);
                 canvas.draw_text_clipped(val_x, y + 208, "SMB2 / NTLMv2 (TCP 445)", ink, bg, val_w);
 
-                canvas.draw_text(x + 18, y + 236, "Trạng thái:", sub, bg);
+                canvas.draw_text(x + 18, y + 236, crate::i18n::tr("Trạng thái:"), sub, bg);
                 canvas.draw_text_clipped(
                     val_x,
                     y + 236,
-                    "Truc tuyen (Online)",
-                    (0x05, 0x96, 0x69),
+                    crate::i18n::tr("Trực tuyến"),
+                    crate::theme::SUCCESS,
                     bg,
                     val_w,
                 );
@@ -3894,14 +3887,14 @@ impl EasyExplorer {
                 fs_state,
             } => {
                 let peer = core::str::from_utf8(&peer_name[..*peer_len]).unwrap_or("LAN-PC");
-                canvas.fill_rect(x + 18, y + 50, 20, 14, (0xF5, 0x9E, 0x0B));
-                canvas.fill_rect(x + 18, y + 47, 9, 3, (0xF5, 0x9E, 0x0B));
-                canvas.fill_rect(x + 16, y + 67, 24, 2, (0x02, 0x84, 0xC7));
+                canvas.fill_rect(x + 18, y + 50, 20, 14, crate::theme::CAUTION);
+                canvas.fill_rect(x + 18, y + 47, 9, 3, crate::theme::CAUTION);
+                canvas.fill_rect(x + 16, y + 67, 24, 2, crate::theme::ACCENT_MID);
 
                 let kind_str = match share.kind {
-                    crate::smb::ShareKind::Folder => "Thu muc chia se (Disk Share)",
-                    crate::smb::ShareKind::Printer => "May in chia se (Shared Printer)",
-                    crate::smb::ShareKind::Device => "Thiet bi chia se (Shared Device)",
+                    crate::smb::ShareKind::Folder => crate::i18n::tr("Thư mục chia sẻ"),
+                    crate::smb::ShareKind::Printer => crate::i18n::tr("Máy in chia sẻ"),
+                    crate::smb::ShareKind::Device => crate::i18n::tr("Thiết bị chia sẻ"),
                 };
                 let mut top1 = PropertiesLine::new();
                 let _ = write!(top1, "{}   |   {}", share.name_str(), kind_str);
@@ -3919,21 +3912,21 @@ impl EasyExplorer {
                     ip[3]
                 );
                 canvas.draw_text_clipped(x + 50, y + 63, top2.as_str(), sub, bg, w.saturating_sub(68));
-                canvas.fill_rect(x + 18, y + 85, w.saturating_sub(36), 1, (0xCB, 0xD5, 0xE1));
+                canvas.fill_rect(x + 18, y + 85, w.saturating_sub(36), 1, crate::theme::NEUTRAL_300);
 
                 match fs_state {
                     crate::smb::ShareFsState::Loading => {
                         canvas.draw_text(
                             x + 18,
                             y + 112,
-                            "Dang truy van ngay tao va dung luong tu may LAN...",
-                            (0x02, 0x84, 0xC7),
+                            crate::i18n::tr("Đang truy vấn ngày tạo và dung lượng từ máy LAN..."),
+                            crate::theme::ACCENT_MID,
                             bg,
                         );
                     }
                     crate::smb::ShareFsState::Ready(info) => {
                         let mut ts_buf = [0u8; 32];
-                        canvas.draw_text(x + 18, y + 96, "Ngày giờ tạo:", sub, bg);
+                        canvas.draw_text(x + 18, y + 96, crate::i18n::tr("Ngày giờ tạo:"), sub, bg);
                         canvas.draw_text_clipped(
                             val_x,
                             y + 96,
@@ -3945,7 +3938,7 @@ impl EasyExplorer {
 
                         let mut total_line = PropertiesLine::new();
                         format_drive_capacity(info.total_bytes, &mut total_line);
-                        canvas.draw_text(x + 18, y + 122, "Dung lượng tổng:", sub, bg);
+                        canvas.draw_text(x + 18, y + 122, crate::i18n::tr("Dung lượng tổng:"), sub, bg);
                         canvas.draw_text_clipped(val_x, y + 122, total_line.as_str(), ink, bg, val_w);
 
                         let used_tenths = if info.total_bytes == 0 || info.used_bytes == 0 {
@@ -3957,13 +3950,13 @@ impl EasyExplorer {
                         };
                         let free_tenths = 1000u64.saturating_sub(used_tenths);
                         let used_color = if used_tenths >= 900 {
-                            (0xDC, 0x26, 0x26)
+                            crate::theme::CRITICAL
                         } else {
-                            (0x25, 0x63, 0xEB)
+                            crate::theme::ACCENT
                         };
 
                         canvas.fill_rect(x + 18, y + 151, 10, 10, used_color);
-                        canvas.draw_text(x + 34, y + 148, "Đã sử dụng:", sub, bg);
+                        canvas.draw_text(x + 34, y + 148, crate::i18n::tr("Đã sử dụng:"), sub, bg);
                         let mut used_line = PropertiesLine::new();
                         format_drive_capacity(info.used_bytes, &mut used_line);
                         let _ = write!(
@@ -3974,8 +3967,8 @@ impl EasyExplorer {
                         );
                         canvas.draw_text_clipped(val_x, y + 148, used_line.as_str(), ink, bg, val_w);
 
-                        canvas.fill_rect(x + 18, y + 177, 10, 10, (0x10, 0xB9, 0x81));
-                        canvas.draw_text(x + 34, y + 174, "Còn lại:", sub, bg);
+                        canvas.fill_rect(x + 18, y + 177, 10, 10, crate::theme::SUCCESS_BRIGHT);
+                        canvas.draw_text(x + 34, y + 174, crate::i18n::tr("Còn lại:"), sub, bg);
                         let mut free_line = PropertiesLine::new();
                         format_drive_capacity(info.free_bytes, &mut free_line);
                         let _ = write!(
@@ -3988,8 +3981,8 @@ impl EasyExplorer {
 
                         let bar_w = w.saturating_sub(36);
                         let bar_y = y + 202;
-                        canvas.fill_rect(x + 18, bar_y, bar_w, 16, (0xE2, 0xE8, 0xF0));
-                        canvas.draw_border(x + 18, bar_y, bar_w, 16, (0x94, 0xA3, 0xB8));
+                        canvas.fill_rect(x + 18, bar_y, bar_w, 16, crate::theme::NEUTRAL_200);
+                        canvas.draw_border(x + 18, bar_y, bar_w, 16, crate::theme::NEUTRAL_400);
                         let inner_w = bar_w.saturating_sub(2);
                         if info.used_bytes > 0 && info.total_bytes > 0 && inner_w > 0 {
                             let fill = (((info.used_bytes as u128 * inner_w as u128)
@@ -4001,50 +3994,50 @@ impl EasyExplorer {
 
                         let mut unit_line = PropertiesLine::new();
                         if share.remark_len > 0 {
-                            let _ = write!(
+                            let _ = crate::tr_write!(
                                 unit_line,
-                                "{} B / don vi  |  Ghi chu: {}",
+                                "{} B / đơn vị  |  Ghi chú: {}",
                                 info.unit_bytes,
                                 share.remark_str()
                             );
                         } else {
-                            let _ = write!(unit_line, "{} B / don vi cap phat", info.unit_bytes);
+                            let _ = crate::tr_write!(unit_line, "{} B / đơn vị cấp phát", info.unit_bytes);
                         }
-                        canvas.draw_text(x + 18, y + 228, "Chi tiet:", sub, bg);
+                        canvas.draw_text(x + 18, y + 228, crate::i18n::tr("Chi tiết:"), sub, bg);
                         canvas.draw_text_clipped(val_x, y + 228, unit_line.as_str(), ink, bg, val_w);
 
-                        canvas.draw_text(x + 18, y + 254, "Trạng thái:", sub, bg);
+                        canvas.draw_text(x + 18, y + 254, crate::i18n::tr("Trạng thái:"), sub, bg);
                         canvas.draw_text_clipped(
                             val_x,
                             y + 254,
-                            "Truc tuyen (SMB2 Share)",
-                            (0x05, 0x96, 0x69),
+                            crate::i18n::tr("Trực tuyến (SMB2)"),
+                            crate::theme::SUCCESS,
                             bg,
                             val_w,
                         );
                     }
                     crate::smb::ShareFsState::Idle | crate::smb::ShareFsState::Unavailable(_) => {
-                        canvas.draw_text(x + 18, y + 96, "Ten chia se:", sub, bg);
+                        canvas.draw_text(x + 18, y + 96, crate::i18n::tr("Tên chia sẻ:"), sub, bg);
                         canvas.draw_text_clipped(val_x, y + 96, share.name_str(), ink, bg, val_w);
-                        canvas.draw_text(x + 18, y + 124, "Loại:", sub, bg);
+                        canvas.draw_text(x + 18, y + 124, crate::i18n::tr("Loại:"), sub, bg);
                         canvas.draw_text_clipped(val_x, y + 124, kind_str, ink, bg, val_w);
                         let rem = if share.remark_len > 0 {
                             share.remark_str()
                         } else {
-                            "(Khong co ghi chu)"
+                            crate::i18n::tr("(Không có ghi chú)")
                         };
-                        canvas.draw_text(x + 18, y + 152, "Ghi chu:", sub, bg);
+                        canvas.draw_text(x + 18, y + 152, crate::i18n::tr("Ghi chú:"), sub, bg);
                         canvas.draw_text_clipped(val_x, y + 152, rem, ink, bg, val_w);
                         if let crate::smb::ShareFsState::Unavailable(msg) = fs_state {
-                            canvas.draw_text(x + 18, y + 180, "Dung lượng:", sub, bg);
-                            canvas.draw_text_clipped(val_x, y + 180, msg, sub, bg, val_w);
+                            canvas.draw_text(x + 18, y + 180, crate::i18n::tr("Dung lượng:"), sub, bg);
+                            canvas.draw_text_clipped(val_x, y + 180, crate::i18n::tr(msg), sub, bg, val_w);
                         }
-                        canvas.draw_text(x + 18, y + 208, "Trạng thái:", sub, bg);
+                        canvas.draw_text(x + 18, y + 208, crate::i18n::tr("Trạng thái:"), sub, bg);
                         canvas.draw_text_clipped(
                             val_x,
                             y + 208,
-                            "Truc tuyen (Online)",
-                            (0x05, 0x96, 0x69),
+                            crate::i18n::tr("Trực tuyến"),
+                            crate::theme::SUCCESS,
                             bg,
                             val_w,
                         );
@@ -4058,7 +4051,7 @@ impl EasyExplorer {
                 ip,
             } => {
                 let unc_str = core::str::from_utf8(&unc[..*unc_len]).unwrap_or("");
-                canvas.draw_text(x + 18, y + 48, "Tên:", sub, bg);
+                canvas.draw_text(x + 18, y + 48, crate::i18n::tr("Tên:"), sub, bg);
                 canvas.draw_text_clipped(val_x, y + 48, entry.name_str(), ink, bg, val_w);
 
                 let mut loai = PropertiesLine::new();
@@ -4066,24 +4059,24 @@ impl EasyExplorer {
                     loai,
                     "{} ({}.{}.{}.{})",
                     if entry.is_dir {
-                        "Thu muc mang SMB2"
+                        crate::i18n::tr("Thư mục mạng SMB2")
                     } else {
-                        "Tap tin mang SMB2"
+                        crate::i18n::tr("Tệp mạng SMB2")
                     },
                     ip[0],
                     ip[1],
                     ip[2],
                     ip[3]
                 );
-                canvas.draw_text(x + 18, y + 74, "Loại:", sub, bg);
+                canvas.draw_text(x + 18, y + 74, crate::i18n::tr("Loại:"), sub, bg);
                 canvas.draw_text_clipped(val_x, y + 74, loai.as_str(), ink, bg, val_w);
 
-                canvas.draw_text(x + 18, y + 100, "Kích thước:", sub, bg);
+                canvas.draw_text(x + 18, y + 100, crate::i18n::tr("Kích thước:"), sub, bg);
                 if entry.is_dir {
                     canvas.draw_text_clipped(
                         val_x,
                         y + 100,
-                        "Thu muc chia se tren mang",
+                        crate::i18n::tr("Thư mục chia sẻ trên mạng"),
                         ink,
                         bg,
                         val_w,
@@ -4095,7 +4088,7 @@ impl EasyExplorer {
                 }
 
                 let mut ts_buf = [0u8; 32];
-                canvas.draw_text(x + 18, y + 128, "Ngày tạo:", sub, bg);
+                canvas.draw_text(x + 18, y + 128, crate::i18n::tr("Ngày tạo:"), sub, bg);
                 canvas.draw_text_clipped(
                     val_x,
                     y + 128,
@@ -4104,7 +4097,7 @@ impl EasyExplorer {
                     bg,
                     val_w,
                 );
-                canvas.draw_text(x + 18, y + 156, "Ngày truy cập:", sub, bg);
+                canvas.draw_text(x + 18, y + 156, crate::i18n::tr("Ngày truy cập:"), sub, bg);
                 canvas.draw_text_clipped(
                     val_x,
                     y + 156,
@@ -4113,7 +4106,7 @@ impl EasyExplorer {
                     bg,
                     val_w,
                 );
-                canvas.draw_text(x + 18, y + 184, "Ngày sửa:", sub, bg);
+                canvas.draw_text(x + 18, y + 184, crate::i18n::tr("Ngày sửa:"), sub, bg);
                 canvas.draw_text_clipped(
                     val_x,
                     y + 184,
@@ -4123,17 +4116,17 @@ impl EasyExplorer {
                     val_w,
                 );
 
-                canvas.draw_text(x + 18, y + 212, "Đường dẫn UNC:", sub, bg);
+                canvas.draw_text(x + 18, y + 212, crate::i18n::tr("Đường dẫn UNC:"), sub, bg);
                 canvas.draw_text_clipped(val_x, y + 212, unc_str, ink, bg, val_w);
 
                 let mut attr = PropertiesLine::new();
                 let _ = write!(
                     attr,
                     "{}{}",
-                    if entry.readonly { "Chỉ đọc" } else { "Đọc / Ghi" },
-                    if entry.hidden { "  |  An (Hidden)" } else { "" }
+                    if entry.readonly { crate::i18n::tr("Chỉ đọc") } else { crate::i18n::tr("Đọc / Ghi") },
+                    if entry.hidden { crate::i18n::tr("  |  Ẩn") } else { "" }
                 );
-                canvas.draw_text(x + 18, y + 240, "Quyền:", sub, bg);
+                canvas.draw_text(x + 18, y + 240, crate::i18n::tr("Quyền:"), sub, bg);
                 canvas.draw_text_clipped(val_x, y + 240, attr.as_str(), ink, bg, val_w);
             }
             NetItemProperties::CurrentFolder {
@@ -4150,27 +4143,27 @@ impl EasyExplorer {
                 modified,
                 readonly,
             } => {
-                let nstr = core::str::from_utf8(&name[..*name_len]).unwrap_or("Share");
+                let nstr = core::str::from_utf8(&name[..*name_len]).unwrap_or(crate::i18n::tr("Chia sẻ"));
                 let unc_str = core::str::from_utf8(&unc[..*unc_len]).unwrap_or("");
-                canvas.draw_text(x + 18, y + 48, "Tên:", sub, bg);
+                canvas.draw_text(x + 18, y + 48, crate::i18n::tr("Tên:"), sub, bg);
                 canvas.draw_text_clipped(val_x, y + 48, nstr, ink, bg, val_w);
 
                 let mut loai = PropertiesLine::new();
-                let _ = write!(
+                let _ = crate::tr_write!(
                     loai,
-                    "Thu muc mang ({} file, {} thu muc)",
+                    "Thư mục mạng ({} tệp, {} thư mục)",
                     files, dirs
                 );
-                canvas.draw_text(x + 18, y + 74, "Loại:", sub, bg);
+                canvas.draw_text(x + 18, y + 74, crate::i18n::tr("Loại:"), sub, bg);
                 canvas.draw_text_clipped(val_x, y + 74, loai.as_str(), ink, bg, val_w);
 
                 let mut sz = PropertiesLine::new();
                 format_drive_capacity(*file_bytes, &mut sz);
-                canvas.draw_text(x + 18, y + 100, "Tổng file hiện tại:", sub, bg);
+                canvas.draw_text(x + 18, y + 100, crate::i18n::tr("Tổng tệp hiện tại:"), sub, bg);
                 canvas.draw_text_clipped(val_x, y + 100, sz.as_str(), ink, bg, val_w);
 
                 let mut ts_buf = [0u8; 32];
-                canvas.draw_text(x + 18, y + 128, "Ngày tạo:", sub, bg);
+                canvas.draw_text(x + 18, y + 128, crate::i18n::tr("Ngày tạo:"), sub, bg);
                 canvas.draw_text_clipped(
                     val_x,
                     y + 128,
@@ -4179,7 +4172,7 @@ impl EasyExplorer {
                     bg,
                     val_w,
                 );
-                canvas.draw_text(x + 18, y + 156, "Ngày truy cập:", sub, bg);
+                canvas.draw_text(x + 18, y + 156, crate::i18n::tr("Ngày truy cập:"), sub, bg);
                 canvas.draw_text_clipped(
                     val_x,
                     y + 156,
@@ -4188,7 +4181,7 @@ impl EasyExplorer {
                     bg,
                     val_w,
                 );
-                canvas.draw_text(x + 18, y + 184, "Ngày sửa:", sub, bg);
+                canvas.draw_text(x + 18, y + 184, crate::i18n::tr("Ngày sửa:"), sub, bg);
                 canvas.draw_text_clipped(
                     val_x,
                     y + 184,
@@ -4198,26 +4191,26 @@ impl EasyExplorer {
                     val_w,
                 );
 
-                canvas.draw_text(x + 18, y + 212, "Đường dẫn UNC:", sub, bg);
+                canvas.draw_text(x + 18, y + 212, crate::i18n::tr("Đường dẫn UNC:"), sub, bg);
                 canvas.draw_text_clipped(val_x, y + 212, unc_str, ink, bg, val_w);
 
                 let mut attr = PropertiesLine::new();
-                let _ = write!(
+                let _ = crate::tr_write!(
                     attr,
-                    "{}  |  May chu {}.{}.{}.{}",
-                    if *readonly { "Chỉ đọc" } else { "Đọc / Ghi" },
+                    "{}  |  Máy chủ {}.{}.{}.{}",
+                    if *readonly { crate::i18n::tr("Chỉ đọc") } else { crate::i18n::tr("Đọc / Ghi") },
                     ip[0],
                     ip[1],
                     ip[2],
                     ip[3]
                 );
-                canvas.draw_text(x + 18, y + 240, "Quyền:", sub, bg);
+                canvas.draw_text(x + 18, y + 240, crate::i18n::tr("Quyền:"), sub, bg);
                 canvas.draw_text_clipped(val_x, y + 240, attr.as_str(), ink, bg, val_w);
             }
         }
 
-        canvas.fill_rect(x + w - 148, y + h - 44, 130, 30, (0x25, 0x63, 0xEB));
-        canvas.draw_text(x + w - 126, y + h - 36, "Đóng [Esc]", white, (0x25, 0x63, 0xEB));
+        canvas.fill_rect(x + w - 148, y + h - 44, 130, 30, crate::theme::ACCENT);
+        canvas.draw_text(x + w - 126, y + h - 36, crate::i18n::tr("Đóng [Esc]"), white, crate::theme::ACCENT);
     }
 
     fn render_drive_properties_dialog(&self, canvas: &mut GuiCanvas) {
@@ -4225,35 +4218,35 @@ impl EasyExplorer {
             return;
         };
         let (x, y, w, h) = self.properties_rect();
-        let panel = (0x0F, 0x1E, 0x34);
-        let white = (0xFF, 0xFF, 0xFF);
-        let bg = (0xF8, 0xFA, 0xFC);
-        let ink = (0x0F, 0x17, 0x2A);
-        let sub = (0x47, 0x55, 0x69);
+        let panel = crate::theme::FLYOUT_BG;
+        let white = crate::theme::WHITE;
+        let bg = crate::theme::NEUTRAL_50;
+        let ink = crate::theme::NEUTRAL_900;
+        let sub = crate::theme::NEUTRAL_600;
 
-        canvas.fill_rect(x + 4, y + 4, w, h, (0x0A, 0x10, 0x18));
+        canvas.fill_rect(x + 4, y + 4, w, h, crate::theme::SHADOW);
         canvas.fill_rect(x, y, w, h, bg);
-        canvas.draw_border(x, y, w, h, (0x25, 0x63, 0xEB));
+        canvas.draw_border(x, y, w, h, crate::theme::ACCENT);
         canvas.fill_rect(x + 2, y + 2, w - 4, 34, panel);
 
         let mut hdr = PropertiesLine::new();
-        let _ = write!(hdr, "Thuoc tinh o dia <{}>", dp.drive.code.text());
+        let _ = crate::tr_write!(hdr, "Thuộc tính ổ đĩa <{}>", dp.drive.code.text());
         canvas.draw_text_clipped(x + 14, y + 9, hdr.as_str(), white, panel, w.saturating_sub(54));
-        canvas.fill_rect(x + w - 30, y + 5, 24, 24, (0xDC, 0x26, 0x26));
-        canvas.draw_text(x + w - 22, y + 8, "X", white, (0xDC, 0x26, 0x26));
+        canvas.fill_rect(x + w - 30, y + 5, 24, 24, crate::theme::CRITICAL);
+        canvas.draw_text(x + w - 22, y + 8, "X", white, crate::theme::CRITICAL);
 
         // Drive icon + header summary
         crate::drive_manager::draw_drive_icon(canvas, x + 18, y + 48);
         let mut top1 = PropertiesLine::new();
-        let _ = write!(top1, "O dia: <{}>   |   He thong tap tin: FAT32", dp.drive.code.text());
+        let _ = crate::tr_write!(top1, "Ổ đĩa: <{}>   |   Hệ thống tệp: FAT32", dp.drive.code.text());
         canvas.draw_text_clipped(x + 52, y + 45, top1.as_str(), ink, bg, w.saturating_sub(70));
 
         let mut top2 = PropertiesLine::new();
         let model = dp.drive.disk.model_text();
         if model.is_empty() {
-            let _ = write!(
+            let _ = crate::tr_write!(
                 top2,
-                "Thiet bi: IDE {}  |  LBA bat dau: {}",
+                "Thiết bị: IDE {}  |  LBA bắt đầu: {}",
                 dp.drive.disk.index(), dp.drive.partition.start
             );
         } else {
@@ -4264,13 +4257,13 @@ impl EasyExplorer {
             );
         }
         canvas.draw_text_clipped(x + 52, y + 63, top2.as_str(), sub, bg, w.saturating_sub(70));
-        canvas.fill_rect(x + 18, y + 85, w.saturating_sub(36), 1, (0xCB, 0xD5, 0xE1));
+        canvas.fill_rect(x + 18, y + 85, w.saturating_sub(36), 1, crate::theme::NEUTRAL_300);
 
         let val_x = x + 156;
         let val_w = w.saturating_sub(174);
 
         let mut ts_buf = [0u8; 32];
-        canvas.draw_text(x + 18, y + 96, "Ngày giờ tạo:", sub, bg);
+        canvas.draw_text(x + 18, y + 96, crate::i18n::tr("Ngày giờ tạo:"), sub, bg);
         canvas.draw_text_clipped(
             val_x,
             y + 96,
@@ -4284,7 +4277,7 @@ impl EasyExplorer {
             Ok((total, used, free, cluster_bytes)) => {
                 let mut total_line = PropertiesLine::new();
                 format_drive_capacity(total, &mut total_line);
-                canvas.draw_text(x + 18, y + 122, "Dung lượng tổng:", sub, bg);
+                canvas.draw_text(x + 18, y + 122, crate::i18n::tr("Dung lượng tổng:"), sub, bg);
                 canvas.draw_text_clipped(val_x, y + 122, total_line.as_str(), ink, bg, val_w);
 
                 let used_tenths = if total == 0 || used == 0 {
@@ -4297,12 +4290,12 @@ impl EasyExplorer {
                 let free_tenths = 1000u64.saturating_sub(used_tenths);
 
                 let used_color = if used_tenths >= 900 {
-                    (0xDC, 0x26, 0x26)
+                    crate::theme::CRITICAL
                 } else {
-                    (0x25, 0x63, 0xEB)
+                    crate::theme::ACCENT
                 };
                 canvas.fill_rect(x + 18, y + 151, 10, 10, used_color);
-                canvas.draw_text(x + 34, y + 148, "Đã sử dụng:", sub, bg);
+                canvas.draw_text(x + 34, y + 148, crate::i18n::tr("Đã sử dụng:"), sub, bg);
                 let mut used_line = PropertiesLine::new();
                 format_drive_capacity(used, &mut used_line);
                 let _ = write!(
@@ -4313,8 +4306,8 @@ impl EasyExplorer {
                 );
                 canvas.draw_text_clipped(val_x, y + 148, used_line.as_str(), ink, bg, val_w);
 
-                canvas.fill_rect(x + 18, y + 177, 10, 10, (0x10, 0xB9, 0x81));
-                canvas.draw_text(x + 34, y + 174, "Còn lại:", sub, bg);
+                canvas.fill_rect(x + 18, y + 177, 10, 10, crate::theme::SUCCESS_BRIGHT);
+                canvas.draw_text(x + 34, y + 174, crate::i18n::tr("Còn lại:"), sub, bg);
                 let mut free_line = PropertiesLine::new();
                 format_drive_capacity(free, &mut free_line);
                 let _ = write!(
@@ -4328,8 +4321,8 @@ impl EasyExplorer {
                 // Visual usage bar
                 let bar_w = w.saturating_sub(36);
                 let bar_y = y + 202;
-                canvas.fill_rect(x + 18, bar_y, bar_w, 16, (0xE2, 0xE8, 0xF0));
-                canvas.draw_border(x + 18, bar_y, bar_w, 16, (0x94, 0xA3, 0xB8));
+                canvas.fill_rect(x + 18, bar_y, bar_w, 16, crate::theme::NEUTRAL_200);
+                canvas.draw_border(x + 18, bar_y, bar_w, 16, crate::theme::NEUTRAL_400);
                 let inner_w = bar_w.saturating_sub(2);
                 if used > 0 && total > 0 && inner_w > 0 {
                     let fill = (((used as u128 * inner_w as u128) / total as u128) as usize)
@@ -4345,63 +4338,63 @@ impl EasyExplorer {
                     dp.drive.partition.sectors,
                     cluster_bytes
                 );
-                canvas.draw_text(x + 18, y + 228, "Phân vùng:", sub, bg);
+                canvas.draw_text(x + 18, y + 228, crate::i18n::tr("Phân vùng:"), sub, bg);
                 canvas.draw_text_clipped(val_x, y + 228, part_line.as_str(), ink, bg, val_w);
 
-                canvas.draw_text(x + 18, y + 254, "Trạng thái:", sub, bg);
+                canvas.draw_text(x + 18, y + 254, crate::i18n::tr("Trạng thái:"), sub, bg);
                 canvas.draw_text_clipped(
                     val_x,
                     y + 254,
-                    "San sang (Doc / Ghi)",
-                    (0x05, 0x96, 0x69),
+                    crate::i18n::tr("Sẵn sàng (Đọc / Ghi)"),
+                    crate::theme::SUCCESS,
                     bg,
                     val_w,
                 );
             }
             Err(err) => {
-                canvas.draw_text(x + 18, y + 128, "Dung lượng:", sub, bg);
-                canvas.draw_text_clipped(val_x, y + 128, err, (0xDC, 0x26, 0x26), bg, val_w);
+                canvas.draw_text(x + 18, y + 128, crate::i18n::tr("Dung lượng:"), sub, bg);
+                canvas.draw_text_clipped(val_x, y + 128, crate::i18n::tr(err), crate::theme::CRITICAL, bg, val_w);
             }
         }
 
-        canvas.fill_rect(x + w - 148, y + h - 44, 130, 30, (0x25, 0x63, 0xEB));
-        canvas.draw_text(x + w - 126, y + h - 36, "Đóng [Esc]", white, (0x25, 0x63, 0xEB));
+        canvas.fill_rect(x + w - 148, y + h - 44, 130, 30, crate::theme::ACCENT);
+        canvas.draw_text(x + w - 126, y + h - 36, crate::i18n::tr("Đóng [Esc]"), white, crate::theme::ACCENT);
     }
 
     fn render_disk_details(&self, canvas: &mut GuiCanvas) {
         let Some(disk) = self.disks[self.selected_disk] else {return;};
         let (x,y,w,h) = self.properties_rect();
-        let bg = (0xF8,0xFA,0xFC);
-        let ink = (0x0F,0x17,0x2A);
-        let blue = (0x25,0x63,0xEB);
-        let white = (255,255,255);
+        let bg = crate::theme::NEUTRAL_50;
+        let ink = crate::theme::NEUTRAL_900;
+        let blue = crate::theme::ACCENT;
+        let white = crate::theme::WHITE;
         canvas.fill_rect(x,y,w,h,bg);
         canvas.draw_border(x,y,w,h,blue);
         canvas.fill_rect(x+2,y+2,w-4,34,blue);
-        canvas.draw_text(x+14,y+9,"Thuộc tính ổ đĩa",white,blue);
-        canvas.fill_rect(x+w-30,y+5,24,24,(0xDC,0x26,0x26));
-        canvas.draw_text(x+w-22,y+8,"X",white,(0xDC,0x26,0x26));
+        canvas.draw_text(x+14,y+9,crate::i18n::tr("Thuộc tính ổ đĩa"),white,blue);
+        canvas.fill_rect(x+w-30,y+5,24,24,crate::theme::CRITICAL);
+        canvas.draw_text(x+w-22,y+8,"X",white,crate::theme::CRITICAL);
         let mut line = PropertiesLine::new();
         let bus = if disk.index < 4 { "IDE / ATA LBA28" } else { "SATA / AHCI LBA48" };
-        let _ = write!(line,"Thiet bi: Disk {}  |  {}  |  512 byte/sector",disk.index,bus);
+        let _ = crate::tr_write!(line,"Thiết bị: Ổ đĩa {}  |  {}  |  512 byte/sector",disk.index,bus);
         canvas.draw_text_clipped(x+18,y+48,line.as_str(),ink,bg,w-36);
-        line.len = 0; let _ = write!(line,"Model: {}",disk.model_text());
+        line.len = 0; let _ = crate::tr_write!(line,"Mẫu thiết bị: {}",disk.model_text());
         canvas.draw_text_clipped(x+18,y+76,line.as_str(),ink,bg,w-36);
-        line.len = 0; let _ = write!(line,"Serial: {}",disk.serial_text());
+        line.len = 0; let _ = crate::tr_write!(line,"Số sê-ri: {}",disk.serial_text());
         canvas.draw_text_clipped(x+18,y+104,line.as_str(),ink,bg,w-36);
-        line.len = 0; let _ = write!(line,"Dung luong: {} MiB ({} byte)",disk.size_mib,disk.sectors*512);
+        line.len = 0; let _ = crate::tr_write!(line,"Dung lượng: {} MiB ({} byte)",disk.size_mib,disk.sectors*512);
         canvas.draw_text_clipped(x+18,y+132,line.as_str(),ink,bg,w-36);
-        line.len = 0; let _ = write!(line,"Tong sector: {}",disk.sectors);
+        line.len = 0; let _ = crate::tr_write!(line,"Tổng sector: {}",disk.sectors);
         canvas.draw_text_clipped(x+18,y+160,line.as_str(),ink,bg,w-36);
         if let Some(page) = &self.current_part_page {
-            line.len=0; let _=write!(line,"So phan vung: {}  |  Da chia: {} MiB",page.total,page.used_sectors/2048);
+            line.len=0; let _=crate::tr_write!(line,"Số phân vùng: {}  |  Đã chia: {} MiB",page.total,page.used_sectors/2048);
             canvas.draw_text_clipped(x+18,y+188,line.as_str(),ink,bg,w-36);
-            line.len=0; let _=write!(line,"Chua chia phan vung: {} MiB",disk.sectors.saturating_sub(page.used_sectors+page.boot_sectors as u64)/2048);
+            line.len=0; let _=crate::tr_write!(line,"Chưa chia phân vùng: {} MiB",disk.sectors.saturating_sub(page.used_sectors+page.boot_sectors as u64)/2048);
             canvas.draw_text_clipped(x+18,y+216,line.as_str(),ink,bg,w-36);
         }
-        canvas.draw_text(x+18,y+244,"Dong de xem danh sach phan vung.",ink,bg);
+        canvas.draw_text(x+18,y+244,crate::i18n::tr("Đóng để xem danh sách phân vùng."),ink,bg);
         canvas.fill_rect(x+w-148,y+h-44,130,30,blue);
-        canvas.draw_text(x+w-126,y+h-36,"Đóng [Esc]",white,blue);
+        canvas.draw_text(x+w-126,y+h-36,crate::i18n::tr("Đóng [Esc]"),white,blue);
     }
 
     fn render_properties_dialog(&self, canvas: &mut GuiCanvas, _fs: &Vfs) {
@@ -4410,54 +4403,54 @@ impl EasyExplorer {
             None => return,
         };
         let (x, y, w, h) = self.properties_rect();
-        let panel = (0x0F, 0x1E, 0x34);
-        let white = (0xFF, 0xFF, 0xFF);
-        let bg = (0xF8, 0xFA, 0xFC);
-        let ink = (0x0F, 0x17, 0x2A);
-        let sub = (0x47, 0x55, 0x69);
-        canvas.fill_rect(x + 4, y + 4, w, h, (0x0A, 0x10, 0x18));
+        let panel = crate::theme::FLYOUT_BG;
+        let white = crate::theme::WHITE;
+        let bg = crate::theme::NEUTRAL_50;
+        let ink = crate::theme::NEUTRAL_900;
+        let sub = crate::theme::NEUTRAL_600;
+        canvas.fill_rect(x + 4, y + 4, w, h, crate::theme::SHADOW);
         canvas.fill_rect(x, y, w, h, bg);
-        canvas.draw_border(x, y, w, h, (0x25, 0x63, 0xEB));
+        canvas.draw_border(x, y, w, h, crate::theme::ACCENT);
         canvas.fill_rect(x + 2, y + 2, w - 4, 34, panel);
-        canvas.draw_text(x + 14, y + 9, "Thuộc tính", white, panel);
-        canvas.fill_rect(x + w - 30, y + 5, 24, 24, (0xDC, 0x26, 0x26));
-        canvas.draw_text(x + w - 22, y + 8, "X", white, (0xDC, 0x26, 0x26));
+        canvas.draw_text(x + 14, y + 9, crate::i18n::tr("Thuộc tính"), white, panel);
+        canvas.fill_rect(x + w - 30, y + 5, 24, 24, crate::theme::CRITICAL);
+        canvas.draw_text(x + w - 22, y + 8, "X", white, crate::theme::CRITICAL);
 
         let ty = y + 48;
-        canvas.draw_text(x + 18, ty, "Tên:", sub, bg);
+        canvas.draw_text(x + 18, ty, crate::i18n::tr("Tên:"), sub, bg);
         let name = props.meta.name.text();
         canvas.draw_text_clipped(x + 58, ty, name, ink, bg, w.saturating_sub(76));
 
         let mut kind = PropertiesLine::new();
-        let _ = write!(kind, "{}", if props.meta.is_dir { "Thu muc" } else { "Tap tin" });
+        let _ = write!(kind, "{}", if props.meta.is_dir { crate::i18n::tr("Thư mục") } else { crate::i18n::tr("Tệp") });
         if props.meta.is_dir {
-            if let Ok((_, files, folders)) = props.summary { let _ = write!(kind, " ({} file, {} thu muc)", files, folders); }
+            if let Ok((_, files, folders)) = props.summary { let _ = crate::tr_write!(kind, " ({} tệp, {} thư mục)", files, folders); }
         }
         let loai = kind.as_str();
-        canvas.draw_text(x + 18, ty + 28, "Loại:", sub, bg);
-        canvas.draw_text(x + 18 + GuiCanvas::text_width("Loại:") + 10, ty + 28, loai, ink, bg);
+        canvas.draw_text(x + 18, ty + 28, crate::i18n::tr("Loại:"), sub, bg);
+        canvas.draw_text(x + 18 + GuiCanvas::text_width(crate::i18n::tr("Loại:")) + 10, ty + 28, loai, ink, bg);
 
-        canvas.draw_text(x + 18, ty + 56, "Kích thước:", sub, bg);
+        canvas.draw_text(x + 18, ty + 56, crate::i18n::tr("Kích thước:"), sub, bg);
         let mut sz_buf = [0u8; 16];
-        let sz = match props.summary { Ok((bytes,_,_)) => format_file_size(bytes as usize, &mut sz_buf), Err(_) => "Khong doc duoc" };
-        canvas.draw_text(x + 18 + GuiCanvas::text_width("Kích thước:") + 10, ty + 56, sz, ink, bg);
+        let sz = match props.summary { Ok((bytes,_,_)) => format_file_size(bytes as usize, &mut sz_buf), Err(_) => crate::i18n::tr("Không đọc được") };
+        canvas.draw_text(x + 18 + GuiCanvas::text_width(crate::i18n::tr("Kích thước:")) + 10, ty + 56, sz, ink, bg);
 
         let mut ts_buf = [0u8; 32];
-        canvas.draw_text(x + 18, ty + 84, "Ngày tạo:", sub, bg);
-        canvas.draw_text(x + 18 + GuiCanvas::text_width("Ngày tạo:") + 10, ty + 84, format_ts(props.meta.created, &mut ts_buf), ink, bg);
-        canvas.draw_text(x + 18, ty + 112, "Ngày truy cập:", sub, bg);
-        canvas.draw_text(x + 18 + GuiCanvas::text_width("Ngày truy cập:") + 10, ty + 112, format_ts(props.meta.accessed, &mut ts_buf), ink, bg);
-        canvas.draw_text(x + 18, ty + 140, "Ngày sửa:", sub, bg);
-        canvas.draw_text(x + 18 + GuiCanvas::text_width("Ngày sửa:") + 10, ty + 140, format_ts(props.meta.modified, &mut ts_buf), ink, bg);
+        canvas.draw_text(x + 18, ty + 84, crate::i18n::tr("Ngày tạo:"), sub, bg);
+        canvas.draw_text(x + 18 + GuiCanvas::text_width(crate::i18n::tr("Ngày tạo:")) + 10, ty + 84, format_ts(props.meta.created, &mut ts_buf), ink, bg);
+        canvas.draw_text(x + 18, ty + 112, crate::i18n::tr("Ngày truy cập:"), sub, bg);
+        canvas.draw_text(x + 18 + GuiCanvas::text_width(crate::i18n::tr("Ngày truy cập:")) + 10, ty + 112, format_ts(props.meta.accessed, &mut ts_buf), ink, bg);
+        canvas.draw_text(x + 18, ty + 140, crate::i18n::tr("Ngày sửa:"), sub, bg);
+        canvas.draw_text(x + 18 + GuiCanvas::text_width(crate::i18n::tr("Ngày sửa:")) + 10, ty + 140, format_ts(props.meta.modified, &mut ts_buf), ink, bg);
 
-        canvas.draw_text(x + 18, ty + 168, "Đường dẫn:", sub, bg);
+        canvas.draw_text(x + 18, ty + 168, crate::i18n::tr("Đường dẫn:"), sub, bg);
         let path_str = core::str::from_utf8(&props.path[..props.path_len]).unwrap_or("");
         canvas.draw_text_clipped(x + 108, ty + 168, path_str, ink, bg, w.saturating_sub(126));
-        canvas.draw_text(x + 18, ty + 196, "Quyền:", sub, bg);
-        canvas.draw_text(x + 78, ty + 196, if props.meta.readonly { "Chỉ đọc" } else { "Đọc / Ghi" }, ink, bg);
+        canvas.draw_text(x + 18, ty + 196, crate::i18n::tr("Quyền:"), sub, bg);
+        canvas.draw_text(x + 78, ty + 196, if props.meta.readonly { crate::i18n::tr("Chỉ đọc") } else { crate::i18n::tr("Đọc / Ghi") }, ink, bg);
 
-        canvas.fill_rect(x + w - 148, y + h - 44, 130, 30, (0x25, 0x63, 0xEB));
-        canvas.draw_text(x + w - 126, y + h - 36, "Đóng [Esc]", white, (0x25, 0x63, 0xEB));
+        canvas.fill_rect(x + w - 148, y + h - 44, 130, 30, crate::theme::ACCENT);
+        canvas.draw_text(x + w - 126, y + h - 36, crate::i18n::tr("Đóng [Esc]"), white, crate::theme::ACCENT);
 
     }
 
@@ -4526,7 +4519,7 @@ impl EasyExplorer {
         self.view_type = ExplorerView::Disks;
         self.tree.set_active_network(true);
         crate::network::refresh_discovery();
-        self.status_msg = "Bam dup / Enter: Mo may tinh xem thu muc share  |  S: Quet lai  |  N: Doi ten";
+        self.status_msg = "Nhấp đúp / Enter: Mở máy tính xem thư mục chia sẻ  |  S: Quét lại  |  N: Đổi tên";
     }
 
     pub fn clear_all_hovers(&mut self) -> bool {
@@ -4687,7 +4680,7 @@ impl EasyExplorer {
         self.last_net_click = None;
         self.net_awaiting_file = false;
         self.net_login_open = false;
-        self.status_msg = "Dang ket noi may tinh LAN (SMB2 cong 445) de tai thu muc chia se...";
+        self.status_msg = "Đang kết nối máy tính LAN (SMB2 cổng 445) để tải thư mục chia sẻ...";
         serial_println!(
             "[NET] opening computer {} ({}.{}.{}.{})",
             self.net_peer_name_str(),
@@ -4731,10 +4724,10 @@ impl EasyExplorer {
                         crate::network::smb_request_dir(self.net_peer_ip, sname, "");
                     }
                     crate::smb::ShareKind::Printer => {
-                        self.status_msg = "May in chia se tren mang (Shared Printer) - Trang thai: San sang.";
+                        self.status_msg = "Máy in chia sẻ trên mạng (Máy in chia sẻ) - Trạng thái: Sẵn sàng.";
                     }
                     crate::smb::ShareKind::Device => {
-                        self.status_msg = "Thiet bi chia se tren mang (Shared Device) - Trang thai: Truc tuyen.";
+                        self.status_msg = "Thiết bị chia sẻ trên mạng (Thiết bị chia sẻ) - Trạng thái: Trực tuyến.";
                     }
                 }
             }
@@ -4777,14 +4770,14 @@ impl EasyExplorer {
                     );
                     crate::network::smb_request_dir(self.net_peer_ip, sname, full_sub);
                 } else if entry.size > crate::smb::FILE_PREVIEW_CAP as u64 {
-                    self.status_msg = "Tap tin tren mang > 512 byte (Easy Note chi xem truoc <= 512 B).";
+                    self.status_msg = "Tệp trên mạng > 512 byte (Ghi chú chỉ xem trước <= 512 B).";
                 } else {
                     self.net_file_name.fill(0);
                     let fl = entry.name_len.min(MAX_NAME_LEN);
                     self.net_file_name[..fl].copy_from_slice(&entry.name[..fl]);
                     self.net_file_name_len = fl;
                     self.net_awaiting_file = true;
-                    self.status_msg = "Dang tai tap tin tu thu muc chia se...";
+                    self.status_msg = "Đang tải tập tin từ thư mục chia sẻ...";
                     crate::network::smb_request_file(self.net_peer_ip, sname, full_sub);
                 }
             }
@@ -4805,14 +4798,14 @@ impl EasyExplorer {
                 self.net_level = NetLevel::Computers;
                 self.selected_peer = 0;
                 self.net_page_start = 0;
-                self.status_msg = "Bam dup / Enter: Mo may tinh xem thu muc share  |  S: Quet lai  |  N: Doi ten";
+                self.status_msg = "Nhấp đúp / Enter: Mở máy tính xem thư mục chia sẻ  |  S: Quét lại  |  N: Đổi tên";
             }
             NetLevel::Folder => {
                 if self.net_subpath_len == 0 {
                     self.net_level = NetLevel::Shares;
                     self.selected_peer = 0;
                     self.net_page_start = 0;
-                    self.status_msg = "Dang tai lai danh sach thu muc chia se...";
+                    self.status_msg = "Đang tải lại danh sách thư mục chia sẻ...";
                     crate::network::smb_request_shares(self.net_peer_ip);
                 } else {
                     if let Some(pos) = self.net_subpath[..self.net_subpath_len]
@@ -4831,7 +4824,7 @@ impl EasyExplorer {
                     let mut pbuf = [0u8; crate::smb::MAX_PATH_LEN];
                     pbuf[..self.net_subpath_len].copy_from_slice(&self.net_subpath[..self.net_subpath_len]);
                     let pstr = core::str::from_utf8(&pbuf[..self.net_subpath_len]).unwrap_or("");
-                    self.status_msg = "Dang quay lai thu muc cha tren mang...";
+                    self.status_msg = "Đang quay lại thư mục cha trên mạng...";
                     crate::network::smb_request_dir(self.net_peer_ip, sname, pstr);
                 }
             }
@@ -4858,14 +4851,14 @@ impl EasyExplorer {
                     self.net_login_open = true;
                     self.net_login_field = 0;
                     let mut err_line = PropertiesLine::new();
-                    let _ = write!(
+                    let _ = crate::tr_write!(
                         err_line,
-                        "May tinh yeu cau tai khoan Windows de xem chia se."
+                        "Máy tính yêu cầu tài khoản Windows để xem chia sẻ."
                     );
                     if let Some(reply) = crate::network::smb_failure_details() {
-                        let _ = write!(
+                        let _ = crate::tr_write!(
                             err_line,
-                            " (NTSTATUS=0x{:08X} o buoc {})",
+                            " (NTSTATUS=0x{:08X} ở bước {})",
                             reply.status, reply.stage
                         );
                     }
@@ -4873,15 +4866,15 @@ impl EasyExplorer {
                     let n = detail.len().min(self.net_login_err_detail.len());
                     self.net_login_err_detail[..n].copy_from_slice(detail);
                     self.net_login_err_detail_len = n;
-                    self.status_msg = "Hay nhap tai khoan Windows cua may tinh dich.";
+                    self.status_msg = "Hãy nhập tài khoản Windows của máy tính đích.";
                     return true;
                 }
             }
             crate::smb::SmbStatus::ReadyShares if self.net_level == NetLevel::Shares => {
                 let msg = if crate::network::smb_share_count() == 0 {
-                    "Ket noi thanh cong nhung may tinh chua chia se thu muc nao."
+                    "Kết nối thành công nhưng máy tính chưa chia sẻ thư mục nào."
                 } else {
-                    "Bam dup / Enter vao thu muc share de mo  |  L: Doi tai khoan  |  Bksp: Quay lai"
+                    "Nhấp đúp / Enter vào thư mục chia sẻ để mở  |  L: Đổi tài khoản  |  Bksp: Quay lại"
                 };
                 if self.status_msg != msg {
                     self.status_msg = msg;
@@ -4889,7 +4882,7 @@ impl EasyExplorer {
                 }
             }
             crate::smb::SmbStatus::ReadyDir if self.net_level == NetLevel::Folder && !self.net_awaiting_file => {
-                let msg = "Bam dup / Enter: Mo thu muc con hoac xem file  |  Bksp: Quay lai";
+                let msg = "Nhấp đúp / Enter: Mở thư mục con hoặc xem tệp  |  Bksp: Quay lại";
                 if self.status_msg != msg {
                     self.status_msg = msg;
                     return true;
@@ -4913,7 +4906,7 @@ impl EasyExplorer {
                         EasyNotepad::open(node, fs, self.win_x, self.win_y, self.win_w, self.win_h)
                     {
                         self.notepad = Some(note);
-                        self.status_msg = "Đã mở tập tin từ mạng LAN sang Easy Note.";
+                        self.status_msg = "Đã mở tệp từ mạng LAN sang Ghi chú.";
                     }
                 }
                 // Restore remote directory view in the background
@@ -4952,7 +4945,7 @@ impl EasyExplorer {
         if let Some(reply) = crate::network::smb_failure_details() {
             let mut line = PropertiesLine::new();
             let _ = write!(line,"{} | cmd {:04X} | NTSTATUS {:08X}",reply.stage,reply.command,reply.status);
-            canvas.draw_text_clipped(x,y,line.as_str(),(0xDC,0x26,0x26),(255,255,255),width);
+            canvas.draw_text_clipped(x,y,line.as_str(),crate::theme::CRITICAL,crate::theme::WHITE,width);
         }
     }
 
@@ -4982,15 +4975,15 @@ impl EasyExplorer {
             }
         }
         let (dx, dy, dw, dh) = self.net_login_rect();
-        let panel = (0x0F, 0x1E, 0x34);
-        let white = (0xFF, 0xFF, 0xFF);
-        canvas.fill_rect(dx + 4, dy + 4, dw, dh, (7, 14, 24));
+        let panel = crate::theme::FLYOUT_BG;
+        let white = crate::theme::WHITE;
+        canvas.fill_rect(dx + 4, dy + 4, dw, dh, crate::theme::SHADOW_DEEP);
         canvas.fill_rect(dx, dy, dw, dh, panel);
-        canvas.draw_border(dx, dy, dw, dh, (0x38, 0xBD, 0xF8));
+        canvas.draw_border(dx, dy, dw, dh, crate::theme::ACCENT_LIGHT);
 
         let mut hdr = Line { buf: [0; 96], len: 0 };
-        let _ = write!(hdr, "Dang nhap may tinh \\\\{}", self.net_peer_name_str());
-        let hdr_str = core::str::from_utf8(&hdr.buf[..hdr.len]).unwrap_or("Dang nhap mang LAN");
+        let _ = crate::tr_write!(hdr, "Đăng nhập máy tính \\\\{}", self.net_peer_name_str());
+        let hdr_str = core::str::from_utf8(&hdr.buf[..hdr.len]).unwrap_or(crate::i18n::tr("Đăng nhập mạng LAN"));
         canvas.draw_text(dx + 20, dy + 16, hdr_str, white, panel);
 
         let user_str = core::str::from_utf8(&self.net_login_user[..self.net_login_user_len]).unwrap_or("");
@@ -4999,49 +4992,49 @@ impl EasyExplorer {
         mask_buf[..pass_len].fill(b'*');
         let pass_str = core::str::from_utf8(&mask_buf[..pass_len]).unwrap_or("");
 
-        for (i, (label, val)) in [("Tai khoan:", user_str), ("Mat khau:", pass_str)].iter().enumerate() {
+        for (i, (label, val)) in [(crate::i18n::tr("Tài khoản:"), user_str), (crate::i18n::tr("Mật khẩu:"), pass_str)].iter().enumerate() {
             let ry = dy + 52 + i * 48;
-            canvas.draw_text(dx + 20, ry + 8, label, white, panel);
+            canvas.draw_text(dx + 20, ry + 8, crate::i18n::tr(label), white, panel);
             let active = self.net_login_field == i;
-            let border = if active { (0x38, 0xBD, 0xF8) } else { (0x64, 0x74, 0x8B) };
+            let border = if active { crate::theme::ACCENT_LIGHT } else { crate::theme::NEUTRAL_500 };
             let bx = dx + 120;
             let bw = dw.saturating_sub(140);
-            canvas.fill_rect(bx, ry, bw, 32, (0x1E, 0x29, 0x3B));
+            canvas.fill_rect(bx, ry, bw, 32, crate::theme::NEUTRAL_800);
             canvas.draw_border(bx, ry, bw, 32, border);
               let count = bw.saturating_sub(28) / 7;
               let start = val.char_indices().rev().nth(count.saturating_sub(1)).map_or(0, |(i,_)| i);
               let visible = &val[start..];
-              canvas.draw_text_clipped(bx + 10, ry + 8, visible, white, (0x1E, 0x29, 0x3B), bw.saturating_sub(20));
+              canvas.draw_text_clipped(bx + 10, ry + 8, visible, white, crate::theme::NEUTRAL_800, bw.saturating_sub(20));
             if active {
                   let cx = bx + 10 + GuiCanvas::text_width(visible);
                 if cx + 8 < bx + bw {
-                    canvas.draw_text(cx, ry + 8, "_", (0x38, 0xBD, 0xF8), (0x1E, 0x29, 0x3B));
+                    canvas.draw_text(cx, ry + 8, "_", crate::theme::ACCENT_LIGHT, crate::theme::NEUTRAL_800);
                 }
             }
         }
         canvas.draw_text(
             dx + 20,
             dy + 134,
-            "Goi y: Administrator  |  .\\Administrator  |  TENMAY\\Administrator",
-            (0x94, 0xA3, 0xB8),
+            crate::i18n::tr("Gợi ý: Administrator  |  .\\Administrator  |  TENMAY\\Administrator"),
+            crate::theme::NEUTRAL_400,
             panel,
         );
         canvas.draw_text(
             dx + 20,
             dy + 150,
-            "Len/Xuong: chuyen o nhap   |   Enter: Ket noi   |   Esc: Huy",
-            (0x94, 0xA3, 0xB8),
+            crate::i18n::tr("Lên/Xuống: chuyển ô nhập   |   Enter: Kết nối   |   Esc: Hủy"),
+            crate::theme::NEUTRAL_400,
             panel,
         );
         if !self.net_login_err.is_empty() {
-            canvas.draw_text(dx + 20, dy + 168, self.net_login_err, (0xFB, 0xBF, 0x24), panel);
+            canvas.draw_text(dx + 20, dy + 168, crate::i18n::tr(self.net_login_err), crate::theme::AMBER_400, panel);
         }
         if self.net_login_err_detail_len > 0 {
             let detail = core::str::from_utf8(&self.net_login_err_detail[..self.net_login_err_detail_len]).unwrap_or("");
-            canvas.draw_text(dx + 20, dy + 183, detail, (0xFB, 0xBF, 0x24), panel);
+            canvas.draw_text(dx + 20, dy + 183, detail, crate::theme::AMBER_400, panel);
         }
-        draw_button(canvas, dx + 20, dy + 194, 140, "Ket noi [Enter]");
-        draw_button(canvas, dx + dw - 140, dy + 194, 120, "Huy [Esc]");
+        draw_button(canvas, dx + 20, dy + 194, 140, crate::i18n::tr("Kết nối [Enter]"));
+        draw_button(canvas, dx + dw - 140, dy + 194, 120, crate::i18n::tr("Hủy [Esc]"));
     }
 
     fn render_network_window(&mut self, canvas: &mut GuiCanvas) {
@@ -5068,21 +5061,21 @@ impl EasyExplorer {
         }
 
         let (x, y, w, h) = (self.win_x, self.win_y, self.win_w, self.win_h);
-        let bg = (0xF4, 0xF6, 0xF8);
-        let ink = (0x0F, 0x17, 0x2A);
-        let white = (0xFF, 0xFF, 0xFF);
+        let bg = crate::theme::WINDOW_BG;
+        let ink = crate::theme::NEUTRAL_900;
+        let white = crate::theme::WHITE;
         canvas.fill_rect(x, y, w, h, bg);
-        canvas.draw_border(x, y, w, h, (0x2B, 0x57, 0x9A));
-        canvas.fill_rect(x + 2, y + 34, w - 4, 34, (0xE1, 0xE6, 0xEB));
+        canvas.draw_border(x, y, w, h, crate::theme::ACCENT_DARK);
+        canvas.fill_rect(x + 2, y + 34, w - 4, 34, crate::theme::TOOLBAR_BG);
 
         match self.net_level {
             NetLevel::Computers => {
                 for (offset, bw, label) in [
-                    (14, 120, "Quet lai LAN [S]"),
-                    (138, 125, "Doi ten may [N]"),
-                    (267, 105, "< O dia [Bksp]"),
+                    (14, 120, crate::i18n::tr("Quét lại LAN [S]")),
+                    (138, 125, crate::i18n::tr("Đổi tên máy [N]")),
+                    (267, 105, crate::i18n::tr("< Ổ đĩa [Bksp]")),
                     (376, 95, "< RAM [R]"),
-                    (475, 100, "Đóng [Esc]"),
+                    (475, 100, crate::i18n::tr("Đóng [Esc]")),
                 ] {
                     if offset + bw + 8 < w {
                         draw_button(canvas, x + offset, y + 39, bw, label);
@@ -5091,11 +5084,11 @@ impl EasyExplorer {
             }
             NetLevel::Shares | NetLevel::Folder => {
                 for (offset, bw, label) in [
-                    (14, 105, "Tai lai [S]"),
-                    (123, 125, "Tai khoan [L]"),
-                    (252, 120, "< Lui [Bksp]"),
+                    (14, 105, crate::i18n::tr("Tải lại [S]")),
+                    (123, 125, crate::i18n::tr("Tài khoản [L]")),
+                    (252, 120, crate::i18n::tr("< Lùi [Bksp]")),
                     (376, 95, "< RAM [R]"),
-                    (475, 100, "Đóng [Esc]"),
+                    (475, 100, crate::i18n::tr("Đóng [Esc]")),
                 ] {
                     if offset + bw + 8 < w {
                         draw_button(canvas, x + offset, y + 39, bw, label);
@@ -5123,17 +5116,17 @@ impl EasyExplorer {
         let mut hdr = Line::new();
         match self.net_level {
             NetLevel::Computers => {
-                let _ = write!(
+                let _ = crate::tr_write!(
                     hdr,
-                    "My Network  |  {} may tinh LAN  |  Trang {} / {}",
+                    "Mạng nội bộ  |  {} máy tính LAN  |  Trang {} / {}",
                     count, cur_page, total_pages
                 );
             }
             NetLevel::Shares => {
                 let ip = self.net_peer_ip;
-                let _ = write!(
+                let _ = crate::tr_write!(
                     hdr,
-                    "My Network > \\\\{} ({}.{}.{}.{})  |  {} muc chia se",
+                    "Mạng nội bộ > \\\\{} ({}.{}.{}.{})  |  {} mục chia sẻ",
                     self.net_peer_name_str(),
                     ip[0],
                     ip[1],
@@ -5144,9 +5137,9 @@ impl EasyExplorer {
             }
             NetLevel::Folder => {
                 if self.net_subpath_len == 0 {
-                    let _ = write!(
+                    let _ = crate::tr_write!(
                         hdr,
-                        "\\\\{}\\{}  |  {} muc",
+                        "\\\\{}\\{}  |  {} mục",
                         self.net_peer_name_str(),
                         self.net_share_str(),
                         count
@@ -5179,7 +5172,7 @@ impl EasyExplorer {
                 }
                 let nw = GuiCanvas::text_width(badge.as_str());
                 if w > nw + 320 {
-                    let net_fg = if bound.is_some() { (0x05, 0x96, 0x69) } else { (0x47, 0x55, 0x69) };
+                    let net_fg = if bound.is_some() { crate::theme::SUCCESS } else { crate::theme::NEUTRAL_600 };
                     canvas.draw_text(x + w - 16 - nw, y + 82, badge.as_str(), net_fg, bg);
                 }
             }
@@ -5189,34 +5182,34 @@ impl EasyExplorer {
         let pane_x = x + 14 + sidebar;
         let pane_w = w - 28 - sidebar;
         let border = if self.net_pane_hovered || self.net_scroll.active() {
-            (0x3B, 0x82, 0xF6)
+            crate::theme::BLUE_500
         } else {
-            (0xCB, 0xD5, 0xE1)
+            crate::theme::NEUTRAL_300
         };
         canvas.fill_rect(pane_x, y + 112, pane_w, h - 162, white);
         canvas.draw_border(pane_x, y + 112, pane_w, h - 162, border);
 
-        let local_bg = (0xF1, 0xF5, 0xF9);
+        let local_bg = crate::theme::NEUTRAL_100;
         canvas.fill_rect(pane_x + 4, y + 116, pane_w.saturating_sub(8), 44, local_bg);
         let mut banner = Line::new();
         match self.net_level {
             NetLevel::Computers => match detail {
                 Some((_, Some(_), _, true)) => {
-                    let _ = write!(banner, "May nay: {}   (Dang quet mang LAN...)", cname_str);
+                    let _ = crate::tr_write!(banner, "Máy này: {}   (Đang quét mạng LAN...)", cname_str);
                 }
                 _ => {
-                    let _ = write!(
+                    let _ = crate::tr_write!(
                         banner,
-                        "May nay: {}   |   Bam dup vao ten may tinh de mo thu muc chia se",
+                        "Máy này: {}   |   Nhấp đúp vào tên máy tính để mở thư mục chia sẻ",
                         cname_str
                     );
                 }
             },
             NetLevel::Shares => {
                 let ip = self.net_peer_ip;
-                let _ = write!(
+                let _ = crate::tr_write!(
                     banner,
-                    "May tinh: [{}] ({}.{}.{}.{})   |   Thu muc & Thiet bi chia se",
+                    "Máy tính: [{}] ({}.{}.{}.{})   |   Thư mục & Thiết bị chia sẻ",
                     self.net_peer_name_str(),
                     ip[0],
                     ip[1],
@@ -5226,16 +5219,16 @@ impl EasyExplorer {
             }
             NetLevel::Folder => {
                 if self.net_subpath_len == 0 {
-                    let _ = write!(
+                    let _ = crate::tr_write!(
                         banner,
-                        "Duong dan UNC: \\\\{}\\{}",
+                        "Đường dẫn UNC: \\\\{}\\{}",
                         self.net_peer_name_str(),
                         self.net_share_str()
                     );
                 } else {
-                    let _ = write!(
+                    let _ = crate::tr_write!(
                         banner,
-                        "Duong dan UNC: \\\\{}\\{}\\{}",
+                        "Đường dẫn UNC: \\\\{}\\{}\\{}",
                         self.net_peer_name_str(),
                         self.net_share_str(),
                         self.net_subpath_str()
@@ -5249,7 +5242,7 @@ impl EasyExplorer {
             .char_indices()
             .nth(max_local_chars)
             .map_or(local_txt.len(), |(i, _)| i);
-        canvas.draw_text(pane_x + 12, y + 129, &local_txt[..local_end], (0x1E, 0x3A, 0x8A), local_bg);
+        canvas.draw_text(pane_x + 12, y + 129, &local_txt[..local_end], crate::theme::ACCENT_DEEP, local_bg);
 
         match self.net_level {
             NetLevel::Computers => {
@@ -5258,14 +5251,14 @@ impl EasyExplorer {
                 if pcount == 0 {
                     let msg = match detail {
                         Some((_, Some(_), _, true)) => {
-                            "Dang quet mang LAN (ARP / NetBIOS / WSD)... Cac may Windows se hien tu dong."
+                            crate::i18n::tr("Đang quét mạng LAN (ARP / NetBIOS / WSD)... Các máy Windows sẽ hiện tự động.")
                         }
                         Some((_, Some(_), _, false)) => {
-                            "Chua phat hien may tinh khac phan hoi tren LAN. Nhan [S] de quet lai."
+                            crate::i18n::tr("Chưa phát hiện máy tính khác phản hồi trên LAN. Nhấn [S] để quét lại.")
                         }
-                        _ => "Chua co ket noi mang LAN (hay kiem tra card mang Bridged / NAT).",
+                        _ => crate::i18n::tr("Chưa có kết nối mạng LAN (hãy kiểm tra card mạng Bridged / NAT)."),
                     };
-                    canvas.draw_text(pane_x + 18, y + 184, msg, (0x64, 0x74, 0x8B), white);
+                    canvas.draw_text(pane_x + 18, y + 184, crate::i18n::tr(msg), crate::theme::NEUTRAL_500, white);
                 } else {
                     for vis in 0..rows {
                         let idx = self.net_page_start + vis;
@@ -5276,21 +5269,21 @@ impl EasyExplorer {
                         let selected = idx == self.selected_peer;
                         let hovered = self.net_hovered == Some(idx);
                         let row_bg = if selected {
-                            (0x25, 0x63, 0xEB)
+                            crate::theme::ACCENT
                         } else if hovered {
-                            (0xDB, 0xEA, 0xFE)
+                            crate::theme::ACCENT_SUBTLE
                         } else {
                             white
                         };
                         let fg = if selected { white } else { ink };
-                        let sub_fg = if selected { (0xDB, 0xEA, 0xFE) } else { (0x47, 0x55, 0x69) };
+                        let sub_fg = if selected { crate::theme::ACCENT_SUBTLE } else { crate::theme::NEUTRAL_600 };
                         canvas.fill_rect(pane_x + 4, ry, pane_w.saturating_sub(24), 48, row_bg);
                         if hovered && !selected {
-                            canvas.draw_border(pane_x + 4, ry, pane_w.saturating_sub(24), 48, (0x93, 0xC5, 0xFD));
+                            canvas.draw_border(pane_x + 4, ry, pane_w.saturating_sub(24), 48, crate::theme::BLUE_300);
                         }
-                        canvas.fill_rect(pane_x + 14, ry + 8, 20, 14, (0x02, 0x84, 0xC7));
-                        canvas.fill_rect(pane_x + 16, ry + 10, 16, 10, (0xE0, 0xF2, 0xFE));
-                        canvas.fill_rect(pane_x + 20, ry + 23, 8, 3, (0x64, 0x74, 0x8B));
+                        canvas.fill_rect(pane_x + 14, ry + 8, 20, 14, crate::theme::ACCENT_MID);
+                        canvas.fill_rect(pane_x + 16, ry + 10, 16, 10, crate::theme::ACCENT_TINT);
+                        canvas.fill_rect(pane_x + 20, ry + 23, 8, 3, crate::theme::NEUTRAL_500);
 
                         let raw_name = &peers[idx].0;
                         let n_end = raw_name.iter().position(|&b| b == 0).unwrap_or(raw_name.len());
@@ -5298,13 +5291,13 @@ impl EasyExplorer {
                         let ip = peers[idx].1;
 
                         let mut title = Line::new();
-                        let _ = write!(title, "[{}]   May tinh Windows / LAN (Bam dup de mo)", name_str);
+                        let _ = crate::tr_write!(title, "[{}]   Máy tính Windows / LAN (Nhấp đúp để mở)", name_str);
                         canvas.draw_text(pane_x + 44, ry + 5, title.as_str(), fg, row_bg);
 
                         let mut sub = Line::new();
-                        let _ = write!(
+                        let _ = crate::tr_write!(
                             sub,
-                            "Dia chi IPv4: {}.{}.{}.{}   |   Trang thai: Truc tuyen (Online)",
+                            "Địa chỉ IPv4: {}.{}.{}.{}   |   Trạng thái: Trực tuyến",
                             ip[0], ip[1], ip[2], ip[3]
                         );
                         canvas.draw_text(pane_x + 44, ry + 26, sub.as_str(), sub_fg, row_bg);
@@ -5317,26 +5310,26 @@ impl EasyExplorer {
                     canvas.draw_text(
                         pane_x + 18,
                         y + 184,
-                        "Dang ket noi SMB2 toi may tinh LAN de lay danh sach thu muc chia se...",
-                        (0x02, 0x84, 0xC7),
+                        crate::i18n::tr("Đang kết nối SMB2 tới máy tính LAN để lấy danh sách thư mục chia sẻ..."),
+                        crate::theme::ACCENT_MID,
                         white,
                     );
                 } else if let crate::smb::SmbStatus::Error(err) = smb_st {
-                    canvas.draw_text(pane_x + 18, y + 184, err, (0xDC, 0x26, 0x26), white);
+                    canvas.draw_text(pane_x + 18, y + 184, crate::i18n::tr(err), crate::theme::CRITICAL, white);
                     self.render_smb_error_details(canvas,pane_x+18,y+236,pane_w.saturating_sub(36));
                     canvas.draw_text(
                         pane_x + 18,
                         y + 210,
-                        "Nhan [S] thu lai, [L] nhap tai khoan Windows, hoac [Bksp] quay lai.",
-                        (0x64, 0x74, 0x8B),
+                        crate::i18n::tr("Nhấn [S] thu lại, [L] nhập tài khoản Windows, hoặc [Bksp] quay lại."),
+                        crate::theme::NEUTRAL_500,
                         white,
                     );
                 } else if count == 0 {
                     canvas.draw_text(
                         pane_x + 18,
                         y + 184,
-                        "(May tinh nay hien khong co thu muc hoac thiet bi chia se nao)",
-                        (0x64, 0x74, 0x8B),
+                        crate::i18n::tr("(Máy tính này hiện không có thư mục hoặc thiết bị chia sẻ nào)"),
+                        crate::theme::NEUTRAL_500,
                         white,
                     );
                 } else {
@@ -5349,43 +5342,43 @@ impl EasyExplorer {
                         let selected = idx == self.selected_peer;
                         let hovered = self.net_hovered == Some(idx);
                         let row_bg = if selected {
-                            (0x25, 0x63, 0xEB)
+                            crate::theme::ACCENT
                         } else if hovered {
-                            (0xDB, 0xEA, 0xFE)
+                            crate::theme::ACCENT_SUBTLE
                         } else {
                             white
                         };
                         let fg = if selected { white } else { ink };
-                        let sub_fg = if selected { (0xDB, 0xEA, 0xFE) } else { (0x47, 0x55, 0x69) };
+                        let sub_fg = if selected { crate::theme::ACCENT_SUBTLE } else { crate::theme::NEUTRAL_600 };
                         canvas.fill_rect(pane_x + 4, ry, pane_w.saturating_sub(24), 48, row_bg);
                         if hovered && !selected {
-                            canvas.draw_border(pane_x + 4, ry, pane_w.saturating_sub(24), 48, (0x93, 0xC5, 0xFD));
+                            canvas.draw_border(pane_x + 4, ry, pane_w.saturating_sub(24), 48, crate::theme::BLUE_300);
                         }
 
                         match share.kind {
                             crate::smb::ShareKind::Folder => {
                                 // Shared folder icon (folder + network pipe bar below)
-                                canvas.fill_rect(pane_x + 14, ry + 9, 20, 14, (0xF5, 0x9E, 0x0B));
-                                canvas.fill_rect(pane_x + 14, ry + 6, 9, 3, (0xF5, 0x9E, 0x0B));
-                                canvas.fill_rect(pane_x + 12, ry + 26, 24, 2, (0x02, 0x84, 0xC7));
-                                canvas.fill_rect(pane_x + 23, ry + 23, 2, 3, (0x02, 0x84, 0xC7));
+                                canvas.fill_rect(pane_x + 14, ry + 9, 20, 14, crate::theme::CAUTION);
+                                canvas.fill_rect(pane_x + 14, ry + 6, 9, 3, crate::theme::CAUTION);
+                                canvas.fill_rect(pane_x + 12, ry + 26, 24, 2, crate::theme::ACCENT_MID);
+                                canvas.fill_rect(pane_x + 23, ry + 23, 2, 3, crate::theme::ACCENT_MID);
                             }
                             crate::smb::ShareKind::Printer => {
                                 // Shared printer icon
-                                canvas.fill_rect(pane_x + 16, ry + 7, 16, 6, (0xE2, 0xE8, 0xF0));
-                                canvas.fill_rect(pane_x + 13, ry + 13, 22, 10, (0x47, 0x55, 0x69));
-                                canvas.fill_rect(pane_x + 16, ry + 21, 16, 6, (0xCB, 0xD5, 0xE1));
+                                canvas.fill_rect(pane_x + 16, ry + 7, 16, 6, crate::theme::NEUTRAL_200);
+                                canvas.fill_rect(pane_x + 13, ry + 13, 22, 10, crate::theme::NEUTRAL_600);
+                                canvas.fill_rect(pane_x + 16, ry + 21, 16, 6, crate::theme::NEUTRAL_300);
                             }
                             crate::smb::ShareKind::Device => {
-                                canvas.fill_rect(pane_x + 14, ry + 9, 20, 16, (0x0D, 0x94, 0x88));
-                                canvas.fill_rect(pane_x + 18, ry + 13, 12, 8, (0xCC, 0xFB, 0xF1));
+                                canvas.fill_rect(pane_x + 14, ry + 9, 20, 16, crate::theme::TEAL_600);
+                                canvas.fill_rect(pane_x + 18, ry + 13, 12, 8, crate::theme::SUCCESS_PALE);
                             }
                         }
 
                         let kind_label = match share.kind {
-                            crate::smb::ShareKind::Folder => "<Thu muc Share>",
-                            crate::smb::ShareKind::Printer => "<May in Share>",
-                            crate::smb::ShareKind::Device => "<Thiet bi Share>",
+                            crate::smb::ShareKind::Folder => crate::i18n::tr("<Thư mục chia sẻ>"),
+                            crate::smb::ShareKind::Printer => crate::i18n::tr("<Máy in chia sẻ>"),
+                            crate::smb::ShareKind::Device => crate::i18n::tr("<Thiết bị chia sẻ>"),
                         };
                         let mut title = Line::new();
                         let _ = write!(title, "{}   {}", share.name_str(), kind_label);
@@ -5418,26 +5411,26 @@ impl EasyExplorer {
                     canvas.draw_text(
                         pane_x + 18,
                         y + 184,
-                        "Dang doc noi dung thu muc chia se tren mang...",
-                        (0x02, 0x84, 0xC7),
+                        crate::i18n::tr("Đang đọc nội dung thư mục chia sẻ trên mạng..."),
+                        crate::theme::ACCENT_MID,
                         white,
                     );
                 } else if let crate::smb::SmbStatus::Error(err) = smb_st {
-                    canvas.draw_text(pane_x + 18, y + 184, err, (0xDC, 0x26, 0x26), white);
+                    canvas.draw_text(pane_x + 18, y + 184, crate::i18n::tr(err), crate::theme::CRITICAL, white);
                     self.render_smb_error_details(canvas,pane_x+18,y+236,pane_w.saturating_sub(36));
                     canvas.draw_text(
                         pane_x + 18,
                         y + 210,
-                        "Nhan [Bksp] de quay lai danh sach thu muc chia se.",
-                        (0x64, 0x74, 0x8B),
+                        crate::i18n::tr("Nhấn [Bksp] để quay lại danh sách thư mục chia sẻ."),
+                        crate::theme::NEUTRAL_500,
                         white,
                     );
                 } else if count == 0 {
                     canvas.draw_text(
                         pane_x + 18,
                         y + 184,
-                        "(Thu muc chia se dang trong)",
-                        (0x64, 0x74, 0x8B),
+                        crate::i18n::tr("(Thư mục chia sẻ đang trống)"),
+                        crate::theme::NEUTRAL_500,
                         white,
                     );
                 } else {
@@ -5451,34 +5444,34 @@ impl EasyExplorer {
                         let selected = idx == self.selected_peer;
                         let hovered = self.net_hovered == Some(idx);
                         let row_bg = if selected {
-                            (0x25, 0x63, 0xEB)
+                            crate::theme::ACCENT
                         } else if hovered {
-                            (0xDB, 0xEA, 0xFE)
+                            crate::theme::ACCENT_SUBTLE
                         } else {
                             white
                         };
                         let fg = if selected { white } else { ink };
-                        let sub_fg = if selected { (0xDB, 0xEA, 0xFE) } else { (0x47, 0x55, 0x69) };
+                        let sub_fg = if selected { crate::theme::ACCENT_SUBTLE } else { crate::theme::NEUTRAL_600 };
                         canvas.fill_rect(pane_x + 4, ry, pane_w.saturating_sub(24), 48, row_bg);
                         if hovered && !selected {
-                            canvas.draw_border(pane_x + 4, ry, pane_w.saturating_sub(24), 48, (0x93, 0xC5, 0xFD));
+                            canvas.draw_border(pane_x + 4, ry, pane_w.saturating_sub(24), 48, crate::theme::BLUE_300);
                         }
 
                         if entry.is_dir {
-                            canvas.fill_rect(pane_x + 14, ry + 12, 20, 14, (0xF5, 0x9E, 0x0B));
-                            canvas.fill_rect(pane_x + 14, ry + 9, 9, 3, (0xF5, 0x9E, 0x0B));
+                            canvas.fill_rect(pane_x + 14, ry + 12, 20, 14, crate::theme::CAUTION);
+                            canvas.fill_rect(pane_x + 14, ry + 9, 9, 3, crate::theme::CAUTION);
                         } else {
-                            canvas.fill_rect(pane_x + 16, ry + 10, 16, 18, (0x38, 0xBD, 0xF8));
+                            canvas.fill_rect(pane_x + 16, ry + 10, 16, 18, crate::theme::ACCENT_LIGHT);
                             canvas.fill_rect(pane_x + 19, ry + 14, 10, 2, white);
                             canvas.fill_rect(pane_x + 19, ry + 19, 10, 2, white);
                         }
                         canvas.draw_text(pane_x + 44, ry + 6, entry.name_str(), fg, row_bg);
                         if entry.is_dir {
-                            canvas.draw_text(pane_x + 44, ry + 26, "<Thư mục mạng>", sub_fg, row_bg);
+                            canvas.draw_text(pane_x + 44, ry + 26, crate::i18n::tr("<Thư mục mạng>"), sub_fg, row_bg);
                         } else {
                             let sz = format_file_size(entry.size as usize, &mut sz_buf);
                             let mut sub = Line::new();
-                            let _ = write!(sub, "Tap tin tren mang   |   Dung luong: {}", sz);
+                            let _ = crate::tr_write!(sub, "Tệp trên mạng   |   Dung lượng: {}", sz);
                             canvas.draw_text(pane_x + 44, ry + 26, sub.as_str(), sub_fg, row_bg);
                         }
                     }
@@ -5496,8 +5489,8 @@ impl EasyExplorer {
             rows,
             self.net_scroll.hover,
         );
-        canvas.fill_rect(x + 2, y + h - 36, w - 4, 34, (0xE2, 0xE8, 0xF0));
-        canvas.draw_text(x + 14, y + h - 27, self.status_msg, ink, (0xE2, 0xE8, 0xF0));
+        canvas.fill_rect(x + 2, y + h - 36, w - 4, 34, crate::theme::NEUTRAL_200);
+        canvas.draw_text(x + 14, y + h - 27, crate::i18n::tr(self.status_msg), ink, crate::theme::NEUTRAL_200);
     }
 
     fn handle_net_login_event(&mut self, event: InputEvent, need_window_redraw: &mut bool) {
@@ -5508,7 +5501,7 @@ impl EasyExplorer {
                 crate::network::smb_cancel();
                 if self.net_level == NetLevel::Shares && crate::network::smb_share_count() == 0 {
                     self.net_level = NetLevel::Computers;
-                    self.status_msg = "Da huy dang nhap may tinh LAN.";
+                    self.status_msg = "Đã hủy đăng nhập máy tính LAN.";
                 }
                 *need_window_redraw = true;
             }
@@ -5577,13 +5570,13 @@ impl EasyExplorer {
         let user = core::str::from_utf8(&self.net_login_user[..self.net_login_user_len]).unwrap_or("");
         let pass = core::str::from_utf8(&self.net_login_pass[..self.net_login_pass_len]).unwrap_or("");
         if user.trim().is_empty() {
-            self.net_login_err = "Vui long nhap ten tai khoan Windows.";
+            self.net_login_err = "Vui lòng nhập tên tài khoản Windows.";
             return;
         }
         crate::network::smb_save_credentials(self.net_peer_ip, user.trim(), pass);
         self.net_login_open = false;
         self.net_login_err = "";
-        self.status_msg = "Dang xac thuc NTLMv2 voi may tinh LAN...";
+        self.status_msg = "Đang xác thực NTLMv2 với máy tính LAN...";
         match self.net_level {
             NetLevel::Shares | NetLevel::Computers => {
                 self.net_level = NetLevel::Shares;
@@ -5606,10 +5599,10 @@ impl EasyExplorer {
         match self.net_level {
             NetLevel::Computers => {
                 crate::network::refresh_discovery();
-                self.status_msg = "Dang quet lai mang LAN (ARP / NetBIOS / WSD)...";
+                self.status_msg = "Đang quét lại mạng LAN (ARP / NetBIOS / WSD)...";
             }
             NetLevel::Shares => {
-                self.status_msg = "Dang tai lai danh sach thu muc chia se...";
+                self.status_msg = "Đang tải lại danh sách thư mục chia sẻ...";
                 crate::network::smb_request_shares(self.net_peer_ip);
             }
             NetLevel::Folder => {
@@ -5619,7 +5612,7 @@ impl EasyExplorer {
                 let mut pbuf = [0u8; crate::smb::MAX_PATH_LEN];
                 pbuf[..self.net_subpath_len].copy_from_slice(&self.net_subpath[..self.net_subpath_len]);
                 let pstr = core::str::from_utf8(&pbuf[..self.net_subpath_len]).unwrap_or("");
-                self.status_msg = "Dang tai lai noi dung thu muc chia se...";
+                self.status_msg = "Đang tải lại nội dung thư mục chia sẻ...";
                 crate::network::smb_request_dir(self.net_peer_ip, sname, pstr);
             }
         }
@@ -5750,7 +5743,7 @@ impl EasyExplorer {
                         } else {
                             self.last_net_click = Some(idx);
                             if self.net_level == NetLevel::Computers {
-                                self.status_msg = "Da chon may tinh. Nhap dup chuot hoac nhan Enter de mo chia se!";
+                                self.status_msg = "Đã chọn máy tính. Nhấp đúp chuột hoặc nhấn Enter để mở chia sẻ!";
                             }
                         }
                         *need_window_redraw = true;

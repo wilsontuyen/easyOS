@@ -3,6 +3,35 @@ use bootloader_api::info::{FrameBufferInfo, PixelFormat};
 pub const MAX_BUFFER_SIZE: usize = 2560 * 1440 * 4;
 pub static mut BACK_BUFFER: [u8; MAX_BUFFER_SIZE] = [0; MAX_BUFFER_SIZE];
 
+type Rgb = crate::theme::Rgb;
+
+/// Window corner radius used by `save_corners` / `round_corners`.
+pub const CORNER_R: usize = crate::theme::RADIUS_WINDOW;
+pub const CORNER_PIXELS: usize = 4 * CORNER_R * CORNER_R;
+
+/// Integer square root (floor).
+pub fn isqrt(n: u32) -> u32 {
+    if n < 2 {
+        return n;
+    }
+    let mut op = n;
+    let mut res = 0u32;
+    let mut one = 1u32 << 30;
+    while one > op {
+        one >>= 2;
+    }
+    while one != 0 {
+        if op >= res + one {
+            op -= res + one;
+            res = (res >> 1) + one;
+        } else {
+            res >>= 1;
+        }
+        one >>= 2;
+    }
+    res
+}
+
 pub const CURSOR_W: usize = 12;
 pub const CURSOR_H: usize = 19;
 
@@ -154,11 +183,340 @@ impl GuiCanvas {
         }
     }
 
+    /// 1px hairline border (Fluent style). Use `draw_border_thick` for 2px.
     pub fn draw_border(&mut self, x: usize, y: usize, w: usize, h: usize, color: (u8, u8, u8)) {
+        self.fill_rect(x, y, w, 1, color);
+        self.fill_rect(x, y + h.saturating_sub(1), w, 1, color);
+        self.fill_rect(x, y, 1, h, color);
+        self.fill_rect(x + w.saturating_sub(1), y, 1, h, color);
+    }
+
+    pub fn draw_border_thick(&mut self, x: usize, y: usize, w: usize, h: usize, color: (u8, u8, u8)) {
         self.fill_rect(x, y, w, 2, color);
         self.fill_rect(x, y + h.saturating_sub(2), w, 2, color);
         self.fill_rect(x, y, 2, h, color);
         self.fill_rect(x + w.saturating_sub(2), y, 2, h, color);
+    }
+
+    // ------------------------------------------------------------------
+    // Fluent drawing primitives: alpha, rounded corners, shadows, wallpaper
+    // ------------------------------------------------------------------
+
+    #[inline(always)]
+    pub fn blend_pixel(&mut self, x: usize, y: usize, color: Rgb, alpha: u8) {
+        if alpha == 0 || x >= self.info.width || y >= self.info.height {
+            return;
+        }
+        if alpha == 255 {
+            self.put_pixel(x, y, color);
+            return;
+        }
+        let base = self.get_pixel(x, y);
+        self.put_pixel(x, y, crate::theme::blend(base, color, alpha));
+    }
+
+    pub fn fill_rect_alpha(&mut self, x: usize, y: usize, w: usize, h: usize, color: Rgb, alpha: u8) {
+        if alpha == 255 {
+            self.fill_rect(x, y, w, h, color);
+            return;
+        }
+        let max_x = (x + w).min(self.info.width);
+        let max_y = (y + h).min(self.info.height);
+        for py in y..max_y {
+            for px in x..max_x {
+                self.blend_pixel(px, py, color, alpha);
+            }
+        }
+    }
+
+    /// Paint any region with a per-pixel colour function of absolute position.
+    fn fill_with(&mut self, x: usize, y: usize, w: usize, h: usize, f: impl Fn(usize, usize) -> Rgb) {
+        let max_x = (x + w).min(self.info.width);
+        let max_y = (y + h).min(self.info.height);
+        if x >= max_x || y >= max_y {
+            return;
+        }
+        let bpp = self.info.bytes_per_pixel;
+        let stride = self.info.stride;
+        let is_rgb = matches!(self.info.pixel_format, PixelFormat::Rgb);
+        for py in y..max_y {
+            let row_end = (py * stride + max_x) * bpp;
+            if row_end > self.active_len {
+                break;
+            }
+            let mut off = (py * stride + x) * bpp;
+            for px in x..max_x {
+                let (r, g, b) = f(px, py);
+                if is_rgb {
+                    self.back_buf[off] = r;
+                    self.back_buf[off + 2] = b;
+                } else {
+                    self.back_buf[off] = b;
+                    self.back_buf[off + 2] = r;
+                }
+                self.back_buf[off + 1] = g;
+                off += bpp;
+            }
+        }
+    }
+
+    /// Desktop wallpaper (deterministic; any sub-rectangle can be repainted).
+    pub fn fill_wallpaper(&mut self, x: usize, y: usize, w: usize, h: usize) {
+        let (sw, sh) = (self.info.width, self.info.height);
+        self.fill_with(x, y, w, h, |px, py| crate::theme::wallpaper_pixel(px, py, sw, sh));
+    }
+
+    /// Taskbar acrylic: wallpaper seen through a dark tint.
+    pub fn fill_taskbar(&mut self, x: usize, y: usize, w: usize, h: usize) {
+        let (sw, sh) = (self.info.width, self.info.height);
+        self.fill_with(x, y, w, h, |px, py| crate::theme::taskbar_pixel(px, py, sw, sh));
+    }
+
+    /// Vertical gradient.
+    pub fn fill_gradient_v(&mut self, x: usize, y: usize, w: usize, h: usize, top: Rgb, bottom: Rgb) {
+        let span = h.max(2) - 1;
+        for row in 0..h {
+            let a = ((row * 255) / span) as u8;
+            self.fill_rect(x, y + row, w, 1, crate::theme::blend(top, bottom, a));
+        }
+    }
+
+    /// Coverage (0..=255) of pixel (col,row) of a w x h rounded rect with radius r.
+    /// `inset` > 0 gives coverage of the shape shrunk by that many pixels.
+    pub fn round_coverage(col: usize, row: usize, w: usize, h: usize, r: usize) -> u8 {
+        if r == 0 || col >= w || row >= h {
+            return if col < w && row < h { 255 } else { 0 };
+        }
+        let i = if col < r { col } else if col >= w.saturating_sub(r) { w - 1 - col } else { return 255 };
+        let j = if row < r { row } else if row >= h.saturating_sub(r) { h - 1 - row } else { return 255 };
+        Self::quarter_coverage(i, j, r, r)
+    }
+
+    /// 4x4 supersampled coverage of pixel (i,j) inside a quarter disc of
+    /// radius `rad` centred at (c, c) (corner box coordinates).
+    fn quarter_coverage(i: usize, j: usize, c: usize, rad: usize) -> u8 {
+        let c8 = (c * 8) as i32;
+        let r8 = (rad * 8) as i32;
+        let r2 = r8 * r8;
+        let mut count = 0u32;
+        for sy in 0..4i32 {
+            let dy = c8 - (j as i32 * 8 + sy * 2 + 1);
+            for sx in 0..4i32 {
+                let dx = c8 - (i as i32 * 8 + sx * 2 + 1);
+                if dx <= 0 && dy <= 0 {
+                    count += 1;
+                } else {
+                    let ex = dx.max(0);
+                    let ey = dy.max(0);
+                    if ex * ex + ey * ey <= r2 {
+                        count += 1;
+                    }
+                }
+            }
+        }
+        ((count * 255 + 8) / 16) as u8
+    }
+
+    /// Filled rounded rectangle with anti-aliased corners.
+    pub fn fill_round_rect(&mut self, x: usize, y: usize, w: usize, h: usize, r: usize, color: Rgb) {
+        self.fill_round_rect_alpha(x, y, w, h, r, color, 255);
+    }
+
+    pub fn fill_round_rect_alpha(&mut self, x: usize, y: usize, w: usize, h: usize, r: usize, color: Rgb, alpha: u8) {
+        if w == 0 || h == 0 {
+            return;
+        }
+        let r = r.min(w / 2).min(h / 2);
+        for row in 0..h {
+            let corner_row = row < r || row >= h - r;
+            if !corner_row {
+                self.fill_rect_alpha(x, y + row, w, 1, color, alpha);
+                continue;
+            }
+            for col in 0..w {
+                let cov = Self::round_coverage(col, row, w, h, r) as u16;
+                let a = ((cov * alpha as u16 + 127) / 255) as u8;
+                self.blend_pixel(x + col, y + row, color, a);
+            }
+        }
+    }
+
+    /// 1px anti-aliased rounded outline.
+    pub fn stroke_round_rect(&mut self, x: usize, y: usize, w: usize, h: usize, r: usize, color: Rgb) {
+        self.stroke_round_rect_alpha(x, y, w, h, r, color, 255);
+    }
+
+    pub fn stroke_round_rect_alpha(&mut self, x: usize, y: usize, w: usize, h: usize, r: usize, color: Rgb, alpha: u8) {
+        if w < 2 || h < 2 {
+            return;
+        }
+        let r = r.min(w / 2).min(h / 2);
+        // Straight edges.
+        self.fill_rect_alpha(x + r, y, w - 2 * r, 1, color, alpha);
+        self.fill_rect_alpha(x + r, y + h - 1, w - 2 * r, 1, color, alpha);
+        self.fill_rect_alpha(x, y + r, 1, h - 2 * r, color, alpha);
+        self.fill_rect_alpha(x + w - 1, y + r, 1, h - 2 * r, color, alpha);
+        if r == 0 {
+            return;
+        }
+        // Corners: outer disc minus inner disc (radius r-1, same centre).
+        for j in 0..r {
+            for i in 0..r {
+                let outer = Self::quarter_coverage(i, j, r, r) as u16;
+                let inner = Self::quarter_coverage(i, j, r, r - 1) as u16;
+                let cov = outer.saturating_sub(inner);
+                if cov == 0 {
+                    continue;
+                }
+                let a = ((cov * alpha as u16 + 127) / 255) as u8;
+                self.blend_pixel(x + i, y + j, color, a);
+                self.blend_pixel(x + w - 1 - i, y + j, color, a);
+                self.blend_pixel(x + i, y + h - 1 - j, color, a);
+                self.blend_pixel(x + w - 1 - i, y + h - 1 - j, color, a);
+            }
+        }
+    }
+
+    /// Soft drop shadow around (and slightly below) a rounded rectangle.
+    /// Pixels fully inside the rectangle are left alone (the caller paints them).
+    pub fn soft_shadow(&mut self, x: usize, y: usize, w: usize, h: usize, r: usize, blur: usize, max_alpha: u8) {
+        if w == 0 || h == 0 || blur == 0 {
+            return;
+        }
+        let oy = (blur / 3) as isize;
+        let b = blur as isize;
+        let ri = r as isize;
+        let (x0, y0) = (x as isize, y as isize + oy);
+        let (x1, y1) = (x0 + w as isize, y0 + h as isize);
+        let sw = self.info.width as isize;
+        let sh = self.info.height as isize;
+        let py_start = (y0 - b).max(0);
+        let py_end = (y1 + b).min(sh);
+        let px_start = (x0 - b).max(0);
+        let px_end = (x1 + b).min(sw);
+        let (wx0, wy0) = (x as isize, y as isize);
+        let (wx1, wy1) = (wx0 + w as isize, wy0 + h as isize);
+        for py in py_start..py_end {
+            for px in px_start..px_end {
+                // Skip the window interior, except its rounded corner boxes.
+                if px >= wx0 && px < wx1 && py >= wy0 && py < wy1 {
+                    let in_cx = px < wx0 + ri || px >= wx1 - ri;
+                    let in_cy = py < wy0 + ri || py >= wy1 - ri;
+                    if !(in_cx && in_cy) {
+                        continue;
+                    }
+                }
+                // Distance (x16) to the rounded shadow rectangle.
+                let dx = (x0 + ri - px).max(px - (x1 - 1 - ri)).max(0);
+                let dy = (y0 + ri - py).max(py - (y1 - 1 - ri)).max(0);
+                let d16 = isqrt((dx * dx + dy * dy) as u32 * 256) as isize - ri * 16;
+                let a = if d16 <= 0 {
+                    max_alpha as isize
+                } else if d16 >= b * 16 {
+                    0
+                } else {
+                    let t = b * 16 - d16; // 0..b*16
+                    (max_alpha as isize * t * t) / (b * b * 256)
+                };
+                if a > 0 {
+                    self.blend_pixel(px as usize, py as usize, crate::theme::BLACK, a as u8);
+                }
+            }
+        }
+    }
+
+    /// Popup/dialog drop shadow (replacement for the old solid offset block).
+    pub fn drop_shadow(&mut self, x: usize, y: usize, w: usize, h: usize) {
+        self.soft_shadow(
+            x,
+            y,
+            w,
+            h,
+            crate::theme::RADIUS_CONTROL,
+            crate::theme::POPUP_SHADOW_BLUR,
+            crate::theme::POPUP_SHADOW_ALPHA,
+        );
+    }
+
+    /// Text with a transparent background (blends with what is already there).
+    pub fn draw_text_blend(&mut self, x: usize, y: usize, text: &str, fg: Rgb) {
+        let mut cur_x = x;
+        let char_w = crate::text::FONT_WIDTH;
+        for c in crate::text::cells(text) {
+            let glyph = crate::text::glyph_or_fallback(c);
+            if cur_x + char_w > self.info.width {
+                break;
+            }
+            for (row_y, row) in glyph.chunks_exact(char_w).enumerate() {
+                for (col_x, &intensity) in row.iter().enumerate() {
+                    if intensity > 0 {
+                        self.blend_pixel(cur_x + col_x, y + row_y, fg, intensity);
+                    }
+                }
+            }
+            cur_x += char_w;
+        }
+    }
+
+    /// Transparent text with a soft dark shadow (desktop icon labels).
+    pub fn draw_text_shadowed(&mut self, x: usize, y: usize, text: &str, fg: Rgb) {
+        let char_w = crate::text::FONT_WIDTH;
+        let mut cur_x = x;
+        for c in crate::text::cells(text) {
+            let glyph = crate::text::glyph_or_fallback(c);
+            for (row_y, row) in glyph.chunks_exact(char_w).enumerate() {
+                for (col_x, &intensity) in row.iter().enumerate() {
+                    if intensity > 0 {
+                        let a = (intensity as u16 * 150 / 255) as u8;
+                        self.blend_pixel(cur_x + col_x + 1, y + row_y + 1, crate::theme::BLACK, a);
+                    }
+                }
+            }
+            cur_x += char_w;
+        }
+        self.draw_text_blend(x, y, text, fg);
+    }
+
+    /// Save the pixels of the four r x r corner boxes of a rectangle.
+    pub fn save_corners(&self, x: usize, y: usize, w: usize, h: usize, out: &mut [Rgb; CORNER_PIXELS]) {
+        let r = CORNER_R;
+        for j in 0..r {
+            for i in 0..r {
+                let k = j * r + i;
+                out[k] = self.get_pixel(x + i, y + j);
+                out[r * r + k] = self.get_pixel((x + w).saturating_sub(1 + i), y + j);
+                out[2 * r * r + k] = self.get_pixel(x + i, (y + h).saturating_sub(1 + j));
+                out[3 * r * r + k] = self.get_pixel((x + w).saturating_sub(1 + i), (y + h).saturating_sub(1 + j));
+            }
+        }
+    }
+
+    /// Re-composite saved background into the area outside a rounded shape,
+    /// giving the (square-painted) rectangle anti-aliased rounded corners.
+    pub fn round_corners(&mut self, x: usize, y: usize, w: usize, h: usize, saved: &[Rgb; CORNER_PIXELS]) {
+        let r = CORNER_R;
+        if w < 2 * r || h < 2 * r {
+            return;
+        }
+        for j in 0..r {
+            for i in 0..r {
+                let cov = Self::quarter_coverage(i, j, r, r);
+                if cov == 255 {
+                    continue;
+                }
+                let k = j * r + i;
+                let spots = [
+                    (x + i, y + j, saved[k]),
+                    (x + w - 1 - i, y + j, saved[r * r + k]),
+                    (x + i, y + h - 1 - j, saved[2 * r * r + k]),
+                    (x + w - 1 - i, y + h - 1 - j, saved[3 * r * r + k]),
+                ];
+                for (px, py, bg) in spots {
+                    let fg = self.get_pixel(px, py);
+                    self.put_pixel(px, py, crate::theme::blend(bg, fg, cov));
+                }
+            }
+        }
     }
 
     pub fn text_width(text: &str) -> usize {

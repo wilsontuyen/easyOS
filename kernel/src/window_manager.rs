@@ -40,6 +40,15 @@ enum Kind {
     Setup,
 }
 impl Kind {
+    fn title(self) -> &'static str {
+        match self {
+            Self::Explorer => crate::i18n::tr("Máy tính"),
+            Self::Notepad => crate::i18n::tr("Ghi chú"),
+            Self::Log => crate::i18n::tr("Nhật ký hệ thống"),
+            Self::Setup => crate::i18n::tr("Cài đặt Easy OS"),
+        }
+    }
+
     fn name(self) -> &'static str {
         match self {
             Self::Explorer => "My System",
@@ -56,6 +65,7 @@ struct Window {
     app: EasyExplorer,
     minimized: bool,
     restore_rect: Option<(usize, usize, usize, usize)>,
+    corners: [crate::theme::Rgb; crate::canvas::CORNER_PIXELS],
 }
 struct Label {
     bytes: [u8; 112],
@@ -149,6 +159,7 @@ impl WindowManager {
     }
 
     pub fn init(&mut self, width: usize, height: usize, _fs: &mut Vfs) {
+        crate::serial_println!("[LANG] initial code={}", if crate::i18n::language() == crate::i18n::Language::English { "en" } else { "vi" });
         self.screen_w = width;
         self.screen_h = height;
         self.clock = crate::rtc::now();
@@ -173,7 +184,7 @@ impl WindowManager {
             if let Some(source) = source {
                 self.windows[source].as_mut().unwrap().app.notepad = None;
             }
-            self.notice = "Toi da 64 cua so. Hay dong bot.";
+            self.notice = "Tối đa 64 cửa sổ. Hãy đóng bớt.";
             self.repaint_all = true;
             crate::log::log_warn("WM: window limit reached (64)");
             return;
@@ -194,7 +205,7 @@ impl WindowManager {
                     let mut name = Label::new();
                     let _ = write!(name, "note{}.txt", id);
                     let Some(file) = fs.create_file(NodeId::ROOT, name.text(), b"") else {
-                        self.notice = "Khong du cho tao file moi.";
+                        self.notice = "Không đủ chỗ tạo tệp mới.";
                         self.repaint_all = true;
                         return;
                     };
@@ -215,6 +226,7 @@ impl WindowManager {
             app,
             minimized: false,
             restore_rect: None,
+            corners: [(0, 0, 0); crate::canvas::CORNER_PIXELS],
         });
         self.order[self.count] = slot;
         self.count += 1;
@@ -268,7 +280,7 @@ impl WindowManager {
             .as_ref()
             .map_or(false, |w| w.app.is_setup && installer_gui::singleton_ref().is_busy())
         {
-            self.notice = "Dang ghi o dia, vui long cho...";
+            self.notice = "Đang ghi ổ đĩa, vui lòng chờ...";
             self.repaint_all = true;
             return;
         }
@@ -437,9 +449,9 @@ impl WindowManager {
         self.display_open = false;
         self.display_rescue = false;
         self.notice = if persisted {
-            "Da doi va luu do phan giai man hinh."
+            "Đã đổi và lưu độ phân giải màn hình."
         } else {
-            "Da doi do phan giai man hinh."
+            "Đã đổi độ phân giải màn hình."
         };
         crate::serial_println!("[DISPLAY] applied {} x {} persisted={}", w, h, persisted);
     }
@@ -571,33 +583,33 @@ impl WindowManager {
         rescue: bool,
     ) {
         let (x, y) = Self::display_dialog_rect(screen_w, screen_h, rescue);
-        let panel = (0x0F, 0x1E, 0x34);
-        let accent = (0x38, 0xBD, 0xF8);
-        let white = (0xF1, 0xF5, 0xF9);
-        let muted = (0x94, 0xA3, 0xB8);
+        let panel = crate::theme::FLYOUT_BG;
+        let accent = crate::theme::ACCENT_LIGHT;
+        let white = crate::theme::NEUTRAL_100;
+        let muted = crate::theme::NEUTRAL_400;
 
-        canvas.fill_rect(x + 6, y + 6, DISPLAY_DIALOG_W, DISPLAY_DIALOG_H, (0x07, 0x0E, 0x18));
+        canvas.fill_rect(x + 6, y + 6, DISPLAY_DIALOG_W, DISPLAY_DIALOG_H, crate::theme::SHADOW_DEEP);
         canvas.fill_rect(x, y, DISPLAY_DIALOG_W, DISPLAY_DIALOG_H, panel);
         canvas.draw_border(x, y, DISPLAY_DIALOG_W, DISPLAY_DIALOG_H, accent);
-        canvas.fill_rect(x + 2, y + 2, DISPLAY_DIALOG_W - 4, 32, (0x1E, 0x3A, 0x8A));
-        canvas.draw_text(x + 14, y + 9, "Cai dat man hinh", white, (0x1E, 0x3A, 0x8A));
+        canvas.fill_rect(x + 2, y + 2, DISPLAY_DIALOG_W - 4, 32, crate::theme::ACCENT_DEEP);
+        canvas.draw_text(x + 14, y + 9, crate::i18n::tr("Cài đặt màn hình"), white, crate::theme::ACCENT_DEEP);
 
         // Nut dong (X).
-        canvas.fill_rect(x + DISPLAY_DIALOG_W - 30, y + 5, 24, 24, (0xDC, 0x26, 0x26));
-        canvas.draw_text(x + DISPLAY_DIALOG_W - 22, y + 8, "X", white, (0xDC, 0x26, 0x26));
+        canvas.fill_rect(x + DISPLAY_DIALOG_W - 30, y + 5, 24, 24, crate::theme::CRITICAL);
+        canvas.draw_text(x + DISPLAY_DIALOG_W - 22, y + 8, "X", white, crate::theme::CRITICAL);
 
         let mut line = Label::new();
-        let _ = write!(line, "Do phan giai hien tai: {} x {}", screen_w, screen_h);
+        let _ = crate::tr_write!(line, "Độ phân giải hiện tại: {} x {}", screen_w, screen_h);
         canvas.draw_text(x + 18, y + 46, line.text(), white, panel);
 
-        canvas.draw_text(x + 18, y + 72, "Chon do phan giai:", muted, panel);
+        canvas.draw_text(x + 18, y + 72, crate::i18n::tr("Chọn độ phân giải:"), muted, panel);
 
         for (i, (w, h, label)) in DISPLAY_PRESETS.iter().enumerate() {
             let ry = y + 96 + i * 29;
             let is_current = *w == screen_w && *h == screen_h;
             let bg = if selected == i { accent } else { panel };
             line.len = 0;
-            let _ = write!(line, "{} {}", label, if is_current { "(Hien tai)" } else { "" });
+            let _ = write!(line, "{} {}", label, if is_current { crate::i18n::tr("(Hiện tại)") } else { "" });
             canvas.fill_rect(x + 18, ry, 444, 26, bg);
             // Chuyen lua chon (dan trang).
             canvas.fill_rect(x + 30, ry + 9, 8, 8, if selected == i { white } else { panel });
@@ -606,16 +618,16 @@ impl WindowManager {
 
         let btn_h = 32;
         let btn_y = y + 322;
-        let apply_label = "Áp dụng [Enter]";
-        let cancel_label = "Hủy [Esc]";
-        canvas.fill_rect(x + 18, btn_y, 200, btn_h, (0x25, 0x63, 0xEB));
-        canvas.draw_text(x + 18 + (200 - GuiCanvas::text_width(apply_label)) / 2, btn_y + 9, apply_label, white, (0x25, 0x63, 0xEB));
-        canvas.fill_rect(x + 242, btn_y, 200, btn_h, (0x33, 0x41, 0x55));
-        canvas.draw_text(x + 242 + (200 - GuiCanvas::text_width(cancel_label)) / 2, btn_y + 9, cancel_label, white, (0x33, 0x41, 0x55));
+        let apply_label = crate::i18n::tr("Áp dụng [Enter]");
+        let cancel_label = crate::i18n::tr("Hủy [Esc]");
+        canvas.fill_rect(x + 18, btn_y, 200, btn_h, crate::theme::ACCENT);
+        canvas.draw_text(x + 18 + (200 - GuiCanvas::text_width(apply_label)) / 2, btn_y + 9, crate::i18n::tr(apply_label), white, crate::theme::ACCENT);
+        canvas.fill_rect(x + 242, btn_y, 200, btn_h, crate::theme::NEUTRAL_700);
+        canvas.draw_text(x + 242 + (200 - GuiCanvas::text_width(cancel_label)) / 2, btn_y + 9, crate::i18n::tr(cancel_label), white, crate::theme::NEUTRAL_700);
 
         // Huong dan phim tat.
         let mut help = Label::new();
-        let _ = write!(help, "Len/Xuong: chon   Enter: Ap dung & Luu   Esc: Huy");
+        let _ = crate::tr_write!(help, "Lên/Xuống: chọn   Enter: Áp dụng & Lưu   Esc: Hủy");
         canvas.draw_text(x + 18, y + 304, help.text(), muted, panel);
     }
 
@@ -711,73 +723,73 @@ impl WindowManager {
         selected: usize,
     ) {
         let (x, y, w, h) = Self::power_dialog_rect(screen_w, screen_h);
-        let panel = (0x0F, 0x1E, 0x34);
-        let accent = (0x38, 0xBD, 0xF8);
-        let white = (0xF1, 0xF5, 0xF9);
-        let muted = (0x94, 0xA3, 0xB8);
+        let panel = crate::theme::FLYOUT_BG;
+        let accent = crate::theme::ACCENT_LIGHT;
+        let white = crate::theme::NEUTRAL_100;
+        let muted = crate::theme::NEUTRAL_400;
 
-        canvas.fill_rect(x + 6, y + 6, w, h, (0x07, 0x0E, 0x18));
+        canvas.fill_rect(x + 6, y + 6, w, h, crate::theme::SHADOW_DEEP);
         canvas.fill_rect(x, y, w, h, panel);
         canvas.draw_border(x, y, w, h, accent);
-        canvas.fill_rect(x + 2, y + 2, w - 4, 32, (0x1E, 0x3A, 0x8A));
+        canvas.fill_rect(x + 2, y + 2, w - 4, 32, crate::theme::ACCENT_DEEP);
         canvas.draw_text(
             x + 14,
             y + 9,
-            "Tat may / Khoi dong lai Easy OS (Alt + F4)",
+            crate::i18n::tr("Tắt máy / Khởi động lại Easy OS (Alt + F4)"),
             white,
-            (0x1E, 0x3A, 0x8A),
+            crate::theme::ACCENT_DEEP,
         );
-        canvas.fill_rect(x + w - 30, y + 5, 24, 24, (0xDC, 0x26, 0x26));
-        canvas.draw_text(x + w - 22, y + 8, "X", white, (0xDC, 0x26, 0x26));
+        canvas.fill_rect(x + w - 30, y + 5, 24, 24, crate::theme::CRITICAL);
+        canvas.draw_text(x + w - 22, y + 8, "X", white, crate::theme::CRITICAL);
 
         canvas.draw_text(
             x + 20,
             y + 46,
-            "Ban muon Easy OS thuc hien thao tac nao?",
+            crate::i18n::tr("Bạn muốn thực hiện thao tác nào?"),
             muted,
             panel,
         );
 
         let options = [
-            ("Restart   -  Khoi dong lai may tinh", (0x02, 0x84, 0xC7)),
-            ("Shutdown  -  Tat nguon may tinh", (0xDC, 0x26, 0x26)),
+            (crate::i18n::tr("Khởi động lại máy tính"), crate::theme::ACCENT_MID),
+            (crate::i18n::tr("Tắt máy tính"), crate::theme::CRITICAL),
         ];
         for (i, (label, badge_color)) in options.iter().enumerate() {
             let ry = y + 72 + i * 40;
             let is_sel = selected == i;
             let row_bg = if is_sel {
-                (0x1E, 0x40, 0x6B)
+                crate::theme::FLYOUT_HOVER
             } else {
-                (0x16, 0x26, 0x40)
+                crate::theme::FLYOUT_DEEP
             };
-            let border = if is_sel { accent } else { (0x33, 0x41, 0x55) };
+            let border = if is_sel { accent } else { crate::theme::NEUTRAL_700 };
             canvas.fill_rect(x + 20, ry, w - 40, 34, row_bg);
             canvas.draw_border(x + 20, ry, w - 40, 34, border);
             canvas.fill_rect(x + 32, ry + 11, 12, 12, *badge_color);
             if is_sel {
                 canvas.fill_rect(x + 35, ry + 14, 6, 6, white);
             }
-            canvas.draw_text(x + 54, ry + 9, label, white, row_bg);
+            canvas.draw_text(x + 54, ry + 9, crate::i18n::tr(label), white, row_bg);
         }
 
         canvas.draw_text(
             x + 20,
             y + 160,
-            "Len/Xuong: chon   |   Enter: Thuc hien   |   Esc: Huy",
+            crate::i18n::tr("Lên/Xuống: chọn   |   Enter: Thực hiện   |   Esc: Hủy"),
             muted,
             panel,
         );
 
-        canvas.fill_rect(x + 20, y + 188, 200, 32, (0x25, 0x63, 0xEB));
+        canvas.fill_rect(x + 20, y + 188, 200, 32, crate::theme::ACCENT);
         canvas.draw_text(
             x + 48,
             y + 197,
-            "Thuc hien [Enter]",
+            crate::i18n::tr("Thực hiện [Enter]"),
             white,
-            (0x25, 0x63, 0xEB),
+            crate::theme::ACCENT,
         );
-        canvas.fill_rect(x + 244, y + 188, w.saturating_sub(264), 32, (0x33, 0x41, 0x55));
-        canvas.draw_text(x + 294, y + 197, "Huy [Esc]", white, (0x33, 0x41, 0x55));
+        canvas.fill_rect(x + 244, y + 188, w.saturating_sub(264), 32, crate::theme::NEUTRAL_700);
+        canvas.draw_text(x + 294, y + 197, crate::i18n::tr("Hủy [Esc]"), white, crate::theme::NEUTRAL_700);
     }
 
     fn task_width(&self) -> usize {
@@ -932,6 +944,8 @@ impl WindowManager {
                 Some(Command::Notepad) => self.open(Kind::Notepad, None, fs),
                 Some(Command::Logs) => self.open(Kind::Log, None, fs),
                 Some(Command::Setup) => self.open(Kind::Setup, None, fs),
+                Some(Command::LanguageChanged) => self.notice = "Đã đổi ngôn ngữ giao diện.",
+                Some(Command::LanguageSettings) => {},
                 Some(Command::DisplaySettings) => self.open_display_settings(was_rescue),
                 Some(Command::Power(action)) => self.power_request = Some(action),
                 None => {}
@@ -1263,36 +1277,34 @@ impl WindowManager {
     pub fn render_clock_only(&self, canvas: &mut GuiCanvas) -> (usize, usize, usize, usize) {
         let x = canvas.info.width.saturating_sub(TRAY_WIDTH);
         let y = canvas.info.height.saturating_sub(TASKBAR_HEIGHT);
-        let bg = (0x0F, 0x17, 0x2A);
-        canvas.fill_rect(x, y, CLOCK_WIDTH, TASKBAR_HEIGHT, bg);
-        canvas.fill_rect(x + 2, y + 6, 1, 20, (0x33, 0x41, 0x55));
+        canvas.fill_taskbar(x, y, CLOCK_WIDTH, TASKBAR_HEIGHT);
+        canvas.fill_rect(x + 2, y + 6, 1, 20, crate::theme::NEUTRAL_700);
         let t = self.clock;
         let mut time = Label::new();
         let mut date = Label::new();
         let _ = write!(time, "{:02}:{:02}:{:02}", t.hour, t.minute, t.second);
         let _ = write!(date, "{:02}/{:02}/{:04}", t.day, t.month, t.year);
-        canvas.draw_text(x + 20, y, time.text(), (255, 255, 255), bg);
-        canvas.draw_text(x + 13, y + 16, date.text(), (0xCB, 0xD5, 0xE1), bg);
+        canvas.draw_text_blend(x + 20, y, time.text(), crate::theme::TASKBAR_TEXT);
+        canvas.draw_text_blend(x + 13, y + 16, date.text(), crate::theme::TASKBAR_TEXT_DIM);
         (x, y, CLOCK_WIDTH, TASKBAR_HEIGHT)
     }
 
     pub fn render_net_tray_only(&self, canvas: &mut GuiCanvas) -> (usize, usize, usize, usize) {
         let x = canvas.info.width.saturating_sub(NET_ICON_WIDTH);
         let y = canvas.info.height.saturating_sub(TASKBAR_HEIGHT);
-        let bg = (0x0F, 0x17, 0x2A);
-        canvas.fill_rect(x, y, NET_ICON_WIDTH, TASKBAR_HEIGHT, bg);
-        canvas.fill_rect(x, y + 6, 1, 20, (0x33, 0x41, 0x55));
+        canvas.fill_taskbar(x, y, NET_ICON_WIDTH, TASKBAR_HEIGHT);
+        canvas.fill_rect(x, y + 6, 1, 20, crate::theme::NEUTRAL_700);
 
         let (has_adapter, is_bound, led) = self.last_tray;
-        let bezel = if has_adapter { (0xCB, 0xD5, 0xE1) } else { (0x47, 0x55, 0x69) };
-        let stand = if has_adapter { (0x94, 0xA3, 0xB8) } else { (0x47, 0x55, 0x69) };
-        let screen = if is_bound { (0x02, 0x84, 0xC7) } else { (0x1E, 0x29, 0x3B) };
+        let bezel = if has_adapter { crate::theme::NEUTRAL_300 } else { crate::theme::NEUTRAL_600 };
+        let stand = if has_adapter { crate::theme::NEUTRAL_400 } else { crate::theme::NEUTRAL_600 };
+        let screen = if is_bound { crate::theme::ACCENT_MID } else { crate::theme::NEUTRAL_800 };
 
         // Left computer monitor + stand
         canvas.fill_rect(x + 3, y + 8, 11, 9, bezel);
         canvas.fill_rect(x + 4, y + 9, 9, 7, screen);
         if is_bound {
-            canvas.fill_rect(x + 5, y + 10, 4, 3, (0x38, 0xBD, 0xF8));
+            canvas.fill_rect(x + 5, y + 10, 4, 3, crate::theme::ACCENT_LIGHT);
         }
         canvas.fill_rect(x + 7, y + 17, 3, 2, stand);
         canvas.fill_rect(x + 5, y + 19, 7, 2, stand);
@@ -1301,26 +1313,26 @@ impl WindowManager {
         canvas.fill_rect(x + 25, y + 8, 11, 9, bezel);
         canvas.fill_rect(x + 26, y + 9, 9, 7, screen);
         if is_bound {
-            canvas.fill_rect(x + 27, y + 10, 4, 3, (0x38, 0xBD, 0xF8));
+            canvas.fill_rect(x + 27, y + 10, 4, 3, crate::theme::ACCENT_LIGHT);
         }
         canvas.fill_rect(x + 29, y + 17, 3, 2, stand);
         canvas.fill_rect(x + 27, y + 19, 7, 2, stand);
 
         // Subtle cable connecting the two computers
-        let cable = if is_bound { (0x47, 0x55, 0x69) } else { (0x33, 0x41, 0x55) };
+        let cable = if is_bound { crate::theme::NEUTRAL_600 } else { crate::theme::NEUTRAL_700 };
         canvas.fill_rect(x + 8, y + 23, 23, 1, cable);
         canvas.fill_rect(x + 8, y + 21, 1, 2, cable);
         canvas.fill_rect(x + 30, y + 21, 1, 2, cable);
 
         // Center circular LED dot between the 2 monitors (Green = TX, Blue = RX)
         let (dot_main, dot_core) = match led {
-            crate::pcnet::ActivityLed::TxGreen => ((0x22, 0xC5, 0x5E), (0x86, 0xEF, 0xAC)),
-            crate::pcnet::ActivityLed::RxBlue => ((0xDC, 0x26, 0x26), (0xF0, 0x6A, 0x6A)),
+            crate::pcnet::ActivityLed::TxGreen => (crate::theme::GREEN_500, crate::theme::GREEN_300),
+            crate::pcnet::ActivityLed::RxBlue => (crate::theme::BLUE_500, crate::theme::BLUE_300),
             crate::pcnet::ActivityLed::Idle => {
                 if is_bound {
-                    ((0x64, 0x74, 0x8B), (0x94, 0xA3, 0xB8))
+                    (crate::theme::NEUTRAL_500, crate::theme::NEUTRAL_400)
                 } else {
-                    ((0x33, 0x41, 0x55), (0x47, 0x55, 0x69))
+                    (crate::theme::NEUTRAL_700, crate::theme::NEUTRAL_600)
                 }
             }
         };
@@ -1334,7 +1346,7 @@ impl WindowManager {
                 } else if r2 <= 10 {
                     canvas.put_pixel((cx + dx) as usize, (cy + dy) as usize, dot_main);
                 } else if r2 <= 13 {
-                    canvas.put_pixel((cx + dx) as usize, (cy + dy) as usize, (0x1E, 0x29, 0x3B));
+                    canvas.put_pixel((cx + dx) as usize, (cy + dy) as usize, crate::theme::NEUTRAL_800);
                 }
             }
         }
@@ -1354,49 +1366,34 @@ impl WindowManager {
 
     fn decorate(canvas: &mut GuiCanvas, window: &Window, focused: bool) {
         let app = &window.app;
-        let background = if focused {
-            match window.kind {
-                Kind::Explorer => (0x2B, 0x57, 0x9A),
-                Kind::Notepad => (0x0F, 0x76, 0x6E),
-                Kind::Log => (0x33, 0x41, 0x55),
-                Kind::Setup => (0x1D, 0x4E, 0xD8),
-            }
-        } else {
-            (0x64, 0x74, 0x8B)
-        };
-        canvas.fill_rect(app.win_x + 2, app.win_y + 2, app.win_w - 4, 30, background);
+        let background = if focused { crate::theme::TITLE_BG_ACTIVE } else { crate::theme::TITLE_BG_INACTIVE };
+        let foreground = if focused { crate::theme::TITLE_TEXT } else { crate::theme::TITLE_TEXT_INACTIVE };
+        canvas.fill_rect(app.win_x, app.win_y, app.win_w, crate::theme::TITLE_BAR_H, background);
         let mut title = Label::new();
-        let _ = write!(title, "{} #{}", window.kind.name(), window.id);
+        let _ = write!(title, "{} #{}", window.kind.title(), window.id);
         if let Some(note) = &app.notepad {
             let name = core::str::from_utf8(&note.title[..note.title_len]).unwrap_or("note.txt");
             let _ = write!(
                 title,
                 " - {}{}",
                 name,
-                if note.is_modified { " (*Chua luu)" } else { "" }
+                if note.is_modified { crate::i18n::tr(" (*Chưa lưu)") } else { "" }
             );
         }
         let text = title.text();
-        let end = text
-            .char_indices()
-            .nth(app.win_w.saturating_sub(112) / 8)
-            .map_or(text.len(), |(i, _)| i);
+        let end = crate::text::cell_end(text, app.win_w.saturating_sub(112) / crate::text::FONT_WIDTH);
         canvas.draw_text(
             app.win_x + 14,
             app.win_y + 9,
             &text[..end],
-            (255, 255, 255),
+            foreground,
             background,
         );
         for (offset, control) in [(84, 0), (56, 1), (28, 2)] {
             let x = app.win_x + app.win_w - offset;
             let y = app.win_y + 4;
-            let bg = if control == 2 {
-                (0xB9, 0x1C, 0x1C)
-            } else {
-                background
-            };
-            let fg = (0xF1, 0xF5, 0xF9);
+            let bg = background;
+            let fg = foreground;
             canvas.fill_rect(x, y, 24, 24, bg);
             match control {
                 0 => canvas.fill_rect(x + 6, y + 16, 12, 2, fg),
@@ -1412,59 +1409,45 @@ impl WindowManager {
                 _ => canvas.draw_text(x + 8, y + 5, "X", fg, bg),
             }
         }
-        canvas.draw_border(
+        let stroke = if focused { crate::theme::WINDOW_STROKE_ACTIVE } else { crate::theme::WINDOW_STROKE };
+        if window.restore_rect.is_none() {
+            canvas.round_corners(app.win_x, app.win_y, app.win_w, app.win_h, &window.corners);
+            canvas.stroke_round_rect(app.win_x, app.win_y, app.win_w, app.win_h, crate::theme::RADIUS_WINDOW, stroke);
+        } else {
+            canvas.draw_border(
             app.win_x,
             app.win_y,
             app.win_w,
             app.win_h,
-            if focused {
-                (0x38, 0xBD, 0xF8)
-            } else {
-                (0x94, 0xA3, 0xB8)
-            },
+            stroke,
         );
+        }
     }
 
     fn taskbar(&self, canvas: &mut GuiCanvas) {
         // Taskbar luon o duoi cua man hinh VAT LY (canvas.info.height), khong theo
         // kich thuc logic self.screen_h, de khong bi sa vi tri khi doi do phan giai.
         let y = canvas.info.height.saturating_sub(TASKBAR_HEIGHT);
-        canvas.fill_rect(0, y, canvas.info.width, TASKBAR_HEIGHT, (0x0F, 0x17, 0x2A));
+        canvas.fill_taskbar(0, y, canvas.info.width, TASKBAR_HEIGHT);
+        canvas.fill_rect(0, y, canvas.info.width, 1, crate::theme::TASKBAR_STROKE);
         self.menu.task_button(canvas, canvas.info.height);
         let width = self.task_width();
         let mut button = 0;
         for (slot, window) in self.windows.iter().enumerate() {
             if let Some(window) = window {
                 let x = TASK_START + button * width;
-                let background = if self.focused == Some(slot) {
-                    (0x25, 0x63, 0xEB)
-                } else {
-                    (0x33, 0x41, 0x55)
-                };
-                canvas.fill_rect(x, y + 4, width.saturating_sub(4), 24, background);
+                let active = self.focused == Some(slot);
+                canvas.fill_round_rect_alpha(x, y + 4, width.saturating_sub(4), 24, crate::theme::RADIUS_CONTROL,
+                    crate::theme::WHITE, if active { crate::theme::TASKBAR_ITEM_ACTIVE_ALPHA } else { crate::theme::TASKBAR_ITEM_ALPHA });
                 let mut label = Label::new();
-                let name = match window.kind {
-                    Kind::Explorer => "My System",
-                    Kind::Notepad => "Easy Note",
-                    Kind::Log => "Logs",
-                    Kind::Setup => "Setup",
-                };
+                let name = window.kind.title();
                 let _ = write!(label, "#{} {}", window.id, name);
                 let text = label.text();
-                let end = text
-                    .char_indices()
-                    .nth(width.saturating_sub(16) / 8)
-                    .map_or(text.len(), |(i, _)| i);
-                canvas.draw_text(x + 5, y + 8, &text[..end], (255, 255, 255), background);
-                if window.minimized {
-                    canvas.fill_rect(
-                        x + 5,
-                        y + 25,
-                        width.saturating_sub(14),
-                        2,
-                        (0x94, 0xA3, 0xB8),
-                    );
-                }
+                let end = crate::text::cell_end(text, width.saturating_sub(16) / crate::text::FONT_WIDTH);
+                canvas.draw_text_blend(x + 5, y + 8, &text[..end], crate::theme::TASKBAR_TEXT);
+                let indicator_w = if active { 18 } else { 8 }.min(width.saturating_sub(8));
+                canvas.fill_round_rect(x + width.saturating_sub(4 + indicator_w) / 2, y + 27, indicator_w, 2, 1,
+                    if active { crate::theme::TASKBAR_INDICATOR } else { crate::theme::TASKBAR_INDICATOR_DIM });
                 button += 1;
             }
         }
@@ -1472,23 +1455,22 @@ impl WindowManager {
         if self.notice.is_empty() {
             // Bo hien thi dem cua so: mo so cua so vo cuc, khong gioi han 8.
         } else {
-            let _ = write!(label, "{}", self.notice);
+            let _ = write!(label, "{}", crate::i18n::tr(self.notice));
         }
         let text = label.text();
         let end = text
             .char_indices()
             .nth((STATUS_WIDTH - 16) / 8)
             .map_or(text.len(), |(i, _)| i);
-        canvas.draw_text(
+        canvas.draw_text_blend(
             canvas.info.width.saturating_sub(STATUS_WIDTH + TRAY_WIDTH - 6),
             y + 9,
             &text[..end],
             if self.notice.is_empty() {
-                (0xCB, 0xD5, 0xE1)
+                crate::theme::NEUTRAL_300
             } else {
-                (0xFB, 0xBF, 0x24)
+                crate::theme::AMBER_400
             },
-            (0x0F, 0x17, 0x2A),
         );
         self.render_clock_only(canvas);
         self.render_net_tray_only(canvas);
@@ -1517,20 +1499,13 @@ impl WindowManager {
                 self.screen_w,
                 self.screen_h
             );
-            canvas.fill_rect(
-                0,
-                0,
-                canvas.info.width,
-                canvas.info.height,
-                (0x18, 0x28, 0x38),
-            );
-            draw_desktop(canvas, self.screen_w, self.screen_h, self.selected_icon);
+            draw_desktop(canvas, canvas.info.width, canvas.info.height, self.selected_icon);
             for &slot in &self.order[..self.count] {
                 let window = self.windows[slot].as_mut().unwrap();
                 if window.minimized {
                     continue;
                 }
-                Self::paint_window(canvas, window, fs);
+                Self::paint_window(canvas, window, fs, true);
                 Self::decorate(canvas, window, self.focused == Some(slot));
             }
             self.taskbar(canvas);
@@ -1564,35 +1539,33 @@ impl WindowManager {
             (0, 0, canvas.info.width, canvas.info.height)
         } else {
             let window = self.windows[self.focused.unwrap()].as_mut().unwrap();
-            Self::paint_window(canvas, window, fs);
+            Self::paint_window(canvas, window, fs, false);
             Self::decorate(canvas, window, true);
             (
                 window.app.win_x,
                 window.app.win_y,
-                window.app.win_w + 8,
-                window.app.win_h + 8,
+                window.app.win_w,
+                window.app.win_h,
             )
         }
     }
 
-    fn paint_window(canvas: &mut GuiCanvas, window: &mut Window, fs: &mut Vfs) {
+    fn paint_window(canvas: &mut GuiCanvas, window: &mut Window, fs: &mut Vfs, full: bool) {
         let app = &mut window.app;
-        if window.restore_rect.is_none() {
-            canvas.fill_rect(
-                app.win_x + 6,
-                app.win_y + 6,
-                app.win_w,
-                app.win_h,
-                (0x0A, 0x10, 0x18),
-            );
+        if full && window.restore_rect.is_none() {
+            canvas.soft_shadow(app.win_x, app.win_y, app.win_w, app.win_h, crate::theme::RADIUS_WINDOW,
+                crate::theme::WINDOW_SHADOW_BLUR, crate::theme::WINDOW_SHADOW_ALPHA);
+            canvas.save_corners(app.win_x, app.win_y, app.win_w, app.win_h, &mut window.corners);
         }
         app.render_window(canvas, fs);
     }
 
-    pub fn render_dialog_input_only(&self, canvas: &mut GuiCanvas) -> (usize, usize, usize, usize) {
+    pub fn render_dialog_input_only(&mut self, canvas: &mut GuiCanvas, fs: &mut Vfs) -> (usize, usize, usize, usize) {
         if let Some(slot) = self.focused {
-            let window = self.windows[slot].as_ref().unwrap();
-            window.app.render_dialog_input_only(canvas);
+            let window = self.windows[slot].as_mut().unwrap();
+            // The editor's status strip reaches into the rounded corners. Paint
+            // fresh window pixels before compositing the saved background once.
+            Self::paint_window(canvas, window, fs, false);
             Self::decorate(canvas, window, true);
             (
                 window.app.win_x,

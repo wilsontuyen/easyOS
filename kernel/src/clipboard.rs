@@ -11,7 +11,7 @@ static TEXT: Mutex<Clipboard> = Mutex::new(Clipboard {
 });
 pub fn set(value: &str) -> Result<(), &'static str> {
     if value.len() > PATH_CAPACITY {
-        return Err("Du lieu vuot dung luong clipboard.");
+        return Err("Dữ liệu vượt dung lượng bộ nhớ tạm.");
     }
     let mut text = TEXT.lock();
     text.bytes[..value.len()].copy_from_slice(value.as_bytes());

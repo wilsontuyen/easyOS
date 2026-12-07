@@ -51,17 +51,17 @@ pub enum Action {
 /// Draw a 24x20 metallic hard-drive icon (silver/slate casing, cyan platter spindle,
 /// dark front bay, emerald activity LED) so drives never resemble yellow folder icons.
 pub fn draw_drive_icon(canvas: &mut GuiCanvas, x: usize, y: usize) {
-    let frame = (0x1E, 0x29, 0x3B);
-    let top_plate = (0xCB, 0xD5, 0xE1);
-    let shine = (0xF1, 0xF5, 0xF9);
-    let platter_ring = (0x64, 0x74, 0x8B);
-    let platter_disc = (0xE2, 0xE8, 0xF0);
-    let spindle = (0x02, 0x84, 0xC7);
-    let screw = (0x47, 0x55, 0x69);
-    let front_bay = (0x0F, 0x17, 0x2A);
-    let slot_bar = (0x47, 0x55, 0x69);
-    let led_glow = (0x10, 0xB9, 0x81);
-    let led_core = (0x6E, 0xE7, 0xB7);
+    let frame = crate::theme::NEUTRAL_800;
+    let top_plate = crate::theme::NEUTRAL_300;
+    let shine = crate::theme::NEUTRAL_100;
+    let platter_ring = crate::theme::NEUTRAL_500;
+    let platter_disc = crate::theme::NEUTRAL_200;
+    let spindle = crate::theme::ACCENT_MID;
+    let screw = crate::theme::NEUTRAL_600;
+    let front_bay = crate::theme::NEUTRAL_900;
+    let slot_bar = crate::theme::NEUTRAL_600;
+    let led_glow = crate::theme::SUCCESS_BRIGHT;
+    let led_core = crate::theme::SUCCESS_LIGHT;
 
     // Rounded-corner outer chassis frame (24x20)
     canvas.fill_rect(x + 1, y, 22, 20, frame);
@@ -152,7 +152,7 @@ fn named(devices: &[Option<DiskSource>; 4], mut visit: impl FnMut(Drive) -> Resu
                     reserved_base = base;
                 }
                 let taken = reserved[(ordinal - base) as usize];
-                ordinal = ordinal.checked_add(1).ok_or("Da het ma tu dong.")?;
+                ordinal = ordinal.checked_add(1).ok_or("Đã hết mã tự động.")?;
                 if !taken {
                     break candidate;
                 }
@@ -168,8 +168,8 @@ fn named(devices: &[Option<DiskSource>; 4], mut visit: impl FnMut(Drive) -> Resu
 impl DriveManager {
     pub fn find(&self,code:Code)->Result<Drive>{
         let mut found=None;
-        named(&self.devices,|drive|{if drive.code==code{if found.is_some(){return Err("Ma o dia bi trung.");}found=Some(drive);}Ok(())})?;
-        found.ok_or("Khong tim thay o dia trong duong dan.")
+        named(&self.devices,|drive|{if drive.code==code{if found.is_some(){return Err("Mã ổ đĩa bị trùng.");}found=Some(drive);}Ok(())})?;
+        found.ok_or("Không tìm thấy ổ đĩa trong đường dẫn.")
     }
     pub fn find_by_key(&self, disk_index: u8, start: u32) -> Option<Drive> {
         let mut found = None;
@@ -214,7 +214,7 @@ impl DriveManager {
             pane_hovered: false,
             dialog: None,
             epoch: partitions::drive_epoch(),
-            status: "Bam dup / Enter: Mo   N: O moi   PgUp/PgDn: Trang   R: Phan vung",
+            status: "Nhấp đúp / Enter: Mở   N: Ổ mới   PgUp/PgDn: Trang   R: Phân vùng",
         };
         if let Err(e) = this.refresh() {
             this.status = e;
@@ -344,12 +344,12 @@ impl DriveManager {
             if let Some(offset) = taken.iter().position(|&used| !used) {
                 return Ok(Code::automatic(base + offset as u64));
             }
-            base = base.checked_add(256).ok_or("Da het ma tu dong.")?;
+            base = base.checked_add(256).ok_or("Đã hết mã tự động.")?;
         }
     }
     fn show_dialog(&mut self) {
         let Some(device) = self.devices.iter().position(Option::is_some) else {
-            self.status = "Khong phat hien o cung IDE/SATA. Kiem tra o da gan va nhan [S] de quet lai.";
+            self.status = "Không phát hiện ổ cứng IDE/SATA. Kiểm tra ổ đã gắn và nhấn [S] để quét lại.";
             return;
         };
         self.dialog = Some(Dialog {
@@ -387,15 +387,15 @@ impl DriveManager {
     fn create(&mut self) -> Result<()> {
         let dialog = self.dialog.as_ref().unwrap();
         let size = core::str::from_utf8(&dialog.size[..dialog.size_len])
-            .map_err(|_| "Dung luong khong hop le.")?
+            .map_err(|_| "Dung lượng không hợp lệ.")?
             .parse::<u32>()
-            .map_err(|_| "Hay nhap dung luong theo MiB.")?;
+            .map_err(|_| "Hãy nhập dung lượng theo MiB.")?;
         let code = if dialog.code_len == 0 {
             self.next_code()?
         } else {
             Code::parse(
                 core::str::from_utf8(&dialog.code[..dialog.code_len])
-                    .map_err(|_| "Ma khong hop le.")?,
+                    .map_err(|_| "Mã không hợp lệ.")?,
             )?
         };
         let mut duplicate = false;
@@ -404,7 +404,7 @@ impl DriveManager {
             Ok(())
         })?;
         if duplicate {
-            return Err("Ma o dia da ton tai. Hay chon ma khac.");
+            return Err("Mã ổ đĩa đã tồn tại. Hãy chọn mã khác.");
         }
         let mut disk = self.devices[dialog.device].unwrap();
         let p = partitions::create(&mut disk, size, code)?;
@@ -419,7 +419,7 @@ impl DriveManager {
             p.sectors
         );
         self.dialog = None;
-        self.status = "Da tao phan vung FAT32 va luu ma o dia.";
+        self.status = "Đã tạo phân vùng FAT32 và lưu mã ổ đĩa.";
         let mut index = 0;
         let mut found = 0;
         named(&self.devices, |drive| {
@@ -645,19 +645,19 @@ impl DriveManager {
         h: usize,
         status: &str,
     ) {
-        let bg = (0xF4, 0xF6, 0xF8);
-        let ink = (0x0F, 0x17, 0x2A);
-        let white = (255, 255, 255);
+        let bg = crate::theme::WINDOW_BG;
+        let ink = crate::theme::NEUTRAL_900;
+        let white = crate::theme::WHITE;
         canvas.fill_rect(x, y, w, h, bg);
-        canvas.draw_border(x, y, w, h, (0x2B, 0x57, 0x9A));
-        let bar = (0xE1, 0xE6, 0xEB);
+        canvas.draw_border(x, y, w, h, crate::theme::ACCENT_DARK);
+        let bar = crate::theme::TOOLBAR_BG;
         canvas.fill_rect(x + 2, y + 34, w - 4, 34, bar);
         for (offset, width, label) in [
-            (14, 110, "+ O dia moi [N]"),
-            (128, 100, "Quet lai [S]"),
-            (232, 105, "Thuoc tinh [R]"),
+            (14, 110, crate::i18n::tr("+ Ổ đĩa mới [N]")),
+            (128, 100, crate::i18n::tr("Quét lại [S]")),
+            (232, 105, crate::i18n::tr("Thuộc tính [R]")),
             (341, 95, "< RAM [Bksp]"),
-            (470, 100, "Dong [Esc]"),
+            (470, 100, crate::i18n::tr("Đóng [Esc]")),
         ] {
             draw_button(canvas, x + offset, y + 39, width, label);
         }
@@ -668,9 +668,9 @@ impl DriveManager {
             ((self.page_start + self.rows - 1) / self.rows + 1).min(total_pages)
         };
         let mut line = Text::new();
-        let _ = write!(
+        let _ = crate::tr_write!(
             line,
-            "{} o FAT32  |  Trang {} / {}  |  Lan chuot / PgUp / PgDn",
+            "{} ổ FAT32  |  Trang {} / {}  |  Lăn chuột / PgUp / PgDn",
             self.total,
             cur_page,
             total_pages
@@ -689,18 +689,18 @@ impl DriveManager {
             let nw = GuiCanvas::text_width(badge.text());
             if w > nw + 320 {
                 let net_fg = if bound.is_some() {
-                    (0x05, 0x96, 0x69)
+                    crate::theme::SUCCESS
                 } else {
-                    (0x47, 0x55, 0x69)
+                    crate::theme::NEUTRAL_600
                 };
                 canvas.draw_text(x + w - 16 - nw, y + 82, badge.text(), net_fg, bg);
             }
         }
         let sidebar = crate::directory_tree::width(w);
         let pane_border = if self.pane_hovered || self.scroll.active() {
-            (0x3B, 0x82, 0xF6)
+            crate::theme::BLUE_500
         } else {
-            (0xCB, 0xD5, 0xE1)
+            crate::theme::NEUTRAL_300
         };
         canvas.fill_rect(x + 14 + sidebar, y + 112, w - 28 - sidebar, h - 162, white);
         canvas.draw_border(x + 14 + sidebar, y + 112, w - 28 - sidebar, h - 162, pane_border);
@@ -708,8 +708,8 @@ impl DriveManager {
             canvas.draw_text(
                 x + 34 + sidebar,
                 y + 148,
-                "Chua co FAT32. Nhan N de tao o moi tu dung luong trong.",
-                (0x64, 0x74, 0x8B),
+                crate::i18n::tr("Chưa có FAT32. Nhấn N để tạo ổ mới từ dung lượng trống."),
+                crate::theme::NEUTRAL_500,
                 white,
             );
         }
@@ -718,22 +718,22 @@ impl DriveManager {
                 let ry = y + 124 + row * H;
                 let selected = self.page_start + row == self.selected;
                 let hovered = self.hovered == Some(self.page_start + row);
-                let row_bg = if selected { (0x25, 0x63, 0xEB) }
-                    else if hovered { (0xDB, 0xEA, 0xFE) }
+                let row_bg = if selected { crate::theme::ACCENT }
+                    else if hovered { crate::theme::ACCENT_SUBTLE }
                     else { white };
                 let fg = if selected { white } else { ink };
                 canvas.fill_rect(x + 18 + sidebar, ry, w - 52 - sidebar, 52, row_bg);
                 if hovered && !selected {
-                    canvas.draw_border(x + 18 + sidebar, ry, w - 52 - sidebar, 52, (0x93, 0xC5, 0xFD));
+                    canvas.draw_border(x + 18 + sidebar, ry, w - 52 - sidebar, 52, crate::theme::BLUE_300);
                 }
                 draw_drive_icon(canvas, x + 25 + sidebar, ry + 16);
                 let mut title = Text::new();
                 let _ = write!(title, "<{}>  FAT32", d.code.text());
                 canvas.draw_text(x + 58 + sidebar, ry + 6, title.text(), fg, row_bg);
                 let mut info = Text::new();
-                let _ = write!(
+                let _ = crate::tr_write!(
                     info,
-                    "{} MiB  |  Disk {}  |  LBA {}",
+                    "{} MiB  |  Ổ đĩa {}  |  LBA {}",
                     d.partition.sectors / 2048,
                     d.disk.index(),
                     d.partition.start
@@ -743,33 +743,33 @@ impl DriveManager {
         }
         crate::scrollbar::draw_with_state(canvas, x + w.saturating_sub(29), y + 114, h.saturating_sub(166),
             self.page_start, self.total, self.rows, self.scroll.hover);
-        canvas.fill_rect(x + 2, y + h - 36, w - 4, 34, (0xE2, 0xE8, 0xF0));
-        canvas.draw_text(x + 14, y + h - 27, status, ink, (0xE2, 0xE8, 0xF0));
+        canvas.fill_rect(x + 2, y + h - 36, w - 4, 34, crate::theme::NEUTRAL_200);
+        canvas.draw_text(x + 14, y + h - 27, crate::i18n::tr(status), ink, crate::theme::NEUTRAL_200);
     }
     pub fn render_dialog(&self, canvas: &mut GuiCanvas, x: usize, y: usize, w: usize, h: usize) {
-        let white = (255, 255, 255);
+        let white = crate::theme::WHITE;
         if let Some(d) = &self.dialog {
             let (dx, dy, dw) = Self::dialog_rect(x, y, w, h);
-            let panel = (0x0F, 0x1E, 0x34);
-            canvas.fill_rect(dx + 4, dy + 4, dw, 286, (7, 14, 24));
+            let panel = crate::theme::FLYOUT_BG;
+            canvas.fill_rect(dx + 4, dy + 4, dw, 286, crate::theme::SHADOW_DEEP);
             canvas.fill_rect(dx, dy, dw, 286, panel);
-            canvas.draw_border(dx, dy, dw, 286, (0x38, 0xBD, 0xF8));
-            canvas.draw_text(dx + 20, dy + 16, "Tao phan vung FAT32 moi", white, panel);
+            canvas.draw_border(dx, dy, dw, 286, crate::theme::ACCENT_LIGHT);
+            canvas.draw_text(dx + 20, dy + 16, crate::i18n::tr("Tạo phân vùng FAT32 mới"), white, panel);
             let mut device = Text::new();
-            let _ = write!(
+            let _ = crate::tr_write!(
                 device,
-                "O cung #{} (Trai/Phai de doi)",
+                "Ổ cứng #{} (Trái/Phải để đổi)",
                 self.devices[d.device].unwrap().index()
             );
             let size = core::str::from_utf8(&d.size[..d.size_len]).unwrap_or("");
             let code = core::str::from_utf8(&d.code[..d.code_len]).unwrap_or("");
             for (i, (label, value)) in [
-                ("O cung", device.text()),
+                (crate::i18n::tr("Ổ cứng"), device.text()),
                 ("MiB (>=36)", size),
                 (
-                    "Ma o",
+                    crate::i18n::tr("Mã ổ"),
                     if code.is_empty() {
-                        "(trong: tu dong A1...A1000, B1...)"
+                        crate::i18n::tr("(trống: tự động A1...A1000, B1...)")
                     } else {
                         code
                     },
@@ -779,28 +779,28 @@ impl DriveManager {
             .enumerate()
             {
                 let ry = dy + 50 + i * 48;
-                canvas.draw_text(dx + 20, ry + 8, label, white, panel);
+                canvas.draw_text(dx + 20, ry + 8, crate::i18n::tr(label), white, panel);
                 let color = if i == d.field {
-                    (0x38, 0xBD, 0xF8)
+                    crate::theme::ACCENT_LIGHT
                 } else {
-                    (0x64, 0x74, 0x8B)
+                    crate::theme::NEUTRAL_500
                 };
-                canvas.fill_rect(dx + 130, ry, dw - 150, 32, (0x1E, 0x29, 0x3B));
+                canvas.fill_rect(dx + 130, ry, dw - 150, 32, crate::theme::NEUTRAL_800);
                 canvas.draw_border(dx + 130, ry, dw - 150, 32, color);
-                canvas.draw_text(dx + 140, ry + 8, value, white, (0x1E, 0x29, 0x3B));
+                canvas.draw_text(dx + 140, ry + 8, value, white, crate::theme::NEUTRAL_800);
             }
             canvas.draw_text(
                 dx + 20,
                 dy + 196,
-                "Len/Xuong: chon o nhap. Enter: tao. Esc: huy.",
+                crate::i18n::tr("Lên/Xuống: chọn ô nhập. Enter: tạo. Esc: hủy."),
                 white,
                 panel,
             );
             let end = d.error.len().min((dw - 40) / 7);
             let error = &d.error[..end];
-            canvas.draw_text(dx + 20, dy + 216, error, (0xFB, 0x71, 0x85), panel);
-            draw_button(canvas, dx + 20, dy + 238, 130, "Tao [Enter]");
-            draw_button(canvas, dx + dw - 150, dy + 238, 130, "Huy [Esc]");
+            canvas.draw_text(dx + 20, dy + 216, crate::i18n::tr(error), crate::theme::ROSE_400, panel);
+            draw_button(canvas, dx + 20, dy + 238, 130, crate::i18n::tr("Tạo [Enter]"));
+            draw_button(canvas, dx + dw - 150, dy + 238, 130, crate::i18n::tr("Hủy [Esc]"));
         }
     }
     fn dialog_rect(x: usize, y: usize, w: usize, h: usize) -> (usize, usize, usize) {

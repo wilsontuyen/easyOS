@@ -11,25 +11,27 @@ const ROWS: [MenuRow; 6] = [
     MenuRow::Group("Hệ thống", Group::System),
     MenuRow::Group("Phụ trợ", Group::Notes),
     MenuRow::Separator,
-    MenuRow::Item("Restart", Command::Power(Action::Restart)),
+    MenuRow::Item("Khởi động lại", Command::Power(Action::Restart)),
     MenuRow::Separator,
-    MenuRow::Item("Shutdown", Command::Power(Action::Shutdown)),
+    MenuRow::Item("Tắt máy", Command::Power(Action::Shutdown)),
 ];
 
-const SYSTEM_WITH_SETUP: [MenuRow; 4] = [
-    MenuRow::Item("My System", Command::Computer),
-    MenuRow::Item("System Log", Command::Logs),
-    MenuRow::Item("Install Easy OS", Command::Setup),
+const SYSTEM_WITH_SETUP: [MenuRow; 5] = [
+    MenuRow::Item("Máy tính", Command::Computer),
+    MenuRow::Item("Nhật ký hệ thống", Command::Logs),
+    MenuRow::Item("Cài đặt Easy OS", Command::Setup),
     MenuRow::Item("Cài đặt màn hình", Command::DisplaySettings),
+    MenuRow::Item("Ngôn ngữ / Language", Command::LanguageSettings),
 ];
 
-const SYSTEM_INSTALLED: [MenuRow; 3] = [
-    MenuRow::Item("My System", Command::Computer),
-    MenuRow::Item("System Log", Command::Logs),
+const SYSTEM_INSTALLED: [MenuRow; 4] = [
+    MenuRow::Item("Máy tính", Command::Computer),
+    MenuRow::Item("Nhật ký hệ thống", Command::Logs),
     MenuRow::Item("Cài đặt màn hình", Command::DisplaySettings),
+    MenuRow::Item("Ngôn ngữ / Language", Command::LanguageSettings),
 ];
 
-const NOTES: [MenuRow; 1] = [MenuRow::Item("Easy Note", Command::Notepad)];
+const NOTES: [MenuRow; 1] = [MenuRow::Item("Ghi chú", Command::Notepad)];
 
 #[derive(Clone, Copy)]
 pub enum Command {
@@ -38,6 +40,8 @@ pub enum Command {
     Logs,
     Setup,
     DisplaySettings,
+    LanguageSettings,
+    LanguageChanged,
     Power(Action),
 }
 
@@ -85,6 +89,8 @@ pub struct DesktopMenu {
     confirmation: Option<Action>,
     confirm_yes: bool,
     error: Option<&'static str>,
+    language_open: bool,
+    language_selected: usize,
 }
 
 impl DesktopMenu {
@@ -100,10 +106,12 @@ impl DesktopMenu {
             confirmation: None,
             confirm_yes: false,
             error: None,
+            language_open: false,
+            language_selected: 0,
         }
     }
     pub fn visible(&self) -> bool {
-        self.open || self.confirmation.is_some() || self.error.is_some()
+        self.open || self.confirmation.is_some() || self.error.is_some() || self.language_open
     }
     pub fn is_rescue(&self) -> bool {
         self.rescue_anchor
@@ -115,8 +123,10 @@ impl DesktopMenu {
         self.submenu_focused = false;
         self.confirmation = None;
         self.error = None;
+        self.language_open = false;
     }
     pub fn toggle_rescue(&mut self) {
+        self.language_open = false;
         self.confirmation = None;
         self.error = None;
         if self.open && self.rescue_anchor {
@@ -217,7 +227,11 @@ impl DesktopMenu {
         self.rescue_anchor = false;
         self.submenu = None;
         self.submenu_focused = false;
-        if let Command::Power(action) = cmd {
+        if matches!(cmd, Command::LanguageSettings) {
+            self.language_open = true;
+            self.language_selected = crate::i18n::language() as usize;
+            None
+        } else if let Command::Power(action) = cmd {
             self.confirmation = Some(action);
             self.confirm_yes = false;
             None
@@ -246,6 +260,40 @@ impl DesktopMenu {
         width: usize,
         height: usize,
     ) -> (bool, Option<Command>) {
+        if self.language_open {
+            let (x, y) = Self::language_rect(width, height);
+            let mut apply = false;
+            match event {
+                InputEvent::Key(KeyEvent::Esc | KeyEvent::SystemMenu | KeyEvent::AltTab) => self.language_open = false,
+                InputEvent::Key(KeyEvent::Up | KeyEvent::Down | KeyEvent::Left | KeyEvent::Right) => self.language_selected ^= 1,
+                InputEvent::Key(KeyEvent::Enter) => apply = true,
+                InputEvent::MouseLeftClick(mx, my) => {
+                    if (x + 20..x + 440).contains(&mx) {
+                        for row in 0..2 {
+                            if (y + 68 + row * 42..y + 106 + row * 42).contains(&my) {
+                                self.language_selected = row;
+                            }
+                        }
+                    }
+                    if (y + 190..y + 222).contains(&my) {
+                        if (x + 20..x + 220).contains(&mx) { apply = true; }
+                        if (x + 240..x + 440).contains(&mx) { self.language_open = false; }
+                    }
+                    if (x + 424..x + 454).contains(&mx) && (y + 6..y + 32).contains(&my) {
+                        self.language_open = false;
+                    }
+                }
+                _ => {}
+            }
+            if apply {
+                let language = if self.language_selected == 0 { crate::i18n::Language::Vietnamese } else { crate::i18n::Language::English };
+                crate::i18n::set_language(language);
+                self.language_open = false;
+                crate::serial_println!("[LANG] changed code={}", if language == crate::i18n::Language::English { "en" } else { "vi" });
+                return (true, Some(Command::LanguageChanged));
+            }
+            return (true, None);
+        }
         if self.error.is_some() {
             match event {
                 InputEvent::Key(KeyEvent::Enter | KeyEvent::Esc)
@@ -492,46 +540,46 @@ impl DesktopMenu {
     pub fn task_button(&self, canvas: &mut GuiCanvas, height: usize) {
         let y = height.saturating_sub(32);
         let bg = if self.open {
-            (0x1E, 0x3A, 0x8A)
+            crate::theme::ACCENT_DEEP
         } else {
-            (0x0F, 0x24, 0x42)
+            crate::theme::START_BUTTON
         };
-        canvas.fill_rect(6, y + 4, 94, 24, bg);
-        canvas.draw_border(6, y + 4, 94, 24, (0x33, 0x41, 0x55));
+        canvas.fill_round_rect(6, y + 4, 94, 24, crate::theme::RADIUS_CONTROL, bg);
+        canvas.stroke_round_rect(6, y + 4, 94, 24, crate::theme::RADIUS_CONTROL, crate::theme::TASKBAR_STROKE);
         Self::draw_gemini_mai(canvas, 19, (y + 16) as isize, bg);
-        canvas.draw_text(32, y + 8, "Easy OS", (255, 255, 255), bg);
+        canvas.draw_text(32, y + 8, "Easy OS", crate::theme::WHITE, bg);
     }
     fn render_row(canvas: &mut GuiCanvas, x: usize, y: usize, row: MenuRow, selected: bool) {
-        let panel = (0x0F, 0x1E, 0x34);
-        let white = (0xF1, 0xF5, 0xF9);
-        let bg = if selected { (0x1E, 0x40, 0x6B) } else { panel };
+        let panel = crate::theme::FLYOUT_BG;
+        let white = crate::theme::NEUTRAL_100;
+        let bg = if selected { crate::theme::FLYOUT_HOVER } else { panel };
         match row {
             MenuRow::Separator => {
-                canvas.fill_rect(x + 18, y + 5, MENU_WIDTH - 36, 1, (0x33, 0x41, 0x55));
+                canvas.fill_rect(x + 18, y + 5, MENU_WIDTH - 36, 1, crate::theme::NEUTRAL_700);
             }
             MenuRow::Group(title, _) => {
-                canvas.fill_rect(x + 8, y, MENU_WIDTH - 16, 34, bg);
-                canvas.draw_text(x + 20, y + 10, title, (0xFB, 0xBF, 0x24), bg);
+                let title = crate::i18n::tr(title);
+                canvas.fill_round_rect(x + 8, y, MENU_WIDTH - 16, 34, crate::theme::RADIUS_CONTROL, bg);
+                canvas.draw_text(x + 20, y + 10, title, crate::theme::AMBER_400, bg);
                 canvas.draw_text(x + MENU_WIDTH - 28, y + 10, ">", white, bg);
             }
             MenuRow::Item(label, cmd) => {
                 let is_shutdown = matches!(cmd, Command::Power(Action::Shutdown));
                 let accent = if is_shutdown {
-                    (0xFB, 0x71, 0x85)
+                    crate::theme::ROSE_400
                 } else if matches!(cmd, Command::Setup) {
-                    (0x34, 0xD3, 0x99)
+                    crate::theme::SUCCESS_MINT
                 } else {
-                    (0x7D, 0xD3, 0xFC)
+                    crate::theme::SKY_300
                 };
-                canvas.fill_rect(x + 8, y, MENU_WIDTH - 16, 34, bg);
+                canvas.fill_round_rect(x + 8, y, MENU_WIDTH - 16, 34, crate::theme::RADIUS_CONTROL, bg);
                 canvas.draw_border(x + 20, y + 10, 14, 14, accent);
                 if matches!(cmd, Command::Power(_)) {
                     canvas.fill_rect(x + 26, y + 7, 2, 10, accent);
                 }
                 canvas.draw_text(
                     x + 48,
-                    y + 10,
-                    label,
+                    y + 10, crate::i18n::tr(label),
                     if is_shutdown { accent } else { white },
                     bg,
                 );
@@ -540,17 +588,20 @@ impl DesktopMenu {
     }
 
     pub fn render(&self, canvas: &mut GuiCanvas, width: usize, height: usize, unsaved: bool) {
-        let panel = (0x0F, 0x1E, 0x34);
-        let white = (0xF1, 0xF5, 0xF9);
-        let muted = (0x94, 0xA3, 0xB8);
+        if self.language_open {
+            self.render_language(canvas, width, height);
+            return;
+        }
+        let panel = crate::theme::FLYOUT_BG;
+        let white = crate::theme::NEUTRAL_100;
+        let muted = crate::theme::NEUTRAL_400;
         if self.open {
             let rows = Self::rows();
             let menu_h = Self::menu_height();
             let (menu_x, y) = self.menu_pos(width, height);
-            canvas.fill_rect(menu_x + 4, y + 4, MENU_WIDTH, menu_h, (0x07, 0x0E, 0x18));
-            canvas.fill_rect(menu_x, y, MENU_WIDTH, menu_h, panel);
-            canvas.draw_border(menu_x, y, MENU_WIDTH, menu_h, (0x38, 0xBD, 0xF8));
-            canvas.fill_rect(menu_x + 1, y + 1, MENU_WIDTH - 2, 3, (0x38, 0xBD, 0xF8));
+            canvas.drop_shadow(menu_x, y, MENU_WIDTH, menu_h);
+            canvas.fill_round_rect(menu_x, y, MENU_WIDTH, menu_h, crate::theme::RADIUS_WINDOW, panel);
+            canvas.stroke_round_rect(menu_x, y, MENU_WIDTH, menu_h, crate::theme::RADIUS_WINDOW, crate::theme::NEUTRAL_600);
             for (row, item) in rows.iter().enumerate() {
                 let ry = Self::row_y(y, row);
                 Self::render_row(canvas, menu_x, ry, *item, row == self.selected);
@@ -559,15 +610,15 @@ impl DesktopMenu {
             canvas.draw_text(
                 menu_x + 14,
                 footer_y,
-                "Ctrl+Alt+LShift / F10   Esc: dong",
+                crate::i18n::tr("Ctrl+Alt+LShift / F10   Esc: đóng"),
                 muted,
                 panel,
             );
             if let Some(group) = self.submenu {
                 let (sx, sy, sh) = self.submenu_rect(width, height);
-                canvas.fill_rect(sx + 4, sy + 4, MENU_WIDTH, sh, (0x07, 0x0E, 0x18));
-                canvas.fill_rect(sx, sy, MENU_WIDTH, sh, panel);
-                canvas.draw_border(sx, sy, MENU_WIDTH, sh, (0x38, 0xBD, 0xF8));
+                canvas.drop_shadow(sx, sy, MENU_WIDTH, sh);
+                canvas.fill_round_rect(sx, sy, MENU_WIDTH, sh, crate::theme::RADIUS_WINDOW, panel);
+                canvas.stroke_round_rect(sx, sy, MENU_WIDTH, sh, crate::theme::RADIUS_WINDOW, crate::theme::NEUTRAL_600);
                 for (index, row) in group.rows().iter().enumerate() {
                     Self::render_row(
                         canvas,
@@ -581,59 +632,88 @@ impl DesktopMenu {
         }
         if self.confirmation.is_some() || self.error.is_some() {
             let (x, y) = Self::dialog(width, height);
-            canvas.fill_rect(x + 6, y + 6, 464, 212, (0x07, 0x0E, 0x18));
-            canvas.fill_rect(x, y, 464, 212, panel);
-            canvas.draw_border(x, y, 464, 212, (0x38, 0xBD, 0xF8));
+            canvas.drop_shadow(x, y, 464, 212);
+            canvas.fill_round_rect(x, y, 464, 212, crate::theme::RADIUS_WINDOW, panel);
+            canvas.stroke_round_rect(x, y, 464, 212, crate::theme::RADIUS_WINDOW, crate::theme::NEUTRAL_600);
             if let Some(message) = self.error {
-                canvas.draw_text(x + 24, y + 24, "Chua thuc hien duoc", white, panel);
-                canvas.draw_text(x + 24, y + 75, message, muted, panel);
-                canvas.draw_text(x + 24, y + 166, "Enter / Esc: dong", white, panel);
+                canvas.draw_text(x + 24, y + 24, crate::i18n::tr("Chưa thực hiện được"), white, panel);
+                canvas.draw_text(x + 24, y + 75, crate::i18n::tr(message), muted, panel);
+                canvas.draw_text(x + 24, y + 166, crate::i18n::tr("Enter / Esc: đóng"), white, panel);
             } else {
                 let action = self.confirmation.unwrap();
                 let title = if action == Action::Restart {
-                    "Restart Easy OS?"
+                    crate::i18n::tr("Khởi động lại Easy OS?")
                 } else {
-                    "Shutdown Easy OS?"
+                    crate::i18n::tr("Tắt máy Easy OS?")
                 };
                 canvas.draw_text(x + 24, y + 24, title, white, panel);
-                canvas.draw_text(x + 24, y + 67, "Du lieu trong RAM se mat.", muted, panel);
+                canvas.draw_text(x + 24, y + 67, crate::i18n::tr("Dữ liệu trong RAM sẽ mất."), muted, panel);
                 if unsaved {
                     canvas.draw_text(
                         x + 24,
                         y + 95,
-                        "Notepad con noi dung chua luu.",
-                        (0xFB, 0xBF, 0x24),
+                        crate::i18n::tr("Ghi chú còn nội dung chưa lưu."),
+                        crate::theme::AMBER_400,
                         panel,
                     );
                 }
                 canvas.draw_text(
                     x + 24,
                     y + 126,
-                    "Left / Right de chon, Enter de xac nhan",
+                    crate::i18n::tr("Trái / Phải để chọn, Enter để xác nhận"),
                     muted,
                     panel,
                 );
                 for (bx, selected, text) in [
-                    (x + 24, !self.confirm_yes, "Huy [Esc]"),
+                    (x + 24, !self.confirm_yes, crate::i18n::tr("Hủy [Esc]")),
                     (
                         x + 240,
                         self.confirm_yes,
                         if action == Action::Restart {
-                            "Restart"
+                            crate::i18n::tr("Khởi động lại")
                         } else {
-                            "Shutdown"
+                            crate::i18n::tr("Tắt máy")
                         },
                     ),
                 ] {
                     let bg = if selected {
-                        (0x25, 0x63, 0xEB)
+                        crate::theme::ACCENT
                     } else {
-                        (0x33, 0x41, 0x55)
+                        crate::theme::NEUTRAL_700
                     };
-                    canvas.fill_rect(bx, y + 156, 192, 34, bg);
-                    canvas.draw_text(bx + 16, y + 166, text, white, bg);
+                    canvas.fill_round_rect(bx, y + 156, 192, 34, crate::theme::RADIUS_CONTROL, bg);
+                    canvas.draw_text(bx + 16, y + 166, crate::i18n::tr(text), white, bg);
                 }
             }
+        }
+    }
+
+    fn language_rect(width: usize, height: usize) -> (usize, usize) {
+        (width.saturating_sub(460) / 2, height.saturating_sub(240) / 2)
+    }
+
+    fn render_language(&self, canvas: &mut GuiCanvas, width: usize, height: usize) {
+        let (x, y) = Self::language_rect(width, height);
+        let bg = crate::theme::FLYOUT_BG;
+        let fg = crate::theme::WHITE;
+        canvas.drop_shadow(x, y, 460, 240);
+        canvas.fill_round_rect(x, y, 460, 240, crate::theme::RADIUS_WINDOW, bg);
+        canvas.stroke_round_rect(x, y, 460, 240, crate::theme::RADIUS_WINDOW, crate::theme::NEUTRAL_600);
+        canvas.draw_text(x + 20, y + 18, crate::i18n::tr("Chọn ngôn ngữ giao diện"), fg, bg);
+        canvas.draw_text(x + 432, y + 14, "X", fg, bg);
+        for (row, name) in ["Tiếng Việt", "English"].iter().enumerate() {
+            let ry = y + 68 + row * 42;
+            let selected = row == self.language_selected;
+            let color = if selected { crate::theme::FLYOUT_HOVER } else { bg };
+            canvas.fill_round_rect(x + 20, ry, 420, 38, crate::theme::RADIUS_CONTROL, color);
+            if selected { canvas.fill_round_rect(x + 22, ry + 10, 3, 18, 1, crate::theme::ACCENT_LIGHT); }
+            canvas.draw_text(x + 38, ry + 11, name, fg, color);
+        }
+        canvas.draw_text(x + 20, y + 160, crate::i18n::tr("Áp dụng trong phiên này; không cần khởi động lại."), crate::theme::TASKBAR_TEXT_DIM, bg);
+        for (offset, label) in [(20, "Áp dụng [Enter]"), (240, "Hủy [Esc]")] {
+            let color = if offset == 20 { crate::theme::ACCENT } else { crate::theme::FLYOUT_HOVER };
+            canvas.fill_round_rect(x + offset, y + 190, 200, 32, crate::theme::RADIUS_CONTROL, color);
+            canvas.draw_text(x + offset + 14, y + 199, crate::i18n::tr(label), fg, color);
         }
     }
 }

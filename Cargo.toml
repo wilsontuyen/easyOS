@@ -10,6 +10,7 @@ members = ["kernel"]
 context-self-test = ["kernel/context-self-test"]
 log-self-test = ["kernel/log-self-test"]
 crash-self-test = ["kernel/crash-self-test"]
+english-default = ["kernel/english-default"]
 
 [build-dependencies]
 kernel = { path = "kernel", artifact = "bin", target = "x86_64-unknown-none" }

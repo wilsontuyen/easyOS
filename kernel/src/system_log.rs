@@ -166,42 +166,38 @@ impl SystemLog {
         log::read_page(self.filter, self.offset, rows, self.follow, &mut page);
         self.offset = page.start;
         self.seen_revision = page.revision;
-        let ink = (0x1E, 0x29, 0x3B);
-        let white = (0xFF, 0xFF, 0xFF);
-        canvas.fill_rect(x, y, w, h, (0xF1, 0xF5, 0xF9));
-        canvas.draw_border(x, y, w, h, (0x47, 0x55, 0x69));
-        canvas.fill_rect(x, y, w, 34, (0x33, 0x41, 0x55));
-        canvas.draw_text(x + 14, y + 9, "System Log - Easy OS", white, (0x33, 0x41, 0x55));
-        canvas.fill_rect(x + w - 28, y + 5, 22, 22, (0xDC, 0x26, 0x26));
-        canvas.draw_text(x + w - 22, y + 8, "X", white, (0xDC, 0x26, 0x26));
+        let ink = crate::theme::NEUTRAL_800;
+        let white = crate::theme::WHITE;
+        canvas.fill_rect(x, y, w, h, crate::theme::NEUTRAL_100);
+        canvas.draw_border(x, y, w, h, crate::theme::NEUTRAL_600);
+        canvas.fill_rect(x, y, w, 34, crate::theme::NEUTRAL_700);
+        canvas.draw_text(x + 14, y + 9, crate::i18n::tr("Nhật ký hệ thống - Easy OS"), white, crate::theme::NEUTRAL_700);
+        canvas.fill_rect(x + w - 28, y + 5, 22, 22, crate::theme::CRITICAL);
+        canvas.draw_text(x + w - 22, y + 8, "X", white, crate::theme::CRITICAL);
         for (offset, width, label, filter) in [
-            (14, 82, "All [A]", None), (104, 82, "Info [I]", Some(LogLevel::Info)),
-            (194, 82, "Warn [W]", Some(LogLevel::Warn)), (284, 92, "Error [E]", Some(LogLevel::Error)),
+            (14, 82, crate::i18n::tr("Tất cả [A]"), None), (104, 82, "Tin [I]", Some(LogLevel::Info)),
+            (194, 82, crate::i18n::tr("Báo [W]"), Some(LogLevel::Warn)), (284, 92, crate::i18n::tr("Lỗi [E]"), Some(LogLevel::Error)),
         ] {
             Self::button(canvas, x + offset, y + 42, width, label, self.filter == filter);
         }
-        Self::button(canvas, x + w - 116, y + 42, 100, "Refresh[R]", false);
+        Self::button(canvas, x + w - 116, y + 42, 100, crate::i18n::tr("Làm mới[R]"), false);
         let mut summary = Label::new();
         let first = if page.count == 0 { 0 } else { page.start + 1 };
-        let _ = write!(summary, "Info {}  Warn {}  Error {}    Showing {}-{} / {}    Kept {}/{}",
+        let _ = crate::tr_write!(summary, "Tin {}  Báo {}  Lỗi {}   Xem {}-{} / {}   Lưu {}/{}",
             page.levels[0], page.levels[1], page.levels[2], first, page.start + page.count,
             page.matching, page.total, LOG_CAPACITY);
-        canvas.draw_text(x + 14, y + 78, summary.text(), ink, (0xF1, 0xF5, 0xF9));
+        canvas.draw_text(x + 14, y + 78, summary.text(), ink, crate::theme::NEUTRAL_100);
         canvas.fill_rect(x + 14, y + 102, w - 28, h - 192, white);
-        canvas.draw_border(x + 14, y + 102, w - 28, h - 192, (0xCB, 0xD5, 0xE1));
-        canvas.draw_text(
-            x + 22,
-            y + 108,
-            "Date / Time          Seq    Level   Message",
-            (0x64, 0x74, 0x8B),
-            white,
-        );
+        canvas.draw_border(x + 14, y + 102, w - 28, h - 192, crate::theme::NEUTRAL_300);
+        for (offset, heading) in [(22, crate::i18n::tr("Ngày / Giờ")), (206, "STT"), (262, crate::i18n::tr("Mức")), (314, crate::i18n::tr("Nội dung"))] {
+            canvas.draw_text(x + offset, y + 108, crate::i18n::tr(heading), crate::theme::NEUTRAL_500, white);
+        }
         if page.count == 0 {
-            canvas.draw_text(x + 28, y + 150, "No matching log events.", (0x64, 0x74, 0x8B), white);
+            canvas.draw_text(x + 28, y + 150, crate::i18n::tr("Không có sự kiện phù hợp."), crate::theme::NEUTRAL_500, white);
         }
         for (index, entry) in page.entries[..page.count].iter().enumerate() {
             let row_y = y + 132 + index * Self::row_height(w);
-            let background = if index % 2 == 0 { (0xF8, 0xFA, 0xFC) } else { white };
+            let background = if index % 2 == 0 { crate::theme::NEUTRAL_50 } else { white };
             canvas.fill_rect(x + 18, row_y - 4, w.saturating_sub(48), Self::row_height(w), background);
             let mut ts = Label::new();
             let t = entry.timestamp;
@@ -210,15 +206,18 @@ impl SystemLog {
                 "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
                 t.year, t.month, t.day, t.hour, t.minute, t.second
             );
-            canvas.draw_text(x + 22, row_y, ts.text(), (0x33, 0x41, 0x55), background);
+            canvas.draw_text(x + 22, row_y, ts.text(), crate::theme::NEUTRAL_700, background);
             let mut sequence = Label::new();
             let _ = write!(sequence, "#{}", entry.seq);
             canvas.draw_text(x + 206, row_y, sequence.text(), ink, background);
             let color = match entry.level {
-                LogLevel::Info => (0x03, 0x69, 0xA1), LogLevel::Warn => (0xA1, 0x62, 0x07),
-                LogLevel::Error => (0xB9, 0x1C, 0x1C),
+                LogLevel::Info => crate::theme::SKY_700, LogLevel::Warn => crate::theme::CAUTION_TEXT,
+                LogLevel::Error => crate::theme::CRITICAL_DARK,
             };
-            canvas.draw_text(x + 262, row_y, entry.level.as_str(), color, background);
+            let level = match entry.level {
+            LogLevel::Info => crate::i18n::tr("Tin"), LogLevel::Warn => crate::i18n::tr("Báo"), LogLevel::Error => crate::i18n::tr("Lỗi"),
+            };
+            canvas.draw_text(x + 262, row_y, level, color, background);
             let mut message = Label::new();
             for ch in entry.message().chars() { let _ = write!(message, "{}", if ch.is_control() { ' ' } else { ch }); }
             let mut remaining = message.text();
@@ -240,24 +239,24 @@ impl SystemLog {
             rows,
             self.scroll.hover,
         );
-        Self::button(canvas, x + 14, y + h - 74, 120, "Prev [PgUp]", false);
-        Self::button(canvas, x + 144, y + h - 74, 120, "Next [PgDn]", false);
+        Self::button(canvas, x + 14, y + h - 74, 120, crate::i18n::tr("Trước [PgUp]"), false);
+        Self::button(canvas, x + 144, y + h - 74, 120, "Sau [PgDn]", false);
         Self::button(canvas, x + w - 174, y + h - 74, 158,
-            if self.follow { "Follow [F]: ON" } else { "Follow [F]: OFF" }, self.follow);
+            if self.follow { crate::i18n::tr("Theo dõi [F]: Bật") } else { crate::i18n::tr("Theo dõi [F]: Tắt") }, self.follow);
         let retention = if crate::crash_log::available() {
-            "256 su kien RAM; co bo luu loi tren dia. Home/End: dau/cuoi. Esc: dong."
+            crate::i18n::tr("256 sự kiện RAM; có bộ lưu lỗi trên đĩa. Home/End: đầu/cuối. Esc: đóng.")
         } else {
-            "256 su kien RAM; chua co o FAT32 Easy OS de luu loi. Esc: dong."
+            crate::i18n::tr("256 sự kiện RAM; chưa có ổ FAT32 Easy OS để lưu lỗi. Esc: đóng.")
         };
-        canvas.draw_text(x + 14, y + h - 34, retention,
-            (0x64, 0x74, 0x8B), (0xF1, 0xF5, 0xF9));
+        canvas.draw_text(x + 14, y + h - 34, crate::i18n::tr(retention),
+            crate::theme::NEUTRAL_500, crate::theme::NEUTRAL_100);
     }
 
     fn button(canvas: &mut GuiCanvas, x: usize, y: usize, w: usize, label: &str, active: bool) {
-        let bg = if active { (0x25, 0x63, 0xEB) } else { (0xFF, 0xFF, 0xFF) };
-        canvas.fill_rect(x, y, w, 26, bg);
-        canvas.draw_border(x, y, w, 26, (0x94, 0xA3, 0xB8));
-        canvas.draw_text(x + 6, y + 5, label,
-            if active { (0xFF, 0xFF, 0xFF) } else { (0x1E, 0x29, 0x3B) }, bg);
+        let bg = if active { crate::theme::ACCENT } else { crate::theme::WHITE };
+        canvas.fill_round_rect(x, y, w, 26, crate::theme::RADIUS_CONTROL, bg);
+        canvas.stroke_round_rect(x, y, w, 26, crate::theme::RADIUS_CONTROL, crate::theme::CONTROL_STROKE);
+        canvas.draw_text_clipped(x + 6, y + 5, crate::i18n::tr(label),
+            if active { crate::theme::WHITE } else { crate::theme::NEUTRAL_800 }, bg, w.saturating_sub(12));
     }
 }

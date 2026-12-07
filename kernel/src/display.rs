@@ -291,17 +291,17 @@ fn vbox_video_bytes() -> usize {
 
 pub fn set_mode(canvas: &mut GuiCanvas, width: usize, height: usize) -> Result<(), &'static str> {
     if width % 8 != 0 {
-        return Err("Chieu rong phai chia het cho 8.");
+        return Err("Chiều rộng phải chia hết cho 8.");
     }
     if !available() {
         // Real PC GPU (Intel/AMD/NVIDIA VBE/GOP without Bochs DISPI ports):
         // allow switching to any preset viewport fitting inside the native boot framebuffer
         // (supports both 24bpp and 32bpp VBE/GOP modes as well as hardware stride padding).
         let Some(boot_fb) = *BOOT_FB.lock() else {
-            return Err("Card man hinh chua ho tro doi do phan giai.");
+            return Err("Card màn hình chưa hỗ trợ đổi độ phân giải.");
         };
         if width > boot_fb.width || height > boot_fb.height {
-            return Err("Che do nay lon hon khung hinh VBE goc cua may that.");
+            return Err("Chế độ này lớn hơn khung hình VBE gốc của máy thật.");
         }
         let hw_len = canvas
             .vram
@@ -314,7 +314,7 @@ pub fn set_mode(canvas: &mut GuiCanvas, width: usize, height: usize) -> Result<(
             .saturating_add(width)
             .saturating_mul(boot_fb.bytes_per_pixel);
         if needed > hw_len {
-            return Err("Che do nay vuot kha nang framebuffer da anh xa.");
+            return Err("Chế độ này vượt khả năng framebuffer đã ánh xạ.");
         }
         canvas.saved_pos = None;
         canvas.back_buf[..hw_len].fill(0);
@@ -328,11 +328,11 @@ pub fn set_mode(canvas: &mut GuiCanvas, width: usize, height: usize) -> Result<(
     let len = width
         .checked_mul(height)
         .and_then(|v| v.checked_mul(4))
-        .ok_or("Do phan giai vuot gioi han bo dem.")?;
+        .ok_or("Độ phân giải vượt giới hạn bộ đệm.")?;
     if len > canvas.vram.len() || len > canvas.back_buf.len() {
         crate::serial_println!("[DISPLAY] capacity rejected {}x{} needed={} mapped={} buffer={}",
             width,height,len,canvas.vram.len(),canvas.back_buf.len());
-        return Err("Che do nay vuot kha nang framebuffer da anh xa.");
+        return Err("Chế độ này vượt khả năng framebuffer đã ánh xạ.");
     }
     x86_64::instructions::interrupts::without_interrupts(|| {
         let old = [
@@ -366,7 +366,7 @@ pub fn set_mode(canvas: &mut GuiCanvas, width: usize, height: usize) -> Result<(
                 write(index, value);
             }
             write(4, old[3]);
-            return Err("Card man hinh tu choi do phan giai da chon.");
+            return Err("Card màn hình từ chối độ phân giải đã chọn.");
         }
         canvas.saved_pos = None;
         canvas.info.width = width;

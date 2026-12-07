@@ -29,7 +29,7 @@ impl Code {
             || letters == value.len()
             || !value.as_bytes()[letters..].iter().all(u8::is_ascii_digit)
         {
-            return Err("Ma o: chu + so, vi du C1, B99, K000 (toi da 24 ky tu).");
+            return Err("Mã ổ: chữ + số, ví dụ C1, B99, K000 (tối đa 24 ký tự).");
         }
         let mut result = Self {
             bytes: [0; CODE_LEN],
@@ -135,7 +135,7 @@ fn mbr(d: &mut impl BlockDevice) -> Result<Sector> {
     d.read(0, &mut b)?;
     if b[510..] != [0x55, 0xaa] {
         if b.iter().any(|&c| c != 0) {
-            return Err("O dia khong co MBR hop le. Khong ghi de du lieu.");
+            return Err("Ổ đĩa không có MBR hợp lệ. Không ghi đè dữ liệu.");
         }
         b[510..].copy_from_slice(&[0x55, 0xaa]);
     }
@@ -143,20 +143,20 @@ fn mbr(d: &mut impl BlockDevice) -> Result<Sector> {
         let a = record(&b, 446 + i * 16);
         if a.kind == 0 {
             if a.start != 0 || a.sectors != 0 {
-                return Err("Muc MBR khong hop le.");
+                return Err("Mục MBR không hợp lệ.");
             }
             continue;
         }
         if a.kind == 0xee {
-            return Err("O GPT chua duoc ho tro.");
+            return Err("Ổ GPT chưa được hỗ trợ.");
         }
         if a.start == 0 || a.sectors == 0 || end(a) > d.sectors() || end(a) > u64::from(u32::MAX) {
-            return Err("Phan vung vuot gioi han o dia.");
+            return Err("Phân vùng vượt giới hạn ổ đĩa.");
         }
         for j in 0..i {
             let p = record(&b, 446 + j * 16);
             if p.kind != 0 && (a.start as u64) < end(p) && (p.start as u64) < end(a) {
-                return Err("Cac phan vung MBR chong len nhau.");
+                return Err("Các phân vùng MBR chồng lên nhau.");
             }
         }
     }
@@ -173,20 +173,20 @@ fn walk_extended<D: BlockDevice>(
         let mut b = [0; 512];
         d.read(at as u64, &mut b)?;
         if b[510..] != [0x55, 0xaa] {
-            return Err("Chuoi EBR bi hong.");
+            return Err("Chuỗi EBR bị hỏng.");
         }
         let local = record(&b, 446);
         if local.kind == 0 || extended(local.kind) || local.start == 0 || local.sectors == 0 {
-            return Err("Phan vung logic khong hop le.");
+            return Err("Phân vùng logic không hợp lệ.");
         }
-        let start = at.checked_add(local.start).ok_or("EBR bi tran.")?;
+        let start = at.checked_add(local.start).ok_or("EBR bị tràn.")?;
         let p = Partition { start, ..local };
         if start as u64 <= previous_end || end(p) > end(container) {
-            return Err("Phan vung logic chong len nhau.");
+            return Err("Phân vùng logic chồng lên nhau.");
         }
         for offset in [478, 494] {
             if record(&b, offset).kind != 0 {
-                return Err("EBR co muc khong duoc ho tro.");
+                return Err("EBR có mục không được hỗ trợ.");
             }
         }
         visit(d, p)?;
@@ -196,18 +196,18 @@ fn walk_extended<D: BlockDevice>(
             return Ok((at, previous_end));
         }
         if !extended(next.kind) || next.sectors == 0 {
-            return Err("Lien ket EBR khong hop le.");
+            return Err("Liên kết EBR không hợp lệ.");
         }
         let target = container
             .start
             .checked_add(next.start)
-            .ok_or("EBR bi tran.")?;
+            .ok_or("EBR bị tràn.")?;
         if (target as u64) < previous_end
             || target as u64 >= end(container)
             || target <= at
             || target as u64 + next.sectors as u64 > end(container)
         {
-            return Err("Chuoi EBR lap hoac vuot phan vung.");
+            return Err("Chuỗi EBR lặp hoặc vượt phân vùng.");
         }
         at = target;
     }
@@ -242,13 +242,13 @@ pub fn read_code(d: &mut impl BlockDevice, p: Partition) -> Result<Option<Code>>
         return Ok(None);
     }
     if crc32(&b[..508]) != get(&b, 508) {
-        return Err("Ma o dia bi hong (CRC).");
+        return Err("Mã ổ đĩa bị hỏng (CRC).");
     }
     let len = b[8] as usize;
     if len == 0 || len > CODE_LEN {
-        return Err("Ma o dia khong hop le.");
+        return Err("Mã ổ đĩa không hợp lệ.");
     }
-    let name = core::str::from_utf8(&b[9..9 + len]).map_err(|_| "Ma o dia khong hop le.")?;
+    let name = core::str::from_utf8(&b[9..9 + len]).map_err(|_| "Mã ổ đĩa không hợp lệ.")?;
     Ok(Some(Code::parse(name)?))
 }
 
@@ -289,7 +289,7 @@ pub struct Space {
 pub fn free_space(d: &mut impl BlockDevice) -> Result<Space> {
     // Chi so va so sector o bang MBR la 32 bit, vung duoc dia chi toi da 2^32 sector (~2 TiB).
     if d.sectors() > u64::from(u32::MAX) {
-        return Err("O dia qua lon cho bang phan vung MBR (toi da 2 TiB).");
+        return Err("Ổ đĩa quá lớn cho bảng phân vùng MBR (tối đa 2 TiB).");
     }
     let b = mbr(d)?;
     let mut high = 2048u64;
@@ -304,7 +304,7 @@ pub fn free_space(d: &mut impl BlockDevice) -> Result<Space> {
         high = high.max(end(p));
         if extended(p.kind) {
             if ext.is_some() {
-                return Err("Nhieu vung Extended chua duoc ho tro.");
+                return Err("Nhiều vùng Extended chưa được hỗ trợ.");
             }
             ext = Some((i, p));
         }
@@ -330,10 +330,10 @@ pub fn free_space(d: &mut impl BlockDevice) -> Result<Space> {
             false,
         )
     } else {
-        let slot = empty.ok_or("MBR da dung 4 muc chinh. Can mot muc trong cho Extended.")?;
+        let slot = empty.ok_or("MBR đã dùng 4 mục chính. Cần một mục trống cho phân vùng mở rộng.")?;
         let start = high.div_ceil(2048) * 2048;
         if start >= d.sectors() {
-            return Err("Khong con dung luong trong.");
+            return Err("Không còn dung lượng trống.");
         }
         (
             slot,
@@ -350,11 +350,11 @@ pub fn free_space(d: &mut impl BlockDevice) -> Result<Space> {
     let ebr = tail.div_ceil(2048) * 2048;
     let data = ebr + 2048;
     if data >= end(container) {
-        return Err("Khong con dung luong trong.");
+        return Err("Không còn dung lượng trống.");
     }
     let maximum_mib = ((end(container) - data) / SECTORS_PER_MIB as u64) as u32;
     if maximum_mib < 36 {
-        return Err("Khong du 36 MiB trong de tao FAT32.");
+        return Err("Không đủ 36 MiB trống để tạo FAT32.");
     }
     Ok(Space {
         ebr: ebr as u32,
@@ -368,17 +368,17 @@ pub fn free_space(d: &mut impl BlockDevice) -> Result<Space> {
 pub fn create(d: &mut impl BlockDevice, mib: u32, code: Code) -> Result<Partition> {
     visit(d, |device, p| {
         if matches!(p.kind, 0x0b | 0x0c) && read_code(device, p)? == Some(code) {
-            return Err("Ma o dia da ton tai.");
+            return Err("Mã ổ đĩa đã tồn tại.");
         }
         Ok(())
     })?;
     let space = free_space(d)?;
     if mib < 36 || mib > space.maximum_mib {
-        return Err("Dung luong khong hop le hoac vuot vung trong.");
+        return Err("Dung lượng không hợp lệ hoặc vượt vùng trống.");
     }
     let p = Partition {
         start: space.ebr + 2048,
-        sectors: mib.checked_mul(2048).ok_or("Dung luong qua lon.")?,
+        sectors: mib.checked_mul(2048).ok_or("Dung lượng quá lớn.")?,
         kind: 0x0c,
     };
     let layout = FatLayout::new(p.start, p.sectors)?;
@@ -430,7 +430,7 @@ pub fn create(d: &mut impl BlockDevice, mib: u32, code: Code) -> Result<Partitio
         let mut previous = [0; 512];
         d.read(last as u64, &mut previous)?;
         if record(&previous, 462).kind != 0 {
-            return Err("Bang phan vung vua thay doi.");
+            return Err("Bảng phân vùng vừa thay đổi.");
         }
         // Publish any extended-container growth before the EBR link references it.
         if end(record(&b, 446 + space.slot * 16)) != end(space.container) {
@@ -456,7 +456,7 @@ pub fn create(d: &mut impl BlockDevice, mib: u32, code: Code) -> Result<Partitio
     let mut check = [0; 512];
     d.read(p.start as u64, &mut check)?;
     if check != boot || read_code(d, p)? != Some(code) {
-        return Err("Doc kiem tra o moi that bai.");
+        return Err("Đọc kiểm tra ổ mới thất bại.");
     }
     let mut visible = false;
     visit(d, |_, found| {
@@ -464,7 +464,7 @@ pub fn create(d: &mut impl BlockDevice, mib: u32, code: Code) -> Result<Partitio
         Ok(())
     })?;
     if !visible {
-        return Err("Chua doc lai duoc phan vung moi trong bang EBR.");
+        return Err("Chưa đọc lại được phân vùng mới trong bảng EBR.");
     }
     bump_drive_epoch();
     Ok(p)

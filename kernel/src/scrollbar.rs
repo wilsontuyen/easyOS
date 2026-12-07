@@ -162,21 +162,21 @@ fn draw_arrow_button(
     enabled: bool,
 ) {
     let bg = if hovered {
-        (0x25, 0x63, 0xEB)
+        crate::theme::ACCENT
     } else {
-        (0xCB, 0xD5, 0xE1)
+        crate::theme::NEUTRAL_300
     };
     let border = if hovered {
-        (0x1D, 0x4E, 0xD8)
+        crate::theme::ACCENT_STRONG
     } else {
-        (0x94, 0xA3, 0xB8)
+        crate::theme::NEUTRAL_400
     };
     let fg = if hovered {
-        (0xFF, 0xFF, 0xFF)
+        crate::theme::WHITE
     } else if enabled {
-        (0x1E, 0x29, 0x3B)
+        crate::theme::NEUTRAL_800
     } else {
-        (0x94, 0xA3, 0xB8)
+        crate::theme::NEUTRAL_400
     };
 
     canvas.fill_rect(x, y, WIDTH, BTN_H, bg);
@@ -203,7 +203,7 @@ pub fn draw_with_state(
     rows: usize,
     hover: ArrowHover,
 ) {
-    canvas.fill_rect(x, y, WIDTH, h, (0xD9, 0xE2, 0xEC));
+    canvas.fill_rect(x, y, WIDTH, h, crate::theme::SCROLL_TRACK);
     if h < BTN_H * 2 + 8 {
         return;
     }
@@ -228,7 +228,7 @@ pub fn draw_with_state(
     };
     let offset = start.min(total.saturating_sub(rows)) * (track_h - thumb)
         / total.saturating_sub(rows).max(1);
-    canvas.fill_rect(x + 2, track_y + offset, WIDTH - 4, thumb, (0x64, 0x74, 0x8B));
+    canvas.fill_rect(x + 2, track_y + offset, WIDTH - 4, thumb, crate::theme::NEUTRAL_500);
 }
 
 pub fn draw(

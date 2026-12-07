@@ -18,7 +18,7 @@ impl Name {
     };
     pub fn new(value: &str) -> Result<Self> {
         if value.len() > NAME_CAPACITY {
-            return Err("Ten vuot gioi han 32 byte.");
+            return Err("Tên vượt giới hạn 32 byte.");
         }
         let mut name = Self::EMPTY;
         name.bytes[..value.len()].copy_from_slice(value.as_bytes());
@@ -114,7 +114,7 @@ pub trait FileSystem {
             }
             Ok(())
         })?;
-        found.ok_or("Khong tim thay tap tin hoac thu muc.")
+        found.ok_or("Không tìm thấy tệp hoặc thư mục.")
     }
 }
 pub trait File {
@@ -251,15 +251,15 @@ impl Vfs {
         let mount = self
             .mounts
             .get(node.mount)
-            .ok_or("Handle VFS khong hop le.")?;
+            .ok_or("Handle VFS không hợp lệ.")?;
         if !mount.active || mount.generation != node.mount_generation {
-            return Err("O dia da duoc unmount hoac thay the.");
+            return Err("Ổ đĩa đã được ngắt gắn kết hoặc thay thế.");
         }
         Ok(node.mount)
     }
     fn backend(&self, mount: usize) -> Result<&dyn FileSystem> {
         if !self.mounts[mount].active {
-            return Err("O dia chua mount.");
+            return Err("Ổ đĩa chưa gắn kết.");
         }
         if mount == 0 {
             Ok(&self.ram)
@@ -271,7 +271,7 @@ impl Vfs {
     }
     fn backend_mut(&mut self, mount: usize) -> Result<&mut dyn FileSystem> {
         if !self.mounts[mount].active {
-            return Err("O dia chua mount.");
+            return Err("Ổ đĩa chưa gắn kết.");
         }
         if mount == 0 {
             Ok(&mut self.ram)
@@ -320,7 +320,7 @@ impl Vfs {
         let mut count = 0;
         self.visit_dir(node, &mut |entry| {
             if count >= output.len() {
-                return Err("Thu muc vuot dung luong danh sach hien tai.");
+                return Err("Thư mục vượt dung lượng danh sách hiện tại.");
             }
             output[count] = entry.id;
             count += 1;
@@ -374,13 +374,13 @@ impl Vfs {
             for &child in &children[..count] {
                 let m = self.stat(child)?;
                 if m.is_dir {
-                    if queue[..end].contains(&child) { return Err("Thu muc co vong lap."); }
-                    if end == queue.len() { return Err("Qua nhieu thu muc de thong ke."); }
+                    if queue[..end].contains(&child) { return Err("Thư mục có vòng lặp."); }
+                    if end == queue.len() { return Err("Quá nhiều thư mục để thống kê."); }
                     queue[end] = child;
                     end += 1;
                     folders += 1;
                 } else {
-                    bytes = bytes.checked_add(m.size).ok_or("Dung luong bi tran.")?;
+                    bytes = bytes.checked_add(m.size).ok_or("Dung lượng bị tràn.")?;
                     files += 1;
                 }
             }
@@ -390,7 +390,7 @@ impl Vfs {
     pub fn open(&mut self, node: NodeId) -> Result<OpenFile<'_>> {
         let m = self.validate(node)?;
         if self.backend(m)?.stat(node.inode)?.is_dir {
-            return Err("Khong the mo thu muc nhu tap tin.");
+            return Err("Không thể mở thư mục như tệp.");
         }
         Ok(OpenFile {
             backend: self.backend_mut(m)?,
@@ -467,7 +467,7 @@ impl Vfs {
         let slot = (1..MOUNTS)
             .find(|&i| !self.mounts[i].active)
             .or_else(|| (1..MOUNTS).find(|&i| !self.mounts[i].pinned))
-            .ok_or("Hay dong bot cua so truoc khi mount o moi.")?;
+            .ok_or("Hãy đóng bớt cửa sổ trước khi gắn kết ổ mới.")?;
         if self.mounts[slot].active {
             self.backend_mut(slot)?.sync()?;
         }
@@ -495,10 +495,10 @@ impl Vfs {
     }
     pub fn mount(&mut self, prefix: &str, backend: &'static mut dyn FileSystem) -> Result<NodeId> {
         if prefix == "/" {
-            return Err("RAMFS da mount tai /.");
+            return Err("RAMFS đã gắn kết tại /.");
         }
         if prefix.is_empty() || !backend.stat(backend.root())?.is_dir {
-            return Err("Mount point hoac root backend khong hop le.");
+            return Err("Điểm gắn kết hoặc thư mục gốc của hệ thống tệp không hợp lệ.");
         }
         Name::new(prefix)?;
         if self
@@ -506,7 +506,7 @@ impl Vfs {
             .iter()
             .any(|m| m.active && m.prefix.text().eq_ignore_ascii_case(prefix))
         {
-            return Err("Mount point da ton tai.");
+            return Err("Điểm gắn kết đã tồn tại.");
         }
         let slot = self.available_mount()?;
         self.external[slot - 1] = Some(backend);
@@ -534,7 +534,7 @@ impl Vfs {
             .iter()
             .any(|m| m.active && m.prefix.text().eq_ignore_ascii_case(prefix))
         {
-            return Err("Mount point da ton tai.");
+            return Err("Điểm gắn kết đã tồn tại.");
         }
         let slot = self.available_mount()?;
         self.fat[slot - 1].mount(disk, start, sectors)?;
@@ -554,7 +554,7 @@ impl Vfs {
     pub fn unmount(&mut self, root: NodeId) -> Result<()> {
         let m = self.validate(root)?;
         if m == 0 || self.mounts[m].pinned {
-            return Err("Mount point dang duoc su dung.");
+            return Err("Điểm gắn kết đang được sử dụng.");
         }
         self.backend_mut(m)?.sync()?;
         self.mounts[m].active = false;
@@ -565,7 +565,7 @@ impl Vfs {
     pub fn resolve_directory(&mut self, mut directory: NodeId, path: &str) -> Result<NodeId> {
         for part in path.split('/').filter(|p| !p.is_empty()) {
             if !self.stat(directory)?.is_dir {
-                return Err("Thanh phan duong dan khong phai thu muc.");
+                return Err("Thành phần đường dẫn không phải thư mục.");
             }
             if part == "." {
                 continue;
@@ -578,7 +578,7 @@ impl Vfs {
             let inode = self.backend_mut(m)?.lookup(directory.inode, part)?;
             directory = self.id(m, inode);
             if !self.stat(directory)?.is_dir {
-                return Err("Duong dan tro den tap tin, khong phai thu muc.");
+                return Err("Đường dẫn trỏ đến tệp, không phải thư mục.");
             }
         }
         self.load_directory(directory)?;
@@ -608,13 +608,13 @@ impl Vfs {
                 root = NodeId::ROOT;
                 tail = &path[1..];
             } else {
-                return Err("Mount point trong duong dan khong ton tai.");
+                return Err("Điểm gắn kết trong đường dẫn không tồn tại.");
             }
         }
         self.pin_node(root);
         for component in tail.split('/').filter(|s| !s.is_empty()) {
             if !self.stat(root)?.is_dir {
-                return Err("Thanh phan duong dan khong phai thu muc.");
+                return Err("Thành phần đường dẫn không phải thư mục.");
             }
             if component == "." {
                 continue;
@@ -635,11 +635,11 @@ impl Vfs {
         let mut count = 0;
         loop {
             if count == parts.len() {
-                return Err("Duong dan qua sau hoac bi lap.");
+                return Err("Đường dẫn quá sâu hoặc bị lặp.");
             }
             let metadata = self.stat(node)?;
             if !metadata.is_dir {
-                return Err("Duong dan khong phai thu muc.");
+                return Err("Đường dẫn không phải thư mục.");
             }
             if self.is_root(node) {
                 parts[count] = self.mounts[node.mount].prefix;
@@ -655,7 +655,7 @@ impl Vfs {
             let text = part.text();
             let separator = usize::from(used > 0);
             if used + separator + text.len() > output.len() {
-                return Err("Duong dan vuot dung luong bo dem.");
+                return Err("Đường dẫn vượt dung lượng bộ đệm.");
             }
             if separator > 0 {
                 output[used] = b'/';
@@ -664,7 +664,7 @@ impl Vfs {
             output[used..used + text.len()].copy_from_slice(text.as_bytes());
             used += text.len();
         }
-        core::str::from_utf8(&output[..used]).map_err(|_| "Duong dan UTF-8 khong hop le.")
+        core::str::from_utf8(&output[..used]).map_err(|_| "Đường dẫn UTF-8 không hợp lệ.")
     }
     pub fn cached_objects(&self) -> usize {
         self.ram.used_nodes()

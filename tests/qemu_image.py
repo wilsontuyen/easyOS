@@ -11,12 +11,13 @@ import subprocess
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def build_image(context_self_test=False, build_log=None, log_self_test=False, crash_self_test=False):
+def build_image(context_self_test=False, build_log=None, log_self_test=False, crash_self_test=False, english_default=False):
     command = ["cargo", "build", "--offline", "--message-format=json"]
     features = []
     if context_self_test: features.append("context-self-test")
     if log_self_test: features.append("log-self-test")
     if crash_self_test: features.append("crash-self-test")
+    if english_default: features.append("english-default")
     if features: command.extend(["--features", ",".join(features)])
     if shutil.which("rtk"):
         command = ["rtk", "proxy"] + command

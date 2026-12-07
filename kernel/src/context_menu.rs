@@ -252,11 +252,11 @@ impl DesktopContextMenu {
 
     fn icon_title(icon: DesktopIcon) -> &'static str {
         match icon {
-            DesktopIcon::MySystem => "My System",
-            DesktopIcon::EasyNote => "Easy Note",
-            DesktopIcon::SystemLog => "System Log",
-            DesktopIcon::InstallSetup => "Easy Setup",
-            DesktopIcon::None => "Desktop",
+            DesktopIcon::MySystem => crate::i18n::tr("Máy tính"),
+            DesktopIcon::EasyNote => crate::i18n::tr("Ghi chú"),
+            DesktopIcon::SystemLog => crate::i18n::tr("Nhật ký hệ thống"),
+            DesktopIcon::InstallSetup => crate::i18n::tr("Cài đặt"),
+            DesktopIcon::None => crate::i18n::tr("Màn hình nền"),
         }
     }
 
@@ -267,66 +267,65 @@ impl DesktopContextMenu {
         screen_h: usize,
         fs: &Vfs,
     ) {
-        let panel = (0x0F, 0x1E, 0x34);
-        let white = (0xF1, 0xF5, 0xF9);
-        let accent = (0x38, 0xBD, 0xF8);
+        let panel = crate::theme::FLYOUT_BG;
+        let white = crate::theme::NEUTRAL_100;
+        let accent = crate::theme::ACCENT_LIGHT;
 
         if let Some(target) = self.target {
             let is_icon = matches!(target, ContextTarget::Icon(_));
-            canvas.fill_rect(self.x + 5, self.y + 5, MENU_W, MENU_H, (0x07, 0x0E, 0x18));
-            canvas.fill_rect(self.x, self.y, MENU_W, MENU_H, panel);
-            canvas.draw_border(self.x, self.y, MENU_W, MENU_H, accent);
+            canvas.drop_shadow(self.x, self.y, MENU_W, MENU_H);
+            canvas.fill_round_rect(self.x, self.y, MENU_W, MENU_H, crate::theme::RADIUS_WINDOW, panel);
+            canvas.stroke_round_rect(self.x, self.y, MENU_W, MENU_H, crate::theme::RADIUS_WINDOW, crate::theme::NEUTRAL_600);
 
             let header = match target {
                 ContextTarget::Icon(icon) => Self::icon_title(icon),
-                ContextTarget::Desktop => "Desktop - Easy OS",
+                ContextTarget::Desktop => crate::i18n::tr("Màn hình nền - Easy OS"),
             };
-            canvas.fill_rect(self.x + 2, self.y + 2, MENU_W - 4, 30, (0x16, 0x2A, 0x47));
-            canvas.draw_text(self.x + 14, self.y + 8, header, accent, (0x16, 0x2A, 0x47));
+            canvas.fill_rect(self.x + 12, self.y + 32, MENU_W - 24, 1, crate::theme::NEUTRAL_700);
+            canvas.draw_text(self.x + 14, self.y + 8, header, accent, panel);
 
             let items: &[&str] = match target {
                 ContextTarget::Icon(DesktopIcon::MySystem) => &[
-                    "Mo (Open)",
-                    "Mo cua so moi",
-                    "Ten may",
-                    "Thuoc tinh...",
+                    crate::i18n::tr("Mở"),
+                    crate::i18n::tr("Mở cửa sổ mới"),
+                    crate::i18n::tr("Tên máy"),
+                    crate::i18n::tr("Thuộc tính..."),
                 ],
                 ContextTarget::Icon(_) => &[
-                    "Mo (Open)",
-                    "Mo cua so moi",
-                    "Bo chon",
-                    "Thuoc tinh...",
+                    crate::i18n::tr("Mở"),
+                    crate::i18n::tr("Mở cửa sổ mới"),
+                    crate::i18n::tr("Bỏ chọn"),
+                    crate::i18n::tr("Thuộc tính..."),
                 ],
                 ContextTarget::Desktop => &[
-                    "Mo My System",
-                    "Mo Easy Note",
-                    "Mo System Log",
-                    "Cai dat man hinh...",
-                    "Lam moi Desktop",
+                    crate::i18n::tr("Mở máy tính"),
+                    crate::i18n::tr("Mở ghi chú"),
+                    crate::i18n::tr("Mở nhật ký hệ thống"),
+                    crate::i18n::tr("Cài đặt màn hình..."),
+                    crate::i18n::tr("Làm mới màn hình nền"),
                 ],
             };
 
             if is_icon {
                 let sep_y = Self::row_y(self.y, 1, true) + 33;
-                canvas.fill_rect(self.x + 12, sep_y, MENU_W - 24, 1, (0x33, 0x41, 0x55));
+                canvas.fill_rect(self.x + 12, sep_y, MENU_W - 24, 1, crate::theme::NEUTRAL_700);
             }
 
             for (row, label) in items.iter().enumerate() {
                 let ry = Self::row_y(self.y, row, is_icon);
                 let bg = if row == self.selected {
-                    (0x25, 0x63, 0xEB)
+                    crate::theme::FLYOUT_HOVER
                 } else {
                     panel
                 };
-                canvas.fill_rect(self.x + 6, ry, MENU_W - 12, 30, bg);
+                canvas.fill_round_rect(self.x + 6, ry, MENU_W - 12, 30, crate::theme::RADIUS_CONTROL, bg);
                 canvas.draw_text(
                     self.x + 18,
-                    ry + 7,
-                    label,
+                    ry + 7, crate::i18n::tr(label),
                     if row == self.selected {
-                        (0xFF, 0xFF, 0xFF)
+                        crate::theme::WHITE
                     } else if is_icon && row == 0 {
-                        (0x7D, 0xD3, 0xFC)
+                        crate::theme::SKY_300
                     } else {
                         white
                     },
@@ -337,70 +336,70 @@ impl DesktopContextMenu {
 
         if let Some(icon) = self.properties {
             let (px, py) = Self::prop_rect(screen_w, screen_h);
-            canvas.fill_rect(px + 6, py + 6, PROP_W, PROP_H, (0x07, 0x0E, 0x18));
-            canvas.fill_rect(px, py, PROP_W, PROP_H, (0xF8, 0xFA, 0xFC));
-            canvas.draw_border(px, py, PROP_W, PROP_H, (0x25, 0x63, 0xEB));
-            canvas.fill_rect(px + 2, py + 2, PROP_W - 4, 32, (0x1E, 0x3A, 0x8A));
+            canvas.fill_rect(px + 6, py + 6, PROP_W, PROP_H, crate::theme::SHADOW_DEEP);
+            canvas.fill_rect(px, py, PROP_W, PROP_H, crate::theme::NEUTRAL_50);
+            canvas.draw_border(px, py, PROP_W, PROP_H, crate::theme::ACCENT);
+            canvas.fill_rect(px + 2, py + 2, PROP_W - 4, 32, crate::theme::ACCENT_DEEP);
 
             let mut line = SmallLine::new();
-            let _ = write!(line, "Thuoc tinh: {}", Self::icon_title(icon));
-            canvas.draw_text(px + 14, py + 9, line.text(), (0xFF, 0xFF, 0xFF), (0x1E, 0x3A, 0x8A));
-            canvas.fill_rect(px + PROP_W - 30, py + 5, 24, 24, (0xDC, 0x26, 0x26));
+            let _ = crate::tr_write!(line, "Thuộc tính: {}", Self::icon_title(icon));
+            canvas.draw_text(px + 14, py + 9, line.text(), crate::theme::WHITE, crate::theme::ACCENT_DEEP);
+            canvas.fill_rect(px + PROP_W - 30, py + 5, 24, 24, crate::theme::CRITICAL);
             canvas.draw_text(
                 px + PROP_W - 22,
                 py + 8,
                 "X",
-                (0xFF, 0xFF, 0xFF),
-                (0xDC, 0x26, 0x26),
+                crate::theme::WHITE,
+                crate::theme::CRITICAL,
             );
 
-            let ink = (0x0F, 0x17, 0x2A);
-            let sub = (0x47, 0x55, 0x69);
-            let card = (0xF8, 0xFA, 0xFC);
+            let ink = crate::theme::NEUTRAL_900;
+            let sub = crate::theme::NEUTRAL_600;
+            let card = crate::theme::NEUTRAL_50;
 
             match icon {
                 DesktopIcon::MySystem => {
                     let used = fs.cached_objects();
-                    canvas.draw_text(px + 18, py + 48, "Loai: Trinh quan ly he thong Easy Explorer", ink, card);
-                    canvas.draw_text(px + 18, py + 76, "Vi tri: /Root (RAM Filesystem)", sub, card);
+                    canvas.draw_text(px + 18, py + 48, crate::i18n::tr("Loại: Trình quản lý tệp"), ink, card);
+                    canvas.draw_text(px + 18, py + 76, crate::i18n::tr("Vị trí: /Root (Hệ thống tệp RAM)"), sub, card);
                     line.len = 0;
-                    let _ = write!(line, "Trang thai: Dang luu {}/{} doi tuong trong RAM", used, MAX_NODES);
+                    let _ = crate::tr_write!(line, "Trạng thái: Đang lưu {}/{} đối tượng trong RAM", used, MAX_NODES);
                     canvas.draw_text(px + 18, py + 104, line.text(), sub, card);
-                    canvas.draw_text(px + 18, py + 132, "Thao tac: Tao thu muc [N], Tao file [F], Xoa [D]", sub, card);
+                    canvas.draw_text(px + 18, py + 132, crate::i18n::tr("Thao tác: Tạo thư mục [N], Tạo tệp [F], Xóa [D]"), sub, card);
                 }
                 DesktopIcon::EasyNote => {
-                    canvas.draw_text(px + 18, py + 48, "Loai: Trinh soan thao van ban Easy Note", ink, card);
-                    canvas.draw_text(px + 18, py + 76, "Dinh dang: Van ban UTF-8 (.txt)", sub, card);
-                    canvas.draw_text(px + 18, py + 104, "Bo dem: Toi da 512 bytes / tap tin", sub, card);
-                    canvas.draw_text(px + 18, py + 132, "Phim tat: Ctrl+S (luu), Ctrl+N (file moi)", sub, card);
+                    canvas.draw_text(px + 18, py + 48, crate::i18n::tr("Loại: Trình soạn thảo văn bản"), ink, card);
+                    canvas.draw_text(px + 18, py + 76, crate::i18n::tr("Định dạng: Văn bản UTF-8 (.txt)"), sub, card);
+                    canvas.draw_text(px + 18, py + 104, crate::i18n::tr("Bộ đệm: Tối đa 512 byte / tệp"), sub, card);
+                    canvas.draw_text(px + 18, py + 132, crate::i18n::tr("Phím tắt: Ctrl+S (lưu), Ctrl+N (tệp mới)"), sub, card);
                 }
                 DesktopIcon::SystemLog => {
                     let mut page = const { log::LogPage::empty() };
                     log::read_page(None, 0, 1, true, &mut page);
-                    canvas.draw_text(px + 18, py + 48, "Loai: Trinh xem nhat ky he thong (System Log)", ink, card);
+                    canvas.draw_text(px + 18, py + 48, crate::i18n::tr("Loại: Trình xem nhật ký hệ thống"), ink, card);
                     line.len = 0;
-                    let _ = write!(line, "Bo nho vong: {}/{} su kien kem ngay gio RTC", page.total, LOG_CAPACITY);
+                    let _ = crate::tr_write!(line, "Bộ nhớ vòng: {}/{} sự kiện kèm ngày giờ RTC", page.total, LOG_CAPACITY);
                     canvas.draw_text(px + 18, py + 76, line.text(), sub, card);
-                    canvas.draw_text(px + 18, py + 104, "Bo loc: All [A], Info [I], Warn [W], Error [E]", sub, card);
-                    canvas.draw_text(px + 18, py + 132, "Dieu huong: PgUp/PgDn, Home/End, Follow [F]", sub, card);
+                    canvas.draw_text(px + 18, py + 104, crate::i18n::tr("Bộ lọc: Tất cả [A], Tin [I], Báo [W], Lỗi [E]"), sub, card);
+                    canvas.draw_text(px + 18, py + 132, crate::i18n::tr("Điều hướng: PgUp/PgDn, Home/End, Theo dõi [F]"), sub, card);
                 }
                 DesktopIcon::InstallSetup => {
-                    canvas.draw_text(px + 18, py + 48, "Loai: Trinh chia o dia & cai dat Easy OS Setup", ink, card);
-                    canvas.draw_text(px + 18, py + 76, "Dinh dang ho tro: MBR / EBR + FAT32 (LBA28)", sub, card);
-                    canvas.draw_text(px + 18, py + 104, "Tinh nang: Tao moi [N], Xoa [D], Format [F]", sub, card);
-                    canvas.draw_text(px + 18, py + 132, "Ghi chu: Tu dong go bo sau khi cai len o dia", sub, card);
+                    canvas.draw_text(px + 18, py + 48, crate::i18n::tr("Loại: Trình cài đặt và phân vùng ổ đĩa"), ink, card);
+                    canvas.draw_text(px + 18, py + 76, crate::i18n::tr("Định dạng hỗ trợ: MBR / EBR + FAT32 (LBA28)"), sub, card);
+                    canvas.draw_text(px + 18, py + 104, crate::i18n::tr("Tính năng: Tạo mới [N], Xóa [D], Định dạng [F]"), sub, card);
+                    canvas.draw_text(px + 18, py + 132, crate::i18n::tr("Ghi chú: Tự động gỡ bỏ sau khi cài lên ổ đĩa"), sub, card);
                 }
                 DesktopIcon::None => {}
             }
 
-            canvas.fill_rect(px + 18, py + 168, PROP_W - 36, 1, (0xCB, 0xD5, 0xE1));
-            canvas.fill_rect(px + PROP_W - 148, py + PROP_H - 44, 130, 30, (0x25, 0x63, 0xEB));
+            canvas.fill_rect(px + 18, py + 168, PROP_W - 36, 1, crate::theme::NEUTRAL_300);
+            canvas.fill_rect(px + PROP_W - 148, py + PROP_H - 44, 130, 30, crate::theme::ACCENT);
             canvas.draw_text(
                 px + PROP_W - 126,
                 py + PROP_H - 36,
-                "Dong [Esc]",
-                (0xFF, 0xFF, 0xFF),
-                (0x25, 0x63, 0xEB),
+                crate::i18n::tr("Đóng [Esc]"),
+                crate::theme::WHITE,
+                crate::theme::ACCENT,
             );
         }
     }

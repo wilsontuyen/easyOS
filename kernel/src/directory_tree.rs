@@ -666,15 +666,15 @@ impl DirectoryTree {
         }
         let x = x + 14;
         let top = y + 112;
-        let bg = (0xE9, 0xF0, 0xF7);
-        let ink = (0x33, 0x41, 0x55);
-        let branch_fg = (0x1D, 0x4E, 0xD8);
-        let hi = (0xCF, 0xE4, 0xFC);
+        let bg = crate::theme::SURFACE_COOL;
+        let ink = crate::theme::NEUTRAL_700;
+        let branch_fg = crate::theme::ACCENT_STRONG;
+        let hi = crate::theme::SELECTION_SOFT;
 
         let border_fg = if self.pane_hovered || self.scroll.active() {
-            (0x3B, 0x82, 0xF6)
+            crate::theme::BLUE_500
         } else {
-            (0xCB, 0xD5, 0xE1)
+            crate::theme::NEUTRAL_300
         };
         canvas.fill_rect(x, top, width, h - 160, bg);
         canvas.draw_border(x, top, width, h - 160, border_fg);
@@ -702,7 +702,7 @@ impl DirectoryTree {
             let row_bg = if is_sel {
                 hi
             } else if self.hovered == Some(global_idx) {
-                (0xDB, 0xEA, 0xFE)
+                crate::theme::ACCENT_SUBTLE
             } else {
                 bg
             };
@@ -728,15 +728,15 @@ impl DirectoryTree {
             let max_chars = width.saturating_sub(indent + 40) / 7;
             match row.kind {
                 RowKind::MySystem => {
-                    let s = Self::clip("My System", max_chars);
+                    let s = Self::clip(crate::i18n::tr("Máy tính"), max_chars);
                     canvas.draw_text(x + 24 + indent, ry + 3, s, branch_fg, row_bg);
                 }
                 RowKind::DriveList => {
-                    let s = Self::clip("Drive List", max_chars);
+                    let s = Self::clip(crate::i18n::tr("Danh sách ổ đĩa"), max_chars);
                     canvas.draw_text(x + 24 + indent, ry + 3, s, branch_fg, row_bg);
                 }
                 RowKind::Network => {
-                    let s = Self::clip("My Network", max_chars);
+                    let s = Self::clip(crate::i18n::tr("Mạng nội bộ"), max_chars);
                     canvas.draw_text(x + 24 + indent, ry + 3, s, branch_fg, row_bg);
                 }
                 RowKind::NetInfo(0) => {
@@ -750,7 +750,7 @@ impl DirectoryTree {
                 RowKind::NetInfo(_) => {
                     let mut buf = [0u8; 48];
                     let text = crate::network::summary(&mut buf);
-                    let s = text.map_or("Net: chua ket noi", |(s, _)| s);
+                    let s = text.map_or(crate::i18n::tr("Mạng: chưa kết nối"), |(s, _)| s);
                     canvas.draw_text(x + 24 + indent, ry + 3, Self::clip(s, max_chars), ink, row_bg);
                 }
                 RowKind::Peer(i) => {
@@ -800,16 +800,16 @@ impl DirectoryTree {
             rows,
             self.scroll.hover,
         );
-        canvas.draw_text(x + 8, y + h - 72, "< Truoc", ink, bg);
+        canvas.draw_text(x + 8, y + h - 72, crate::i18n::tr("< Trước"), ink, bg);
         canvas.draw_text(
             x + width.saturating_sub(62),
             y + h - 72,
             if self.error.is_some() {
-                "Loi doc"
+                crate::i18n::tr("Lỗi đọc")
             } else if self.start + rows < self.total {
-                "Sau > *"
+                crate::i18n::tr("Sau > *")
             } else {
-                "Sau >"
+                crate::i18n::tr("Sau >")
             },
             ink,
             bg,

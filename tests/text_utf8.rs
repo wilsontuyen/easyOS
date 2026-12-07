@@ -80,6 +80,10 @@ fn kernel_sources_are_utf8_without_bom() {
                 "Not UTF-8: {}",
                 path.display()
             );
+            let source = std::str::from_utf8(&bytes).unwrap();
+            for marker in ["áº", "á»", "Ã¡", "Æ°", "Ä‘", "\u{fffd}"] {
+                assert!(!source.contains(marker), "Mojibake {marker:?} in {}", path.display());
+            }
         }
     }
 }

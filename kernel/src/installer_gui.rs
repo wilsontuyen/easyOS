@@ -145,7 +145,7 @@ impl DiskSetup {
             backup_plan: None,
             input: [0; 16],
             input_len: 0,
-            status: "Chon phan vung hoac Vung trong de Tao moi [N], Xoa [D], Format [F], Cai dat [Enter].",
+            status: "Chọn phân vùng hoặc Vùng trống để Tạo mới [N], Xóa [D], Định dạng [F], Cài đặt [Enter].",
             job: None,
         }
     }
@@ -173,9 +173,9 @@ impl DiskSetup {
         self.mode = Mode::Browse;
         let Some(mut disk) = self.current_disk() else {
             self.plan = PartitionPlan::empty();
-            self.plan_error = Some("Khong tim thay o IDE/SATA duoc ho tro.");
+            self.plan_error = Some("Không tìm thấy ổ IDE/SATA được hỗ trợ.");
             self.selected_row = 0;
-            self.status = "Khong phat hien o cung IDE/SATA. Nhan [S] de quet lai.";
+            self.status = "Không phát hiện ổ cứng IDE/SATA. Nhấn [S] để quét lại.";
             return;
         };
         let img_len = installer_image().map(|b| b.len());
@@ -189,7 +189,7 @@ impl DiskSetup {
                 }; MAX_ROWS];
                 let count = self.plan.rows(&mut rows);
                 self.selected_row = if count > 1 { 1 } else { 0 };
-                self.status = "San sang. Moi thay doi chi luu nhap cho den khi xac nhan XOA BO.";
+                self.status = "Sẵn sàng. Mọi thay đổi chỉ lưu nháp cho đến khi xác nhận XOA BO.";
                 serial_println!(
                     "[SETUP] disk={} model={} sectors={} parts={} boot_installed={}",
                     disk.index(),
@@ -266,12 +266,12 @@ impl DiskSetup {
             return;
         }
         let RowKind::Unallocated { start, sectors } = rows[self.selected_row] else {
-            self.status = "Hay chon dong 'Vung trong (Unallocated)' de tao phan vung moi.";
+            self.status = "Hãy chọn dòng 'Vùng trống (Chưa phân bổ)' để tạo phân vùng mới.";
             return;
         };
         let max_mib = self.plan.max_new_mib(start, sectors);
         if max_mib < MIN_FAT32_MIB {
-            self.status = "Vung trong nho hon 36 MiB hoac da dat toi da 32 phan vung.";
+            self.status = "Vùng trống nhỏ hơn 36 MiB hoặc đã đạt tối đa 32 phân vùng.";
             return;
         }
         let mut line = Line::new();
@@ -286,7 +286,7 @@ impl DiskSetup {
             max_mib,
             replace_on_type: true,
         };
-        self.status = "Nhap dung luong MiB va nhan Enter de tao phan vung FAT32.";
+        self.status = "Nhập dung lượng MiB và nhấn Enter để tạo phân vùng FAT32.";
     }
 
     fn confirm_create_dialog(&mut self) {
@@ -295,7 +295,7 @@ impl DiskSetup {
         };
         let text = core::str::from_utf8(&self.input[..self.input_len]).unwrap_or("");
         let Ok(size_mib) = text.trim().parse::<u32>() else {
-            self.status = "Dung luong nhap vao khong hop le.";
+            self.status = "Dung lượng nhập vào không hợp lệ.";
             return;
         };
         match self.plan.create_partition(start, sectors, size_mib) {
@@ -320,7 +320,7 @@ impl DiskSetup {
                     p.sectors,
                     p.size_mib()
                 );
-                self.status = "Da tao phan vung FAT32 moi (chua ghi xuong o cho den khi Cai dat).";
+                self.status = "Đã tạo phân vùng FAT32 mới (chưa ghi xuống ổ cho đến khi Cài đặt).";
             }
             Err(err) => {
                 self.status = err;
@@ -338,7 +338,7 @@ impl DiskSetup {
             return;
         }
         let RowKind::Partition { index } = rows[self.selected_row] else {
-            self.status = "Chi co the Xoa mot phan vung dang chon.";
+            self.status = "Chỉ có thể Xóa một phân vùng đang chọn.";
             return;
         };
         let deleted_lba = self.plan.partitions[index].start;
@@ -356,7 +356,7 @@ impl DiskSetup {
                 } else {
                     self.clamp_selection();
                 }
-                self.status = "Da xoa phan vung thanh Vung trong (chua ghi xuong o).";
+                self.status = "Đã xóa phân vùng thành vùng trống (chưa ghi xuống ổ).";
             }
             Err(err) => self.status = err,
         }
@@ -372,13 +372,13 @@ impl DiskSetup {
             return;
         }
         let RowKind::Partition { index } = rows[self.selected_row] else {
-            self.status = "Hay chon mot phan vung de danh dau Dinh dang FAT32.";
+            self.status = "Hãy chọn một phân vùng để đánh dấu Định dạng FAT32.";
             return;
         };
         match self.plan.format_partition(index) {
             Ok(()) => {
                 serial_println!("[SETUP] format_marked part={}", index);
-                self.status = "Da danh dau dinh dang nhanh FAT32 cho phan vung.";
+                self.status = "Đã đánh dấu định dạng nhanh FAT32 cho phân vùng.";
             }
             Err(err) => self.status = err,
         }
@@ -386,7 +386,7 @@ impl DiskSetup {
 
     fn begin_confirm_install(&mut self) {
         if installer_image().is_none() {
-            self.status = "He thong dang chay tu o cung. Hay boot tu ISO de cai dat.";
+            self.status = "Hệ thống đang chạy từ ổ cứng. Hãy khởi động từ ISO để cài đặt.";
             return;
         }
         let mut rows = [RowKind::BootReserved {
@@ -418,7 +418,7 @@ impl DiskSetup {
                 self.input.fill(0);
                 self.input_len = 0;
                 self.mode = Mode::ConfirmErase { target_part };
-                self.status = "Kiem tra ky thong tin va go XOA BO de bat dau ghi xuong o dia.";
+                self.status = "Kiểm tra kỹ thông tin và gõ XOA BO để bắt đầu ghi xuống ổ đĩa.";
                 if let Some(disk) = self.current_disk() {
                     serial_println!(
                         "[SETUP] confirm target_disk={} target_part={}",
@@ -443,7 +443,7 @@ impl DiskSetup {
         }
         self.mode = Mode::Browse;
         self.input_len = 0;
-        self.status = "Da huy xac nhan. Khong co byte nao bi ghi xuong o dia.";
+        self.status = "Đã hủy xác nhận. Không có byte nào bị ghi xuống ổ đĩa.";
         serial_println!("[SETUP] canceled");
     }
 
@@ -453,15 +453,15 @@ impl DiskSetup {
         };
         let typed = core::str::from_utf8(&self.input[..self.input_len]).unwrap_or("");
         if typed != "XOA BO" {
-            self.status = "Ban phai go dung cum tu XOA BO de xac nhan.";
+            self.status = "Bạn phải gõ đúng cụm từ XOA BO để xác nhận.";
             return;
         }
         let Some(image) = installer_image() else {
-            self.status = "Khong tim thay payload cai dat ESSETUP1.";
+            self.status = "Không tìm thấy payload cài đặt ESSETUP1.";
             return;
         };
         let Some(disk) = self.current_disk() else {
-            self.status = "O dia da ngat ket noi.";
+            self.status = "Ổ đĩa đã ngắt kết nối.";
             return;
         };
         match Job::new(image, self.plan, target_part) {
@@ -476,7 +476,7 @@ impl DiskSetup {
                 self.backup_plan = None;
                 self.job = Some(job);
                 self.mode = Mode::Installing;
-                self.status = "Dang cai dat Easy OS... Vui long khong tat may.";
+                self.status = "Đang cài đặt Easy OS... Vui lòng không tắt máy.";
             }
             Err(err) => {
                 self.status = err;
@@ -491,7 +491,7 @@ impl DiskSetup {
         let Some(mut disk) = self.current_disk() else {
             self.job = None;
             self.mode = Mode::Browse;
-            self.status = "Loi: Khong truy cap duoc o dia dich.";
+            self.status = "Lỗi: Không truy cập được ổ đĩa đích.";
             log_error("Setup I/O lost target disk");
             return true;
         };
@@ -509,7 +509,7 @@ impl DiskSetup {
                     self.plan = job.plan;
                     self.job = None;
                     self.mode = Mode::Done;
-                    self.status = "Cai dat thanh cong! Hay thao dia ISO va khoi dong lai.";
+                    self.status = "Cài đặt thành công! Hãy tháo đĩa ISO và khởi động lại.";
                     serial_println!(
                         "[SETUP] install complete disk={} target_part={} parts={}",
                         disk.index(),
@@ -555,7 +555,7 @@ impl DiskSetup {
                 match key {
                     KeyEvent::Esc => {
                         self.mode = Mode::Browse;
-                        self.status = "Da huy tao phan vung moi.";
+                        self.status = "Đã hủy tạo phân vùng mới.";
                     }
                     KeyEvent::Enter => self.confirm_create_dialog(),
                     KeyEvent::Backspace => {
@@ -696,7 +696,7 @@ impl DiskSetup {
                 if (dy + 136..dy + 168).contains(&ry) {
                     if (dx + 20..dx + 200).contains(&rx) {
                         self.mode = Mode::Browse;
-                        self.status = "Da huy tao phan vung moi.";
+                        self.status = "Đã hủy tạo phân vùng mới.";
                     } else if (dx + 220..dx + 420).contains(&rx) {
                         self.confirm_create_dialog();
                     }
@@ -769,25 +769,25 @@ impl DiskSetup {
     }
 
     pub fn render(&self, canvas: &mut GuiCanvas, x: usize, y: usize, w: usize, h: usize) {
-        let bg = (0xF1, 0xF5, 0xF9);
-        let white = (0xFF, 0xFF, 0xFF);
-        let ink = (0x0F, 0x17, 0x2A);
-        let muted = (0x47, 0x55, 0x69);
+        let bg = crate::theme::NEUTRAL_100;
+        let white = crate::theme::WHITE;
+        let ink = crate::theme::NEUTRAL_900;
+        let muted = crate::theme::NEUTRAL_600;
 
         canvas.fill_rect(x, y, w, h, bg);
-        canvas.draw_border(x, y, w, h, (0x1D, 0x4E, 0xD8));
+        canvas.draw_border(x, y, w, h, crate::theme::ACCENT_STRONG);
 
         // Top disk bar
-        canvas.fill_rect(x + 2, y + 34, w - 4, 66, (0xE2, 0xE8, 0xF0));
-        Self::draw_btn(canvas, x + 14, y + 42, 82, "< O truoc", true, false);
-        Self::draw_btn(canvas, x + 102, y + 42, 82, "O tiep >", true, false);
-        Self::draw_btn(canvas, x + 192, y + 42, 116, "Quet lai [S]", true, false);
+        canvas.fill_rect(x + 2, y + 34, w - 4, 66, crate::theme::NEUTRAL_200);
+        Self::draw_btn(canvas, x + 14, y + 42, 82, crate::i18n::tr("< Ổ trước"), true, false);
+        Self::draw_btn(canvas, x + 102, y + 42, 82, crate::i18n::tr("Ổ tiếp >"), true, false);
+        Self::draw_btn(canvas, x + 192, y + 42, 116, crate::i18n::tr("Quét lại [S]"), true, false);
 
         let has_iso = installer_image().is_some();
         let (badge_bg, badge_txt) = if has_iso {
-            ((0x05, 0x96, 0x69), "ISO CAI DAT: SAN SANG")
+            (crate::theme::SUCCESS, crate::i18n::tr("ISO CÀI ĐẶT: SẴN SÀNG"))
         } else {
-            ((0x47, 0x55, 0x69), "CHE DO XEM (BOOT O CUNG)")
+            (crate::theme::NEUTRAL_600, crate::i18n::tr("CHẾ ĐỘ XEM (Ổ CỨNG)"))
         };
         let badge_w = 216;
         canvas.fill_rect(x + w - badge_w - 14, y + 42, badge_w, 24, badge_bg);
@@ -807,9 +807,9 @@ impl DiskSetup {
                 DiskSource::Ahci(_) => " [SATA]",
                 _ => "",
             };
-            let _ = write!(
+            let _ = crate::tr_write!(
                 line,
-                "Disk #{} ({}){} | {} | SN: {} | {} MiB",
+                "Ổ đĩa #{} ({}){} | {} | SN: {} | {} MiB",
                 disk.index(),
                 channel,
                 ahci_tag,
@@ -818,20 +818,20 @@ impl DiskSetup {
                 mib
             );
         } else {
-            let _ = write!(
+            let _ = crate::tr_write!(
                 line,
-                "Chua phat hien o cung IDE/SATA (ho tro ATA PIO va SATA/AHCI)."
+                "Chưa phát hiện ổ cứng IDE/SATA (hỗ trợ ATA PIO và SATA/AHCI)."
             );
         }
-        canvas.draw_text(x + 14, y + 73, line.text(), ink, (0xE2, 0xE8, 0xF0));
+        canvas.draw_text(x + 14, y + 73, line.text(), ink, crate::theme::NEUTRAL_200);
 
         // Visual Disk Map Bar (Windows Disk Management style)
         let bar_x = x + 14;
         let bar_y = y + 108;
         let bar_w = w.saturating_sub(28);
         let bar_h = 32;
-        canvas.fill_rect(bar_x, bar_y, bar_w, bar_h, (0xCB, 0xD5, 0xE1));
-        canvas.draw_border(bar_x, bar_y, bar_w, bar_h, (0x64, 0x74, 0x8B));
+        canvas.fill_rect(bar_x, bar_y, bar_w, bar_h, crate::theme::NEUTRAL_300);
+        canvas.draw_border(bar_x, bar_y, bar_w, bar_h, crate::theme::NEUTRAL_500);
 
         let mut rows = [RowKind::BootReserved {
             installed: false,
@@ -841,7 +841,7 @@ impl DiskSetup {
         let max_vis = Self::visible_rows(h);
         if row_count > max_vis {
             let mut pg = Line::new();
-            let _ = write!(
+            let _ = crate::tr_write!(
                 pg,
                 "Trang {}/{} [PgUp/PgDn]",
                 self.selected_row / max_vis + 1,
@@ -849,7 +849,7 @@ impl DiskSetup {
             );
             let pw = GuiCanvas::text_width(pg.text());
             if w > pw + 32 {
-                canvas.draw_text(x + w - 14 - pw, y + 73, pg.text(), muted, (0xE2, 0xE8, 0xF0));
+                canvas.draw_text(x + w - 14 - pw, y + 73, pg.text(), muted, crate::theme::NEUTRAL_200);
             }
         }
         if row_count > 0 && self.plan.disk_sectors > 0 {
@@ -874,24 +874,24 @@ impl DiskSetup {
                     continue;
                 }
                 let (seg_color, short_lbl) = match rows[i] {
-                    RowKind::BootReserved { .. } => ((0x1E, 0x3A, 0x8A), "Boot"),
+                    RowKind::BootReserved { .. } => (crate::theme::ACCENT_DEEP, crate::i18n::tr("Khởi động")),
                     RowKind::Partition { index } => {
                         let p = &self.plan.partitions[index];
                         if p.start < self.plan.boot_sectors {
-                            ((0xDC, 0x26, 0x26), "Xung dot")
+                            (crate::theme::CRITICAL, crate::i18n::tr("Xung đột"))
                         } else if p.needs_format {
-                            ((0x02, 0x84, 0xC7), "FAT32*")
+                            (crate::theme::ACCENT_MID, "FAT32*")
                         } else if p.existing_fat32 {
-                            ((0x0D, 0x94, 0x88), "FAT32")
+                            (crate::theme::TEAL_600, "FAT32")
                         } else {
-                            ((0xD9, 0x77, 0x06), "Khac")
+                            (crate::theme::CAUTION_DARK, crate::i18n::tr("Khác"))
                         }
                     }
-                    RowKind::Unallocated { .. } => ((0x64, 0x74, 0x8B), "Trong"),
+                    RowKind::Unallocated { .. } => (crate::theme::NEUTRAL_500, crate::i18n::tr("Trống")),
                 };
                 canvas.fill_rect(cur_px, bar_y + 1, seg_w, bar_h - 2, seg_color);
                 if i == self.selected_row {
-                    canvas.draw_border(cur_px, bar_y + 1, seg_w, bar_h - 2, (0xFD, 0xE0, 0x47));
+                    canvas.draw_border(cur_px, bar_y + 1, seg_w, bar_h - 2, crate::theme::YELLOW_300);
                 } else if cur_px + seg_w < bar_x + 1 + usable_px {
                     canvas.fill_rect(cur_px + seg_w - 1, bar_y + 1, 1, bar_h - 2, white);
                 }
@@ -908,48 +908,48 @@ impl DiskSetup {
         let tbl_w = w.saturating_sub(28);
         let tbl_h = h.saturating_sub(240);
         canvas.fill_rect(tbl_x, tbl_y, tbl_w, tbl_h, white);
-        canvas.draw_border(tbl_x, tbl_y, tbl_w, tbl_h, (0x94, 0xA3, 0xB8));
-        canvas.fill_rect(tbl_x + 1, tbl_y + 1, tbl_w - 2, 28, (0xE2, 0xE8, 0xF0));
+        canvas.draw_border(tbl_x, tbl_y, tbl_w, tbl_h, crate::theme::NEUTRAL_400);
+        canvas.fill_rect(tbl_x + 1, tbl_y + 1, tbl_w - 2, 28, crate::theme::NEUTRAL_200);
         canvas.draw_text(
             tbl_x + 12,
             tbl_y + 6,
-            "Ban muon cai Easy OS vao dau? (Ten phan vung)",
+            crate::i18n::tr("Bạn muốn cài Easy OS ở đâu?"),
             ink,
-            (0xE2, 0xE8, 0xF0),
+            crate::theme::NEUTRAL_200,
         );
         canvas.draw_text(
             tbl_x + tbl_w - 330,
             tbl_y + 6,
-            "Dinh dang",
+            crate::i18n::tr("Định dạng"),
             ink,
-            (0xE2, 0xE8, 0xF0),
+            crate::theme::NEUTRAL_200,
         );
         canvas.draw_text(
             tbl_x + tbl_w - 226,
             tbl_y + 6,
-            "Dung luong",
+            crate::i18n::tr("Dung lượng"),
             ink,
-            (0xE2, 0xE8, 0xF0),
+            crate::theme::NEUTRAL_200,
         );
         canvas.draw_text(
             tbl_x + tbl_w - 122,
             tbl_y + 6,
-            "Trang thai",
+            crate::i18n::tr("Trạng thái"),
             ink,
-            (0xE2, 0xE8, 0xF0),
+            crate::theme::NEUTRAL_200,
         );
 
         if let Some(err) = self.plan_error {
-            canvas.draw_text(tbl_x + 16, tbl_y + 44, err, (0xB9, 0x1C, 0x1C), white);
+            canvas.draw_text(tbl_x + 16, tbl_y + 44, crate::i18n::tr(err), crate::theme::CRITICAL_DARK, white);
         } else {
             let start = Self::page_start(self.selected_row, max_vis);
             for i in start..row_count.min(start + max_vis) {
                 let ry = tbl_y + 32 + (i - start) * 28;
                 let selected = i == self.selected_row;
                 let (row_bg, fg, sub_fg) = if selected {
-                    ((0x25, 0x63, 0xEB), white, (0xE0, 0xF2, 0xFE))
+                    (crate::theme::ACCENT, white, crate::theme::ACCENT_TINT)
                 } else if i % 2 == 0 {
-                    ((0xF8, 0xFA, 0xFC), ink, muted)
+                    (crate::theme::NEUTRAL_50, ink, muted)
                 } else {
                     (white, ink, muted)
                 };
@@ -960,7 +960,7 @@ impl DiskSetup {
                         canvas.draw_text(
                             tbl_x + 12,
                             ry + 5,
-                            "Vung Khoi Dong BIOS (He thong)",
+                            crate::i18n::tr("Vùng khởi động BIOS (Hệ thống)"),
                             fg,
                             row_bg,
                         );
@@ -971,7 +971,7 @@ impl DiskSetup {
                         canvas.draw_text(
                             tbl_x + tbl_w - 122,
                             ry + 5,
-                            if installed { "Da co Boot" } else { "Danh rieng" },
+                            if installed { crate::i18n::tr("Đã có bộ nạp") } else { crate::i18n::tr("Dành riêng") },
                             sub_fg,
                             row_bg,
                         );
@@ -981,9 +981,9 @@ impl DiskSetup {
                         let lbl = p.label_text();
                         line.len = 0;
                         if lbl.is_empty() {
-                            let _ = write!(line, "Phan vung {}", index + 1);
+                            let _ = crate::tr_write!(line, "Phân vùng {}", index + 1);
                         } else {
-                            let _ = write!(line, "Phan vung {} [{}]", index + 1, lbl);
+                            let _ = crate::tr_write!(line, "Phân vùng {} [{}]", index + 1, lbl);
                         }
                         canvas.draw_text(tbl_x + 12, ry + 5, line.text(), fg, row_bg);
 
@@ -1000,13 +1000,13 @@ impl DiskSetup {
                         canvas.draw_text(tbl_x + tbl_w - 226, ry + 5, line.text(), fg, row_bg);
 
                         let st = if p.start < self.plan.boot_sectors {
-                            "Can Xoa [D]"
+                            crate::i18n::tr("Cần Xóa [D]")
                         } else if p.needs_format {
-                            "Se Format"
+                            crate::i18n::tr("Sẽ định dạng")
                         } else if p.existing_fat32 {
-                            "Giu du lieu"
+                            crate::i18n::tr("Giữ dữ liệu")
                         } else {
-                            "Chua Format"
+                            crate::i18n::tr("Chưa định dạng")
                         };
                         canvas.draw_text(tbl_x + tbl_w - 122, ry + 5, st, sub_fg, row_bg);
                     }
@@ -1014,15 +1014,15 @@ impl DiskSetup {
                         canvas.draw_text(
                             tbl_x + 12,
                             ry + 5,
-                            "Vung trong chua phan bo (Unallocated)",
+                            crate::i18n::tr("Vùng trống chưa phân bổ"),
                             fg,
                             row_bg,
                         );
-                        canvas.draw_text(tbl_x + tbl_w - 330, ry + 5, "Trong", sub_fg, row_bg);
+                        canvas.draw_text(tbl_x + tbl_w - 330, ry + 5, crate::i18n::tr("Trống"), sub_fg, row_bg);
                         line.len = 0;
                         let _ = write!(line, "{} MiB", sectors / SECTORS_PER_MIB);
                         canvas.draw_text(tbl_x + tbl_w - 226, ry + 5, line.text(), fg, row_bg);
-                        canvas.draw_text(tbl_x + tbl_w - 122, ry + 5, "San sang", sub_fg, row_bg);
+                        canvas.draw_text(tbl_x + tbl_w - 122, ry + 5, crate::i18n::tr("Sẵn sàng"), sub_fg, row_bg);
                     }
                 }
             }
@@ -1048,15 +1048,15 @@ impl DiskSetup {
             && (can_new || can_fmt);
 
         let btn_y = y + h.saturating_sub(78);
-        Self::draw_btn(canvas, x + 14, btn_y, 122, "+ Tao moi [N]", can_new, false);
-        Self::draw_btn(canvas, x + 144, btn_y, 98, "Xoa [D]", can_del, false);
-        Self::draw_btn(canvas, x + 250, btn_y, 124, "Format [F]", can_fmt, false);
+        Self::draw_btn(canvas, x + 14, btn_y, 122, crate::i18n::tr("+ Tạo mới [N]"), can_new, false);
+        Self::draw_btn(canvas, x + 144, btn_y, 98, crate::i18n::tr("Xóa [D]"), can_del, false);
+        Self::draw_btn(canvas, x + 250, btn_y, 124, crate::i18n::tr("Định dạng [F]"), can_fmt, false);
         Self::draw_btn(
             canvas,
             x + 382,
             btn_y,
             116,
-            "Hoan tac [R]",
+            crate::i18n::tr("Hoàn tác [R]"),
             self.current_disk().is_some(),
             false,
         );
@@ -1065,15 +1065,15 @@ impl DiskSetup {
             x + w.saturating_sub(226),
             btn_y,
             212,
-            "Cai dat Easy OS [Enter]",
+            crate::i18n::tr("Cài đặt Easy OS [Enter]"),
             can_install,
             true,
         );
 
         // Status bar
         let status_y = y + h.saturating_sub(36);
-        canvas.fill_rect(x + 2, status_y, w - 4, 34, (0xE2, 0xE8, 0xF0));
-        canvas.draw_text(x + 14, status_y + 9, self.status, ink, (0xE2, 0xE8, 0xF0));
+        canvas.fill_rect(x + 2, status_y, w - 4, 34, crate::theme::NEUTRAL_200);
+        canvas.draw_text(x + 14, status_y + 9, crate::i18n::tr(self.status), ink, crate::theme::NEUTRAL_200);
 
         // Modal overlays
         match self.mode {
@@ -1081,58 +1081,58 @@ impl DiskSetup {
             Mode::CreateSize { max_mib, .. } => {
                 let (dw, dh) = (440, 186);
                 let (dx, dy) = (x + (w - dw) / 2, y + (h - dh) / 2);
-                canvas.fill_rect(dx + 6, dy + 6, dw, dh, (0x0F, 0x17, 0x2A));
+                canvas.fill_rect(dx + 6, dy + 6, dw, dh, crate::theme::NEUTRAL_900);
                 canvas.fill_rect(dx, dy, dw, dh, white);
-                canvas.draw_border(dx, dy, dw, dh, (0x25, 0x63, 0xEB));
-                canvas.fill_rect(dx + 1, dy + 1, dw - 2, 32, (0x1D, 0x4E, 0xD8));
+                canvas.draw_border(dx, dy, dw, dh, crate::theme::ACCENT);
+                canvas.fill_rect(dx + 1, dy + 1, dw - 2, 32, crate::theme::ACCENT_STRONG);
                 canvas.draw_text(
                     dx + 14,
                     dy + 8,
-                    "Tao phan vung FAT32 moi",
+                    crate::i18n::tr("Tạo phân vùng FAT32 mới"),
                     white,
-                    (0x1D, 0x4E, 0xD8),
+                    crate::theme::ACCENT_STRONG,
                 );
                 let mut hint = Line::new();
-                let _ = write!(
+                let _ = crate::tr_write!(
                     hint,
-                    "Dung luong (MiB) - Toi thieu {} MiB, Toi da {} MiB:",
+                    "Dung lượng (MiB) - Tối thiểu {} MiB, Tối đa {} MiB:",
                     MIN_FAT32_MIB, max_mib
                 );
                 canvas.draw_text(dx + 16, dy + 48, hint.text(), ink, white);
-                canvas.fill_rect(dx + 16, dy + 78, dw - 32, 34, (0xF8, 0xFA, 0xFC));
-                canvas.draw_border(dx + 16, dy + 78, dw - 32, 34, (0x25, 0x63, 0xEB));
+                canvas.fill_rect(dx + 16, dy + 78, dw - 32, 34, crate::theme::NEUTRAL_50);
+                canvas.draw_border(dx + 16, dy + 78, dw - 32, 34, crate::theme::ACCENT);
                 let val = core::str::from_utf8(&self.input[..self.input_len]).unwrap_or("");
-                canvas.draw_text(dx + 26, dy + 87, val, ink, (0xF8, 0xFA, 0xFC));
+                canvas.draw_text(dx + 26, dy + 87, val, ink, crate::theme::NEUTRAL_50);
                 canvas.draw_text(
                     dx + 26 + GuiCanvas::text_width(val),
                     dy + 87,
                     "_ MiB",
-                    (0x25, 0x63, 0xEB),
-                    (0xF8, 0xFA, 0xFC),
+                    crate::theme::ACCENT,
+                    crate::theme::NEUTRAL_50,
                 );
-                Self::draw_btn(canvas, dx + 20, dy + 136, 180, "Huy [Esc]", true, false);
-                Self::draw_btn(canvas, dx + 220, dy + 136, 200, "Ap dung [Enter]", true, true);
+                Self::draw_btn(canvas, dx + 20, dy + 136, 180, crate::i18n::tr("Hủy [Esc]"), true, false);
+                Self::draw_btn(canvas, dx + 220, dy + 136, 200, crate::i18n::tr("Áp dụng [Enter]"), true, true);
             }
             Mode::ConfirmErase { target_part } => {
                 let (dw, dh) = (500, 248);
                 let (dx, dy) = (x + (w - dw) / 2, y + (h - dh) / 2);
-                canvas.fill_rect(dx + 6, dy + 6, dw, dh, (0x0F, 0x17, 0x2A));
+                canvas.fill_rect(dx + 6, dy + 6, dw, dh, crate::theme::NEUTRAL_900);
                 canvas.fill_rect(dx, dy, dw, dh, white);
-                canvas.draw_border(dx, dy, dw, dh, (0xDC, 0x26, 0x26));
-                canvas.fill_rect(dx + 1, dy + 1, dw - 2, 32, (0xB9, 0x1C, 0x1C));
+                canvas.draw_border(dx, dy, dw, dh, crate::theme::CRITICAL);
+                canvas.fill_rect(dx + 1, dy + 1, dw - 2, 32, crate::theme::CRITICAL_DARK);
                 canvas.draw_text(
                     dx + 14,
                     dy + 8,
-                    "XAC NHAN GHI VA DINH DANG FAT32",
+                    crate::i18n::tr("XÁC NHẬN GHI VÀ ĐỊNH DẠNG FAT32"),
                     white,
-                    (0xB9, 0x1C, 0x1C),
+                    crate::theme::CRITICAL_DARK,
                 );
 
                 let mut line1 = Line::new();
                 if let Some(disk) = self.current_disk() {
-                    let _ = write!(
+                    let _ = crate::tr_write!(
                         line1,
-                        "O dich: Disk #{} - {} ({} MiB)",
+                        "Ổ đích: Ổ đĩa #{} - {} ({} MiB)",
                         disk.index(),
                         disk.model_text(),
                         disk.sectors() / SECTORS_PER_MIB as u64
@@ -1146,9 +1146,9 @@ impl DiskSetup {
                     .count();
                 let keep_count = self.plan.count.saturating_sub(fmt_count);
                 let mut line2 = Line::new();
-                let _ = write!(
+                let _ = crate::tr_write!(
                     line2,
-                    "Cai vao Phan vung {} ({} MiB) | Format: {} PV | Giu nguyen: {} PV",
+                    "Cài vào Phân vùng {} ({} MiB) | Định dạng: {} PV | Giữ nguyên: {} PV",
                     target_part + 1,
                     self.plan.partitions[target_part].size_mib(),
                     fmt_count,
@@ -1158,30 +1158,30 @@ impl DiskSetup {
                 canvas.draw_text(
                     dx + 16,
                     dy + 98,
-                    "Go chinh xac cum tu XOA BO de xac nhan ghi xuong o dia:",
-                    (0xB9, 0x1C, 0x1C),
+                    crate::i18n::tr("Gõ chính xác cụm từ XOA BO để xác nhận ghi xuống ổ đĩa:"),
+                    crate::theme::CRITICAL_DARK,
                     white,
                 );
 
-                canvas.fill_rect(dx + 16, dy + 126, dw - 32, 36, (0xFE, 0xF2, 0xF2));
-                canvas.draw_border(dx + 16, dy + 126, dw - 32, 36, (0xDC, 0x26, 0x26));
+                canvas.fill_rect(dx + 16, dy + 126, dw - 32, 36, crate::theme::CRITICAL_BG);
+                canvas.draw_border(dx + 16, dy + 126, dw - 32, 36, crate::theme::CRITICAL);
                 let typed = core::str::from_utf8(&self.input[..self.input_len]).unwrap_or("");
-                canvas.draw_text(dx + 28, dy + 136, typed, ink, (0xFE, 0xF2, 0xF2));
+                canvas.draw_text(dx + 28, dy + 136, typed, ink, crate::theme::CRITICAL_BG);
                 canvas.draw_text(
                     dx + 28 + GuiCanvas::text_width(typed),
                     dy + 136,
                     "_",
-                    (0xDC, 0x26, 0x26),
-                    (0xFE, 0xF2, 0xF2),
+                    crate::theme::CRITICAL,
+                    crate::theme::CRITICAL_BG,
                 );
 
-                Self::draw_btn(canvas, dx + 20, dy + 196, 206, "Huy bo [Esc]", true, false);
+                Self::draw_btn(canvas, dx + 20, dy + 196, 206, crate::i18n::tr("Hủy bỏ [Esc]"), true, false);
                 Self::draw_btn(
                     canvas,
                     dx + 246,
                     dy + 196,
                     234,
-                    "Xac nhan Cai dat [Enter]",
+                    crate::i18n::tr("Xác nhận Cài đặt [Enter]"),
                     typed == "XOA BO",
                     true,
                 );
@@ -1189,65 +1189,65 @@ impl DiskSetup {
             Mode::Installing => {
                 let (dw, dh) = (480, 190);
                 let (dx, dy) = (x + (w - dw) / 2, y + (h - dh) / 2);
-                canvas.fill_rect(dx + 6, dy + 6, dw, dh, (0x0F, 0x17, 0x2A));
+                canvas.fill_rect(dx + 6, dy + 6, dw, dh, crate::theme::NEUTRAL_900);
                 canvas.fill_rect(dx, dy, dw, dh, white);
-                canvas.draw_border(dx, dy, dw, dh, (0x25, 0x63, 0xEB));
-                canvas.fill_rect(dx + 1, dy + 1, dw - 2, 32, (0x1D, 0x4E, 0xD8));
+                canvas.draw_border(dx, dy, dw, dh, crate::theme::ACCENT);
+                canvas.fill_rect(dx + 1, dy + 1, dw - 2, 32, crate::theme::ACCENT_STRONG);
                 canvas.draw_text(
                     dx + 14,
                     dy + 8,
-                    "Dang cai dat Easy OS...",
+                    crate::i18n::tr("Đang cài đặt Easy OS..."),
                     white,
-                    (0x1D, 0x4E, 0xD8),
+                    crate::theme::ACCENT_STRONG,
                 );
                 let (pct, label) = self
                     .job
                     .as_ref()
-                    .map_or((0, "Dang chuan bi..."), |j| (j.percent(), j.label()));
-                canvas.draw_text(dx + 20, dy + 56, label, ink, white);
-                canvas.fill_rect(dx + 20, dy + 94, dw - 40, 28, (0xE2, 0xE8, 0xF0));
-                canvas.draw_border(dx + 20, dy + 94, dw - 40, 28, (0x94, 0xA3, 0xB8));
+                    .map_or((0, crate::i18n::tr("Đang chuẩn bị...")), |j| (j.percent(), j.label()));
+                canvas.draw_text(dx + 20, dy + 56, crate::i18n::tr(label), ink, white);
+                canvas.fill_rect(dx + 20, dy + 94, dw - 40, 28, crate::theme::NEUTRAL_200);
+                canvas.draw_border(dx + 20, dy + 94, dw - 40, 28, crate::theme::NEUTRAL_400);
                 let fill_w = ((dw - 44) * pct) / 100;
                 if fill_w > 0 {
-                    canvas.fill_rect(dx + 22, dy + 96, fill_w, 24, (0x02, 0x84, 0xC7));
+                    canvas.fill_rect(dx + 22, dy + 96, fill_w, 24, crate::theme::ACCENT_MID);
                 }
                 let mut pct_line = Line::new();
-                let _ = write!(pct_line, "Tien do: {}%", pct);
+                let _ = crate::tr_write!(pct_line, "Tiến độ: {}%", pct);
                 canvas.draw_text(dx + 20, dy + 136, pct_line.text(), muted, white);
             }
             Mode::Done => {
                 let (dw, dh) = (480, 216);
                 let (dx, dy) = (x + (w - dw) / 2, y + (h - dh) / 2);
-                canvas.fill_rect(dx + 6, dy + 6, dw, dh, (0x0F, 0x17, 0x2A));
+                canvas.fill_rect(dx + 6, dy + 6, dw, dh, crate::theme::NEUTRAL_900);
                 canvas.fill_rect(dx, dy, dw, dh, white);
-                canvas.draw_border(dx, dy, dw, dh, (0x05, 0x96, 0x69));
-                canvas.fill_rect(dx + 1, dy + 1, dw - 2, 32, (0x05, 0x96, 0x69));
+                canvas.draw_border(dx, dy, dw, dh, crate::theme::SUCCESS);
+                canvas.fill_rect(dx + 1, dy + 1, dw - 2, 32, crate::theme::SUCCESS);
                 canvas.draw_text(
                     dx + 14,
                     dy + 8,
-                    "CAI DAT EASY OS THANH CONG!",
+                    crate::i18n::tr("CÀI ĐẶT EASY OS THÀNH CÔNG!"),
                     white,
-                    (0x05, 0x96, 0x69),
+                    crate::theme::SUCCESS,
                 );
                 canvas.draw_text(
                     dx + 20,
                     dy + 52,
-                    "Bootloader BIOS va cac phan vung FAT32 da duoc",
+                    crate::i18n::tr("Bộ nạp khởi động BIOS và các phân vùng FAT32 đã được"),
                     ink,
                     white,
                 );
                 canvas.draw_text(
                     dx + 20,
                     dy + 76,
-                    "ghi va kiem tra thanh cong tren o dia.",
+                    crate::i18n::tr("ghi và kiểm tra thành công trên ổ đĩa."),
                     ink,
                     white,
                 );
                 canvas.draw_text(
                     dx + 20,
                     dy + 110,
-                    "Luu y: Thao dia ISO truoc khi boot tu o cung.",
-                    (0xB4, 0x53, 0x09),
+                    crate::i18n::tr("Lưu ý: Tháo đĩa ISO trước khi khởi động từ ổ cứng."),
+                    crate::theme::CAUTION_DEEP,
                     white,
                 );
                 Self::draw_btn(
@@ -1255,7 +1255,7 @@ impl DiskSetup {
                     dx + 20,
                     dy + 158,
                     204,
-                    "Hoan tat & Dong [Esc]",
+                    crate::i18n::tr("Hoàn tất & Đóng [Esc]"),
                     true,
                     false,
                 );
@@ -1264,7 +1264,7 @@ impl DiskSetup {
                     dx + 246,
                     dy + 158,
                     214,
-                    "Restart ngay [Enter]",
+                    crate::i18n::tr("Khởi động lại ngay [Enter]"),
                     true,
                     true,
                 );
@@ -1282,14 +1282,14 @@ impl DiskSetup {
         primary: bool,
     ) {
         let (bg, fg, border) = if !enabled {
-            ((0xE2, 0xE8, 0xF0), (0x94, 0xA3, 0xB8), (0xCB, 0xD5, 0xE1))
+            (crate::theme::NEUTRAL_200, crate::theme::NEUTRAL_400, crate::theme::NEUTRAL_300)
         } else if primary {
-            ((0x25, 0x63, 0xEB), (0xFF, 0xFF, 0xFF), (0x1D, 0x4E, 0xD8))
+            (crate::theme::ACCENT, crate::theme::WHITE, crate::theme::ACCENT_STRONG)
         } else {
-            ((0xFF, 0xFF, 0xFF), (0x0F, 0x17, 0x2A), (0x64, 0x74, 0x8B))
+            (crate::theme::WHITE, crate::theme::NEUTRAL_900, crate::theme::NEUTRAL_500)
         };
-        canvas.fill_rect(x, y, w, 28, bg);
-        canvas.draw_border(x, y, w, 28, border);
-        canvas.draw_text(x + 8, y + 6, label, fg, bg);
+        canvas.fill_round_rect(x, y, w, 28, crate::theme::RADIUS_CONTROL, bg);
+        canvas.stroke_round_rect(x, y, w, 28, crate::theme::RADIUS_CONTROL, border);
+        canvas.draw_text_clipped(x + 8, y + 6, crate::i18n::tr(label), fg, bg, w.saturating_sub(16));
     }
 }

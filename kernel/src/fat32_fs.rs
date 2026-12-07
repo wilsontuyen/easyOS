@@ -73,19 +73,19 @@ impl Fat32Fs {
         let slot = self
             .slots
             .get(inode.index)
-            .ok_or("Inode FAT32 khong hop le.")?;
+            .ok_or("Inode FAT32 không hợp lệ.")?;
         if slot.generation != inode.generation {
-            return Err("Tap tin da bi xoa hoac thay the.");
+            return Err("Tệp đã bị xóa hoặc thay thế.");
         }
-        slot.entry.ok_or("Inode FAT32 khong con ton tai.")
+        slot.entry.ok_or("Inode FAT32 không còn tồn tại.")
     }
     fn cluster(&self, inode: Inode) -> Result<u32> {
         if inode == Inode::ROOT {
-            return self.volume.map(|v| v.root).ok_or("FAT32 chua mount.");
+            return self.volume.map(|v| v.root).ok_or("FAT32 chưa gắn kết.");
         }
         let entry = self.get(inode)?;
         if !entry.directory {
-            return Err("Khong phai thu muc FAT32.");
+            return Err("Không phải thư mục FAT32.");
         }
         Ok(entry.cluster)
     }
@@ -95,13 +95,13 @@ impl Fat32Fs {
         operation: impl FnOnce(Volume, &mut Guard) -> Result<T>,
     ) -> Result<T> {
         if write && !self.writable {
-            return Err("O dia da gap loi I/O. Hay khoi dong lai truoc khi ghi.");
+            return Err("Ổ đĩa đã gặp lỗi I/O. Hãy khởi động lại trước khi ghi.");
         }
         let mut disk = Guard {
-            disk: self.disk.ok_or("FAT32 chua mount.")?,
+            disk: self.disk.ok_or("FAT32 chưa gắn kết.")?,
             failed: false,
         };
-        let result = operation(self.volume.ok_or("FAT32 chua mount.")?, &mut disk);
+        let result = operation(self.volume.ok_or("FAT32 chưa gắn kết.")?, &mut disk);
         if disk.failed {
             self.writable = false;
         }
@@ -126,7 +126,7 @@ impl Fat32Fs {
         }
         let index = (1..CACHE)
             .find(|&i| self.slots[i].entry.is_none())
-            .ok_or("Bo dem inode FAT32 da day.")?;
+            .ok_or("Bộ đệm inode FAT32 đã đầy.")?;
         let generation = self.slots[index].generation.wrapping_add(1).max(1);
         self.slots[index] = Slot {
             entry: Some(entry),
@@ -145,7 +145,7 @@ impl Fat32Fs {
         if loaded {
             return Ok(());
         }
-        let mut disk = self.disk.ok_or("FAT32 chua mount.")?;
+        let mut disk = self.disk.ok_or("FAT32 chưa gắn kết.")?;
         let volume = self.volume.unwrap();
         if let Err(e) = volume.list(&mut disk, cluster, |entry| {
             self.register(entry, false)?;
@@ -166,7 +166,7 @@ impl Fat32Fs {
         Ok(())
     }
     fn parent_inode(&self, cluster: u32) -> Result<Inode> {
-        if cluster == self.volume.ok_or("FAT32 chua mount.")?.root {
+        if cluster == self.volume.ok_or("FAT32 chưa gắn kết.")?.root {
             return Ok(Inode::ROOT);
         }
         let index = (1..CACHE)
@@ -175,7 +175,7 @@ impl Fat32Fs {
                     .entry
                     .is_some_and(|e| e.directory && e.cluster == cluster)
             })
-            .ok_or("Thu muc cha khong co trong cache FAT32.")?;
+            .ok_or("Thư mục cha không có trong cache FAT32.")?;
         Ok(Inode {
             index,
             generation: self.slots[index].generation,
@@ -189,7 +189,7 @@ impl FileSystem for Fat32Fs {
     fn stat(&self, inode: Inode) -> Result<Stat> {
         if inode == Inode::ROOT {
             if self.volume.is_none() {
-                return Err("FAT32 chua mount.");
+                return Err("FAT32 chưa gắn kết.");
             }
             return Ok(Stat {
                 name: Name::EMPTY,
@@ -236,7 +236,7 @@ impl FileSystem for Fat32Fs {
     fn create(&mut self, parent: Inode, name: &str, directory: bool) -> Result<Inode> {
         self.load(parent)?;
         if (1..CACHE).all(|i| self.slots[i].entry.is_some()) {
-            return Err("Bo dem inode FAT32 da day.");
+            return Err("Bộ đệm inode FAT32 đã đầy.");
         }
         let cluster = self.cluster(parent)?;
         let entry = self.io(true, |v, d| v.create(d, cluster, name, directory))?;
@@ -244,7 +244,7 @@ impl FileSystem for Fat32Fs {
     }
     fn remove(&mut self, inode: Inode) -> Result<()> {
         if inode == Inode::ROOT {
-            return Err("Khong the xoa thu muc goc.");
+            return Err("Không thể xóa thư mục gốc.");
         }
         let entry = self.get(inode)?;
         self.io(true, |v, d| v.remove(d, entry))?;
@@ -268,7 +268,7 @@ impl FileSystem for Fat32Fs {
         }
         let end = offset
             .checked_add(data.len() as u64)
-            .ok_or("Offset FAT32 bi tran.")?;
+            .ok_or("Offset FAT32 bị tràn.")?;
         let size = (entry.size as u64).max(end);
         self.io(true, |v, d| {
             v.rewrite(d, &mut entry, size, offset, data, true)

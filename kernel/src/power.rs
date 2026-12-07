@@ -152,12 +152,12 @@ pub fn execute(action: Action) -> Result<(), &'static str> {
     });
     crate::crash_log::checkpoint(format_args!("POWER {:?}: firmware operation pending", action));
     crate::serial_println!("[POWER] diagnostic saved; reading controls");
-    let config = *CONTROLS.try_lock().ok_or("POWER E005: Bo dieu khien nguon dang ban.")?;
+    let config = *CONTROLS.try_lock().ok_or("POWER E005: Bộ điều khiển nguồn đang bận.")?;
     crate::serial_println!("[POWER] controls acquired");
     match action {
         Action::Shutdown => {
             let Some(c) = config.filter(|c| c.pm1a != 0) else {
-                return Err("POWER E001: Khong co ACPI S5 hop le tren may nay.");
+                return Err("POWER E001: Không có ACPI S5 hợp lệ trên máy này.");
             };
             unsafe {
                 if Port::<u16>::new(c.pm1a).read() & 1 == 0 && c.smi_port != 0 && c.acpi_enable != 0
@@ -170,7 +170,7 @@ pub fn execute(action: Action) -> Result<(), &'static str> {
                         core::hint::spin_loop();
                     }
                     if Port::<u16>::new(c.pm1a).read() & 1 == 0 {
-                        return Err("POWER E002: Firmware khong bat duoc ACPI.");
+                        return Err("POWER E002: Firmware không bật được ACPI.");
                     }
                 }
                 let preserved = Port::<u16>::new(c.pm1a).read() & !((7 << 10) | (1 << 13));
@@ -182,7 +182,7 @@ pub fn execute(action: Action) -> Result<(), &'static str> {
                 }
             }
             settle();
-            Err("POWER E003: Firmware khong thuc hien Shutdown.")
+            Err("POWER E003: Firmware không thực hiện tắt máy.")
         }
         Action::Restart => {
             if let Some(c) = config.filter(|c| c.reset_port != 0) {
@@ -203,7 +203,7 @@ pub fn execute(action: Action) -> Result<(), &'static str> {
                     break;
                 }
             }
-            Err("POWER E004: Firmware khong thuc hien Restart.")
+            Err("POWER E004: Firmware không thực hiện khởi động lại.")
         }
     }
 }

@@ -8,8 +8,8 @@ pub const DEFAULT_BOOT_SECTORS: u32 = 8 * SECTORS_PER_MIB;
 pub const MAX_PARTITIONS: usize = 32;
 pub const MAX_ROWS: usize = 66;
 
-const SYSTEM_README: &[u8] = b"Easy OS installed successfully.\r\nThe small boot partition preserves the existing Rust BIOS bootloader.\r\nThis system partition is formatted as FAT32.\r\nDesktop Explorer currently uses a RAM filesystem; user files do not persist yet.\r\nRemove the installation ISO before booting from this disk.\r\n";
-const DATA_README: &[u8] = b"Easy OS FAT32 data partition.\r\nCreated by Easy OS Setup Partition Manager.\r\n";
+const SYSTEM_README: &[u8] = "Đã cài đặt Easy OS thành công.\r\nPhân vùng khởi động chứa bộ nạp BIOS hiện có.\r\nPhân vùng hệ thống được định dạng FAT32.\r\nTệp trong RAM sẽ mất khi tắt máy; hãy lưu vào ổ FAT32 để giữ dữ liệu.\r\nTháo ISO cài đặt trước khi khởi động từ ổ đĩa này.\r\n".as_bytes();
+const DATA_README: &[u8] = "Phân vùng dữ liệu FAT32 của Easy OS.\r\nĐược tạo bằng trình cài đặt và quản lý phân vùng Easy OS.\r\n".as_bytes();
 
 pub fn crc32(bytes: &[u8]) -> u32 {
     let mut crc = !0u32;
@@ -70,7 +70,7 @@ fn format_default_label(short9: &[u8; 9], compact8: &[u8; 8], n: usize) -> [u8; 
 
 pub fn boot_reserved_sectors(image_len: usize) -> Result<u32, &'static str> {
     let aligned = (image_len as u64 / 512).div_ceil(SECTORS_PER_MIB as u64) * SECTORS_PER_MIB as u64;
-    u32::try_from(aligned).map_err(|_| "Image cai dat qua lon.")
+    u32::try_from(aligned).map_err(|_| "Ảnh cài đặt quá lớn.")
 }
 
 pub fn payload(data: &[u8]) -> Option<&[u8]> {
@@ -92,14 +92,14 @@ pub fn validate_image(image: &[u8]) -> Result<(), &'static str> {
         || image.get(510..512) != Some(&[0x55, 0xaa])
         || image[450] != 0x20
     {
-        return Err("Image cai dat khong hop le.");
+        return Err("Ảnh cài đặt không hợp lệ.");
     }
-    let a = get32(image, 454).ok_or("Image bi cut.")? as u64;
-    let an = get32(image, 458).ok_or("Image bi cut.")? as u64;
-    let b = get32(image, 470).ok_or("Image bi cut.")? as u64;
-    let bn = get32(image, 474).ok_or("Image bi cut.")? as u64;
+    let a = get32(image, 454).ok_or("Ảnh cài đặt bị cắt ngắn.")? as u64;
+    let an = get32(image, 458).ok_or("Ảnh cài đặt bị cắt ngắn.")? as u64;
+    let b = get32(image, 470).ok_or("Ảnh cài đặt bị cắt ngắn.")? as u64;
+    let bn = get32(image, 474).ok_or("Ảnh cài đặt bị cắt ngắn.")? as u64;
     if a != 1 || an == 0 || a + an > b || bn == 0 || (b + bn) * 512 > image.len() as u64 {
-        return Err("Phan vung image khong hop le.");
+        return Err("Phân vùng ảnh cài đặt không hợp lệ.");
     }
     Ok(())
 }
@@ -116,7 +116,7 @@ pub struct FatLayout {
 impl FatLayout {
     pub fn new(start: u32, sectors: u32) -> Result<Self, &'static str> {
         if sectors < 66_600 {
-            return Err("Phan vung FAT32 can toi thieu 36 MiB.");
+            return Err("Phân vùng FAT32 cần tối thiểu 36 MiB.");
         }
         let cluster_sectors = if sectors < 1_048_576 {
             1
@@ -128,10 +128,10 @@ impl FatLayout {
         let fat_sectors = ((sectors - 32) / cluster_sectors as u32 + 2).div_ceil(128);
         let data_sectors = sectors
             .checked_sub(32 + 2 * fat_sectors)
-            .ok_or("Phan vung qua nho cho bang FAT32.")?;
+            .ok_or("Phân vùng quá nhỏ cho bảng FAT32.")?;
         let clusters = data_sectors / cluster_sectors as u32;
         if !(65_525..0x0fff_fff5).contains(&clusters) {
-            return Err("So cluster nam ngoai gioi han chuan FAT32.");
+            return Err("Số cluster nằm ngoài giới hạn chuẩn FAT32.");
         }
         Ok(Self {
             start,
@@ -261,7 +261,7 @@ impl PartitionPlan {
         // duoc dia chi bang cac sector la 2^32 (~2 TiB). O 1 TB hoat dung
         // binh thuong; gioi han 128 GiB cu (LBA28) da bo.
         if total < 131_072 || total > u64::from(u32::MAX) {
-            return Err("O dia qua nho (duoi 64 MiB) hoac qua lon cho bang MBR (tren 2 TiB).");
+            return Err("Ổ đĩa quá nhỏ (dưới 64 MiB) hoặc quá lớn cho bảng MBR (trên 2 TiB).");
         }
         let disk_sectors = total as u32;
         let mut sector = [0u8; 512];
@@ -290,7 +290,7 @@ impl PartitionPlan {
             None => detected_boot_end,
         };
         if disk_sectors <= boot_sectors + MIN_FAT32_SECTORS {
-            return Err("O dia qua nho cho vung Boot va FAT32.");
+            return Err("Ổ đĩa quá nhỏ cho vùng khởi động và FAT32.");
         }
 
         let mut plan = Self {
@@ -321,7 +321,7 @@ impl PartitionPlan {
                 continue;
             }
             if plan.count >= MAX_PARTITIONS {
-                return Err("Tren 32 phan vung: hay quan ly bang Easy Explorer. Setup khong sua bang nay.");
+                return Err("Trên 32 phân vùng: hãy dùng Trình quản lý tệp. Trình cài đặt không sửa bảng này.");
             }
             if matches!(kind, 0x05 | 0x0f) {
                 let ext_base = start;
@@ -347,7 +347,7 @@ impl PartitionPlan {
                     }
                     if matches!(nk, 0x05 | 0x0f) && ns > 0 {
                         if plan.count >= MAX_PARTITIONS {
-                            return Err("Tren 32 phan vung: hay quan ly bang Easy Explorer. Setup khong sua bang nay.");
+                            return Err("Trên 32 phân vùng: hãy dùng Trình quản lý tệp. Trình cài đặt không sửa bảng này.");
                         }
                         let next_ebr = ext_base.saturating_add(ns);
                         if next_ebr <= cur_ebr || next_ebr >= ext_end {
@@ -518,17 +518,17 @@ impl PartitionPlan {
         size_mib: u32,
     ) -> Result<usize, &'static str> {
         if self.count >= MAX_PARTITIONS {
-            return Err("Toi da 32 phan vung tren 1 o dia.");
+            return Err("Tối đa 32 phân vùng trên 1 ổ đĩa.");
         }
         if self.has_boot_conflict() {
-            return Err("Hay xoa phan vung cu de len vung Boot dau dia truoc.");
+            return Err("Hãy xóa phân vùng cũ đè lên vùng khởi động đầu đĩa trước.");
         }
         let max_mib = self.max_new_mib(unalloc_start, unalloc_sectors);
         if max_mib < MIN_FAT32_MIB {
-            return Err("Vung trong khong du 36 MiB de tao phan vung FAT32.");
+            return Err("Vùng trống không đủ 36 MiB để tạo phân vùng FAT32.");
         }
         if size_mib < MIN_FAT32_MIB {
-            return Err("Dung luong phan vung FAT32 toi thieu la 36 MiB.");
+            return Err("Dung lượng phân vùng FAT32 tối thiểu là 36 MiB.");
         }
         let chosen_mib = size_mib.min(max_mib);
         let region_end = unalloc_start.saturating_add(unalloc_sectors);
@@ -557,7 +557,7 @@ impl PartitionPlan {
                             self.partitions[idx].start += SECTORS_PER_MIB;
                             self.partitions[idx].sectors -= SECTORS_PER_MIB;
                         } else {
-                            return Err("Can xoa va tao lai phan vung 2 de chia tren 2 phan vung (MBR/EBR).");
+                            return Err("Cần xóa và tạo lại phân vùng 2 để chia trên 2 phân vùng (MBR/EBR).");
                         }
                     }
                 }
@@ -588,7 +588,7 @@ impl PartitionPlan {
             }
         }
 
-        let avail_sectors = avail_end.checked_sub(start).ok_or("Khong du khong gian tao phan vung.")?;
+        let avail_sectors = avail_end.checked_sub(start).ok_or("Không đủ không gian tạo phân vùng.")?;
         let sectors = if size_mib >= max_mib {
             (avail_sectors / SECTORS_PER_MIB) * SECTORS_PER_MIB
         } else {
@@ -612,7 +612,7 @@ impl PartitionPlan {
 
     pub fn delete_partition(&mut self, index: usize) -> Result<(), &'static str> {
         if index >= self.count {
-            return Err("Phan vung khong ton tai.");
+            return Err("Phân vùng không tồn tại.");
         }
         self.partitions.copy_within(index + 1..self.count, index);
         self.count -= 1;
@@ -623,10 +623,10 @@ impl PartitionPlan {
 
     pub fn format_partition(&mut self, index: usize) -> Result<(), &'static str> {
         if index >= self.count {
-            return Err("Phan vung khong ton tai.");
+            return Err("Phân vùng không tồn tại.");
         }
         if self.partitions[index].start < self.boot_sectors {
-            return Err("Phan vung nay chong len vung Boot. Hay Xoa [D] va Tao moi [N].");
+            return Err("Phân vùng nay chồng lên vùng khởi động. Hãy Xóa [D] và Tạo mới [N].");
         }
         FatLayout::new(self.partitions[index].start, self.partitions[index].sectors)?;
         self.partitions[index].part_type = 0x0c;
@@ -636,11 +636,11 @@ impl PartitionPlan {
 
     pub fn prepare_install(&mut self, selected: RowKind) -> Result<usize, &'static str> {
         if self.has_boot_conflict() {
-            return Err("Co phan vung cu chong len vung Boot dau dia. Hay Xoa [D] truoc.");
+            return Err("Có phân vùng cũ chồng lên vùng khởi động đầu đĩa. Hãy Xóa [D] trước.");
         }
         match selected {
             RowKind::BootReserved { .. } => {
-                Err("Day la vung Boot BIOS. Hay chon Phan vung hoac Vung trong ben duoi.")
+                Err("Đây là vùng khởi động BIOS. Hãy chọn Phân vùng hoặc Vùng trống bên dưới.")
             }
             RowKind::Unallocated { start, sectors } => {
                 let max_mib = self.max_new_mib(start, sectors);
@@ -650,11 +650,11 @@ impl PartitionPlan {
             }
             RowKind::Partition { index } => {
                 if index >= self.count {
-                    return Err("Phan vung da chon khong hop le.");
+                    return Err("Phân vùng đã chọn không hợp lệ.");
                 }
                 let p = &mut self.partitions[index];
                 if p.start < self.boot_sectors {
-                    return Err("Phan vung chon nam trong vung Boot dau dia.");
+                    return Err("Phân vùng chọn nằm trong vùng khởi động đầu đĩa.");
                 }
                 FatLayout::new(p.start, p.sectors)?;
                 if !p.existing_fat32 {
@@ -671,18 +671,18 @@ impl PartitionPlan {
 
     pub fn validate_for_commit(&self) -> Result<(), &'static str> {
         if self.count == 0 {
-            return Err("Chua co phan vung nao de cai dat.");
+            return Err("Chưa có phân vùng nào để cài đặt.");
         }
         if self.has_boot_conflict() {
-            return Err("Phan vung chong len vung Boot BIOS.");
+            return Err("Phân vùng chồng lên vùng khởi động BIOS.");
         }
         for i in 0..self.count {
             let p = &self.partitions[i];
             if p.sectors == 0 || p.end() > self.disk_sectors {
-                return Err("Phan vung vuot qua gioi han o dia.");
+                return Err("Phân vùng vượt quá giới hạn ổ đĩa.");
             }
             if i > 0 && p.start < self.partitions[i - 1].end() {
-                return Err("Cac phan vung bi chong lan nhau.");
+                return Err("Các phân vùng bị chồng lấn nhau.");
             }
             if p.needs_format {
                 FatLayout::new(p.start, p.sectors)?;
@@ -690,7 +690,7 @@ impl PartitionPlan {
             if self.uses_extended() && i >= 1 {
                 let prev_end = self.partitions[i - 1].end();
                 if p.start < prev_end.saturating_add(SECTORS_PER_MIB) {
-                    return Err("Thieu khoang EBR 1 MiB cho phan vung mo rong.");
+                    return Err("Thiếu khoảng EBR 1 MiB cho phân vùng mở rộng.");
                 }
             }
         }
@@ -777,10 +777,10 @@ impl Job {
         validate_image(image)?;
         let required_boot = boot_reserved_sectors(image.len())?;
         if plan.boot_sectors < required_boot {
-            return Err("Vung Boot nho hon kich thuoc image cai dat.");
+            return Err("Vùng khởi động nhỏ hơn kích thước ảnh cài đặt.");
         }
         if target_index >= plan.count {
-            return Err("Phan vung cai dat khong hop le.");
+            return Err("Phân vùng cài đặt không hợp lệ.");
         }
         plan.validate_for_commit()?;
 
@@ -839,16 +839,16 @@ impl Job {
 
     pub fn label(&self) -> &'static str {
         match self.phase {
-            Phase::Invalidate | Phase::CopyBoot => "Dang chep Easy OS va bootloader BIOS...",
+            Phase::Invalidate | Phase::CopyBoot => "Đang chép Easy OS và bộ nạp khởi động BIOS...",
             Phase::FormatReserved(_) | Phase::FormatFats(_) | Phase::FormatRoot(_) => {
-                "Dang dinh dang nhanh phan vung FAT32..."
+                "Đang định dạng nhanh phân vùng FAT32..."
             }
-            Phase::WriteEbr(_) | Phase::WipeTail => "Dang cap nhat cau truc phan vung...",
+            Phase::WriteEbr(_) | Phase::WipeTail => "Đang cập nhật cấu trúc phân vùng...",
             Phase::VerifyBoot | Phase::VerifyPartition(_) | Phase::VerifyEbr(_) => {
-                "Dang doc kiem tra du lieu tren o dia..."
+                "Đang đọc kiểm tra dữ liệu trên ổ đĩa..."
             }
-            Phase::CommitMbr => "Dang ghi bang phan vung MBR va kich hoat boot...",
-            Phase::Done => "Cai dat hoan tat! Hay thao ISO va Restart.",
+            Phase::CommitMbr => "Đang ghi bảng phân vùng MBR và kích hoạt khởi động...",
+            Phase::Done => "Cài đặt hoàn tất! Hãy tháo ISO và khởi động lại.",
         }
     }
 
@@ -894,7 +894,7 @@ impl Job {
 
     pub fn step(&mut self, disk: &mut impl BlockDevice) -> Result<(), &'static str> {
         if disk.sectors() != self.plan.disk_sectors as u64 {
-            return Err("Dung luong o dia da thay doi trong luc ghi.");
+            return Err("Dung lượng ổ đĩa đã thay đổi trong lúc ghi.");
         }
         let mut buffer = [0u8; 512];
         for _ in 0..128 {
@@ -1011,7 +1011,7 @@ impl Job {
                     let sector = c + 1;
                     disk.read(sector, &mut buffer)?;
                     if buffer != self.image[sector as usize * 512..(sector as usize + 1) * 512] {
-                        return Err("Du lieu vung Boot doc lai khong khop.");
+                        return Err("Dữ liệu vùng khởi động đọc lại không khớp.");
                     }
                     self.cursor += 1;
                     if self.cursor + 1 >= self.image.len() as u64 / 512 {
@@ -1040,7 +1040,7 @@ impl Job {
                     };
                     disk.read(lba, &mut buffer)?;
                     if buffer != expected {
-                        return Err("Du lieu FAT32 doc kiem tra khong khop.");
+                        return Err("Dữ liệu FAT32 đọc kiểm tra không khớp.");
                     }
                     self.cursor += 1;
                     if self.cursor == 6 {
@@ -1053,7 +1053,7 @@ impl Job {
                     let lba = (self.plan.partitions[idx].start - SECTORS_PER_MIB) as u64;
                     disk.read(lba, &mut buffer)?;
                     if buffer != expected {
-                        return Err("Bang phan vung mo rong EBR doc lai khong khop.");
+                        return Err("Bảng phân vùng mở rộng EBR đọc lại không khớp.");
                     }
                     if idx + 1 < self.plan.count {
                         self.next(Phase::VerifyEbr(idx + 1));
@@ -1076,7 +1076,7 @@ impl Job {
                     disk.flush()?;
                     disk.read(0, &mut buffer)?;
                     if buffer != expected {
-                        return Err("MBR doc kiem tra lai khong khop.");
+                        return Err("MBR đọc kiểm tra lại không khớp.");
                     }
                     self.plan.boot_installed = true;
                     for i in 0..self.plan.count {

@@ -14,23 +14,23 @@ pub struct Disk {
 impl Disk {
     fn base(self) -> u16 { if self.index < 2 { 0x1f0 } else { 0x170 } }
     fn control(self) -> u16 { if self.index < 2 { 0x3f6 } else { 0x376 } }
-    pub fn model_text(&self) -> &str { core::str::from_utf8(&self.model).unwrap_or("ATA disk").trim() }
-    pub fn serial_text(&self) -> &str { core::str::from_utf8(&self.serial).unwrap_or("unknown").trim() }
+    pub fn model_text(&self) -> &str { core::str::from_utf8(&self.model).unwrap_or("Ổ đĩa ATA").trim() }
+    pub fn serial_text(&self) -> &str { core::str::from_utf8(&self.serial).unwrap_or("Chưa rõ").trim() }
     fn delay(self) { for _ in 0..4 { unsafe { let _ = Port::<u8>::new(self.control()).read(); } } }
     fn wait(self, data: bool) -> Result<(), &'static str> {
         for _ in 0..1_000_000 {
             let status = unsafe { Port::<u8>::new(self.base() + 7).read() };
-            if status == 0 || status == 0xff { return Err("O dia khong phan hoi."); }
+            if status == 0 || status == 0xff { return Err("Ổ đĩa không phản hồi."); }
             if status & 0x80 == 0 {
-                if status & 0x21 != 0 { return Err("ATA bao loi doc/ghi."); }
+                if status & 0x21 != 0 { return Err("ATA báo lỗi đọc/ghi."); }
                 if !data || status & 8 != 0 { return Ok(()); }
             }
             core::hint::spin_loop();
         }
-        Err("Qua thoi gian cho ATA.")
+        Err("Hết thời gian chờ ATA.")
     }
     fn command(self, lba: u64, command: u8) -> Result<(), &'static str> {
-        if lba >= self.sectors { return Err("LBA vuot gioi han o dia."); }
+        if lba >= self.sectors { return Err("LBA vượt giới hạn ổ đĩa."); }
         // O ho tro LBA48 va LBA >= 2^28 sector duoc lenh PIO EXT (0x24/0x34/0xea);
         // o LBA28 cu giu nguyen lenh 28 bit (0x20/0x30/0xe7).
         let ext = self.lba48 && lba >= 0x1000_0000;

@@ -44,7 +44,7 @@ impl AddressBar {
     fn replace(&mut self, value: &str) -> Result<(), &'static str> {
         let removed = if self.selected { self.len } else { 0 };
         if self.len - removed + value.len() > PATH_CAPACITY {
-            return Err("Duong dan qua dai.");
+            return Err("Đường dẫn quá dài.");
         }
         if self.selected {
             self.len = 0;
@@ -91,7 +91,7 @@ impl AddressBar {
         if matches!(event,InputEvent::MouseLeftClick(mx,my) if (x+w-114..x+w-14).contains(&mx)&&(by..by+28).contains(&my))
         {
             *status = match Self::copy_path(fs, directory) {
-                Ok(()) => "Da copy duong dan. Ctrl+V de dan.",
+                Ok(()) => "Đã sao chép đường dẫn. Ctrl+V để dán.",
                 Err(e) => e,
             };
             return Action::Consumed;
@@ -127,7 +127,7 @@ impl AddressBar {
         match event {
             InputEvent::Key(KeyEvent::Esc) => {
                 self.close();
-                *status = "Da huy sua duong dan.";
+                *status = "Đã hủy sửa đường dẫn.";
             }
             InputEvent::Key(KeyEvent::Enter) => return Action::Navigate,
             InputEvent::Key(KeyEvent::Ctrl('a')) => {
@@ -230,14 +230,14 @@ impl AddressBar {
         let text = Self::clipped(text, (available - 20) / 7);
         let width = GuiCanvas::text_width(text) + 20;
         let bg = if current {
-            (0xDB, 0xEA, 0xFE)
+            crate::theme::ACCENT_SUBTLE
         } else {
-            (0xF1, 0xF5, 0xF9)
+            crate::theme::NEUTRAL_100
         };
         let fg = if current {
-            (0x1D, 0x4E, 0x89)
+            crate::theme::NAVY_700
         } else {
-            (0x33, 0x41, 0x55)
+            crate::theme::NEUTRAL_700
         };
         canvas.fill_rect(x, y, width, 22, bg);
         canvas.draw_text(x + 10, y + 3, text, fg, bg);
@@ -253,8 +253,8 @@ impl AddressBar {
         w: usize,
     ) {
         let (bx, by, bw) = Self::rect(x, y, w);
-        let white = (255, 255, 255);
-        let ink = (0x0F, 0x17, 0x2A);
+        let white = crate::theme::WHITE;
+        let ink = crate::theme::NEUTRAL_900;
         canvas.fill_rect(bx, by, bw, 28, white);
         canvas.draw_border(
             bx,
@@ -262,20 +262,20 @@ impl AddressBar {
             bw,
             28,
             if self.editing {
-                (0x38, 0xBD, 0xF8)
+                crate::theme::ACCENT_LIGHT
             } else {
-                (0xCB, 0xD5, 0xE1)
+                crate::theme::NEUTRAL_300
             },
         );
         let cx = x + w - 114;
-        canvas.fill_rect(cx, by, 100, 28, (0xF1, 0xF5, 0xF9));
-        canvas.draw_border(cx, by, 100, 28, (0xCB, 0xD5, 0xE1));
+        canvas.fill_rect(cx, by, 100, 28, crate::theme::NEUTRAL_100);
+        canvas.draw_border(cx, by, 100, 28, crate::theme::NEUTRAL_300);
         canvas.draw_text(
             cx + 18,
             by + 7,
-            "Copy Path",
-            (0x33, 0x41, 0x55),
-            (0xF1, 0xF5, 0xF9),
+            crate::i18n::tr("Sao chép"),
+            crate::theme::NEUTRAL_700,
+            crate::theme::NEUTRAL_100,
         );
         if self.editing {
             let columns = bw.saturating_sub(16) / 7;
@@ -288,7 +288,7 @@ impl AddressBar {
                 .map_or(self.len, |(i, _)| i);
             let visible = Self::clipped(&self.text()[start..], columns);
             let (fg, bg) = if self.selected {
-                (white, (0x25, 0x63, 0xEB))
+                (white, crate::theme::ACCENT)
             } else {
                 (ink, white)
             };
@@ -298,13 +298,13 @@ impl AddressBar {
             canvas.draw_text(bx + 7, by + 7, visible, fg, bg);
             if !self.selected {
                 let caret = bx + 7 + (cursor_column - first) * 7;
-                canvas.fill_rect(caret, by + 6, 1, 16, (0x02, 0x84, 0xC7));
+                canvas.fill_rect(caret, by + 6, 1, 16, crate::theme::ACCENT_MID);
             }
             return;
         }
         let mut path = [0; PATH_CAPACITY];
         let Ok(path) = fs.path(directory, &mut path) else {
-            canvas.draw_text(bx + 8, by + 7, "Duong dan khong hop le", ink, white);
+            canvas.draw_text(bx + 8, by + 7, crate::i18n::tr("Đường dẫn không hợp lệ"), ink, white);
             return;
         };
         let mut parts = [""; MAX_NODES];
@@ -328,7 +328,7 @@ impl AddressBar {
         if (elided||full > bw.saturating_sub(10)) && count > 1 {
             let root_width = Self::chip(canvas, at, by + 3, parts[0], false, (bw / 3).max(24));
             at += root_width + 5;
-            canvas.draw_text(at, by + 7, "> ... >", (0x64, 0x74, 0x8B), white);
+            canvas.draw_text(at, by + 7, "> ... >", crate::theme::NEUTRAL_500, white);
             at += 56;
             Self::chip(
                 canvas,
@@ -344,7 +344,7 @@ impl AddressBar {
                     if at + 18 >= right {
                         break;
                     }
-                    canvas.draw_text(at + 5, by + 7, ">", (0x94, 0xA3, 0xB8), white);
+                    canvas.draw_text(at + 5, by + 7, ">", crate::theme::NEUTRAL_400, white);
                     at += 18;
                 }
                 let width = Self::chip(

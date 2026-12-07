@@ -22,9 +22,14 @@ def main():
         def bar(frame): return frame.crop((0, s.height - 32, s.width - 100, s.height)).tobytes()
 
         explorer = 1
+        s.click(68, 60)
+        s.click(68, 60)
+        s.wait_log('opened id=1')
+        s.key('backspace')  # Drive list -> RAM files.
         root = s.content(s.shot('root_before_minimize'), explorer, address=True)
-        s.click(60, 156)
-        s.click(60, 156)
+        for key in ('f10', 'down', 'right', 'ret'):
+            s.key(key)  # Phụ trợ -> Ghi chú.
+        s.wait_log('kind=Easy Note')
         note = max(s.windows())
         s.key('a')
         s.key('a')
@@ -105,7 +110,7 @@ def main():
 
         # The System Log also resizes, and its live repaint leaves the taskbar intact.
         s.key('f10')
-        s.key('down')
+        s.key('right')
         s.key('down')
         s.key('ret')
         log = max(s.windows())

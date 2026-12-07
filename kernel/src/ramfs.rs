@@ -77,9 +77,9 @@ impl RamFs {
         let n = self
             .nodes
             .get(inode.index)
-            .ok_or("Inode RAMFS khong hop le.")?;
+            .ok_or("Inode RAMFS không hợp lệ.")?;
         if !n.used || n.generation != inode.generation {
-            return Err("Tap tin da bi xoa hoac thay the.");
+            return Err("Tệp đã bị xóa hoặc thay thế.");
         }
         Ok(n)
     }
@@ -89,7 +89,7 @@ impl RamFs {
             || name == ".."
             || name.chars().any(|c| c.is_control() || "/\\<>".contains(c))
         {
-            return Err("Ten RAMFS khong hop le.");
+            return Err("Tên RAMFS không hợp lệ.");
         }
         Name::new(name)
     }
@@ -103,10 +103,10 @@ impl RamFs {
     fn resize(&mut self, inode: Inode, size: u64) -> Result<()> {
         let node = *self.node(inode)?;
         if node.directory {
-            return Err("Khong the ghi thu muc.");
+            return Err("Không thể ghi thư mục.");
         }
         if size > PAGES as u64 * PAGE_SIZE as u64 {
-            return Err("RAMFS da het dung luong.");
+            return Err("RAMFS đã hết dung lượng.");
         }
         let needed = (size as usize).div_ceil(PAGE_SIZE);
         let mut existing = 0;
@@ -117,7 +117,7 @@ impl RamFs {
         }
         let free = self.pages.iter().filter(|p| !p.used).count();
         if needed > existing + free {
-            return Err("RAMFS da het dung luong.");
+            return Err("RAMFS đã hết dung lượng.");
         }
         let mut last: Option<usize> = None;
         at = node.first;
@@ -202,7 +202,7 @@ impl FileSystem for RamFs {
         visit: &mut dyn FnMut(Inode, Stat) -> Result<()>,
     ) -> Result<()> {
         if !self.node(parent)?.directory {
-            return Err("RAMFS: khong phai thu muc.");
+            return Err("RAMFS: không phải thư mục.");
         }
         for index in 1..NODES {
             let n = self.nodes[index];
@@ -218,17 +218,17 @@ impl FileSystem for RamFs {
     }
     fn create(&mut self, parent: Inode, name: &str, directory: bool) -> Result<Inode> {
         if !self.node(parent)?.directory {
-            return Err("Thu muc cha khong hop le.");
+            return Err("Thư mục cha không hợp lệ.");
         }
         let name = Self::valid_name(name)?;
         if self.nodes.iter().any(|n| {
             n.used && n.parent == parent && n.name.text().eq_ignore_ascii_case(name.text())
         }) {
-            return Err("Ten tap tin/thu muc da ton tai.");
+            return Err("Tên tệp/thư mục đã tồn tại.");
         }
         let index = (1..NODES)
             .find(|&i| !self.nodes[i].used)
-            .ok_or("RAMFS da het inode.")?;
+            .ok_or("RAMFS đã hết inode.")?;
         let generation = self.nodes[index].generation.wrapping_add(1).max(1);
         let now = now();
         self.nodes[index] = Node {
@@ -248,7 +248,7 @@ impl FileSystem for RamFs {
     fn remove(&mut self, inode: Inode) -> Result<()> {
         let n = *self.node(inode)?;
         if inode == self.root() {
-            return Err("Khong the xoa thu muc goc.");
+            return Err("Không thể xóa thư mục gốc.");
         }
         if n.directory {
             for index in 1..NODES {
@@ -268,7 +268,7 @@ impl FileSystem for RamFs {
     fn rename(&mut self, inode: Inode, name: &str) -> Result<()> {
         let n = *self.node(inode)?;
         if inode == self.root() {
-            return Err("Khong the doi ten thu muc goc.");
+            return Err("Không thể đổi tên thư mục gốc.");
         }
         let name = Self::valid_name(name)?;
         if self.nodes.iter().enumerate().any(|(i, other)| {
@@ -277,7 +277,7 @@ impl FileSystem for RamFs {
                 && other.parent == n.parent
                 && other.name.text().eq_ignore_ascii_case(name.text())
         }) {
-            return Err("Ten tap tin/thu muc da ton tai.");
+            return Err("Tên tệp/thư mục đã tồn tại.");
         }
         self.nodes[inode.index].name = name;
         Ok(())
@@ -285,7 +285,7 @@ impl FileSystem for RamFs {
     fn read_at(&mut self, inode: Inode, offset: u64, out: &mut [u8]) -> Result<usize> {
         let n = *self.node(inode)?;
         if n.directory {
-            return Err("Khong the doc thu muc nhu tap tin.");
+            return Err("Không thể đọc thư mục như tệp.");
         }
         if offset >= n.size || out.is_empty() {
             return Ok(0);
@@ -314,7 +314,7 @@ impl FileSystem for RamFs {
         let size = self.node(inode)?.size;
         let end = offset
             .checked_add(data.len() as u64)
-            .ok_or("Offset RAMFS bi tran.")?;
+            .ok_or("Offset RAMFS bị tràn.")?;
         if data.is_empty() {
             return Ok(0);
         }

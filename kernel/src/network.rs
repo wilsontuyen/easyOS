@@ -478,35 +478,36 @@ pub fn summary(out: &mut [u8; 48]) -> Option<(&str, bool)> {
     };
     let bound = if let Some(ip) = state.bound {
         if state.peer_count > 0 {
-            let _ = write!(
+            let _ = crate::tr_write!(
                 text,
-                "Net: {}.{}.{}.{} ({} PC)",
+                "Mạng: {}.{}.{}.{} ({} máy)",
                 ip[0], ip[1], ip[2], ip[3], state.peer_count
             );
         } else {
-            let _ = write!(
+            let _ = crate::tr_write!(
                 text,
-                "Net: {}.{}.{}.{} ({})",
+                "Mạng: {}.{}.{}.{} ({})",
                 ip[0], ip[1], ip[2], ip[3], driver
             );
         }
         true
     } else if dev.is_link_up() {
-        let _ = write!(
+        let _ = crate::tr_write!(
             text,
-            "Net: 10.0.2.15 ({} DHCP...)",
+            "Mạng: 10.0.2.15 ({} DHCP...)",
             driver
         );
         true
     } else {
-        let _ = write!(
+        let _ = crate::tr_write!(
             text,
-            "Net: {} {:02x}:{:02x}:{:02x} (No link)",
+            "Mạng: {} {:02x}:{:02x}:{:02x} (Chưa kết nối)",
             driver, mac[3], mac[4], mac[5]
         );
         false
     };
-    let len = text.len.min(out.len());
+    let value = core::str::from_utf8(&text.bytes[..text.len]).unwrap_or("");
+    let len = crate::text::prefix_len(value, out.len());
     out[..len].copy_from_slice(&text.bytes[..len]);
     core::str::from_utf8(&out[..len]).ok().map(|s| (s, bound))
 }
