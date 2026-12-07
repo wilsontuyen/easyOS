@@ -257,8 +257,11 @@ impl PartitionPlan {
         image_len: Option<usize>,
     ) -> Result<Self, &'static str> {
         let total = disk.sectors();
-        if !(131_072..=0x1000_0000).contains(&total) {
-            return Err("Chi ho tro o IDE 64 MiB den 128 GiB (LBA28).");
+        // Bang phan vung MBR luu vi tri/so sector o o 32 bit, nen o toi da
+        // duoc dia chi bang cac sector la 2^32 (~2 TiB). O 1 TB hoat dung
+        // binh thuong; gioi han 128 GiB cu (LBA28) da bo.
+        if total < 131_072 || total > u64::from(u32::MAX) {
+            return Err("O dia qua nho (duoi 64 MiB) hoac qua lon cho bang MBR (tren 2 TiB).");
         }
         let disk_sectors = total as u32;
         let mut sector = [0u8; 512];

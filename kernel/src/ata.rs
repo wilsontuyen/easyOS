@@ -6,6 +6,7 @@ use x86_64::instructions::port::Port;
 pub struct Disk {
     pub index: u8,
     pub sectors: u64,
+    pub lba48: bool,
     pub model: [u8; 40],
     pub serial: [u8; 20],
 }
@@ -29,21 +30,45 @@ impl Disk {
         Err("Qua thoi gian cho ATA.")
     }
     fn command(self, lba: u64, command: u8) -> Result<(), &'static str> {
-        if lba >= self.sectors || lba >= 0x1000_0000 { return Err("LBA vuot gioi han o dia."); }
+        if lba >= self.sectors { return Err("LBA vuot gioi han o dia."); }
+        // O ho tro LBA48 va LBA >= 2^28 sector duoc lenh EXT (0x27/0x34/0xea);
+        // o LBA28 cu giu nguyen lenh 28 bit (0x20/0x30/0xe7).
+        let ext = self.lba48 && lba >= 0x1000_0000;
+        let cmd = match command {
+            0x20 => 0x27, // READ DMA  -> READ DMA EXT
+            0x30 => 0x34, // WRITE DMA -> WRITE DMA EXT
+            0xe7 => 0xea, // FLUSH CACHE -> FLUSH CACHE EXT
+            c => c,
+        };
         unsafe {
             Port::<u8>::new(self.control()).write(2); // Polling: disable disk IRQs, not CPU interrupts.
-            Port::<u8>::new(self.base() + 6).write(0xe0 | ((self.index & 1) << 4) | ((lba >> 24) as u8 & 15));
         }
         self.delay();
         // A previous failed command may leave ERR set; a new command clears it.
         for _ in 0..1_000_000 {
             if unsafe { Port::<u8>::new(self.base() + 7).read() } & 0x80 == 0 {
                 unsafe {
-                    Port::<u8>::new(self.base() + 2).write(1);
-                    Port::<u8>::new(self.base() + 3).write(lba as u8);
-                    Port::<u8>::new(self.base() + 4).write((lba >> 8) as u8);
-                    Port::<u8>::new(self.base() + 5).write((lba >> 16) as u8);
-                    Port::<u8>::new(self.base() + 7).write(command);
+                    if ext {
+                        // 48-bit LBA (ATA/ATAPI-6): hai lan truyen qua bo ghi lenh.
+                        Port::<u8>::new(self.base() + 6).write(0x40 | ((self.index & 1) << 4));
+                        Port::<u8>::new(self.base() + 1).write(0); // Features
+                        Port::<u8>::new(self.base() + 2).write(1); // Sector count lo (1 sector)
+                        Port::<u8>::new(self.base() + 3).write(lba as u8); // LBA 7:0
+                        Port::<u8>::new(self.base() + 4).write((lba >> 8) as u8); // LBA 15:8
+                        Port::<u8>::new(self.base() + 5).write((lba >> 16) as u8); // LBA 23:16
+                        Port::<u8>::new(self.base() + 2).write(0); // Sector count hi
+                        Port::<u8>::new(self.base() + 3).write((lba >> 24) as u8); // LBA 31:24
+                        Port::<u8>::new(self.base() + 4).write((lba >> 32) as u8); // LBA 39:32
+                        Port::<u8>::new(self.base() + 5).write((lba >> 40) as u8); // LBA 47:40
+                        Port::<u8>::new(self.base() + 6).write(0x40 | ((self.index & 1) << 4));
+                    } else {
+                        Port::<u8>::new(self.base() + 6).write(0xe0 | ((self.index & 1) << 4) | ((lba >> 24) as u8 & 15));
+                        Port::<u8>::new(self.base() + 2).write(1);
+                        Port::<u8>::new(self.base() + 3).write(lba as u8);
+                        Port::<u8>::new(self.base() + 4).write((lba >> 8) as u8);
+                        Port::<u8>::new(self.base() + 5).write((lba >> 16) as u8);
+                    }
+                    Port::<u8>::new(self.base() + 7).write(cmd);
                 }
                 self.delay();
                 return self.wait(true);
@@ -55,7 +80,13 @@ impl Disk {
 }
 
 pub fn identify(index: u8) -> Option<Disk> {
-    let mut disk = Disk { index, sectors: 0, model: [b' '; 40], serial: [b' '; 20] };
+    let mut disk = Disk {
+        index,
+        sectors: 0,
+        lba48: false,
+        model: [b' '; 40],
+        serial: [b' '; 20],
+    };
     let base = disk.base();
     unsafe {
         Port::<u8>::new(disk.control()).write(2);
@@ -74,6 +105,7 @@ pub fn identify(index: u8) -> Option<Disk> {
     if words[106] & 0xc000 == 0x4000 && words[106] & (1 << 12) != 0
         && (words[117] != 256 || words[118] != 0) { return None; }
     disk.sectors = words[60] as u64 | ((words[61] as u64) << 16);
+    disk.lba48 = words[83] & (1 << 10) != 0;
     if words[83] & (1 << 10) != 0 {
         let sectors = (0..4).fold(0u64, |n, i| n | ((words[100 + i] as u64) << (16 * i)));
         if sectors != 0 { disk.sectors = sectors; }

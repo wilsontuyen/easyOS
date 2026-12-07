@@ -150,7 +150,7 @@ fn mbr(d: &mut impl BlockDevice) -> Result<Sector> {
         if a.kind == 0xee {
             return Err("O GPT chua duoc ho tro.");
         }
-        if a.start == 0 || a.sectors == 0 || end(a) > d.sectors() || end(a) > 0x1000_0000 {
+        if a.start == 0 || a.sectors == 0 || end(a) > d.sectors() || end(a) > u64::from(u32::MAX) {
             return Err("Phan vung vuot gioi han o dia.");
         }
         for j in 0..i {
@@ -287,8 +287,9 @@ pub struct Space {
     new_container: bool,
 }
 pub fn free_space(d: &mut impl BlockDevice) -> Result<Space> {
-    if d.sectors() > 0x1000_0000 {
-        return Err("Driver ATA hien tai chi ho tro toi da 128 GiB.");
+    // Chi so va so sector o bang MBR la 32 bit, vung duoc dia chi toi da 2^32 sector (~2 TiB).
+    if d.sectors() > u64::from(u32::MAX) {
+        return Err("O dia qua lon cho bang phan vung MBR (toi da 2 TiB).");
     }
     let b = mbr(d)?;
     let mut high = 2048u64;
@@ -472,7 +473,7 @@ pub fn create(d: &mut impl BlockDevice, mib: u32, code: Code) -> Result<Partitio
 /// Safely reconnects an intact, CRC-verified `EASYVOL1` EBR chain immediately following
 /// the last linked logical volume (e.g. when a tail EBR link was left zeroed).
 pub fn recover_tail(d: &mut impl BlockDevice) -> Result<usize> {
-    if d.sectors() > 0x1000_0000 {
+    if d.sectors() > u64::from(u32::MAX) {
         return Ok(0);
     }
     let mut b = mbr(d)?;

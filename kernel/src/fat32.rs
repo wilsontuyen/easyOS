@@ -125,7 +125,7 @@ impl Volume {
         if start == 0
             || length == 0
             || start as u64 + length as u64 > disk.sectors()
-            || start as u64 + length as u64 > 0x1000_0000
+            || start as u64 + length as u64 > u64::from(u32::MAX)
         {
             return Err("Phan vung vuot gioi han o dia.");
         }

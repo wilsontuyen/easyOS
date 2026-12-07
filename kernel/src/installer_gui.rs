@@ -820,7 +820,7 @@ impl DiskSetup {
         } else {
             let _ = write!(
                 line,
-                "Chua phat hien o cung IDE/SATA (chi ho tro ATA PIO LBA28 va SATA/AHCI)."
+                "Chua phat hien o cung IDE/SATA (ho tro ATA PIO va SATA/AHCI)."
             );
         }
         canvas.draw_text(x + 14, y + 73, line.text(), ink, (0xE2, 0xE8, 0xF0));
