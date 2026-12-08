@@ -1491,6 +1491,8 @@ impl DiskSetup {
                             (crate::theme::ACCENT_MID, "FAT32*")
                         } else if p.existing_fat32 {
                             (crate::theme::TEAL_600, "FAT32")
+                        } else if !p.fs_name.is_empty() {
+                            (crate::theme::BLUE_500, p.fs_name)
                         } else {
                             (crate::theme::CAUTION_DARK, ilt("Khác"))
                         }
@@ -1598,6 +1600,8 @@ impl DiskSetup {
                         line.len = 0;
                         if p.is_fat32_type() || p.existing_fat32 || p.needs_format {
                             let _ = write!(line, "FAT32");
+                        } else if !p.fs_name.is_empty() {
+                            let _ = write!(line, "{}", p.fs_name);
                         } else {
                             let _ = write!(line, "0x{:02X}", p.part_type);
                         }

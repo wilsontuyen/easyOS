@@ -35,6 +35,142 @@ fn put32(b: &mut [u8], o: usize, n: u32) {
     b[o..o + 4].copy_from_slice(&n.to_le_bytes());
 }
 
+/// Nhận diện hệ thống tệp của một phân vùng từ sector khởi động của nó.
+/// Trả về tên rút gọn ("NTFS", "exFAT") nếu khớp chữ ký; None khi không
+/// nhận ra (hiển thị RAW). Chỉ để báo tên chính xác, không đọc được dữ liệu.
+pub fn detect_fs_name(s: &[u8; 512]) -> Option<&'static str> {
+    if s[510..512] != [0x55, 0xaa] {
+        return None;
+    }
+    // NTFS: OEM "NTFS    ". BPB đặc thù của NTFS: bytes/sector = 512,
+    // reserved sectors = 0, không có bảng FAT, tổng sector 16/32-bit đều = 0
+    // (chỉ dùng trường tổng sector 64-bit tại offset 40), media = 0xF8.
+    if &s[3..11] == b"NTFS    "
+        && get16(s, 11) == Some(512)
+        && s[13] != 0
+        && s[16] == 0
+        && s[21] == 0xf8
+        && get16(s, 14) == Some(0)
+        && get16(s, 17) == Some(0)
+        && get16(s, 19) == Some(0)
+        && get16(s, 22) == Some(0)
+        && get32(s, 32) == Some(0)
+        && get32(s, 40) != Some(0)
+    {
+        return Some("NTFS");
+    }
+    // exFAT: OEM "EXFAT   ". Dải 11..63 phải bằng 0; BytesPerSectorShift tại
+    // 96 (2^9 = 512 byte/sector), SectorsPerClusterShift tại 97, số bảng FAT
+    // tại 98 (1 hoặc 2).
+    if &s[3..11] == b"EXFAT   "
+        && s[11..64].iter().all(|&b| b == 0)
+        && s[96] == 9
+        && s[97] != 0
+        && matches!(s[98], 1..=2)
+    {
+        return Some("exFAT");
+    }
+    None
+}
+
+/// Đọc Volume Label của phân vùng NTFS. Nhãn nằm trong attribute
+/// `$VOLUME_NAME` (type 0x70) của bản ghi MFT #3 (`$Volume`), dạng
+/// UTF-16LE. Chỉ đọc, không ghi; trả về nhãn 11 byte ASCII nếu đọc
+/// được, None khi cấu trúc không như kỳ vọng (an toàn, bỏ qua).
+pub fn ntfs_volume_label(d: &mut impl BlockDevice, start: u32) -> Option<[u8; 11]> {
+    let mut bs = [0u8; 512];
+    d.read(start as u64, &mut bs).ok()?;
+    if detect_fs_name(&bs) != Some("NTFS") {
+        return None;
+    }
+    let bytes_per_cluster = bs[13] as u32 * 512;
+    let mft_lcn = i64::from_le_bytes(bs[48..56].try_into().ok()?);
+    let cpr = bs[64] as i8;
+    if mft_lcn <= 0 || cpr == 0 {
+        return None;
+    }
+    // Kích thước bản ghi MFT: cpr > 0 là số cluster; cpr < 0 là 2^(-cpr) byte.
+    let record_bytes: u32 = if cpr > 0 {
+        (cpr as u32).checked_mul(bytes_per_cluster)?
+    } else {
+        1u32 << cpr.unsigned_abs().min(31)
+    };
+    if !(1024..=4096).contains(&record_bytes) {
+        return None;
+    }
+    // Bản ghi $Volume (entry #3), thường căn đầu sector.
+    let byte_base = mft_lcn as u64 * bytes_per_cluster as u64 + 3 * record_bytes as u64;
+    if byte_base % 512 != 0 {
+        return None;
+    }
+    let mut rec = [0u8; 4096];
+    let n_sectors = record_bytes as usize / 512;
+    for i in 0..n_sectors {
+        d.read(byte_base / 512 + i as u64, &mut rec[i * 512..(i + 1) * 512].try_into().ok()?)
+            .ok()?;
+    }
+    if &rec[..4] != b"FILE" {
+        return None;
+    }
+    // Fixup USA: 2 byte cuối mỗi sector 512 bị thay bằng chữ ký, giá trị
+    // thật nằm trong Update Sequence Array ngay sau header.
+    let usa_off = u16::from_le_bytes(rec[4..6].try_into().ok()?) as usize;
+    let usa_count = u16::from_le_bytes(rec[6..8].try_into().ok()?) as usize;
+    if usa_off < 0x28 || usa_count == 0 || usa_off + usa_count * 2 > 512 {
+        return None;
+    }
+    let sig = u16::from_le_bytes(rec[usa_off..usa_off + 2].try_into().ok()?);
+    for i in 1..usa_count {
+        let at = i * 512 - 2;
+        if at + 2 > rec.len() {
+            return None;
+        }
+        let stored = u16::from_le_bytes(rec[usa_off + i * 2..usa_off + i * 2 + 2].try_into().ok()?);
+        if u16::from_le_bytes(rec[at..at + 2].try_into().ok()?) != sig {
+            return None;
+        }
+        rec[at..at + 2].copy_from_slice(&stored.to_le_bytes());
+    }
+    // Duyệt chuỗi attribute tìm $VOLUME_NAME (0x70) resident.
+    let first = u16::from_le_bytes(rec[0x14..0x16].try_into().ok()?) as usize;
+    let used = (u32::from_le_bytes(rec[0x18..0x1C].try_into().ok()?) as usize).min(rec.len());
+    let mut off = first;
+    while off + 16 <= used {
+        let atype = u32::from_le_bytes(rec[off..off + 4].try_into().ok()?);
+        if atype == 0xFFFF_FFFF {
+            break;
+        }
+        let alen = u32::from_le_bytes(rec[off + 4..off + 8].try_into().ok()?) as usize;
+        if alen < 16 || off + alen > used {
+            return None;
+        }
+        if atype == 0x70 && rec[off + 8] == 0 {
+            let clen = u32::from_le_bytes(rec[off + 0x10..off + 0x14].try_into().ok()?) as usize;
+            let coff = u16::from_le_bytes(rec[off + 0x14..off + 0x16].try_into().ok()?) as usize;
+            let end = coff.saturating_add(clen).min(off + alen);
+            let mut label = [b' '; 11];
+            let mut n = 0;
+            for u in rec[coff.min(rec.len())..end.min(rec.len())].chunks_exact(2) {
+                if n >= label.len() {
+                    break;
+                }
+                let c = u16::from_le_bytes([u[0], u[1]]);
+                if c == 0 {
+                    break;
+                }
+                label[n] = if (0x20..0x7F).contains(&c) { c as u8 } else { b'?' };
+                n += 1;
+            }
+            if n == 0 {
+                return None; // Nhãn rỗng: giữ nhãn "NTFS" mặc định của nơi gọi.
+            }
+            return Some(label);
+        }
+        off += alen;
+    }
+    None
+}
+
 fn write_mbr_entry(mbr: &mut [u8; 512], offset: usize, boot: u8, kind: u8, start: u32, sectors: u32) {
     mbr[offset..offset + 16].fill(0);
     if kind == 0 || sectors == 0 {
@@ -191,6 +327,8 @@ pub struct UserPartition {
     pub part_type: u8,
     pub needs_format: bool,
     pub existing_fat32: bool,
+    /// Hệ thống tệp nhận diện được từ boot sector ("NTFS", "exFAT"), rỗng nếu không nhận ra.
+    pub fs_name: &'static str,
     pub label: [u8; 11],
 }
 
@@ -202,6 +340,7 @@ impl UserPartition {
             part_type: 0,
             needs_format: false,
             existing_fat32: false,
+            fs_name: "",
             label: *b"           ",
         }
     }
@@ -386,17 +525,28 @@ impl PartitionPlan {
             }
         }
         let mut existing_fat32 = false;
+        let mut fs_name = "";
         let mut label = *b"RAW PART   ";
-        if disk.read(start as u64, buf).is_ok()
-            && buf[510..512] == [0x55, 0xaa]
-            && &buf[82..90] == b"FAT32   "
-            && get16(buf, 11) == Some(512)
-        {
-            existing_fat32 = true;
-            label.copy_from_slice(&buf[71..82]);
-            for b in &mut label {
-                if !b.is_ascii_graphic() && *b != b' ' {
-                    *b = b' ';
+        if disk.read(start as u64, buf).is_ok() && buf[510..512] == [0x55, 0xaa] {
+            if &buf[82..90] == b"FAT32   " && get16(buf, 11) == Some(512) {
+                existing_fat32 = true;
+                label.copy_from_slice(&buf[71..82]);
+                for b in &mut label {
+                    if !b.is_ascii_graphic() && *b != b' ' {
+                        *b = b' ';
+                    }
+                }
+            } else if let Some(name) = detect_fs_name(buf) {
+                // NTFS/exFAT: nhãn volumen lưu ở nơi khác (NTFS: bản ghi MFT
+                // $Volume, cần đọc thêm), hiển thị tên hệ thống tệp thay cho
+                // RAW PART rồi mới thử đọc nhãn thật.
+                fs_name = name;
+                label = *b"           ";
+                label[..name.len()].copy_from_slice(name.as_bytes());
+                if name == "NTFS" {
+                    if let Some(vol) = ntfs_volume_label(disk, start) {
+                        label = vol;
+                    }
                 }
             }
         }
@@ -411,6 +561,7 @@ impl PartitionPlan {
             part_type,
             needs_format: false,
             existing_fat32,
+            fs_name,
             label,
         };
         self.count += 1;
@@ -604,6 +755,7 @@ impl PartitionPlan {
             part_type: 0x0c,
             needs_format: true,
             existing_fat32: false,
+            fs_name: "",
             label,
         };
         self.count += 1;

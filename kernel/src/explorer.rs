@@ -82,6 +82,8 @@ pub struct PartitionEntry {
     pub part_type: u8,
     pub label: [u8; 11],
     pub existing_fat32: bool,
+    /// Hệ thống tệp nhận diện được từ boot sector ("NTFS", "exFAT"), rỗng nếu không nhận ra.
+    pub fs_name: &'static str,
 }
 
 impl PartitionEntry {
@@ -92,6 +94,7 @@ impl PartitionEntry {
             part_type: 0,
             label: *b"           ",
             existing_fat32: false,
+            fs_name: "",
         }
     }
     pub fn size_mib(&self) -> u32 {
@@ -101,17 +104,21 @@ impl PartitionEntry {
         core::str::from_utf8(&self.label).unwrap_or("").trim()
     }
     pub fn type_text(&self) -> &'static str {
-        match self.part_type {
-            0x0b | 0x0c => "FAT32",
-            0x05 | 0x0f => crate::i18n::tr("Mở rộng"),
-            0x07 => "NTFS / exFAT",
-            0x83 => "Linux",
-            0xef => "EFI",
-            _ => crate::i18n::tr("Khác"),
+        if !self.fs_name.is_empty() {
+            self.fs_name
+        } else {
+            match self.part_type {
+                0x0b | 0x0c => "FAT32",
+                0x05 | 0x0f => crate::i18n::tr("Mở rộng"),
+                0x07 => "NTFS / exFAT",
+                0x83 => "Linux",
+                0xef => "EFI",
+                _ => crate::i18n::tr("Khác"),
+            }
         }
     }
     pub fn status_text(&self) -> &'static str {
-        if self.existing_fat32 {
+        if self.existing_fat32 || !self.fs_name.is_empty() {
             crate::i18n::tr("Đã định dạng")
         } else {
             crate::i18n::tr("Chưa định dạng")
@@ -195,17 +202,31 @@ fn stream_disk_partition_page(
         page.used_sectors = page.used_sectors.saturating_add(p.sectors as u64);
         if page.total >= page_start && page.len < cap {
             let mut existing_fat32 = false;
+            let mut fs_name = "";
             let mut label = *b"RAW PART   ";
             if d.read(p.start as u64, &mut sector).is_ok()
                 && sector[510..512] == [0x55, 0xaa]
-                && &sector[82..90] == b"FAT32   "
-                && u16::from_le_bytes([sector[11], sector[12]]) == 512
             {
-                existing_fat32 = true;
-                label.copy_from_slice(&sector[71..82]);
-                for b in &mut label {
-                    if !b.is_ascii_graphic() && *b != b' ' {
-                        *b = b' ';
+                if &sector[82..90] == b"FAT32   "
+                    && u16::from_le_bytes([sector[11], sector[12]]) == 512
+                {
+                    existing_fat32 = true;
+                    label.copy_from_slice(&sector[71..82]);
+                    for b in &mut label {
+                        if !b.is_ascii_graphic() && *b != b' ' {
+                            *b = b' ';
+                        }
+                    }
+                } else if let Some(name) = crate::install_disk::detect_fs_name(&sector) {
+                    // NTFS/exFAT: hiển thị tên hệ thống tệp thay cho RAW PART,
+                    // NTFS đọc thêm Volume Label từ MFT nếu có.
+                    fs_name = name;
+                    label = *b"           ";
+                    label[..name.len()].copy_from_slice(name.as_bytes());
+                    if name == "NTFS" {
+                        if let Some(vol) = crate::install_disk::ntfs_volume_label(d, p.start) {
+                            label = vol;
+                        }
                     }
                 }
             }
@@ -215,6 +236,7 @@ fn stream_disk_partition_page(
                 part_type: p.kind,
                 label,
                 existing_fat32,
+                fs_name,
             };
             page.len += 1;
         }
@@ -1188,7 +1210,13 @@ fn render_partition_row(
     // Icon phan vung
     let icon_x = x + 14;
     let icon_y = y + 4;
-    let part_color = if part.existing_fat32 { crate::theme::TEAL_600 } else { crate::theme::CAUTION };
+    let part_color = if part.existing_fat32 {
+        crate::theme::TEAL_600
+    } else if !part.fs_name.is_empty() {
+        crate::theme::BLUE_500
+    } else {
+        crate::theme::CAUTION
+    };
     canvas.fill_rect(icon_x, icon_y, 20, 16, part_color);
     canvas.fill_rect(icon_x + 6, icon_y + 4, 8, 8, crate::theme::WHITE);
     canvas.fill_rect(icon_x + 8, icon_y + 12, 4, 2, crate::theme::NEUTRAL_800);
@@ -1250,6 +1278,8 @@ fn render_partition_row(
     let st = part.status_text();
     let st_color = if part.existing_fat32 {
         crate::theme::TEAL_600
+    } else if !part.fs_name.is_empty() {
+        crate::theme::BLUE_500
     } else {
         crate::theme::CRITICAL_DARK
     };
@@ -1451,6 +1481,8 @@ pub fn render_disk_partitions(
                 (crate::theme::TEAL_600, "FAT32")
             } else if p.part_type == 0x0c {
                 (crate::theme::ACCENT_MID, "FAT32*")
+            } else if !p.fs_name.is_empty() {
+                (crate::theme::BLUE_500, p.fs_name)
             } else {
                 (crate::theme::CAUTION_DARK, crate::i18n::tr("Khác"))
             };
@@ -3447,6 +3479,10 @@ impl EasyExplorer {
                                 let p = page.items[offset];
                                 self.status_msg = if p.existing_fat32 {
                                     "Phân vùng FAT32 - Đã định dạng"
+                                } else if p.fs_name == "NTFS" {
+                                    "Phân vùng NTFS - Đã định dạng (Easy OS chưa đọc được NTFS)"
+                                } else if !p.fs_name.is_empty() {
+                                    "Phân vùng exFAT - Đã định dạng (Easy OS chưa đọc được exFAT)"
                                 } else {
                                     "Phân vùng - Chưa định dạng"
                                 };
