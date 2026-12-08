@@ -16,6 +16,7 @@ def main():
     parser.add_argument('--image', type=Path)
     parser.add_argument('--expect-capacity-error', action='store_true')
     parser.add_argument('--vram', type=int, default=35)
+    parser.add_argument('--controller', default='vboxvga', choices=['vboxvga', 'vmsvga'])
     args = parser.parse_args()
     OUT.mkdir(parents=True, exist_ok=True)
     image = args.image or build_image(build_log=OUT/'build.log').parent/'easyos.iso'
@@ -61,12 +62,12 @@ def main():
         assert log().count('[DISPLAY] mo cai dat')>previous, 'Display settings did not open'
 
     try:
-        print('Creating private VBoxVGA VM, VRAM='+str(args.vram)+' MiB',flush=True)
+        print('Creating private {} VM, VRAM={} MiB'.format(args.controller, args.vram),flush=True)
         call('createvm','--name',name,'--ostype','Other_64','--basefolder',OUT,'--register')
         registered = True
         call('modifyvm',name,'--memory','2048','--cpus','4','--firmware','bios',
              '--x86-pae','on','--x86-long-mode','on','--ioapic','on',
-             '--graphicscontroller','vboxvga','--vram',args.vram,'--boot1','dvd',
+             '--graphicscontroller',args.controller,'--vram',args.vram,'--boot1','dvd',
              '--boot2','none','--boot3','none','--boot4','none','--nic1','none',
              '--uart1','0x3f8','4','--uartmode1','file',serial)
         call('storagectl',name,'--name','IDE','--add','ide','--controller','PIIX4')
@@ -83,7 +84,9 @@ def main():
             wait('[DISPLAY] rejected 1920 x 1080')
             print('REPRODUCED: original ISO rejects 1080p on VBoxVGA with ample VRAM',flush=True)
             return
-        wait('[DISPLAY] framebuffer mapped bytes=')
+        # Cả hai controller đều log "[DISPLAY] adapter=" (VBoxVGA DISPI hay VMSVGA
+        # mạo danh VMware SVGA II đều đi qua dòng này).
+        wait('[DISPLAY] adapter=')
         for index,(width,height) in enumerate(modes):
             settings()
             for _ in range(7):key('e0','48','e0','c8')
@@ -94,7 +97,7 @@ def main():
             shot=OUT/f'{args.vram}MiB_{width}x{height}.png'
             call('controlvm',name,'screenshotpng',shot)
             with Image.open(shot) as frame: assert frame.size==(width,height),frame.size
-            print(f'PASS: VBoxVGA physical {width}x{height}',flush=True)
+            print(f'PASS: {args.controller} physical {width}x{height}',flush=True)
         assert '[DISPLAY] rejected' not in log()
     finally:
         if registered:

@@ -6,6 +6,7 @@ mod serial;
 mod rtc;
 mod timestamp;
 mod display;
+mod virtio_gpu;
 mod ramfs;
 mod vfs;
 mod fat32_fs;
@@ -462,9 +463,11 @@ pub fn run_gui(boot_info: &'static mut BootInfo) -> ! {
 
     let fb = boot_info.framebuffer.as_mut().expect("Khong co Framebuffer!");
     let info = display::current_boot_info(fb.info());
-    let vram = fb.buffer_mut();
     // display::init validated and mapped this contiguous VGA aperture at boot.
-    let vram = unsafe { core::slice::from_raw_parts_mut(vram.as_mut_ptr(), display::mapped_len(vram.len())) };
+    // Trên virtio-gpu, canvas_vram trả về backing buffer tĩnh của driver thay vì LFB.
+    let fb_len = fb.buffer().len();
+    let fb_ptr = fb.buffer_mut().as_mut_ptr();
+    let vram = display::canvas_vram(fb_ptr, fb_len);
 
     let back_buf = unsafe { &mut *core::ptr::addr_of_mut!(BACK_BUFFER) };
     let mut canvas = GuiCanvas::new(vram, back_buf, info);
@@ -646,10 +649,14 @@ pub fn run_gui(boot_info: &'static mut BootInfo) -> ! {
                 if let Some((nx, ny, nw, nh)) = tray_rect {
                     canvas.present_rect(nx, ny, nw, nh);
                 }
-                if let Some((ox, oy)) = old_cur {
-                    canvas.present_rect(ox, oy, CURSOR_W, CURSOR_H);
+                if !full_scene {
+                    // Full-scene present đã phủ mọi vùng dưới đây (con trỏ nằm trong
+                    // cảnh vừa copy) — present thêm chỉ là copy + flush trùng lặp.
+                    if let Some((ox, oy)) = old_cur {
+                        canvas.present_rect(ox, oy, CURSOR_W, CURSOR_H);
+                    }
+                    canvas.present_rect(ps2.mouse_x, ps2.mouse_y, CURSOR_W, CURSOR_H);
                 }
-                canvas.present_rect(ps2.mouse_x, ps2.mouse_y, CURSOR_W, CURSOR_H);
             });
             need_window_redraw = false;
             need_input_only_redraw = false;

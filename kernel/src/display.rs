@@ -464,10 +464,19 @@ fn init_vmware(
     true
 }
 
-/// Push an `SVGA_CMD_UPDATE` dirty-rectangle notification when running on VMware SVGA II.
-/// No-op on QEMU std VGA, VirtualBox VBoxVGA, and bare-metal VBE/GOP framebuffers.
+/// Push an `SVGA_CMD_UPDATE` dirty-rectangle notification when running on VMware SVGA II,
+/// or `TRANSFER_TO_HOST_2D` + `RESOURCE_FLUSH` on virtio-gpu.
+/// No-op on QEMU std VGA, VirtualBox VBoxVGA, and bare-metal VBE/GOP framebuffers
+/// (writing the LFB displays immediately there).
 pub fn flush_rect(x: usize, y: usize, w: usize, h: usize) {
-    if w == 0 || h == 0 || VMWARE_FIFO_READY.load(Ordering::Acquire) == 0 {
+    if w == 0 || h == 0 {
+        return;
+    }
+    if crate::virtio_gpu::active() {
+        crate::virtio_gpu::flush_rect(x, y, w, h);
+        return;
+    }
+    if VMWARE_FIFO_READY.load(Ordering::Acquire) == 0 {
         return;
     }
     let io_base = VMWARE_IO_BASE.load(Ordering::Acquire);
@@ -526,10 +535,21 @@ pub fn init(
         return;
     };
     *BOOT_FB.lock() = Some(fb.info());
+    // Lưu ý P2: VirtualBox VMSVGA mạo danh 15AD:0405 (VMware SVGA II) nên nhánh
+    // dưới đây tự bao phủ cả VMSVGA; 80EE:CAFE là thiết bị Guest Service của VBox,
+    // không phải GPU. I/O base của VMSVGA nằm ở 0xd010 (khác VMware Workstation).
     if let Some(vmware_dev) = crate::pci::find(0x15ad, 0x0405) {
         if init_vmware(vmware_dev, fb, mapper) {
             return;
         }
+    }
+    // virtio-gpu (P1): cần ở trước DISPI vì khi QEMU chạy `-vga std -device virtio-gpu-pci`
+    // cả hai đều hiện diện; người dùng thêm virtio là muốn dùng virtio.
+    if crate::virtio_gpu::init(fb, mapper) {
+        if let Some(info) = crate::virtio_gpu::boot_info() {
+            *BOOT_FB.lock() = Some(info);
+        }
+        return;
     }
     if !available() {
         crate::serial_println!(
@@ -582,6 +602,16 @@ pub fn init(
 
 pub fn mapped_len(original: usize) -> usize {
     original.max(MAPPED_LEN.load(Ordering::Acquire))
+}
+
+/// Slice VRAM cho `GuiCanvas`: khi virtio-gpu hoạt động, trả về backing buffer
+/// tĩnh của driver (canvas vẽ vào đây rồi `flush_rect` DMA lên host);
+/// ngược lại trả về LFB của bootloader như cũ.
+pub fn canvas_vram(fb_buffer: *mut u8, fb_len: usize) -> &'static mut [u8] {
+    if let Some(vram) = crate::virtio_gpu::canvas_vram() {
+        return vram;
+    }
+    unsafe { core::slice::from_raw_parts_mut(fb_buffer, mapped_len(fb_len)) }
 }
 
 pub fn current_boot_info(fallback: FrameBufferInfo) -> FrameBufferInfo {
@@ -722,6 +752,9 @@ pub fn set_mode(canvas: &mut GuiCanvas, width: usize, height: usize) -> Result<(
     let vmware_io = VMWARE_IO_BASE.load(Ordering::Acquire);
     if vmware_io != 0 {
         return set_mode_vmware(vmware_io, canvas, width, height);
+    }
+    if crate::virtio_gpu::active() {
+        return crate::virtio_gpu::set_mode(canvas, width, height);
     }
     if !available() {
         // Real PC GPU (Intel/AMD/NVIDIA VBE/GOP without Bochs DISPI ports):

@@ -18,7 +18,7 @@ def main():
     with GuiSession('display_properties_smoke', cdrom=True, extra_args=args) as s:
         assert (s.width,s.height)==(1280,720)
         s.click(68,60);s.click(68,60);s.wait_log('opened id=1')
-        s.key('r');s.wait_log('[EXPLORER] properties IDE 0');s.shot('disk_properties')
+        s.key('r');s.wait_log('[EXPLORER] properties disk 0');s.shot('disk_properties')
         s.key('esc');s.key('backspace')
         s.key('backspace')
         w=s.windows()[1]; x,y=w['x'],w['y']

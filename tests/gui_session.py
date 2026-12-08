@@ -155,11 +155,15 @@ class GuiSession:
         self.button(True, "right")
         self.button(False, "right")
 
-    def shot(self, name):
+    def shot(self, name, device=None):
         time.sleep(0.65)
         self.healthy()
         path = self.out / (name + ".ppm")
-        self.qmp("screendump", filename=str(path))
+        arguments = {"filename": str(path)}
+        if device:
+            # Chụp một console cụ thể (VD: virtio-gpu khi std VGA vẫn là console chính).
+            arguments.update(device=device, head=0)
+        self.qmp("screendump", **arguments)
         with Image.open(path) as image:
             frame = image.convert("RGB")
             frame.save(self.out / (name + ".png"))

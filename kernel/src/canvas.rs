@@ -657,11 +657,20 @@ impl GuiCanvas {
         }
         let bpp = self.info.bytes_per_pixel;
         let stride = self.info.stride;
-
-        for row in y..max_y {
-            let start_byte = (row * stride + x) * bpp;
-            let end_byte = (row * stride + max_x) * bpp;
-            if end_byte <= self.active_len {
+        let first_start = (y * stride + x) * bpp;
+        let last_end = ((max_y - 1) * stride + max_x) * bpp;
+        if last_end > self.active_len {
+            return;
+        }
+        if stride == self.info.width && x == 0 && max_x == self.info.width {
+            // Vùng phủ trọn vẹn từng dòng và stride trùng width → toàn khối liên tục,
+            // copy một lần thay vì lặp từng dòng (chiếm phần lớn chi phí present ở 1080p).
+            self.vram[first_start..last_end]
+                .copy_from_slice(&self.back_buf[first_start..last_end]);
+        } else {
+            for row in y..max_y {
+                let start_byte = (row * stride + x) * bpp;
+                let end_byte = (row * stride + max_x) * bpp;
                 self.vram[start_byte..end_byte]
                     .copy_from_slice(&self.back_buf[start_byte..end_byte]);
             }
