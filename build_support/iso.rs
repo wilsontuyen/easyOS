@@ -150,12 +150,20 @@ pub fn export_versioned(source: &Path, directory: &Path) -> io::Result<PathBuf> 
         .filter_map(|entry| version(&entry.path()))
         .max()
         .unwrap_or((0, 0));
-    let (major, mut minor) = latest;
+    let (mut major, mut minor) = latest;
     let data = fs::read(source)?;
     loop {
-        minor = minor
-            .checked_add(1)
-            .ok_or_else(|| io::Error::other("ISO version overflow"))?;
+        // Đếm minor tới tối đa 99 rồi nhảy sang major mới bắt đầu từ 1 (0.99 → 1.1).
+        if minor >= 99 {
+            major = major
+                .checked_add(1)
+                .ok_or_else(|| io::Error::other("ISO version overflow"))?;
+            minor = 1;
+        } else {
+            minor = minor
+                .checked_add(1)
+                .ok_or_else(|| io::Error::other("ISO version overflow"))?;
+        }
         let path = directory.join(format!("EasyOS v{major}.{minor}.iso"));
         // Reserve a new filename atomically, including concurrent debug/release builds.
         match OpenOptions::new().write(true).create_new(true).open(&path) {
@@ -217,6 +225,26 @@ mod tests {
             fs::read(directory.join("EasyOS.iso")).unwrap(),
             b"legacy image"
         );
+        for entry in fs::read_dir(&directory).unwrap() {
+            fs::remove_file(entry.unwrap().path()).unwrap();
+        }
+        fs::remove_dir(directory).unwrap();
+    }
+
+    #[test]
+    fn version_rolls_over_at_99_to_next_major_minor_one() {
+        let directory = std::env::current_dir()
+            .unwrap()
+            .join("Logs")
+            .join(format!("iso_rollover_{}", std::process::id()));
+        fs::create_dir(&directory).unwrap();
+        let source = directory.join("input.bin");
+        fs::write(&source, b"new image").unwrap();
+        fs::write(directory.join("EasyOS v0.99.iso"), b"old image").unwrap();
+        let first = export_versioned(&source, &directory).unwrap();
+        assert_eq!(first.file_name().unwrap(), "EasyOS v1.1.iso");
+        let second = export_versioned(&source, &directory).unwrap();
+        assert_eq!(second.file_name().unwrap(), "EasyOS v1.2.iso");
         for entry in fs::read_dir(&directory).unwrap() {
             fs::remove_file(entry.unwrap().path()).unwrap();
         }

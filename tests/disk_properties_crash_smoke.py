@@ -31,7 +31,7 @@ def main():
     args = ['-drive', f'file={disk},if=none,id=data,format=raw',
             '-device', 'ide-hd,drive=data,bus=ide.0,unit=0,model=ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCD']
     with GuiSession('disk_properties_fixed', cdrom=True, extra_args=args) as s:
-        s.wait_log('[CRASH] journal ready IDE 0')
+        s.wait_log('[CRASH] journal ready disk 0 partition 2048')
         win = s.windows()[1]
         s.click(win['x'] + 280, win['y'] + 50)
         s.wait_log('[EXPLORER] properties IDE 0')
@@ -69,7 +69,7 @@ def main():
         s.wait_log('[CRASH] recovered:')
         assert 'CRASH-SELF-TEST: deliberate panic' in s.log()
         assert 'Previous fatal error recovered from disk' in s.log()
-        s.key('f10'); s.key('right'); s.key('down'); s.key('ret')
+        s.key('f10'); s.key('right'); s.key('down'); s.key('down'); s.key('ret')
         assert s.windows()[max(s.windows())]['kind'] == 'System Log'
         s.shot('system_log_recovered_crash')
     assert disk.read_bytes() == saved, 'Recovery changed the saved crash or other disk data'

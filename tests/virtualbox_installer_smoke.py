@@ -109,7 +109,7 @@ def main():
 
         # Open Easy OS Setup via System Menu: F10 -> Right -> Down x2 -> Enter
         press("f10")
-        press("right", "down", "down", "enter")
+        press("right", "down", "down", "down", "enter")
         wait_for(lambda: "[SETUP] opened disks=1" in read_log(serial_iso), serial_iso, "VBox Setup did not find VDI")
         shot("01_vbox_setup_initial")
 

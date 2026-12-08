@@ -742,6 +742,41 @@ impl PartitionPlan {
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
+pub enum WipeTarget {
+    /// Xóa sector 0 (MBR / bảng phân vùng và bộ nạp BIOS).
+    Mbr,
+    /// Xóa MBR và sector boot (sector đầu) của mỗi phân vùng đã phát hiện.
+    /// Nhanh, giống quick-format: dữ liệu cũ vẫn còn trong ổ, có thể khôi phục.
+    Quick,
+    /// Ghi 0 vào MỌI sector của ổ đĩa. Dữ liệu không thể khôi phục sau khi chạy xong.
+    WholeDisk,
+}
+
+/// Xóa sector 0 (MBR / bảng phân vùng và bộ nạp BIOS). Dữ liệu phân vùng còn lại
+/// trên ổ nhưng ổ sẽ không thể khởi động cho đến khi tạo bảng phân vùng mới.
+pub fn wipe_mbr(disk: &mut impl BlockDevice) -> Result<(), &'static str> {
+    let mut buf = [0u8; 512];
+    disk.write(0, &buf)?;
+    disk.flush()?;
+    Ok(())
+}
+
+/// Ghi 0 vào MỌI sector của ổ đĩa. Dữ liệu không thể khôi phục sau khi chạy xong.
+pub fn wipe_whole_disk(disk: &mut impl BlockDevice) -> Result<(), &'static str> {
+    let mut buf = [0u8; 512];
+    buf.fill(0);
+    let total = disk.sectors();
+    for s in 0..total {
+        disk.write(s as u64, &buf)?;
+        if s % 128 == 0 {
+            disk.flush()?;
+        }
+    }
+    disk.flush()?;
+    Ok(())
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Phase {
     Invalidate,
     CopyBoot,

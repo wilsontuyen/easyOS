@@ -163,6 +163,8 @@ impl NicBackend {
 
 struct State {
     card: Option<NicBackend>,
+    pci_slot: Option<(u8, u8, u8)>,
+    pci_ids: Option<(u16, u16)>,
     rx: [u8; FRAME_SIZE],
     tx: [u8; FRAME_SIZE],
     xid: u32,
@@ -186,6 +188,8 @@ struct State {
 
 static STATE: Mutex<State> = Mutex::new(State {
     card: None,
+    pci_slot: None,
+    pci_ids: None,
     rx: [0; FRAME_SIZE],
     tx: [0; FRAME_SIZE],
     xid: 0,
@@ -302,6 +306,8 @@ fn activate_backend(item: &PciNetInfo, mut backend: NicBackend, link_up: bool, i
         );
     }
     state.card = Some(backend);
+    state.pci_slot = Some((item.dev.bus, item.dev.slot, item.dev.function));
+    state.pci_ids = Some((item.vendor_id, item.device_id));
     HAS_ADAPTER.store(true, Ordering::Relaxed);
     IS_BOUND.store(link_up, Ordering::Relaxed);
     let tag = if is_fallback { "Fallback" } else { "Selected" };
@@ -540,6 +546,179 @@ pub fn refresh_discovery() {
     state.scan_poll_div = 6;
     state.ticks = 4;
     bump_generation();
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum IpMode {
+    NoAdapter,
+    LinkDown,
+    DhcpAcquiring,
+    DhcpBound,
+}
+
+#[derive(Clone, Copy)]
+pub struct NetworkDiagnostics {
+    pub has_adapter: bool,
+    pub driver: &'static str,
+    pub pci_slot: Option<(u8, u8, u8)>,
+    pub pci_ids: Option<(u16, u16)>,
+    pub mac: [u8; 6],
+    pub link_up: bool,
+    pub mode: IpMode,
+    pub ip: Option<[u8; 4]>,
+    pub mask: Option<[u8; 4]>,
+    pub gateway: Option<[u8; 4]>,
+    pub dhcp_server: Option<[u8; 4]>,
+    pub lease_secs: u32,
+    pub tx_packets: u64,
+    pub rx_packets: u64,
+    pub peer_count: usize,
+    pub scanning: bool,
+}
+
+pub fn diagnostics() -> NetworkDiagnostics {
+    let state = STATE.lock();
+    let Some(backend) = state.card.as_ref() else {
+        return NetworkDiagnostics {
+            has_adapter: false,
+            driver: "",
+            pci_slot: None,
+            pci_ids: None,
+            mac: [0; 6],
+            link_up: false,
+            mode: IpMode::NoAdapter,
+            ip: None,
+            mask: None,
+            gateway: None,
+            dhcp_server: None,
+            lease_secs: 0,
+            tx_packets: 0,
+            rx_packets: 0,
+            peer_count: 0,
+            scanning: false,
+        };
+    };
+    let dev = backend.as_dev();
+    let link_up = dev.is_link_up();
+    let (mode, ip, mask, gateway, dhcp_server, lease_secs) = if !link_up {
+        (IpMode::LinkDown, None, None, None, None, 0)
+    } else if let Some(ip) = state.bound {
+        let srv = state.offered.and_then(|(_, s)| (s != [0; 4]).then_some(s));
+        (
+            IpMode::DhcpBound,
+            Some(ip),
+            Some(state.mask),
+            (state.router != [0; 4]).then_some(state.router),
+            srv,
+            state.lease,
+        )
+    } else {
+        (
+            IpMode::DhcpAcquiring,
+            Some(STATIC_FALLBACK_IP),
+            Some(STATIC_FALLBACK_MASK),
+            Some(STATIC_FALLBACK_GW),
+            None,
+            0,
+        )
+    };
+    NetworkDiagnostics {
+        has_adapter: true,
+        driver: dev.driver_name(),
+        pci_slot: state.pci_slot,
+        pci_ids: state.pci_ids,
+        mac: dev.mac_address(),
+        link_up,
+        mode,
+        ip,
+        mask,
+        gateway,
+        dhcp_server,
+        lease_secs,
+        tx_packets: dev.tx_packets(),
+        rx_packets: dev.rx_packets(),
+        peer_count: state.peer_count,
+        scanning: state.bound.is_some() && state.scan_cursor < 254,
+    }
+}
+
+pub fn renew_dhcp() -> Result<(), &'static str> {
+    {
+        let mut state = STATE.lock();
+        let State {
+            card,
+            tx,
+            xid,
+            offered,
+            bound,
+            lease,
+            ticks,
+            discovery_ticks,
+            scan_cursor,
+            scan_poll_div,
+            peer_count,
+            ..
+        } = &mut *state;
+        let Some(backend) = card.as_mut() else {
+            return Err("Không tìm thấy card mạng PCI.");
+        };
+        let dev = backend.as_dev_mut();
+        if !dev.is_link_up() {
+            return Err("Cáp mạng chưa kết nối (Link DOWN).");
+        }
+        *bound = None;
+        *offered = None;
+        *lease = 0;
+        *peer_count = 0;
+        *xid = xid.wrapping_add(1);
+        *ticks = 0;
+        *discovery_ticks = 30;
+        *scan_cursor = 0;
+        *scan_poll_div = 6;
+        let mac = dev.mac_address();
+        let len = netwire::dhcp_request(tx, mac, *xid, None);
+        if dev.transmit(&tx[..len]).is_err() {
+            *ticks = 4; // Retry on the next poll when the TX ring is available.
+        }
+    }
+    crate::serial_println!("[NET] DHCP renew requested");
+    crate::log::log_info("Network: DHCP renew requested");
+    bump_generation();
+    Ok(())
+}
+
+pub fn request_lan_scan() -> Result<(), &'static str> {
+    {
+        let mut state = STATE.lock();
+        let State {
+            card,
+            tx,
+            bound,
+            ticks,
+            discovery_ticks,
+            scan_cursor,
+            scan_poll_div,
+            ..
+        } = &mut *state;
+        let Some(backend) = card.as_mut() else {
+            return Err("Không tìm thấy card mạng PCI.");
+        };
+        let dev = backend.as_dev_mut();
+        if !dev.is_link_up() {
+            return Err("Cáp mạng chưa kết nối (Link DOWN).");
+        }
+        *discovery_ticks = 30;
+        *scan_cursor = 0;
+        *scan_poll_div = 6;
+        if bound.is_none() {
+            *ticks = 4;
+            let _ = send_arp_probe(dev, tx, STATIC_FALLBACK_IP, STATIC_FALLBACK_GW);
+        }
+    }
+    crate::serial_println!("[NET] LAN scan requested");
+    crate::log::log_info("Network: LAN scan requested");
+    bump_generation();
+    Ok(())
 }
 
 /// Bước 3 & Bước 4: Poll gói tin qua `&mut dyn NetDevice` (log raw frame, ARP + ICMP Ping 10.0.2.15 + DHCP + SMB2).
@@ -844,6 +1023,7 @@ pub fn poll(now: Option<crate::rtc::DateTime>) -> bool {
         arp_probe_sent,
         raw_rx_logged,
         last_link_up,
+        ..
     } = &mut *state;
     let Some(backend) = card else {
         let mut smb = SMB.lock();

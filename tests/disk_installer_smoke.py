@@ -82,7 +82,7 @@ def type_text(s: GuiSession, text: str):
 def open_setup_from_menu(s: GuiSession):
     s.key("f10")
     s.key("right")
-    for _ in range(2):
+    for _ in range(3):
         s.key("down")
     s.key("ret")
     s.wait_log("[SETUP] opened disks=")

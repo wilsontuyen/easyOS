@@ -22,7 +22,8 @@ def main():
         s.point(110, menu_y + 8 + 17)
         system = s.shot("system_submenu")
         assert system.tobytes() != menu.tobytes()
-        s.click(370, menu_y + 8 + 8 + 38 + 17)
+        sub_y = min(menu_y + 8, s.height - 38 - (16 + 6 * 38))
+        s.click(370, sub_y + 8 + 2 * 38 + 17)
         viewer = max(s.windows())
         assert s.windows()[viewer]["kind"] == "System Log"
         s.key("esc")
@@ -76,7 +77,7 @@ def main():
         assert "[POWER] Restart requested" in s.log()
         s.pointer = (s.width // 2, s.height // 2)
         s.shot("restarted_desktop")
-        assert set(s.windows()) == {1}, "Restart kept old GUI state"
+        assert not s.windows(), "Restart kept old GUI state"
         # Choose Shutdown with the mouse, then confirm with the mouse.
         s.click(48, s.height - 16)
         s.click(110, menu_y + 8 + 3 * 38 + 2 * 12 + 17)

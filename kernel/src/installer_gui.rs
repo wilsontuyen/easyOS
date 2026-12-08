@@ -7,9 +7,10 @@ use crate::ahci::DiskSource;
 use crate::block::BlockDevice;
 use crate::canvas::GuiCanvas;
 use crate::install_disk::{
-    Job, PartitionPlan, Phase, RowKind, DEFAULT_BOOT_SECTORS, MAX_ROWS, MIN_FAT32_MIB,
-    SECTORS_PER_MIB,
+    Job, PartitionPlan, Phase, RowKind, WipeTarget, DEFAULT_BOOT_SECTORS, MAX_ROWS,
+    MIN_FAT32_MIB, SECTORS_PER_MIB, wipe_mbr, wipe_whole_disk,
 };
+use crate::installer_lang::{self, confirm_phrase, ilt, ConfirmKind, InstallLang};
 use crate::log::{log_error, log_info};
 use crate::power::Action;
 use crate::ps2::KeyEvent;
@@ -17,6 +18,7 @@ use crate::serial_println;
 
 static INSTALLER_IMAGE: Mutex<Option<&'static [u8]>> = Mutex::new(None);
 static SETUP_COMPLETED_HIDDEN: AtomicBool = AtomicBool::new(false);
+static LANGUAGE_PICKED: AtomicBool = AtomicBool::new(false);
 static mut SETUP_SINGLETON: DiskSetup = DiskSetup::empty();
 
 pub fn open_singleton() {
@@ -24,13 +26,20 @@ pub fn open_singleton() {
         let setup = &mut *core::ptr::addr_of_mut!(SETUP_SINGLETON);
         setup.selected_disk = 0;
         setup.selected_row = 0;
-        setup.mode = Mode::Browse;
         setup.backup_plan = None;
         setup.input_len = 0;
         setup.job = None;
-        setup.rescan_disks();
+        setup.menu = None;
+        setup.menu_hover = None;
+        // Luôn mở bằng bảng chọn ngôn ngữ: đóng rồi mở lại Setup coi như bắt đầu
+        // lại từ đầu. Mặc định tiếng Việt: Enter hay Esc đều vào với tiếng Việt,
+        // muốn tiếng Anh phải bấm nút 2 hoặc phím E/2.
+        setup.mode = Mode::SelectLanguage;
+        setup.hover_lang = None;
+        // Lựa chọn mặc định trên bảng: Tiếng Việt (Enter/Esc đều vào tiếng Việt).
+        setup.lang_sel = true;
         let disk_count = setup.disks.iter().flatten().count();
-        serial_println!("[SETUP] opened disks={}", disk_count);
+        serial_println!("[SETUP] opened disks={} language_picked={}", disk_count, LANGUAGE_PICKED.load(Ordering::Relaxed));
         log_info("Easy OS Setup opened");
     }
 }
@@ -96,8 +105,148 @@ impl Write for Line {
     }
 }
 
+/// Tách dòng đầu tiên của `text` sao cho vừa `max_w` px (ưu tiên cắt tại dấu
+/// cách; nếu một từ dài hơn max_w thì cắt cứng theo biên ký tự).
+/// Trả về (dòng đầu, phần còn lại).
+fn take_line(text: &str, max_w: usize) -> (&str, &str) {
+    if GuiCanvas::text_width(text) <= max_w {
+        return (text, "");
+    }
+    // Ưu tiên ngắt sau dấu phẩy để không cắt giữa một cụm từ (vd "Xóa toàn bộ ổ [X]");
+    // nếu không có dấu phẩy nào vừa thì lùi về ngắt tại dấu cách, rồi cắt cứng.
+    let mut cut_comma = 0usize;
+    let mut cut_space = 0usize;
+    for (i, b) in text.as_bytes().iter().enumerate() {
+        if *b != b' ' || i == 0 {
+            continue;
+        }
+        if GuiCanvas::text_width(&text[..i]) > max_w {
+            break;
+        }
+        if text.as_bytes()[i - 1] == b',' {
+            cut_comma = i + 1;
+        } else {
+            cut_space = i + 1;
+        }
+    }
+    let cut = if cut_comma > 0 { cut_comma } else { cut_space };
+    if cut == 0 {
+        let mut end = text.len();
+        while end > 0
+            && (!text.is_char_boundary(end) || GuiCanvas::text_width(&text[..end]) > max_w)
+        {
+            end -= 1;
+        }
+        return (&text[..end], &text[end..]);
+    }
+    (&text[..cut], &text[cut..])
+}
+
+/// Thao tác trong menu chuột phải của màn hình chính Setup (chế độ Browse).
+#[derive(Clone, Copy, PartialEq)]
+enum MenuAction {
+    New,
+    Delete,
+    Format,
+    Undo,
+    Rescan,
+    WipeMbr,
+    WipeQuick,
+    WipeAll,
+    Install,
+}
+
+/// Bố cục menu: None = vạch kẻ ngăn cách các nhóm thao tác.
+const MENU_ACTIONS: [Option<MenuAction>; 12] = [
+    Some(MenuAction::New),
+    Some(MenuAction::Delete),
+    Some(MenuAction::Format),
+    Some(MenuAction::Undo),
+    None,
+    Some(MenuAction::Rescan),
+    None,
+    Some(MenuAction::WipeMbr),
+    Some(MenuAction::WipeQuick),
+    Some(MenuAction::WipeAll),
+    None,
+    Some(MenuAction::Install),
+];
+
+const MENU_W: usize = 252;
+const MENU_ROW_H: usize = 26;
+const MENU_SEP_H: usize = 10;
+const MENU_PAD: usize = 5;
+
+fn menu_height() -> usize {
+    MENU_ACTIONS
+        .iter()
+        .map(|a| if a.is_some() { MENU_ROW_H } else { MENU_SEP_H })
+        .sum()
+}
+
+/// Tên mục menu (key tiếng Việt, tra bản dịch qua ilt khi vẽ).
+fn menu_label(action: MenuAction) -> &'static str {
+    match action {
+        MenuAction::New => "Tạo mới [N]",
+        MenuAction::Delete => "Xóa [D]",
+        MenuAction::Format => "Định dạng [F]",
+        MenuAction::Undo => "Hoàn tác [R]",
+        MenuAction::Rescan => "Quét lại [S]",
+        MenuAction::WipeMbr => "Xóa MBR [W]",
+        MenuAction::WipeQuick => "Xóa nhanh [Q]",
+        MenuAction::WipeAll => "Xóa toàn bộ ổ [X]",
+        MenuAction::Install => "Cài đặt Easy OS [Enter]",
+    }
+}
+
+/// Index của mục menu tại tọa độ dọc tuyệt đối `my` (menu đặt tại menu_y).
+/// Trả về None nếu trúng vạch kẻ hoặc ngoài vùng menu.
+fn menu_item_at(menu_y: usize, my: usize) -> Option<usize> {
+    let mut y = menu_y + MENU_PAD;
+    for (i, a) in MENU_ACTIONS.iter().enumerate() {
+        let h = if a.is_some() { MENU_ROW_H } else { MENU_SEP_H };
+        if (y..y + h).contains(&my) {
+            return a.is_some().then_some(i);
+        }
+        y += h;
+    }
+    None
+}
+
+/// Dòng hướng dẫn phím tắt — trạng thái "hạ cánh" hiển thị sau khi đã chọn
+/// ngôn ngữ xong (dịch theo ngôn ngữ installer hiện tại).
+fn shortcut_guide() -> &'static str {
+    ilt("Chọn phân vùng hoặc Vùng trống, chuột phải để Tạo mới, Xóa, Định dạng, Xóa MBR, Xóa nhanh, Xóa toàn bộ ổ. Cài đặt [Enter].")
+}
+
+/// Chia `text` thành tối đa `out.len()` dòng, mỗi dòng vừa `max_w` px.
+/// Nếu vẫn còn chữ sau dòng cuối, phần thừa được ghép vào dòng cuối
+/// (caller vẽ bằng draw_text_clipped để không tràn). Trả về số dòng đã dùng.
+fn wrap_lines<'a>(text: &'a str, max_w: usize, out: &mut [&'a str]) -> usize {
+    for slot in out.iter_mut() {
+        *slot = "";
+    }
+    let mut rest = text;
+    let mut n = 0;
+    while !rest.is_empty() && n < out.len() {
+        let (line, next) = take_line(rest, max_w);
+        out[n] = line;
+        n += 1;
+        if next.is_empty() {
+            break;
+        }
+        if n == out.len() {
+            out[n - 1] = next;
+        } else {
+            rest = next;
+        }
+    }
+    n
+}
+
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Mode {
+    SelectLanguage,
     Browse,
     CreateSize {
         start: u32,
@@ -107,6 +256,16 @@ enum Mode {
     },
     ConfirmErase {
         target_part: usize,
+    },
+    ConfirmWipe {
+        target: WipeTarget,
+    },
+    Wiping {
+        target: WipeTarget,
+        sector: u64,
+        total: u64,
+        targets: [u64; 32],
+        target_count: usize,
     },
     Installing,
     Done,
@@ -131,6 +290,14 @@ pub struct DiskSetup {
     input_len: usize,
     status: &'static str,
     job: Option<Job>,
+    /// Nút ngôn ngữ đang được rê chuột trong dialog SelectLanguage: Some(true) = nút 1, Some(false) = nút 2.
+    hover_lang: Option<bool>,
+    /// Ngôn ngữ đang chọn bằng bàn phím/mũi tên trong dialog: true = Tiếng Việt (mặc định), false = English.
+    lang_sel: bool,
+    /// Menu chuột phải đang mở (chế độ Browse): tọa độ tuyệt đối góc trên trái.
+    menu: Option<(usize, usize)>,
+    /// Mục menu đang được rê chuột: index trong MENU_ACTIONS.
+    menu_hover: Option<usize>,
 }
 
 impl DiskSetup {
@@ -145,13 +312,34 @@ impl DiskSetup {
             backup_plan: None,
             input: [0; 16],
             input_len: 0,
-            status: "Chọn phân vùng hoặc Vùng trống để Tạo mới [N], Xóa [D], Định dạng [F], Cài đặt [Enter].",
+            status: "Chọn phân vùng hoặc Vùng trống, chuột phải để Tạo mới, Xóa, Định dạng, Xóa MBR, Xóa nhanh, Xóa toàn bộ ổ. Cài đặt [Enter].",
             job: None,
+            hover_lang: None,
+            lang_sel: true,
+            menu: None,
+            menu_hover: None,
         }
     }
 
     pub fn is_busy(&self) -> bool {
-        matches!(self.mode, Mode::Installing)
+        matches!(self.mode, Mode::Installing | Mode::Wiping { .. })
+    }
+
+    /// Áp dụng ngôn ngữ cho installer và hệ thống, rồi vào màn hình chính
+    /// (`english` = true: English, false: Tiếng Việt).
+    fn apply_language(&mut self, english: bool) {
+        let (install_lang, system_lang) = if english {
+            (InstallLang::English, crate::i18n::Language::English)
+        } else {
+            (InstallLang::Vietnamese, crate::i18n::Language::Vietnamese)
+        };
+        installer_lang::set_lang(install_lang);
+        crate::i18n::set_language(system_lang);
+        LANGUAGE_PICKED.store(true, Ordering::Relaxed);
+        self.mode = Mode::Browse;
+        self.hover_lang = None;
+        self.rescan_disks();
+        self.status = shortcut_guide();
     }
 
     fn current_disk(&self) -> Option<DiskSource> {
@@ -175,7 +363,7 @@ impl DiskSetup {
             self.plan = PartitionPlan::empty();
             self.plan_error = Some("Không tìm thấy ổ IDE/SATA được hỗ trợ.");
             self.selected_row = 0;
-            self.status = "Không phát hiện ổ cứng IDE/SATA. Nhấn [S] để quét lại.";
+            self.status = ilt("Không phát hiện ổ cứng IDE/SATA. Nhấn [S] để quét lại.");
             return;
         };
         let img_len = installer_image().map(|b| b.len());
@@ -189,7 +377,7 @@ impl DiskSetup {
                 }; MAX_ROWS];
                 let count = self.plan.rows(&mut rows);
                 self.selected_row = if count > 1 { 1 } else { 0 };
-                self.status = "Sẵn sàng. Mọi thay đổi chỉ lưu nháp cho đến khi xác nhận XOA BO.";
+                self.status = shortcut_guide();
                 serial_println!(
                     "[SETUP] disk={} model={} sectors={} parts={} boot_installed={}",
                     disk.index(),
@@ -266,12 +454,12 @@ impl DiskSetup {
             return;
         }
         let RowKind::Unallocated { start, sectors } = rows[self.selected_row] else {
-            self.status = "Hãy chọn dòng 'Vùng trống (Chưa phân bổ)' để tạo phân vùng mới.";
+            self.status = ilt("Hãy chọn dòng 'Vùng trống (Chưa phân bổ)' để tạo phân vùng mới.");
             return;
         };
         let max_mib = self.plan.max_new_mib(start, sectors);
         if max_mib < MIN_FAT32_MIB {
-            self.status = "Vùng trống nhỏ hơn 36 MiB hoặc đã đạt tối đa 32 phân vùng.";
+            self.status = ilt("Vùng trống nhỏ hơn 36 MiB hoặc đã đạt tối đa 32 phân vùng.");
             return;
         }
         let mut line = Line::new();
@@ -286,7 +474,7 @@ impl DiskSetup {
             max_mib,
             replace_on_type: true,
         };
-        self.status = "Nhập dung lượng MiB và nhấn Enter để tạo phân vùng FAT32.";
+        self.status = ilt("Nhập dung lượng MiB và nhấn Enter để tạo phân vùng FAT32.");
     }
 
     fn confirm_create_dialog(&mut self) {
@@ -295,7 +483,7 @@ impl DiskSetup {
         };
         let text = core::str::from_utf8(&self.input[..self.input_len]).unwrap_or("");
         let Ok(size_mib) = text.trim().parse::<u32>() else {
-            self.status = "Dung lượng nhập vào không hợp lệ.";
+            self.status = ilt("Dung lượng nhập vào không hợp lệ.");
             return;
         };
         match self.plan.create_partition(start, sectors, size_mib) {
@@ -320,7 +508,7 @@ impl DiskSetup {
                     p.sectors,
                     p.size_mib()
                 );
-                self.status = "Đã tạo phân vùng FAT32 mới (chưa ghi xuống ổ cho đến khi Cài đặt).";
+                self.status = ilt("Đã tạo phân vùng FAT32 mới (chưa ghi xuống ổ cho đến khi Cài đặt).");
             }
             Err(err) => {
                 self.status = err;
@@ -338,7 +526,7 @@ impl DiskSetup {
             return;
         }
         let RowKind::Partition { index } = rows[self.selected_row] else {
-            self.status = "Chỉ có thể Xóa một phân vùng đang chọn.";
+            self.status = ilt("Chỉ có thể Xóa một phân vùng đang chọn.");
             return;
         };
         let deleted_lba = self.plan.partitions[index].start;
@@ -356,7 +544,7 @@ impl DiskSetup {
                 } else {
                     self.clamp_selection();
                 }
-                self.status = "Đã xóa phân vùng thành vùng trống (chưa ghi xuống ổ).";
+                self.status = ilt("Đã xóa phân vùng thành vùng trống (chưa ghi xuống ổ).");
             }
             Err(err) => self.status = err,
         }
@@ -372,13 +560,13 @@ impl DiskSetup {
             return;
         }
         let RowKind::Partition { index } = rows[self.selected_row] else {
-            self.status = "Hãy chọn một phân vùng để đánh dấu Định dạng FAT32.";
+            self.status = ilt("Hãy chọn một phân vùng để đánh dấu Định dạng FAT32.");
             return;
         };
         match self.plan.format_partition(index) {
             Ok(()) => {
                 serial_println!("[SETUP] format_marked part={}", index);
-                self.status = "Đã đánh dấu định dạng nhanh FAT32 cho phân vùng.";
+                self.status = ilt("Đã đánh dấu định dạng nhanh FAT32 cho phân vùng.");
             }
             Err(err) => self.status = err,
         }
@@ -386,7 +574,7 @@ impl DiskSetup {
 
     fn begin_confirm_install(&mut self) {
         if installer_image().is_none() {
-            self.status = "Hệ thống đang chạy từ ổ cứng. Hãy khởi động từ ISO để cài đặt.";
+            self.status = ilt("Hệ thống đang chạy từ ổ cứng. Hãy khởi động từ ISO để cài đặt.");
             return;
         }
         let mut rows = [RowKind::BootReserved {
@@ -398,6 +586,10 @@ impl DiskSetup {
             return;
         }
         let selected = rows[self.selected_row];
+        let RowKind::Partition { index: target_part } = selected else {
+            self.status = ilt("Hãy chọn một phân vùng để cài đặt.");
+            return;
+        };
         self.backup_plan = Some(self.plan);
         match self.plan.prepare_install(selected) {
             Ok(target_part) => {
@@ -415,10 +607,19 @@ impl DiskSetup {
                 {
                     self.selected_row = pos;
                 }
+                // Phân vùng vừa tạo mới (chưa từng có dữ liệu) → cài luôn, không cần xác nhận XOA BO.
+                // Phân vùng đã có dữ liệu (existing_fat32) → yêu cầu gõ XOA BO trước khi ghi đè.
+                if !self.plan.partitions[target_part].existing_fat32 {
+                    self.backup_plan = None;
+                    self.input.fill(0);
+                    self.input_len = 0;
+                    self.start_install_now(target_part);
+                    return;
+                }
                 self.input.fill(0);
                 self.input_len = 0;
                 self.mode = Mode::ConfirmErase { target_part };
-                self.status = "Kiểm tra kỹ thông tin và gõ XOA BO để bắt đầu ghi xuống ổ đĩa.";
+                self.status = ilt("Kiểm tra kỹ thông tin và gõ XOA BO để bắt đầu ghi xuống ổ đĩa.");
                 if let Some(disk) = self.current_disk() {
                     serial_println!(
                         "[SETUP] confirm target_disk={} target_part={}",
@@ -436,32 +637,14 @@ impl DiskSetup {
         }
     }
 
-    fn cancel_confirm(&mut self) {
-        if let Some(prev) = self.backup_plan.take() {
-            self.plan = prev;
-            self.clamp_selection();
-        }
-        self.mode = Mode::Browse;
-        self.input_len = 0;
-        self.status = "Đã hủy xác nhận. Không có byte nào bị ghi xuống ổ đĩa.";
-        serial_println!("[SETUP] canceled");
-    }
-
-    fn start_install_job(&mut self) {
-        let Mode::ConfirmErase { target_part } = self.mode else {
-            return;
-        };
-        let typed = core::str::from_utf8(&self.input[..self.input_len]).unwrap_or("");
-        if typed != "XOA BO" {
-            self.status = "Bạn phải gõ đúng cụm từ XOA BO để xác nhận.";
-            return;
-        }
+    /// Bắt đầu ghi cài đặt ngay lập tức (dùng khi phân vùng đích vừa tạo mới, không mất dữ liệu).
+    fn start_install_now(&mut self, target_part: usize) {
         let Some(image) = installer_image() else {
-            self.status = "Không tìm thấy payload cài đặt ESSETUP1.";
+            self.status = ilt("Không tìm thấy payload cài đặt ESSETUP1.");
             return;
         };
         let Some(disk) = self.current_disk() else {
-            self.status = "Ổ đĩa đã ngắt kết nối.";
+            self.status = ilt("Ổ đĩa đã ngắt kết nối.");
             return;
         };
         match Job::new(image, self.plan, target_part) {
@@ -476,7 +659,7 @@ impl DiskSetup {
                 self.backup_plan = None;
                 self.job = Some(job);
                 self.mode = Mode::Installing;
-                self.status = "Đang cài đặt Easy OS... Vui lòng không tắt máy.";
+                self.status = ilt("Đang cài đặt Easy OS... Vui lòng không tắt máy.");
             }
             Err(err) => {
                 self.status = err;
@@ -484,14 +667,148 @@ impl DiskSetup {
         }
     }
 
+    fn cancel_confirm(&mut self) {
+        if let Some(prev) = self.backup_plan.take() {
+            self.plan = prev;
+            self.clamp_selection();
+        }
+        self.mode = Mode::Browse;
+        self.input_len = 0;
+        self.status = ilt("Đã hủy xác nhận. Không có byte nào bị ghi xuống ổ đĩa.");
+        serial_println!("[SETUP] canceled");
+    }
+
+    fn confirm_wipe(&mut self, target: WipeTarget) {
+        if self.is_busy() {
+            return;
+        }
+        let Some(disk) = self.current_disk() else {
+            self.status = ilt("Không tìm thấy ổ đĩa.");
+            return;
+        };
+        let mib = disk.sectors() / SECTORS_PER_MIB as u64;
+        self.backup_plan = Some(self.plan);
+        self.mode = Mode::ConfirmWipe { target };
+        self.input.fill(0);
+        self.input_len = 0;
+        match target {
+            WipeTarget::Mbr => {
+                self.status = ilt("XÓA MBR: xóa sector 0 (bảng phân vùng + bộ nạp BIOS). Dữ liệu phân vùng còn lại nhưng ổ không khởi động. Gõ XOA MBR để xác nhận.");
+                serial_println!("[SETUP] confirm wipe_mbr disk={} {} MiB", disk.index(), mib);
+            }
+            WipeTarget::Quick => {
+                self.status = ilt("XÓA NHANH: xóa MBR và sector boot của mỗi phân vùng. Dữ liệu cũ vẫn còn trong ổ (có thể khôi phục). Gõ XOA NHANH để xác nhận.");
+                serial_println!("[SETUP] confirm wipe_quick disk={} {} MiB", disk.index(), mib);
+            }
+            WipeTarget::WholeDisk => {
+                self.status = ilt("XÓA TOÀN BỘ Ổ: ghi 0 vào mọi sector. KHÔNG thể khôi phục dữ liệu. Gõ XOA TAT CA để xác nhận.");
+                serial_println!("[SETUP] confirm wipe_whole_disk disk={} {} MiB", disk.index(), mib);
+            }
+        }
+    }
+
+    fn start_wipe(&mut self) {
+        let Mode::ConfirmWipe { target } = self.mode else {
+            return;
+        };
+        let typed = core::str::from_utf8(&self.input[..self.input_len]).unwrap_or("");
+        let required = match target {
+            WipeTarget::Mbr => confirm_phrase(ConfirmKind::Install),
+            WipeTarget::Quick => confirm_phrase(ConfirmKind::QuickWipe),
+            WipeTarget::WholeDisk => confirm_phrase(ConfirmKind::WipeAll),
+        };
+        if typed != required {
+            self.status = ilt("Bạn phải gõ đúng cụm từ xác nhận.");
+            return;
+        }
+        let Some(disk) = self.current_disk() else {
+            self.status = "Ổ đĩa đã ngắt kết nối.";
+            return;
+        };
+        self.backup_plan = None;
+        self.input_len = 0;
+        match target {
+            WipeTarget::Mbr => {
+                self.mode = Mode::Wiping {
+                    target,
+                    sector: 0,
+                    total: 1,
+                    targets: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                    target_count: 1,
+                };
+                self.status = ilt("Đang xóa MBR / bộ nạp BIOS...");
+                serial_println!("[SETUP] wipe started disk={} target={:?} total=1", disk.index(), target);
+            }
+            WipeTarget::Quick => {
+                let mut targets = [0u64; 32];
+                targets[0] = 0; // MBR
+                let mut count = 1usize;
+                for i in 0..self.plan.count {
+                    if count >= targets.len() {
+                        break;
+                    }
+                    targets[count] = self.plan.partitions[i].start as u64;
+                    count += 1;
+                }
+                self.mode = Mode::Wiping {
+                    target,
+                    sector: 0,
+                    total: count as u64,
+                    targets,
+                    target_count: count,
+                };
+                self.status = ilt("Đang xóa MBR và sector boot của các phân vùng...");
+                serial_println!(
+                    "[SETUP] wipe started disk={} target={:?} total={}",
+                    disk.index(),
+                    target,
+                    count
+                );
+            }
+            WipeTarget::WholeDisk => {
+                let total = disk.sectors();
+                self.mode = Mode::Wiping {
+                    target,
+                    sector: 0,
+                    total,
+                    targets: [0; 32],
+                    target_count: 0,
+                };
+                self.status = ilt("Đang xóa toàn bộ ổ đĩa...");
+                serial_println!(
+                    "[SETUP] wipe started disk={} target={:?} total={}",
+                    disk.index(),
+                    target,
+                    total
+                );
+            }
+        }
+    }
+
+    fn start_install_job(&mut self) {
+        let Mode::ConfirmErase { target_part } = self.mode else {
+            return;
+        };
+        let typed = core::str::from_utf8(&self.input[..self.input_len]).unwrap_or("");
+        if typed != confirm_phrase(ConfirmKind::Install) {
+            self.status = ilt("Bạn phải gõ đúng cụm từ xác nhận.");
+            return;
+        }
+        self.start_install_now(target_part);
+    }
+
     pub fn poll(&mut self) -> bool {
-        if self.mode != Mode::Installing {
-            return false;
+        match self.mode {
+            Mode::Installing => {}
+            Mode::Wiping { .. } => return self.poll_wipe(),
+            Mode::SelectLanguage => return false,
+            _ => return false,
         }
         let Some(mut disk) = self.current_disk() else {
             self.job = None;
             self.mode = Mode::Browse;
-            self.status = "Lỗi: Không truy cập được ổ đĩa đích.";
+            self.status = ilt("Lỗi: Không truy cập được ổ đĩa đích.");
             log_error("Setup I/O lost target disk");
             return true;
         };
@@ -509,7 +826,7 @@ impl DiskSetup {
                     self.plan = job.plan;
                     self.job = None;
                     self.mode = Mode::Done;
-                    self.status = "Cài đặt thành công! Hãy tháo đĩa ISO và khởi động lại.";
+                    self.status = ilt("Cài đặt thành công! Hãy tháo đĩa ISO và khởi động lại.");
                     serial_println!(
                         "[SETUP] install complete disk={} target_part={} parts={}",
                         disk.index(),
@@ -531,9 +848,104 @@ impl DiskSetup {
         }
     }
 
+    /// Xóa ổ đĩa tăng dần: ghi từng sector (Quick/Mbr) hoặc 1024 sector (WholeDisk) mỗi lần poll(), không treo GUI.
+    fn poll_wipe(&mut self) -> bool {
+        let (target, mut sector, total, targets, target_count) = match self.mode {
+            Mode::Wiping {
+                target,
+                sector,
+                total,
+                targets,
+                target_count,
+            } => (target, sector, total, targets, target_count),
+            _ => return true,
+        };
+        let Some(mut disk) = self.current_disk() else {
+            self.mode = Mode::Browse;
+            self.status = ilt("Lỗi: Không truy cập được ổ đĩa đích.");
+            log_error("Wipe I/O lost target disk");
+            return true;
+        };
+        let mut buf = [0u8; 512];
+        let mut io_err = false;
+
+        // Quick/Mbr: xóa từng sector theo danh sách targets (ít sector, xong ngay).
+        // WholeDisk: xóa 1024 sector/lần theo LBA trực tiếp.
+        if target_count > 0 {
+            if sector < target_count as u64 {
+                let lba = targets[sector as usize];
+                if disk.write(lba, &buf).is_err() {
+                    io_err = true;
+                }
+                sector += 1;
+            }
+        } else {
+            let end = sector.saturating_add(1024).min(total);
+            while sector < end {
+                if disk.write(sector as u64, &buf).is_err() {
+                    io_err = true;
+                    break;
+                }
+                sector += 1;
+            }
+            if sector % 1024 == 0 || sector >= total {
+                let _ = disk.flush();
+            }
+        }
+
+        if io_err {
+            self.mode = Mode::Browse;
+            self.status = ilt("Lỗi ghi ổ đĩa khi xóa.");
+            return true;
+        }
+        if sector >= total {
+            self.mode = Mode::Browse;
+            match target {
+                WipeTarget::Mbr => self.status = ilt("Đã xóa MBR / bộ nạp BIOS (sector 0)."),
+                WipeTarget::Quick => self.status = ilt("Đã xóa MBR và sector boot của các phân vùng (xóa nhanh)."),
+                WipeTarget::WholeDisk => self.status = ilt("Đã xóa toàn bộ ổ đĩa (mọi sector = 0)."),
+            }
+            self.reload_selected_disk();
+            serial_println!("[SETUP] wipe complete target={:?}", target);
+            return true;
+        }
+        self.mode = Mode::Wiping {
+            target,
+            sector,
+            total,
+            targets,
+            target_count,
+        };
+        true
+    }
+
     pub fn handle_key(&mut self, key: KeyEvent, h: usize) -> SetupOutcome {
         match self.mode {
-            Mode::Installing => SetupOutcome::Continue,
+            Mode::SelectLanguage => {
+                match key {
+                    // Mũi tên trái/phải: chuyển qua lại giữa ngôn ngữ 1 và 2
+                    // (chỉ đổi lựa chọn, chưa áp dụng — Enter mới xác nhận).
+                    KeyEvent::Left | KeyEvent::Right => {
+                        self.lang_sel = !self.lang_sel;
+                    }
+                    // Enter xác nhận ngôn ngữ đang chọn; mặc định là Tiếng Việt
+                    // nên Enter ngay từ đầu cũng vào tiếng Việt.
+                    KeyEvent::Enter => self.apply_language(!self.lang_sel),
+                    KeyEvent::Char('1') | KeyEvent::Char('V') | KeyEvent::Char('v') => {
+                        self.lang_sel = true;
+                        self.apply_language(false);
+                    }
+                    KeyEvent::Char('2') | KeyEvent::Char('E') | KeyEvent::Char('e') => {
+                        self.lang_sel = false;
+                        self.apply_language(true);
+                    }
+                    // Esc luôn dùng mặc định tiếng Việt, bất kể đang chọn gì.
+                    KeyEvent::Esc => self.apply_language(false),
+                    _ => {}
+                }
+                SetupOutcome::Continue
+            }
+            Mode::Installing | Mode::Wiping { .. } => SetupOutcome::Continue,
             Mode::Done => match key {
                 KeyEvent::Enter => {
                     SETUP_COMPLETED_HIDDEN.store(true, Ordering::Relaxed);
@@ -609,7 +1021,41 @@ impl DiskSetup {
                 }
                 SetupOutcome::Continue
             }
+            Mode::ConfirmWipe { .. } => {
+                match key {
+                    KeyEvent::Esc => {
+                        if let Some(prev) = self.backup_plan.take() {
+                            self.plan = prev;
+                        }
+                        self.mode = Mode::Browse;
+                        self.input_len = 0;
+                        self.status = "Đã hủy xóa ổ. Không có byte nào bị ghi xuống ổ đĩa.";
+                        serial_println!("[SETUP] canceled wipe");
+                    }
+                    KeyEvent::Enter => self.start_wipe(),
+                    KeyEvent::Backspace => {
+                        if self.input_len > 0 {
+                            self.input_len -= 1;
+                        }
+                    }
+                    KeyEvent::Char(ch) if ch.is_ascii_alphabetic() || ch == ' ' => {
+                        if self.input_len < 12 {
+                            self.input[self.input_len] = ch.to_ascii_uppercase() as u8;
+                            self.input_len += 1;
+                        }
+                    }
+                    _ => {}
+                }
+                SetupOutcome::Continue
+            }
             Mode::Browse => {
+                // Esc khi menu chuột phải đang mở: chỉ đóng menu, giữ cửa sổ.
+                if matches!(key, KeyEvent::Esc) && self.menu.take().is_some() {
+                    self.menu_hover = None;
+                    return SetupOutcome::Continue;
+                }
+                self.menu = None;
+                self.menu_hover = None;
                 let mut rows = [RowKind::BootReserved {
                     installed: false,
                     sectors: DEFAULT_BOOT_SECTORS,
@@ -651,6 +1097,15 @@ impl DiskSetup {
                     }
                     KeyEvent::Char('f') | KeyEvent::Char('F') => self.format_selected(),
                     KeyEvent::Char('r') | KeyEvent::Char('R') => self.reload_selected_disk(),
+                    KeyEvent::Char('w') | KeyEvent::Char('W') => {
+                        self.confirm_wipe(WipeTarget::Mbr)
+                    }
+                    KeyEvent::Char('q') | KeyEvent::Char('Q') => {
+                        self.confirm_wipe(WipeTarget::Quick)
+                    }
+                    KeyEvent::Char('x') | KeyEvent::Char('X') => {
+                        self.confirm_wipe(WipeTarget::WholeDisk)
+                    }
                     KeyEvent::Enter | KeyEvent::Char('i') | KeyEvent::Char('I') => {
                         self.begin_confirm_install()
                     }
@@ -673,10 +1128,54 @@ impl DiskSetup {
         if mx < x || my < y || mx >= x + w || my >= y + h {
             return SetupOutcome::Continue;
         }
+
+        // Menu chuột phải đang mở: click vào mục thì thực thi, click ra ngoài thì đóng.
+        if let Some((mx0, my0)) = self.menu {
+            self.menu = None;
+            self.menu_hover = None;
+            if mx >= mx0
+                && mx < mx0 + MENU_W
+                && my >= my0
+                && my < my0 + menu_height()
+            {
+                if let Some(i) = menu_item_at(my0, my) {
+                    if let Some(action) = MENU_ACTIONS[i] {
+                        if self.menu_enabled(action) {
+                            self.run_menu_action(action);
+                        }
+                    }
+                }
+            }
+            return SetupOutcome::Continue;
+        }
         let (rx, ry) = (mx - x, my - y);
 
         match self.mode {
-            Mode::Installing => return SetupOutcome::Continue,
+            Mode::SelectLanguage => {
+                // Dialog chọn ngôn ngữ: hai nút dưới dạng (dx+20, dy+96, w=250) và (dx+290, dy+96, w=250), cao 28.
+                // mx, my là tọa độ toàn màn hình; dx, dy cũng là tọa độ toàn màn hình vì x, y là toạ độ cửa sổ.
+                let (dw, dh) = (560, 200);
+                let (dx, dy) = (x + (w - dw) / 2, y + (h - dh) / 2);
+                let btn_y_top = dy + 96;
+                let btn_y_bottom = btn_y_top + 28;
+                if (btn_y_top..btn_y_bottom).contains(&my) {
+                    if (dx + 20..dx + 270).contains(&mx) {
+                        // Nút 1: Tiếng Việt
+                        self.lang_sel = true;
+                        self.apply_language(false);
+                        return SetupOutcome::Continue;
+                    } else if (dx + 290..dx + 540).contains(&mx) {
+                        // Nút 2: English
+                        self.lang_sel = false;
+                        self.apply_language(true);
+                        return SetupOutcome::Continue;
+                    }
+                }
+                SetupOutcome::Continue
+            }
+            Mode::Installing | Mode::Wiping { .. } => {
+                return SetupOutcome::Continue;
+            }
             Mode::Done => {
                 let (dx, dy) = ((w.saturating_sub(480)) / 2, (h.saturating_sub(216)) / 2);
                 if (dy + 158..dy + 190).contains(&ry) {
@@ -704,7 +1203,7 @@ impl DiskSetup {
                 return SetupOutcome::Continue;
             }
             Mode::ConfirmErase { .. } => {
-                let (dx, dy) = ((w.saturating_sub(500)) / 2, (h.saturating_sub(248)) / 2);
+                let (dx, dy) = ((w.saturating_sub(520)) / 2, (h.saturating_sub(248)) / 2);
                 if (dy + 196..dy + 228).contains(&ry) {
                     if (dx + 20..dx + 226).contains(&rx) {
                         self.cancel_confirm();
@@ -714,8 +1213,24 @@ impl DiskSetup {
                 }
                 return SetupOutcome::Continue;
             }
-            Mode::Browse => {}
-        }
+            Mode::ConfirmWipe { .. } => {
+                let (dx, dy) = ((w.saturating_sub(560)) / 2, (h.saturating_sub(248)) / 2);
+                if (dy + 196..dy + 228).contains(&ry) {
+                    if (dx + 20..dx + 220).contains(&rx) {
+                        if let Some(prev) = self.backup_plan.take() {
+                            self.plan = prev;
+                        }
+                        self.mode = Mode::Browse;
+                        self.input_len = 0;
+                        self.status = "Đã hủy xóa ổ. Không có byte nào bị ghi xuống ổ đĩa.";
+                    } else if (dx + 250..dx + 540).contains(&rx) {
+                        self.start_wipe();
+                    }
+                }
+                return SetupOutcome::Continue;
+            }
+            Mode::Browse => SetupOutcome::Continue,
+        };
 
         // Top disk bar controls: [< O truoc] [O tiep >] [Quet lai [S]]
         if (42..68).contains(&ry) {
@@ -749,23 +1264,116 @@ impl DiskSetup {
             return SetupOutcome::Continue;
         }
 
-        // Action toolbar buttons at y + h - 78 .. y + h - 50
+        // Action toolbar: chỉ còn nút Cài đặt chính; các thao tác khác nằm trong
+        // menu chuột phải.
         let btn_top = h.saturating_sub(78);
-        if (btn_top..btn_top + 28).contains(&ry) {
-            if (14..136).contains(&rx) {
-                self.open_create_dialog();
-            } else if (144..242).contains(&rx) {
-                self.delete_selected();
-            } else if (250..374).contains(&rx) {
-                self.format_selected();
-            } else if (382..498).contains(&rx) {
-                self.reload_selected_disk();
-            } else if (w.saturating_sub(226)..w.saturating_sub(14)).contains(&rx) {
-                self.begin_confirm_install();
-            }
+        if (btn_top..btn_top + 28).contains(&ry)
+            && (w.saturating_sub(226)..w.saturating_sub(14)).contains(&rx)
+        {
+            self.begin_confirm_install();
         }
 
         SetupOutcome::Continue
+    }
+
+    /// Mục menu có thể thực thi với dòng đang chọn hiện tại không?
+    fn menu_enabled(&self, action: MenuAction) -> bool {
+        let mut rows = [RowKind::BootReserved {
+            installed: false,
+            sectors: DEFAULT_BOOT_SECTORS,
+        }; MAX_ROWS];
+        let len = self.fill_rows(&mut rows);
+        let sel = if self.selected_row < len {
+            Some(rows[self.selected_row])
+        } else {
+            None
+        };
+        match action {
+            MenuAction::New => {
+                matches!(sel, Some(RowKind::Unallocated { start, sectors })
+                    if self.plan.max_new_mib(start, sectors) >= MIN_FAT32_MIB)
+            }
+            MenuAction::Delete => matches!(sel, Some(RowKind::Partition { .. })),
+            MenuAction::Format => {
+                matches!(sel, Some(RowKind::Partition { index })
+                    if self.plan.partitions[index].start >= self.plan.boot_sectors)
+            }
+            MenuAction::Undo | MenuAction::Rescan => self.current_disk().is_some(),
+            MenuAction::WipeMbr | MenuAction::WipeQuick | MenuAction::WipeAll => {
+                self.current_disk().is_some()
+            }
+            MenuAction::Install => {
+                installer_image().is_some()
+                    && !self.plan.has_boot_conflict()
+                    && (matches!(sel, Some(RowKind::Unallocated { start, sectors })
+                        if self.plan.max_new_mib(start, sectors) >= MIN_FAT32_MIB)
+                        || matches!(sel, Some(RowKind::Partition { index })
+                            if self.plan.partitions[index].start >= self.plan.boot_sectors))
+            }
+        }
+    }
+
+    fn run_menu_action(&mut self, action: MenuAction) {
+        match action {
+            MenuAction::New => self.open_create_dialog(),
+            MenuAction::Delete => self.delete_selected(),
+            MenuAction::Format => self.format_selected(),
+            MenuAction::Undo => self.reload_selected_disk(),
+            MenuAction::Rescan => self.rescan_disks(),
+            MenuAction::WipeMbr => self.confirm_wipe(WipeTarget::Mbr),
+            MenuAction::WipeQuick => self.confirm_wipe(WipeTarget::Quick),
+            MenuAction::WipeAll => self.confirm_wipe(WipeTarget::WholeDisk),
+            MenuAction::Install => self.begin_confirm_install(),
+        }
+    }
+
+    /// Chuột phải trên cửa sổ Setup: mở menu thao tác tại con trỏ (chỉ chế độ Browse).
+    pub fn handle_right_click(&mut self, mx: usize, my: usize, x: usize, y: usize, w: usize, h: usize) {
+        self.menu_hover = None;
+        if mx < x || my < y || mx >= x + w || my >= y + h || !matches!(self.mode, Mode::Browse) {
+            self.menu = None;
+            return;
+        }
+        let mh = menu_height();
+        let mx0 = mx.min(x + w.saturating_sub(MENU_W + 8)).max(x + 4);
+        let my0 = my.min(y + h.saturating_sub(mh + 8)).max(y + 4);
+        self.menu = Some((mx0, my0));
+    }
+
+    /// Cập nhật trạng thái rê chuột: mục menu chuột phải, hoặc hai nút ngôn ngữ
+    /// trong dialog SelectLanguage.
+    pub fn handle_hover(&mut self, mx: usize, my: usize, x: usize, y: usize, w: usize, h: usize) {
+        if let Some((mx0, my0)) = self.menu {
+            self.menu_hover = if mx >= mx0
+                && mx < mx0 + MENU_W
+                && my >= my0
+                && my < my0 + menu_height()
+            {
+                menu_item_at(my0, my)
+            } else {
+                None
+            };
+            return;
+        }
+        if !matches!(self.mode, Mode::SelectLanguage) {
+            return;
+        }
+        let (dw, dh) = (560, 200);
+        let (dx, dy) = (x + (w - dw) / 2, y + (h - dh) / 2);
+        let btn_y_top = dy + 96;
+        let btn_y_bottom = btn_y_top + 28;
+        let new_hover = if (btn_y_top..btn_y_bottom).contains(&my) {
+            if (dx + 20..dx + 270).contains(&mx) {
+                Some(true)
+            } else if (dx + 290..dx + 540).contains(&mx) {
+                Some(false)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        self.hover_lang = new_hover;
     }
 
     pub fn render(&self, canvas: &mut GuiCanvas, x: usize, y: usize, w: usize, h: usize) {
@@ -779,15 +1387,15 @@ impl DiskSetup {
 
         // Top disk bar
         canvas.fill_rect(x + 2, y + 34, w - 4, 66, crate::theme::NEUTRAL_200);
-        Self::draw_btn(canvas, x + 14, y + 42, 82, crate::i18n::tr("< Ổ trước"), true, false);
-        Self::draw_btn(canvas, x + 102, y + 42, 82, crate::i18n::tr("Ổ tiếp >"), true, false);
-        Self::draw_btn(canvas, x + 192, y + 42, 116, crate::i18n::tr("Quét lại [S]"), true, false);
+        Self::draw_btn(canvas, x + 14, y + 42, 82, ilt("< Ổ trước"), true, false);
+        Self::draw_btn(canvas, x + 102, y + 42, 82, ilt("Ổ tiếp >"), true, false);
+        Self::draw_btn(canvas, x + 192, y + 42, 116, ilt("Quét lại [S]"), true, false);
 
         let has_iso = installer_image().is_some();
         let (badge_bg, badge_txt) = if has_iso {
-            (crate::theme::SUCCESS, crate::i18n::tr("ISO CÀI ĐẶT: SẴN SÀNG"))
+            (crate::theme::SUCCESS, ilt("ISO CÀI ĐẶT: SẴN SÀNG"))
         } else {
-            (crate::theme::NEUTRAL_600, crate::i18n::tr("CHẾ ĐỘ XEM (Ổ CỨNG)"))
+            (crate::theme::NEUTRAL_600, ilt("CHẾ ĐỘ XEM (Ổ CỨNG)"))
         };
         let badge_w = 216;
         canvas.fill_rect(x + w - badge_w - 14, y + 42, badge_w, 24, badge_bg);
@@ -874,20 +1482,20 @@ impl DiskSetup {
                     continue;
                 }
                 let (seg_color, short_lbl) = match rows[i] {
-                    RowKind::BootReserved { .. } => (crate::theme::ACCENT_DEEP, crate::i18n::tr("Khởi động")),
+                    RowKind::BootReserved { .. } => (crate::theme::ACCENT_DEEP, ilt("Khởi động")),
                     RowKind::Partition { index } => {
                         let p = &self.plan.partitions[index];
                         if p.start < self.plan.boot_sectors {
-                            (crate::theme::CRITICAL, crate::i18n::tr("Xung đột"))
+                            (crate::theme::CRITICAL, ilt("Xung đột"))
                         } else if p.needs_format {
                             (crate::theme::ACCENT_MID, "FAT32*")
                         } else if p.existing_fat32 {
                             (crate::theme::TEAL_600, "FAT32")
                         } else {
-                            (crate::theme::CAUTION_DARK, crate::i18n::tr("Khác"))
+                            (crate::theme::CAUTION_DARK, ilt("Khác"))
                         }
                     }
-                    RowKind::Unallocated { .. } => (crate::theme::NEUTRAL_500, crate::i18n::tr("Trống")),
+                    RowKind::Unallocated { .. } => (crate::theme::NEUTRAL_500, ilt("Trống")),
                 };
                 canvas.fill_rect(cur_px, bar_y + 1, seg_w, bar_h - 2, seg_color);
                 if i == self.selected_row {
@@ -913,34 +1521,34 @@ impl DiskSetup {
         canvas.draw_text(
             tbl_x + 12,
             tbl_y + 6,
-            crate::i18n::tr("Bạn muốn cài Easy OS ở đâu?"),
+            ilt("Bạn muốn cài Easy OS ở đâu?"),
             ink,
             crate::theme::NEUTRAL_200,
         );
         canvas.draw_text(
             tbl_x + tbl_w - 330,
             tbl_y + 6,
-            crate::i18n::tr("Định dạng"),
+            ilt("Định dạng"),
             ink,
             crate::theme::NEUTRAL_200,
         );
         canvas.draw_text(
             tbl_x + tbl_w - 226,
             tbl_y + 6,
-            crate::i18n::tr("Dung lượng"),
+            ilt("Dung lượng"),
             ink,
             crate::theme::NEUTRAL_200,
         );
         canvas.draw_text(
             tbl_x + tbl_w - 122,
             tbl_y + 6,
-            crate::i18n::tr("Trạng thái"),
+            ilt("Trạng thái"),
             ink,
             crate::theme::NEUTRAL_200,
         );
 
         if let Some(err) = self.plan_error {
-            canvas.draw_text(tbl_x + 16, tbl_y + 44, crate::i18n::tr(err), crate::theme::CRITICAL_DARK, white);
+            canvas.draw_text(tbl_x + 16, tbl_y + 44, ilt(err), crate::theme::CRITICAL_DARK, white);
         } else {
             let start = Self::page_start(self.selected_row, max_vis);
             for i in start..row_count.min(start + max_vis) {
@@ -960,7 +1568,7 @@ impl DiskSetup {
                         canvas.draw_text(
                             tbl_x + 12,
                             ry + 5,
-                            crate::i18n::tr("Vùng khởi động BIOS (Hệ thống)"),
+                            ilt("Vùng khởi động BIOS (Hệ thống)"),
                             fg,
                             row_bg,
                         );
@@ -971,7 +1579,7 @@ impl DiskSetup {
                         canvas.draw_text(
                             tbl_x + tbl_w - 122,
                             ry + 5,
-                            if installed { crate::i18n::tr("Đã có bộ nạp") } else { crate::i18n::tr("Dành riêng") },
+                            if installed { ilt("Đã có bộ nạp") } else { ilt("Dành riêng") },
                             sub_fg,
                             row_bg,
                         );
@@ -1000,13 +1608,13 @@ impl DiskSetup {
                         canvas.draw_text(tbl_x + tbl_w - 226, ry + 5, line.text(), fg, row_bg);
 
                         let st = if p.start < self.plan.boot_sectors {
-                            crate::i18n::tr("Cần Xóa [D]")
+                            ilt("Cần Xóa [D]")
                         } else if p.needs_format {
-                            crate::i18n::tr("Sẽ định dạng")
+                            ilt("Sẽ định dạng")
                         } else if p.existing_fat32 {
-                            crate::i18n::tr("Giữ dữ liệu")
+                            ilt("Giữ dữ liệu")
                         } else {
-                            crate::i18n::tr("Chưa định dạng")
+                            ilt("Chưa định dạng")
                         };
                         canvas.draw_text(tbl_x + tbl_w - 122, ry + 5, st, sub_fg, row_bg);
                     }
@@ -1014,15 +1622,15 @@ impl DiskSetup {
                         canvas.draw_text(
                             tbl_x + 12,
                             ry + 5,
-                            crate::i18n::tr("Vùng trống chưa phân bổ"),
+                            ilt("Vùng trống chưa phân bổ"),
                             fg,
                             row_bg,
                         );
-                        canvas.draw_text(tbl_x + tbl_w - 330, ry + 5, crate::i18n::tr("Trống"), sub_fg, row_bg);
+                        canvas.draw_text(tbl_x + tbl_w - 330, ry + 5, ilt("Trống"), sub_fg, row_bg);
                         line.len = 0;
                         let _ = write!(line, "{} MiB", sectors / SECTORS_PER_MIB);
                         canvas.draw_text(tbl_x + tbl_w - 226, ry + 5, line.text(), fg, row_bg);
-                        canvas.draw_text(tbl_x + tbl_w - 122, ry + 5, crate::i18n::tr("Sẵn sàng"), sub_fg, row_bg);
+                        canvas.draw_text(tbl_x + tbl_w - 122, ry + 5, ilt("Sẵn sàng"), sub_fg, row_bg);
                     }
                 }
             }
@@ -1038,7 +1646,6 @@ impl DiskSetup {
             sel,
             Some(RowKind::Unallocated { start, sectors }) if self.plan.max_new_mib(start, sectors) >= MIN_FAT32_MIB
         );
-        let can_del = matches!(sel, Some(RowKind::Partition { .. }));
         let can_fmt = matches!(
             sel,
             Some(RowKind::Partition { index }) if self.plan.partitions[index].start >= self.plan.boot_sectors
@@ -1048,32 +1655,45 @@ impl DiskSetup {
             && (can_new || can_fmt);
 
         let btn_y = y + h.saturating_sub(78);
-        Self::draw_btn(canvas, x + 14, btn_y, 122, crate::i18n::tr("+ Tạo mới [N]"), can_new, false);
-        Self::draw_btn(canvas, x + 144, btn_y, 98, crate::i18n::tr("Xóa [D]"), can_del, false);
-        Self::draw_btn(canvas, x + 250, btn_y, 124, crate::i18n::tr("Định dạng [F]"), can_fmt, false);
-        Self::draw_btn(
-            canvas,
-            x + 382,
-            btn_y,
-            116,
-            crate::i18n::tr("Hoàn tác [R]"),
-            self.current_disk().is_some(),
-            false,
-        );
         Self::draw_btn(
             canvas,
             x + w.saturating_sub(226),
             btn_y,
             212,
-            crate::i18n::tr("Cài đặt Easy OS [Enter]"),
+            ilt("Cài đặt Easy OS [Enter]"),
             can_install,
             true,
         );
 
-        // Status bar
+        // Status bar (wrap tối đa 2 dòng trong thanh cao 34px).
+        // Khi đang chọn ngôn ngữ: không hiện hướng dẫn phím tắt, chỉ hiện gợi ý
+        // theo nút ngôn ngữ đang được rê chuột.
         let status_y = y + h.saturating_sub(36);
         canvas.fill_rect(x + 2, status_y, w - 4, 34, crate::theme::NEUTRAL_200);
-        canvas.draw_text(x + 14, status_y + 9, crate::i18n::tr(self.status), ink, crate::theme::NEUTRAL_200);
+        let status_text = if self.mode == Mode::SelectLanguage {
+            match self.hover_lang {
+                Some(true) => "Chọn ngôn ngữ giao diện Cài đặt là tiếng Việt",
+                Some(false) => "Set the installer interface language to English",
+                None => "",
+            }
+        } else {
+            ilt(self.status)
+        };
+        let status_w = w.saturating_sub(28);
+        let mut slines = ["", ""];
+        if wrap_lines(status_text, status_w, &mut slines) > 1 {
+            canvas.draw_text(x + 14, status_y + 1, slines[0], ink, crate::theme::NEUTRAL_200);
+            canvas.draw_text_clipped(
+                x + 14,
+                status_y + 17,
+                slines[1],
+                ink,
+                crate::theme::NEUTRAL_200,
+                status_w,
+            );
+        } else {
+            canvas.draw_text(x + 14, status_y + 9, slines[0], ink, crate::theme::NEUTRAL_200);
+        }
 
         // Modal overlays
         match self.mode {
@@ -1090,7 +1710,7 @@ impl DiskSetup {
                     white,
                     white,
                     crate::theme::ACCENT,
-                    crate::i18n::tr("Tạo phân vùng FAT32 mới"),
+                    ilt("Tạo phân vùng FAT32 mới"),
                     false,
                 );
                 let mut hint = Line::new();
@@ -1111,11 +1731,11 @@ impl DiskSetup {
                     crate::theme::ACCENT,
                     crate::theme::NEUTRAL_50,
                 );
-                Self::draw_btn(canvas, dx + 20, dy + 136, 180, crate::i18n::tr("Hủy [Esc]"), true, false);
-                Self::draw_btn(canvas, dx + 220, dy + 136, 200, crate::i18n::tr("Áp dụng [Enter]"), true, true);
+                Self::draw_btn(canvas, dx + 20, dy + 136, 180, ilt("Hủy [Esc]"), true, false);
+                Self::draw_btn(canvas, dx + 220, dy + 136, 200, ilt("Áp dụng [Enter]"), true, true);
             }
             Mode::ConfirmErase { target_part } => {
-                let (dw, dh) = (500, 248);
+                let (dw, dh) = (520, 248);
                 let (dx, dy) = (x + (w - dw) / 2, y + (h - dh) / 2);
                 canvas.draw_dialog_card(
                     dx,
@@ -1126,7 +1746,7 @@ impl DiskSetup {
                     white,
                     white,
                     crate::theme::CRITICAL,
-                    crate::i18n::tr("XÁC NHẬN GHI VÀ ĐỊNH DẠNG FAT32"),
+                    ilt("XÁC NHẬN GHI VÀ ĐỊNH DẠNG FAT32"),
                     false,
                 );
 
@@ -1140,7 +1760,7 @@ impl DiskSetup {
                         disk.sectors() / SECTORS_PER_MIB as u64
                     );
                 }
-                canvas.draw_text(dx + 16, dy + 46, line1.text(), ink, white);
+                canvas.draw_text_clipped(dx + 16, dy + 46, line1.text(), ink, white, dw - 32);
 
                 let fmt_count = self.plan.partitions[..self.plan.count]
                     .iter()
@@ -1156,11 +1776,11 @@ impl DiskSetup {
                     fmt_count,
                     keep_count
                 );
-                canvas.draw_text(dx + 16, dy + 72, line2.text(), muted, white);
+                canvas.draw_text_clipped(dx + 16, dy + 72, line2.text(), muted, white, dw - 32);
                 canvas.draw_text(
                     dx + 16,
                     dy + 98,
-                    crate::i18n::tr("Gõ chính xác cụm từ XOA BO để xác nhận ghi xuống ổ đĩa:"),
+                    ilt("Gõ chính xác cụm từ XOA BO để xác nhận ghi xuống ổ đĩa:"),
                     crate::theme::CRITICAL_DARK,
                     white,
                 );
@@ -1177,16 +1797,194 @@ impl DiskSetup {
                     crate::theme::CRITICAL_BG,
                 );
 
-                Self::draw_btn(canvas, dx + 20, dy + 196, 206, crate::i18n::tr("Hủy bỏ [Esc]"), true, false);
+                Self::draw_btn(canvas, dx + 20, dy + 196, 206, ilt("Hủy bỏ [Esc]"), true, false);
                 Self::draw_btn(
                     canvas,
                     dx + 246,
                     dy + 196,
                     234,
-                    crate::i18n::tr("Xác nhận Cài đặt [Enter]"),
-                    typed == "XOA BO",
+                    ilt("Xác nhận Cài đặt [Enter]"),
+                    typed == confirm_phrase(ConfirmKind::Install),
                     true,
                 );
+            }
+            Mode::ConfirmWipe { target } => {
+                let (dw, dh) = (560, 248);
+                let (dx, dy) = (x + (w - dw) / 2, y + (h - dh) / 2);
+                let (title, hint, required) = match target {
+                    WipeTarget::Mbr => (
+                        ilt("XÓA MBR / BỘ NẬP BIOS"),
+                        ilt("Sector 0 (bảng phân vùng + bộ nạp BIOS) sẽ bị xóa. Dữ liệu phân vùng còn lại nhưng ổ sẽ không khởi động cho đến khi tạo bảng mới."),
+                        confirm_phrase(ConfirmKind::Install),
+                    ),
+                    WipeTarget::Quick => (
+                        ilt("XÓA NHANH (QUICK WIPE)"),
+                        ilt("Xóa MBR và sector boot (sector đầu) của mỗi phân vùng. Dữ liệu cũ VẪN CÒN trong ổ, có thể khôi phục bằng công cụ chuyên dụng. Nhanh, không đợi hàng giờ."),
+                        confirm_phrase(ConfirmKind::QuickWipe),
+                    ),
+                    WipeTarget::WholeDisk => (
+                        ilt("XÓA TOÀN BỘ Ổ ĐĨA"),
+                        ilt("MỌI sector trên ổ sẽ được ghi 0. DỮ LIỆU KHÔNG THỂ KHÔI PHỤC."),
+                        confirm_phrase(ConfirmKind::WipeAll),
+                    ),
+                };
+                canvas.draw_dialog_card(
+                    dx,
+                    dy,
+                    dw,
+                    dh,
+                    crate::theme::CRITICAL_DARK,
+                    white,
+                    white,
+                    crate::theme::CRITICAL,
+                    title,
+                    false,
+                );
+
+                let mut line1 = Line::new();
+                if let Some(disk) = self.current_disk() {
+                    let _ = crate::tr_write!(
+                        line1,
+                        "Ổ đích: Ổ đĩa #{} - {} ({} MiB)",
+                        disk.index(),
+                        disk.model_text(),
+                        disk.sectors() / SECTORS_PER_MIB as u64
+                    );
+                }
+                canvas.draw_text_clipped(dx + 16, dy + 46, line1.text(), ink, white, dw - 32);
+
+                let mut hint_lines = ["", "", ""];
+                let hn = wrap_lines(hint, dw - 32, &mut hint_lines);
+                for (i, hl) in hint_lines[..hn].iter().enumerate() {
+                    canvas.draw_text_clipped(dx + 16, dy + 56 + i * 16, hl, muted, white, dw - 32);
+                }
+
+                canvas.draw_text(
+                    dx + 16,
+                    dy + 108,
+                    ilt("Gõ chính xác cụm từ dưới đây để xác nhận:"),
+                    crate::theme::CRITICAL_DARK,
+                    white,
+                );
+                canvas.draw_text(dx + 16, dy + 126, required, crate::theme::CRITICAL, white);
+
+                canvas.fill_round_rect(dx + 16, dy + 142, dw - 32, 36, crate::theme::RADIUS_CONTROL, crate::theme::CRITICAL_BG);
+                canvas.stroke_round_rect(dx + 16, dy + 142, dw - 32, 36, crate::theme::RADIUS_CONTROL, crate::theme::CRITICAL);
+                let typed = core::str::from_utf8(&self.input[..self.input_len]).unwrap_or("");
+                canvas.draw_text(dx + 28, dy + 152, typed, ink, crate::theme::CRITICAL_BG);
+                canvas.draw_text(
+                    dx + 28 + GuiCanvas::text_width(typed),
+                    dy + 152,
+                    "_",
+                    crate::theme::CRITICAL,
+                    crate::theme::CRITICAL_BG,
+                );
+
+                Self::draw_btn(canvas, dx + 20, dy + 196, 220, ilt("Hủy bỏ [Esc]"), true, false);
+                Self::draw_btn(
+                    canvas,
+                    dx + 250,
+                    dy + 196,
+                    290,
+                    ilt("Xác nhận xóa [Enter]"),
+                    typed == required,
+                    true,
+                );
+            }
+            Mode::SelectLanguage => {
+                let (dw, dh) = (560, 200);
+                let (dx, dy) = (x + (w - dw) / 2, y + (h - dh) / 2);
+                canvas.draw_dialog_card(
+                    dx,
+                    dy,
+                    dw,
+                    dh,
+                    crate::theme::ACCENT_STRONG,
+                    white,
+                    white,
+                    crate::theme::ACCENT,
+                    ilt("Chọn ngôn ngữ giao diện"),
+                    false,
+                );
+                canvas.draw_text(
+                    dx + 16,
+                    dy + 56,
+                    ilt("Chọn ngôn ngữ trước khi cài đặt Easy OS:"),
+                    ink,
+                    white,
+                );
+                let hover1 = self.hover_lang == Some(true);
+                let hover2 = self.hover_lang == Some(false);
+                // Nút của ngôn ngữ đang chọn (mũi tên trái/phải) vẽ kiểu nút chính;
+                // nút đang rê chuột cũng nhấp nổi để xem trước.
+                Self::draw_btn(
+                    canvas,
+                    dx + 20,
+                    dy + 96,
+                    250,
+                    ilt("1. Tiếng Việt"),
+                    true,
+                    hover1 || self.lang_sel,
+                );
+                Self::draw_btn(
+                    canvas,
+                    dx + 290,
+                    dy + 96,
+                    250,
+                    ilt("2. English"),
+                    true,
+                    hover2 || !self.lang_sel,
+                );
+                canvas.draw_text(
+                    dx + 16,
+                    dy + 140,
+                    ilt("Mũi tên trái/phải để chọn, [Enter] tiếp tục, [Esc] dùng Tiếng Việt."),
+                    muted,
+                    white,
+                );
+            }
+            Mode::Wiping { target, sector, total, .. } => {
+                let (dw, dh) = (480, 190);
+                let (dx, dy) = (x + (w - dw) / 2, y + (h - dh) / 2);
+                let title = match target {
+                    WipeTarget::Mbr => ilt("Đang xóa MBR / bộ nạp BIOS..."),
+                    WipeTarget::Quick => ilt("Đang xóa nhanh..."),
+                    WipeTarget::WholeDisk => ilt("Đang xóa toàn bộ ổ đĩa..."),
+                };
+                canvas.draw_dialog_card(
+                    dx,
+                    dy,
+                    dw,
+                    dh,
+                    crate::theme::CRITICAL_DARK,
+                    white,
+                    white,
+                    crate::theme::CRITICAL,
+                    title,
+                    false,
+                );
+                let pct = if total == 0 { 0 } else { (sector * 100 / total) as usize };
+                let label = match target {
+                    WipeTarget::Mbr => ilt("Đang xóa sector 0 (MBR)..."),
+                    WipeTarget::Quick => ilt("Đang xóa MBR và sector boot của các phân vùng..."),
+                    WipeTarget::WholeDisk => ilt("Đang ghi 0 vào mọi sector..."),
+                };
+                canvas.draw_text(dx + 20, dy + 56, label, ink, white);
+                canvas.fill_round_rect(dx + 20, dy + 94, dw - 40, 28, crate::theme::RADIUS_CONTROL, crate::theme::NEUTRAL_200);
+                canvas.stroke_round_rect(dx + 20, dy + 94, dw - 40, 28, crate::theme::RADIUS_CONTROL, crate::theme::NEUTRAL_400);
+                let fill_w = ((dw - 44) * pct) / 100;
+                if fill_w > 0 {
+                    canvas.fill_round_rect(dx + 22, dy + 96, fill_w, 24, 3, crate::theme::CRITICAL);
+                }
+                let mut pct_line = Line::new();
+                let _ = crate::tr_write!(
+                    pct_line,
+                    "Tiến độ: {}%  ({} / {} sector)",
+                    pct,
+                    sector,
+                    total
+                );
+                canvas.draw_text(dx + 20, dy + 136, pct_line.text(), muted, white);
             }
             Mode::Installing => {
                 let (dw, dh) = (480, 190);
@@ -1200,14 +1998,14 @@ impl DiskSetup {
                     white,
                     white,
                     crate::theme::ACCENT,
-                    crate::i18n::tr("Đang cài đặt Easy OS..."),
+                    ilt("Đang cài đặt Easy OS..."),
                     false,
                 );
                 let (pct, label) = self
                     .job
                     .as_ref()
-                    .map_or((0, crate::i18n::tr("Đang chuẩn bị...")), |j| (j.percent(), j.label()));
-                canvas.draw_text(dx + 20, dy + 56, crate::i18n::tr(label), ink, white);
+                    .map_or((0, ilt("Đang chuẩn bị...")), |j| (j.percent(), j.label()));
+                canvas.draw_text(dx + 20, dy + 56, ilt(label), ink, white);
                 canvas.fill_round_rect(dx + 20, dy + 94, dw - 40, 28, crate::theme::RADIUS_CONTROL, crate::theme::NEUTRAL_200);
                 canvas.stroke_round_rect(dx + 20, dy + 94, dw - 40, 28, crate::theme::RADIUS_CONTROL, crate::theme::NEUTRAL_400);
                 let fill_w = ((dw - 44) * pct) / 100;
@@ -1230,27 +2028,27 @@ impl DiskSetup {
                     white,
                     white,
                     crate::theme::SUCCESS,
-                    crate::i18n::tr("CÀI ĐẶT EASY OS THÀNH CÔNG!"),
+                    ilt("CÀI ĐẶT EASY OS THÀNH CÔNG!"),
                     false,
                 );
                 canvas.draw_text(
                     dx + 20,
                     dy + 52,
-                    crate::i18n::tr("Bộ nạp khởi động BIOS và các phân vùng FAT32 đã được"),
+                    ilt("Bộ nạp khởi động BIOS và các phân vùng FAT32 đã được"),
                     ink,
                     white,
                 );
                 canvas.draw_text(
                     dx + 20,
                     dy + 76,
-                    crate::i18n::tr("ghi và kiểm tra thành công trên ổ đĩa."),
+                    ilt("ghi và kiểm tra thành công trên ổ đĩa."),
                     ink,
                     white,
                 );
                 canvas.draw_text(
                     dx + 20,
                     dy + 110,
-                    crate::i18n::tr("Lưu ý: Tháo đĩa ISO trước khi khởi động từ ổ cứng."),
+                    ilt("Lưu ý: Tháo đĩa ISO trước khi khởi động từ ổ cứng."),
                     crate::theme::CAUTION_DEEP,
                     white,
                 );
@@ -1259,7 +2057,7 @@ impl DiskSetup {
                     dx + 20,
                     dy + 158,
                     204,
-                    crate::i18n::tr("Hoàn tất & Đóng [Esc]"),
+                    ilt("Hoàn tất & Đóng [Esc]"),
                     true,
                     false,
                 );
@@ -1268,10 +2066,48 @@ impl DiskSetup {
                     dx + 246,
                     dy + 158,
                     214,
-                    crate::i18n::tr("Khởi động lại ngay [Enter]"),
+                    ilt("Khởi động lại ngay [Enter]"),
                     true,
                     true,
                 );
+            }
+        }
+
+        // Menu chuột phải (vẽ sau cùng để nằm trên mọi overlay; chỉ có ở chế độ Browse).
+        if let (Some((mx0, my0)), true) = (self.menu, matches!(self.mode, Mode::Browse)) {
+            let mh = menu_height();
+            canvas.fill_round_rect(mx0, my0, MENU_W, mh, crate::theme::RADIUS_CONTROL, crate::theme::WHITE);
+            canvas.stroke_round_rect(mx0, my0, MENU_W, mh, crate::theme::RADIUS_CONTROL, crate::theme::NEUTRAL_400);
+            let mut ry = my0 + MENU_PAD;
+            for (i, action) in MENU_ACTIONS.iter().enumerate() {
+                match action {
+                    None => {
+                        canvas.fill_rect(
+                            mx0 + 8,
+                            ry + MENU_SEP_H / 2,
+                            MENU_W - 16,
+                            1,
+                            crate::theme::NEUTRAL_300,
+                        );
+                        ry += MENU_SEP_H;
+                    }
+                    Some(action) => {
+                        let enabled = self.menu_enabled(*action);
+                        let hovered = enabled && self.menu_hover == Some(i);
+                        let (bg, fg) = if hovered {
+                            (crate::theme::ACCENT_TINT, crate::theme::NEUTRAL_900)
+                        } else if enabled {
+                            (crate::theme::WHITE, crate::theme::NEUTRAL_900)
+                        } else {
+                            (crate::theme::WHITE, crate::theme::NEUTRAL_400)
+                        };
+                        if hovered {
+                            canvas.fill_rect(mx0 + 4, ry, MENU_W - 8, MENU_ROW_H, bg);
+                        }
+                        canvas.draw_text(mx0 + 12, ry + 5, ilt(menu_label(*action)), fg, bg);
+                        ry += MENU_ROW_H;
+                    }
+                }
             }
         }
     }
@@ -1294,6 +2130,6 @@ impl DiskSetup {
         };
         canvas.fill_round_rect(x, y, w, 28, crate::theme::RADIUS_CONTROL, bg);
         canvas.stroke_round_rect(x, y, w, 28, crate::theme::RADIUS_CONTROL, border);
-        canvas.draw_text_clipped(x + 8, y + 6, crate::i18n::tr(label), fg, bg, w.saturating_sub(16));
+        canvas.draw_text_clipped(x + 8, y + 6, ilt(label), fg, bg, w.saturating_sub(16));
     }
 }

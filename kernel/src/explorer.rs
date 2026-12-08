@@ -2260,6 +2260,14 @@ impl EasyExplorer {
                 InputEvent::MouseLeftClick(mx, my) => {
                     setup.handle_click(mx, my, self.win_x, self.win_y, self.win_w, self.win_h)
                 }
+                InputEvent::MouseRightClick(mx, my) => {
+                    setup.handle_right_click(mx, my, self.win_x, self.win_y, self.win_w, self.win_h);
+                    SetupOutcome::Continue
+                }
+                InputEvent::MouseMove(mx, my) => {
+                    setup.handle_hover(mx, my, self.win_x, self.win_y, self.win_w, self.win_h);
+                    SetupOutcome::Continue
+                }
                 _ => SetupOutcome::Continue,
             };
             match outcome {

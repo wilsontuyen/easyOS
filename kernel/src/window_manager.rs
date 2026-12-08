@@ -114,6 +114,7 @@ pub struct WindowManager {
     clock_marker: u8,
     last_tray: (bool, bool, crate::pcnet::ActivityLed),
     display_open: bool,
+    network_settings: Option<crate::network_settings::NetworkSettings>,
     display_rescue: bool,
     display_selected: usize,
     display_request: Option<(usize, usize)>,
@@ -152,6 +153,7 @@ impl WindowManager {
             clock_marker: 255,
             last_tray: (false, false, crate::pcnet::ActivityLed::Idle),
             display_open: false,
+            network_settings: None,
             display_rescue: false,
             display_selected: 0,
             display_request: None,
@@ -374,6 +376,17 @@ impl WindowManager {
             DesktopIcon::InstallSetup => self.open(Kind::Setup, None, fs),
             DesktopIcon::None => {}
         }
+    }
+
+    /// Chuyển chọn icon Desktop bằng phím mũi tên (khi không có cửa sổ focus).
+    /// Lưới dọc 1 cột: Máy tính -> Cài đặt (nếu boot từ ISO), rồi vòng lại.
+    fn cycle_desktop_icon(&mut self) {
+        self.selected_icon = match self.selected_icon {
+            DesktopIcon::None | DesktopIcon::InstallSetup => DesktopIcon::MySystem,
+            DesktopIcon::MySystem if installer_gui::is_setup_available() => DesktopIcon::InstallSetup,
+            _ => DesktopIcon::MySystem,
+        };
+        self.repaint_all = true;
     }
 
     /// Chi so preset khop voi do phan giai man hinh hien tai (hoac 0 neu khong co trong danh sach).
@@ -873,6 +886,7 @@ impl WindowManager {
         }
         fs.clear_mount_pins();
         if matches!(event, InputEvent::Key(KeyEvent::SystemMenuRescue)) {
+            self.network_settings = None;
             self.display_open = false;
             self.display_rescue = false;
             self.power_dialog_open = false;
@@ -890,6 +904,27 @@ impl WindowManager {
         }
         // Hop thoai cai dat man hinh la modal: PHAI kiem tra TRUOC xu ly cua so/menu
         // de chuan su an toan bo su kien chuot/ban phim khi hop thoai dang mo.
+        if let Some(dialog) = self.network_settings.as_mut() {
+            let action = dialog.handle(event, self.screen_w, self.screen_h);
+            if matches!(event, InputEvent::MouseMove(_, _)) {
+                *cursor = true;
+            } else if !matches!(event, InputEvent::MouseLeftUp(_, _) | InputEvent::MouseWheel(_, _, _)) {
+                self.repaint_all = true;
+                *full = true;
+            }
+            match action {
+                crate::network_settings::Action::None => {},
+                crate::network_settings::Action::Close => {
+                    self.network_settings = None;
+                    crate::serial_println!("[NETWORK SETTINGS] closed");
+                },
+                crate::network_settings::Action::Browse => {
+                    self.network_settings = None;
+                    self.open_network(fs);
+                },
+            }
+            return;
+        }
         if self.display_open {
             self.handle_display_event(event, fs, full, input, cursor);
             return;
@@ -975,6 +1010,9 @@ impl WindowManager {
             *full = true;
             match command {
                 Some(Command::Computer) => self.open(Kind::Explorer, None, fs),
+                Some(Command::NetworkSettings) => {
+                    self.network_settings = Some(crate::network_settings::NetworkSettings::new(was_rescue));
+                },
                 Some(Command::Notepad) => self.open(Kind::Notepad, None, fs),
                 Some(Command::Logs) => self.open(Kind::Log, None, fs),
                 Some(Command::Setup) => self.open(Kind::Setup, None, fs),
@@ -1058,23 +1096,7 @@ impl WindowManager {
             InputEvent::MouseLeftClick(mx, my) => {
                 if my >= self.screen_h.saturating_sub(TASKBAR_HEIGHT) {
                     if mx >= self.screen_w.saturating_sub(NET_ICON_WIDTH) {
-                        let slot = self
-                            .windows
-                            .iter()
-                            .position(|w| w.as_ref().map_or(false, |w| w.kind == Kind::Explorer));
-                        let slot = match slot {
-                            Some(s) => {
-                                self.focus(s);
-                                s
-                            }
-                            None => {
-                                self.open(Kind::Explorer, None, fs);
-                                self.focused.unwrap_or(0)
-                            }
-                        };
-                        if let Some(window) = self.windows[slot].as_mut() {
-                            window.app.open_my_network_pub();
-                        }
+                        self.open_network(fs);
                         self.repaint_all = true;
                         *full = true;
                         return;
@@ -1191,6 +1213,23 @@ impl WindowManager {
                 *full = true;
                 return;
             }
+            // Điều hướng bàn phím trên Desktop (không có cửa sổ focus): phím
+            // mũi tên chọn icon, Enter mở — dùng được cả khi máy không có chuột.
+            InputEvent::Key(KeyEvent::Up | KeyEvent::Down | KeyEvent::Left | KeyEvent::Right)
+                if self.focused.is_none() =>
+            {
+                self.cycle_desktop_icon();
+                *full = true;
+                return;
+            }
+            InputEvent::Key(KeyEvent::Esc)
+                if self.focused.is_none() && self.selected_icon != DesktopIcon::None =>
+            {
+                self.selected_icon = DesktopIcon::None;
+                self.repaint_all = true;
+                *full = true;
+                return;
+            }
             InputEvent::Key(KeyEvent::Enter) if self.focused.is_none() => {
                 self.launch_icon(fs);
                 *full = true;
@@ -1280,6 +1319,24 @@ impl WindowManager {
         self.clock
     }
 
+    fn open_network(&mut self, fs: &mut Vfs) {
+        let slot = self.windows.iter().position(|w|
+            w.as_ref().is_some_and(|w| w.kind == Kind::Explorer));
+        if let Some(slot) = slot {
+            self.focus(slot);
+        } else {
+            self.open(Kind::Explorer, None, fs);
+        }
+        if let Some(slot) = self.focused {
+            if let Some(window) = self.windows[slot].as_mut() {
+                if window.kind == Kind::Explorer {
+                    window.app.open_my_network_pub();
+                }
+            }
+        }
+        self.repaint_all = true;
+    }
+
     pub fn poll_clock(&mut self) -> bool {
         let marker = crate::rtc::second_marker();
         if marker == u8::MAX || marker == self.clock_marker {
@@ -1291,7 +1348,7 @@ impl WindowManager {
             return false;
         }
         self.clock = now;
-        if self.menu.visible() || self.ctx_menu.visible() {
+        if self.menu.visible() || self.ctx_menu.visible() || self.network_settings.is_some() {
             self.repaint_all = true;
         }
         true
@@ -1569,6 +1626,7 @@ impl WindowManager {
             || self.menu.visible()
             || self.ctx_menu.visible()
             || self.display_open
+            || self.network_settings.is_some()
             || self.power_dialog_open
         {
             // Luôn xóa sạch toàn bộ framebuffer vật lý (canvas.info), chứ không chỉ
@@ -1610,6 +1668,9 @@ impl WindowManager {
                     self.display_selected,
                     self.display_rescue,
                 );
+            }
+            if let Some(dialog) = &self.network_settings {
+                dialog.render(canvas);
             }
             if self.power_dialog_open {
                 Self::render_power_dialog(

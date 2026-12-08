@@ -71,6 +71,7 @@ def main():
             s.key(key)
         s.shot('system_menu_vietnamese')
         s.key('down')
+        s.key('down')
         s.key('ret')
         s.wait_log('kind=System Log')
         s.shot('system_log_vietnamese')
@@ -80,7 +81,7 @@ def main():
 
         # Repaint both a small framebuffer and a Full HD framebuffer.
         for index, (width, height) in ((0, (640, 480)), (6, (1920, 1080))):
-            for key in ('f10', 'right', 'down', 'down', 'down', 'ret'):
+            for key in ('f10', 'right', 'down', 'down', 'down', 'down', 'ret'):
                 s.key(key)
             for _ in range(7):
                 s.key('up')

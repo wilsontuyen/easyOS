@@ -26,7 +26,7 @@ def main():
         s.wait_log('[AHCI] 1 SATA disk(s) detected')
         s.wait_log('[AHCI] disk=8 port=4')
         assert 'skipped non-ATA signature=0xeb140101' in s.log(), s.log()
-        s.key('f10'); s.key('right'); s.key('down'); s.key('down'); s.key('ret')
+        s.key('f10'); s.key('right'); s.key('down'); s.key('down'); s.key('down'); s.key('ret')
         s.wait_log('[SETUP] opened disks=1')
         s.wait_log('[SETUP] disk=8')
         s.healthy()
@@ -36,7 +36,7 @@ def main():
             '-device', 'ide-hd,drive=good,bus=sata.4']
     with GuiSession('ahci_probe_smoke/mixed', cdrom=True, extra_args=args) as s:
         s.wait_log('[AHCI] disk=8 port=4')
-        s.key('f10'); s.key('right'); s.key('down'); s.key('down'); s.key('ret')
+        s.key('f10'); s.key('right'); s.key('down'); s.key('down'); s.key('down'); s.key('ret')
         s.wait_log('[SETUP] opened disks=2')
         s.wait_log('[SETUP] disk=0')
         s.key('right')

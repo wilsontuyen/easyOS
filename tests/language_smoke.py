@@ -91,6 +91,7 @@ def test_english_default_export():
         s.key('right')
         s.shot('english_system_menu')
         s.key('down')
+        s.key('down')
         s.key('ret')
         s.wait_log('kind=System Log')
         s.shot('english_system_log')

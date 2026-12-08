@@ -175,6 +175,7 @@ def test_realtek_dhcp_and_system_log():
         s.key("f10")
         s.key("right")
         s.key("down")
+        s.key("down")
         s.key("ret")
         s.wait_log("kind=System Log")
         s.shot("realtek_system_log")
