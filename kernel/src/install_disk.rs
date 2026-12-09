@@ -73,102 +73,12 @@ pub fn detect_fs_name(s: &[u8; 512]) -> Option<&'static str> {
     None
 }
 
-/// Đọc Volume Label của phân vùng NTFS. Nhãn nằm trong attribute
-/// `$VOLUME_NAME` (type 0x70) của bản ghi MFT #3 (`$Volume`), dạng
-/// UTF-16LE. Chỉ đọc, không ghi; trả về nhãn 11 byte ASCII nếu đọc
-/// được, None khi cấu trúc không như kỳ vọng (an toàn, bỏ qua).
-pub fn ntfs_volume_label(d: &mut impl BlockDevice, start: u32) -> Option<[u8; 11]> {
-    let mut bs = [0u8; 512];
-    d.read(start as u64, &mut bs).ok()?;
-    if detect_fs_name(&bs) != Some("NTFS") {
-        return None;
-    }
-    let bytes_per_cluster = bs[13] as u32 * 512;
-    let mft_lcn = i64::from_le_bytes(bs[48..56].try_into().ok()?);
-    let cpr = bs[64] as i8;
-    if mft_lcn <= 0 || cpr == 0 {
-        return None;
-    }
-    // Kích thước bản ghi MFT: cpr > 0 là số cluster; cpr < 0 là 2^(-cpr) byte.
-    let record_bytes: u32 = if cpr > 0 {
-        (cpr as u32).checked_mul(bytes_per_cluster)?
-    } else {
-        1u32 << cpr.unsigned_abs().min(31)
-    };
-    if !(1024..=4096).contains(&record_bytes) {
-        return None;
-    }
-    // Bản ghi $Volume (entry #3), thường căn đầu sector.
-    let byte_base = mft_lcn as u64 * bytes_per_cluster as u64 + 3 * record_bytes as u64;
-    if byte_base % 512 != 0 {
-        return None;
-    }
-    let mut rec = [0u8; 4096];
-    let n_sectors = record_bytes as usize / 512;
-    for i in 0..n_sectors {
-        d.read(byte_base / 512 + i as u64, &mut rec[i * 512..(i + 1) * 512].try_into().ok()?)
-            .ok()?;
-    }
-    if &rec[..4] != b"FILE" {
-        return None;
-    }
-    // Fixup USA: 2 byte cuối mỗi sector 512 bị thay bằng chữ ký, giá trị
-    // thật nằm trong Update Sequence Array ngay sau header.
-    let usa_off = u16::from_le_bytes(rec[4..6].try_into().ok()?) as usize;
-    let usa_count = u16::from_le_bytes(rec[6..8].try_into().ok()?) as usize;
-    if usa_off < 0x28 || usa_count == 0 || usa_off + usa_count * 2 > 512 {
-        return None;
-    }
-    let sig = u16::from_le_bytes(rec[usa_off..usa_off + 2].try_into().ok()?);
-    for i in 1..usa_count {
-        let at = i * 512 - 2;
-        if at + 2 > rec.len() {
-            return None;
-        }
-        let stored = u16::from_le_bytes(rec[usa_off + i * 2..usa_off + i * 2 + 2].try_into().ok()?);
-        if u16::from_le_bytes(rec[at..at + 2].try_into().ok()?) != sig {
-            return None;
-        }
-        rec[at..at + 2].copy_from_slice(&stored.to_le_bytes());
-    }
-    // Duyệt chuỗi attribute tìm $VOLUME_NAME (0x70) resident.
-    let first = u16::from_le_bytes(rec[0x14..0x16].try_into().ok()?) as usize;
-    let used = (u32::from_le_bytes(rec[0x18..0x1C].try_into().ok()?) as usize).min(rec.len());
-    let mut off = first;
-    while off + 16 <= used {
-        let atype = u32::from_le_bytes(rec[off..off + 4].try_into().ok()?);
-        if atype == 0xFFFF_FFFF {
-            break;
-        }
-        let alen = u32::from_le_bytes(rec[off + 4..off + 8].try_into().ok()?) as usize;
-        if alen < 16 || off + alen > used {
-            return None;
-        }
-        if atype == 0x70 && rec[off + 8] == 0 {
-            let clen = u32::from_le_bytes(rec[off + 0x10..off + 0x14].try_into().ok()?) as usize;
-            let coff = u16::from_le_bytes(rec[off + 0x14..off + 0x16].try_into().ok()?) as usize;
-            let end = coff.saturating_add(clen).min(off + alen);
-            let mut label = [b' '; 11];
-            let mut n = 0;
-            for u in rec[coff.min(rec.len())..end.min(rec.len())].chunks_exact(2) {
-                if n >= label.len() {
-                    break;
-                }
-                let c = u16::from_le_bytes([u[0], u[1]]);
-                if c == 0 {
-                    break;
-                }
-                label[n] = if (0x20..0x7F).contains(&c) { c as u8 } else { b'?' };
-                n += 1;
-            }
-            if n == 0 {
-                return None; // Nhãn rỗng: giữ nhãn "NTFS" mặc định của nơi gọi.
-            }
-            return Some(label);
-        }
-        off += alen;
-    }
-    None
+pub const DISPLAY_LABEL_CAP: usize = 64;
+
+/// Đọc Volume Label UTF-8 của phân vùng NTFS (uỷ quyền cho `ntfs::volume_label`,
+/// đọc `$VOLUME_NAME` `0x60` của bản ghi MFT #3 `$Volume`).
+pub fn ntfs_volume_label(d: &mut impl BlockDevice, start: u32, out: &mut [u8]) -> Option<usize> {
+    crate::ntfs::volume_label(d, start, out)
 }
 
 fn write_mbr_entry(mbr: &mut [u8; 512], offset: usize, boot: u8, kind: u8, start: u32, sectors: u32) {
@@ -330,6 +240,8 @@ pub struct UserPartition {
     /// Hệ thống tệp nhận diện được từ boot sector ("NTFS", "exFAT"), rỗng nếu không nhận ra.
     pub fs_name: &'static str,
     pub label: [u8; 11],
+    pub utf8_label: [u8; DISPLAY_LABEL_CAP],
+    pub utf8_label_len: u8,
 }
 
 impl UserPartition {
@@ -342,6 +254,8 @@ impl UserPartition {
             existing_fat32: false,
             fs_name: "",
             label: *b"           ",
+            utf8_label: [0; DISPLAY_LABEL_CAP],
+            utf8_label_len: 0,
         }
     }
 
@@ -354,6 +268,12 @@ impl UserPartition {
     }
 
     pub fn label_text(&self) -> &str {
+        if !self.needs_format && self.utf8_label_len > 0 {
+            let n = (self.utf8_label_len as usize).min(self.utf8_label.len());
+            if let Ok(s) = core::str::from_utf8(&self.utf8_label[..n]) {
+                return s.trim();
+            }
+        }
         core::str::from_utf8(&self.label).unwrap_or("").trim()
     }
 
@@ -527,6 +447,8 @@ impl PartitionPlan {
         let mut existing_fat32 = false;
         let mut fs_name = "";
         let mut label = *b"RAW PART   ";
+        let mut utf8_label = [0u8; DISPLAY_LABEL_CAP];
+        let mut utf8_label_len = 0u8;
         if disk.read(start as u64, buf).is_ok() && buf[510..512] == [0x55, 0xaa] {
             if &buf[82..90] == b"FAT32   " && get16(buf, 11) == Some(512) {
                 existing_fat32 = true;
@@ -537,15 +459,13 @@ impl PartitionPlan {
                     }
                 }
             } else if let Some(name) = detect_fs_name(buf) {
-                // NTFS/exFAT: nhãn volumen lưu ở nơi khác (NTFS: bản ghi MFT
-                // $Volume, cần đọc thêm), hiển thị tên hệ thống tệp thay cho
-                // RAW PART rồi mới thử đọc nhãn thật.
+                // NTFS/exFAT: cột Định dạng đã hiển thị `fs_name`; cột Nhãn chỉ
+                // hiển thị Volume Label thật (để trống nếu phân vùng không đặt nhãn).
                 fs_name = name;
                 label = *b"           ";
-                label[..name.len()].copy_from_slice(name.as_bytes());
                 if name == "NTFS" {
-                    if let Some(vol) = ntfs_volume_label(disk, start) {
-                        label = vol;
+                    if let Some(n) = ntfs_volume_label(disk, start, &mut utf8_label) {
+                        utf8_label_len = n as u8;
                     }
                 }
             }
@@ -563,6 +483,8 @@ impl PartitionPlan {
             existing_fat32,
             fs_name,
             label,
+            utf8_label,
+            utf8_label_len,
         };
         self.count += 1;
     }
@@ -757,6 +679,8 @@ impl PartitionPlan {
             existing_fat32: false,
             fs_name: "",
             label,
+            utf8_label: [0; DISPLAY_LABEL_CAP],
+            utf8_label_len: 0,
         };
         self.count += 1;
         Ok(pos)
@@ -783,6 +707,10 @@ impl PartitionPlan {
         FatLayout::new(self.partitions[index].start, self.partitions[index].sectors)?;
         self.partitions[index].part_type = 0x0c;
         self.partitions[index].needs_format = true;
+        self.partitions[index].utf8_label_len = 0;
+        if !self.partitions[index].existing_fat32 {
+            self.partitions[index].label = format_default_label(b"EASY PART", b"EASY PRT", index + 1);
+        }
         Ok(())
     }
 
@@ -815,6 +743,7 @@ impl PartitionPlan {
                 p.part_type = 0x0c;
                 if p.needs_format {
                     p.label = *b"EASY OS    ";
+                    p.utf8_label_len = 0;
                 }
                 Ok(index)
             }

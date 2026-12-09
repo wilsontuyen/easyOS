@@ -11,6 +11,7 @@ mod ramfs;
 mod vfs;
 mod fat32_fs;
 mod fat32;
+mod ntfs;
 mod partitions;
 mod drive_manager;
 mod directory_tree;

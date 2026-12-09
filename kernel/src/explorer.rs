@@ -81,6 +81,8 @@ pub struct PartitionEntry {
     pub sectors: u32,
     pub part_type: u8,
     pub label: [u8; 11],
+    pub utf8_label: [u8; crate::install_disk::DISPLAY_LABEL_CAP],
+    pub utf8_label_len: u8,
     pub existing_fat32: bool,
     /// Hệ thống tệp nhận diện được từ boot sector ("NTFS", "exFAT"), rỗng nếu không nhận ra.
     pub fs_name: &'static str,
@@ -93,6 +95,8 @@ impl PartitionEntry {
             sectors: 0,
             part_type: 0,
             label: *b"           ",
+            utf8_label: [0; crate::install_disk::DISPLAY_LABEL_CAP],
+            utf8_label_len: 0,
             existing_fat32: false,
             fs_name: "",
         }
@@ -101,6 +105,12 @@ impl PartitionEntry {
         self.sectors / SECTORS_PER_MIB as u32
     }
     pub fn label_text(&self) -> &str {
+        if self.utf8_label_len > 0 {
+            let n = (self.utf8_label_len as usize).min(self.utf8_label.len());
+            if let Ok(s) = core::str::from_utf8(&self.utf8_label[..n]) {
+                return s.trim();
+            }
+        }
         core::str::from_utf8(&self.label).unwrap_or("").trim()
     }
     pub fn type_text(&self) -> &'static str {
@@ -204,6 +214,8 @@ fn stream_disk_partition_page(
             let mut existing_fat32 = false;
             let mut fs_name = "";
             let mut label = *b"RAW PART   ";
+            let mut utf8_label = [0u8; crate::install_disk::DISPLAY_LABEL_CAP];
+            let mut utf8_label_len = 0u8;
             if d.read(p.start as u64, &mut sector).is_ok()
                 && sector[510..512] == [0x55, 0xaa]
             {
@@ -218,14 +230,13 @@ fn stream_disk_partition_page(
                         }
                     }
                 } else if let Some(name) = crate::install_disk::detect_fs_name(&sector) {
-                    // NTFS/exFAT: hiển thị tên hệ thống tệp thay cho RAW PART,
-                    // NTFS đọc thêm Volume Label từ MFT nếu có.
+                    // NTFS/exFAT: dòng phụ đã hiển thị loại hệ thống tệp (`fs_name`),
+                    // nên nhãn chỉ giữ Volume Label thật từ MFT (rỗng nếu không đặt nhãn).
                     fs_name = name;
                     label = *b"           ";
-                    label[..name.len()].copy_from_slice(name.as_bytes());
                     if name == "NTFS" {
-                        if let Some(vol) = crate::install_disk::ntfs_volume_label(d, p.start) {
-                            label = vol;
+                        if let Some(n) = crate::install_disk::ntfs_volume_label(d, p.start, &mut utf8_label) {
+                            utf8_label_len = n as u8;
                         }
                     }
                 }
@@ -235,6 +246,8 @@ fn stream_disk_partition_page(
                 sectors: p.sectors,
                 part_type: p.kind,
                 label,
+                utf8_label,
+                utf8_label_len,
                 existing_fat32,
                 fs_name,
             };
@@ -1232,8 +1245,8 @@ fn render_partition_row(
     if !label.is_empty() {
         title_buf[cur..cur + 2].copy_from_slice(b" [");
         cur += 2;
-        let l = label.as_bytes().len().min(title_buf.len() - cur - 1);
-        title_buf[cur..cur + l].copy_from_slice(label.as_bytes());
+        let l = crate::text::prefix_len(label, title_buf.len().saturating_sub(cur + 1));
+        title_buf[cur..cur + l].copy_from_slice(&label.as_bytes()[..l]);
         cur += l;
         title_buf[cur] = b']';
         cur += 1;
@@ -2101,6 +2114,42 @@ impl EasyExplorer {
             self.open_drive(drive, fs);
         } else {
             self.status_msg = "Chưa chọn ổ đĩa FAT32.";
+        }
+    }
+
+    /// Mở phân vùng NTFS ở chế độ chỉ-đọc (đĩa cứu hộ): chọn phân vùng trong
+    /// danh sách ổ đĩa rồi nhấn Enter.
+    fn open_ntfs_partition(&mut self, disk_idx: usize, fs: &mut Vfs) {
+        let Some(page) = self.current_part_page.as_ref() else {
+            return;
+        };
+        let offset = self.selected_partition.saturating_sub(page.page_start);
+        if offset >= page.len {
+            return;
+        }
+        let part = page.items[offset];
+        if part.fs_name != "NTFS" {
+            self.status_msg = "Chỉ phân vùng NTFS mới mở được ở chế độ chỉ đọc.";
+            return;
+        }
+        let Some(disk_info) = self.disks[disk_idx] else {
+            return;
+        };
+        let Some(disk) = self.drives.disk_by_index(disk_info.index) else {
+            self.status_msg = "Không truy cập được ổ đĩa.";
+            return;
+        };
+        let prefix = if fs.mounted_root("NT1").is_some() { "NT2" } else { "NT1" };
+        match fs.mount_ntfs(disk, part.start, part.sectors, prefix) {
+            Ok(root) => {
+                self.enter_directory(root, fs);
+                if self.current_dir == root {
+                    self.view_type = ExplorerView::Files;
+                    self.status_msg = "NTFS chỉ đọc: Enter mở, Esc về trước. Không ghi/xoá được.";
+                }
+                // current_dir != root: load_directory đã báo lỗi (vd quá 64 mục).
+            }
+            Err(err) => self.status_msg = err,
         }
     }
 
@@ -3300,11 +3349,19 @@ impl EasyExplorer {
                         if self.disk_count > 0 { self.open_disk_files(fs); }
                         *need_window_redraw = true;
                     }
-                    ExplorerView::DiskPartitions { disk_idx: _ } => {
+                    ExplorerView::DiskPartitions { disk_idx } => {
                         if let Some(page) = self.current_part_page.as_ref() {
                             if self.selected_partition < page.total {
-                                self.status_msg = "Đã chọn phân vùng - Nhấn R để tải lại.";
-                                *need_window_redraw = true;
+                                let offset = self.selected_partition.saturating_sub(page.page_start);
+                                let is_ntfs = offset < page.len
+                                    && page.items[offset].fs_name == "NTFS";
+                                if is_ntfs {
+                                    self.open_ntfs_partition(disk_idx, fs);
+                                    *need_window_redraw = true;
+                                } else {
+                                    self.status_msg = "Đã chọn phân vùng - Nhấn R để tải lại.";
+                                    *need_window_redraw = true;
+                                }
                             }
                         }
                     }
@@ -3480,7 +3537,7 @@ impl EasyExplorer {
                                 self.status_msg = if p.existing_fat32 {
                                     "Phân vùng FAT32 - Đã định dạng"
                                 } else if p.fs_name == "NTFS" {
-                                    "Phân vùng NTFS - Đã định dạng (Easy OS chưa đọc được NTFS)"
+                                    "Phân vùng NTFS - Enter để duyệt (chỉ đọc)"
                                 } else if !p.fs_name.is_empty() {
                                     "Phân vùng exFAT - Đã định dạng (Easy OS chưa đọc được exFAT)"
                                 } else {

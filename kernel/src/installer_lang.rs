@@ -120,6 +120,7 @@ pub static ENGLISH: &[(&str, &str)] = &[
     ("MBR đọc kiểm tra lại không khớp.", "MBR verification mismatch."),
     ("Mũi tên trái/phải để chọn, [Enter] tiếp tục, [Esc] dùng Tiếng Việt.", "Left/Right arrows to choose, [Enter] to continue, [Esc] for Vietnamese."),
     ("MỌI sector trên ổ sẽ được ghi 0. DỮ LIỆU KHÔNG THỂ KHÔI PHỤC.", "EVERY sector on the disk will be written with zeros. DATA CANNOT BE RECOVERED."),
+    ("Nhãn", "Label"),
     ("Nhập dung lượng MiB và nhấn Enter để tạo phân vùng FAT32.", "Enter size in MiB and press Enter to create a FAT32 partition."),
     ("Phân vùng", "Partition"),
     ("Phân vùng FAT32 cần tối thiểu 36 MiB.", "FAT32 partition needs at least 36 MiB."),

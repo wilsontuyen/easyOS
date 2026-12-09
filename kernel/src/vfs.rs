@@ -1,5 +1,5 @@
 //! Filesystem-neutral namespace, generation-checked node handles and file I/O.
-use crate::{ahci::DiskSource as Disk, fat32_fs::Fat32Fs, ramfs::RamFs};
+use crate::{ahci::DiskSource as Disk, fat32_fs::Fat32Fs, ntfs::NtfsFs, ramfs::RamFs};
 pub type Result<T> = core::result::Result<T, &'static str>;
 pub const NAME_CAPACITY: usize = 32;
 pub const MAX_DIRECTORY_ENTRIES: usize = 64;
@@ -171,6 +171,7 @@ struct Mount {
     prefix: Name,
     pinned: bool,
     key: Option<(Disk, u32)>,
+    ntfs: bool,
 }
 impl Mount {
     const EMPTY: Self = Self {
@@ -179,12 +180,14 @@ impl Mount {
         prefix: Name::EMPTY,
         pinned: false,
         key: None,
+        ntfs: false,
     };
 }
 
 pub struct Vfs {
     ram: RamFs,
     fat: [Fat32Fs; MOUNTS - 1],
+    ntfs: [NtfsFs; MOUNTS - 1],
     external: [Option<&'static mut dyn FileSystem>; MOUNTS - 1],
     mounts: [Mount; MOUNTS],
     tree_gen: u64,
@@ -195,6 +198,7 @@ impl Vfs {
         Self {
             ram: RamFs::empty(),
             fat: [const { Fat32Fs::empty() }; MOUNTS - 1],
+            ntfs: [const { NtfsFs::empty() }; MOUNTS - 1],
             external: [const { None }; MOUNTS - 1],
             mounts: [Mount::EMPTY; MOUNTS],
             tree_gen: 1,
@@ -224,6 +228,7 @@ impl Vfs {
             prefix: Name::new("/Root").unwrap(),
             pinned: true,
             key: None,
+            ntfs: false,
         };
     }
     pub fn root(&self) -> NodeId {
@@ -263,6 +268,8 @@ impl Vfs {
         }
         if mount == 0 {
             Ok(&self.ram)
+        } else if self.mounts[mount].ntfs {
+            Ok(&self.ntfs[mount - 1])
         } else if let Some(fs) = self.external[mount - 1].as_ref() {
             Ok(&**fs)
         } else {
@@ -275,6 +282,8 @@ impl Vfs {
         }
         if mount == 0 {
             Ok(&mut self.ram)
+        } else if self.mounts[mount].ntfs {
+            Ok(&mut self.ntfs[mount - 1])
         } else if let Some(ref mut fs) = self.external[mount - 1] {
             Ok(&mut **fs)
         } else {
@@ -481,6 +490,7 @@ impl Vfs {
         slot: usize,
         prefix: &str,
         key: Option<(Disk, u32)>,
+        ntfs: bool,
     ) -> Result<NodeId> {
         let generation = self.mounts[slot].generation.wrapping_add(1).max(1);
         self.mounts[slot] = Mount {
@@ -489,6 +499,7 @@ impl Vfs {
             prefix: Name::new(prefix)?,
             pinned: true,
             key,
+            ntfs,
         };
         self.tree_gen = self.tree_gen.wrapping_add(1);
         Ok(self.id(slot, self.backend(slot)?.root()))
@@ -510,7 +521,7 @@ impl Vfs {
         }
         let slot = self.available_mount()?;
         self.external[slot - 1] = Some(backend);
-        self.publish_mount(slot, prefix, None)
+        self.publish_mount(slot, prefix, None, false)
     }
     pub fn mount_fat32(
         &mut self,
@@ -538,13 +549,50 @@ impl Vfs {
         }
         let slot = self.available_mount()?;
         self.fat[slot - 1].mount(disk, start, sectors)?;
-        let root = self.publish_mount(slot, prefix, Some((disk, start)))?;
+        let root = self.publish_mount(slot, prefix, Some((disk, start)), false)?;
         if let Err(err) = self.load_directory(root) {
             self.mounts[slot].active = false;
             return Err(err);
         }
         crate::serial_println!(
             "[FAT32] mounted disk={} start={} root={}",
+            disk.index(),
+            start,
+            root
+        );
+        Ok(root)
+    }
+    /// Gắn một phân vùng NTFS ở chế độ chỉ-đọc (đĩa cứu hộ). Không tải sẵn
+    /// thư mục gốc: thư mục lớn (>64 mục) chỉ báo lỗi khi người dùng mở.
+    pub fn mount_ntfs(
+        &mut self,
+        disk: impl Into<Disk>,
+        start: u32,
+        sectors: u32,
+        prefix: &str,
+    ) -> Result<NodeId> {
+        let disk = disk.into();
+        if let Some(slot) = self
+            .mounts
+            .iter()
+            .position(|m| m.active && m.key == Some((disk, start)))
+        {
+            self.mounts[slot].pinned = true;
+            return Ok(self.id(slot, self.backend(slot)?.root()));
+        }
+        Name::new(prefix)?;
+        if self
+            .mounts
+            .iter()
+            .any(|m| m.active && m.prefix.text().eq_ignore_ascii_case(prefix))
+        {
+            return Err("Điểm gắn kết đã tồn tại.");
+        }
+        let slot = self.available_mount()?;
+        self.ntfs[slot - 1].mount(disk, start, sectors)?;
+        let root = self.publish_mount(slot, prefix, Some((disk, start)), true)?;
+        crate::serial_println!(
+            "[NTFS] mounted disk={} start={} root={}",
             disk.index(),
             start,
             root

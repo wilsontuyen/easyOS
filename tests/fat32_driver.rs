@@ -7,6 +7,11 @@ mod block;
 mod fat32;
 #[path = "../kernel/src/install_disk.rs"]
 mod install_disk;
+mod ntfs {
+    pub fn volume_label(_: &mut impl crate::block::BlockDevice, _: u32, _: &mut [u8]) -> Option<usize> {
+        None
+    }
+}
 use block::{BlockDevice, Sector};
 use fat32::{Entry, Volume};
 

@@ -417,7 +417,8 @@ impl DiskSetup {
     }
 
     fn visible_rows(h: usize) -> usize {
-        (h.saturating_sub(240 + 34) / 28).max(1)
+        // Vùng bảng giờ cao h-262 (tiêu đề nhóm chiếm 22 px phía trên).
+        (h.saturating_sub(262 + 34) / 28).max(1)
     }
 
     fn page_start(selected_row: usize, max_vis: usize) -> usize {
@@ -1246,8 +1247,8 @@ impl DiskSetup {
             }
         }
 
-        // Partition table rows
-        let table_top = 182;
+        // Partition table rows (bảng bắt đầu ở y+172, hàng đầu ở y+204).
+        let table_top = 204;
         let table_bottom = h.saturating_sub(92);
         let mut rows = [RowKind::BootReserved {
             installed: false,
@@ -1513,17 +1514,35 @@ impl DiskSetup {
         }
 
         // Partition Table Header + Rows
+        // Tiêu đề nhóm nằm ngoài bảng, phía trên; bảng hạ xuống để chừa chỗ.
+        canvas.draw_text(
+            x + 14,
+            y + 148,
+            ilt("Bạn muốn cài Easy OS ở đâu?"),
+            ink,
+            crate::theme::NEUTRAL_200,
+        );
         let tbl_x = x + 14;
-        let tbl_y = y + 150;
+        let tbl_y = y + 172;
         let tbl_w = w.saturating_sub(28);
-        let tbl_h = h.saturating_sub(240);
+        let tbl_h = h.saturating_sub(262);
         canvas.fill_rect(tbl_x, tbl_y, tbl_w, tbl_h, white);
         canvas.draw_border(tbl_x, tbl_y, tbl_w, tbl_h, crate::theme::NEUTRAL_400);
         canvas.fill_rect(tbl_x + 1, tbl_y + 1, tbl_w - 2, 28, crate::theme::NEUTRAL_200);
+        let lbl_col_x = (tbl_x + 124).max(tbl_x + tbl_w.saturating_sub(476));
+        let fmt_col_x = tbl_x + tbl_w - 330;
+        let lbl_col_w = fmt_col_x.saturating_sub(lbl_col_x + 8);
         canvas.draw_text(
             tbl_x + 12,
             tbl_y + 6,
-            ilt("Bạn muốn cài Easy OS ở đâu?"),
+            ilt("Phân vùng"),
+            ink,
+            crate::theme::NEUTRAL_200,
+        );
+        canvas.draw_text(
+            lbl_col_x,
+            tbl_y + 6,
+            ilt("Nhãn"),
             ink,
             crate::theme::NEUTRAL_200,
         );
@@ -1588,14 +1607,23 @@ impl DiskSetup {
                     }
                     RowKind::Partition { index } => {
                         let p = &self.plan.partitions[index];
-                        let lbl = p.label_text();
                         line.len = 0;
-                        if lbl.is_empty() {
-                            let _ = crate::tr_write!(line, "Phân vùng {}", index + 1);
-                        } else {
-                            let _ = crate::tr_write!(line, "Phân vùng {} [{}]", index + 1, lbl);
-                        }
+                        let _ = crate::tr_write!(line, "Phân vùng {}", index + 1);
                         canvas.draw_text(tbl_x + 12, ry + 5, line.text(), fg, row_bg);
+
+                        // Cột Nhãn: volume label đọc từ boot sector/FAT32 BPB
+                        // hoặc MFT ($VOLUME_NAME 0x60 của NTFS); cắt vừa độ rộng cột.
+                        let lbl = p.label_text();
+                        if !lbl.is_empty() && lbl_col_w > 14 {
+                            canvas.draw_text_clipped(
+                                lbl_col_x,
+                                ry + 5,
+                                lbl,
+                                fg,
+                                row_bg,
+                                lbl_col_w,
+                            );
+                        }
 
                         line.len = 0;
                         if p.is_fat32_type() || p.existing_fat32 || p.needs_format {

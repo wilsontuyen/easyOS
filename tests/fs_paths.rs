@@ -15,6 +15,8 @@ mod fat32_fs;
 mod install_disk;
 #[path = "../kernel/src/ramfs.rs"]
 mod ramfs;
+#[path = "../kernel/src/ntfs.rs"]
+mod ntfs;
 #[path = "../kernel/src/vfs.rs"]
 mod vfs;
 mod ahci { pub type DiskSource = crate::ata::Disk; }
