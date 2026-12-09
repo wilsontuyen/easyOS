@@ -46,6 +46,30 @@ pub static ENGLISH: &[(&str, &str)] = &[
     ("AHCI: ổ đĩa đang bận.", "AHCI: disk busy."),
     ("ATA báo lỗi đọc/ghi.", "ATA read/write error."),
     ("BPB FAT32 không được hỗ trợ hoặc bị hỏng.", "Unsupported or damaged FAT32 BPB."),
+    ("Btrfs chưa gắn kết.", "Btrfs is not mounted."),
+    ("Btrfs chỉ đọc: Enter mở, Esc về trước. Không ghi/xoá được.", "Read-only Btrfs: Enter to open, Esc to go back. Writing/deleting is disabled."),
+    ("Btrfs: EXTENT_DATA hỏng.", "Btrfs: corrupt EXTENT_DATA."),
+    ("Btrfs: bộ đệm node quá nhỏ.", "Btrfs: node buffer too small."),
+    ("Btrfs: cây sâu quá 8 cấp.", "Btrfs: tree deeper than 8 levels."),
+    ("Btrfs: hệ tệp nhiều thiết bị (RAID) chưa hỗ trợ.", "Btrfs: multi-device filesystem (RAID) not supported."),
+    ("Btrfs: inode không hợp lệ.", "Btrfs: invalid inode."),
+    ("Btrfs: inode không tồn tại hoặc hỏng.", "Btrfs: inode missing or corrupt."),
+    ("Btrfs: không tìm thấy subvolume.", "Btrfs: subvolume not found."),
+    ("Btrfs: không ánh xạ được địa chỉ logic.", "Btrfs: cannot map logical address."),
+    ("Btrfs: kiểu checksum chưa hỗ trợ (chỉ CRC32C).", "Btrfs: unsupported checksum type (CRC32C only)."),
+    ("Btrfs: loại extent lạ.", "Btrfs: unknown extent type."),
+    ("Btrfs: node hỏng (CRC).", "Btrfs: node corrupt (CRC)."),
+    ("Btrfs: node sai địa chỉ (chunk map lệch).", "Btrfs: node at wrong address (chunk map mismatch)."),
+    ("Btrfs: node thuộc volume khác (fsid lệch).", "Btrfs: node belongs to another volume (fsid mismatch)."),
+    ("Btrfs: nodesize ngoài 1-16 KiB chưa hỗ trợ.", "Btrfs: nodesize outside 1-16 KiB not supported."),
+    ("Btrfs: siêu dữ liệu hỏng.", "Btrfs: metadata corrupt."),
+    ("Btrfs: superblock hỏng (CRC).", "Btrfs: superblock corrupt (CRC)."),
+    ("Btrfs: superblock thiếu gốc cây.", "Btrfs: superblock missing tree root."),
+    ("Btrfs: sys_chunk_array có mục lạ.", "Btrfs: sys_chunk_array has an unknown item."),
+    ("Btrfs: sys_chunk_array hỏng.", "Btrfs: sys_chunk_array corrupt."),
+    ("Btrfs: tên thư mục hỏng.", "Btrfs: corrupt folder name."),
+    ("Btrfs: tệp nén (zlib/lzo/zstd) chưa hỗ trợ.", "Btrfs: compressed files (zlib/lzo/zstd) not supported."),
+    ("Btrfs: volume dùng nén LZO/ZSTD hoặc RAID56 chưa hỗ trợ.", "Btrfs: volume uses LZO/ZSTD compression or RAID56, not supported."),
     ("Báo", "Warn"),
     ("Báo [W]", "Warn [W]"),
     ("Bạn muốn cài Easy OS ở đâu?", "Where do you want to install Easy OS?"),
@@ -75,12 +99,12 @@ pub static ENGLISH: &[(&str, &str)] = &[
     ("Chuỗi tệp FAT32 quá dài.", "The FAT32 file chain is too long."),
     ("Chuỗi tệp vượt giới hạn backend FAT32.", "The file chain exceeds FAT32 backend limits."),
     ("Chưa chia phân vùng: {} MiB", "Unallocated: {} MiB"),
-    ("Chưa chọn ổ đĩa FAT32.", "No FAT32 drive selected."),
-    ("Chưa có FAT32. Nhấn N để tạo ổ mới từ dung lượng trống.", "No FAT32 drives. Press N to create one from free space."),
+    ("Chưa chọn ổ đĩa.", "No drive selected."),
     ("Chưa có kết nối mạng LAN (hãy kiểm tra card mạng Bridged / NAT).", "No LAN connection (check Bridged / NAT networking)."),
     ("Chưa có phân vùng nào để cài đặt.", "No partition available for installation."),
     ("Chưa có thông tin", "Not available"),
     ("Chưa có địa chỉ IP (DHCP chưa kết nối).", "No IP address (DHCP is not connected)."),
+    ("Chưa có ổ đĩa. Nhấn N để tạo ổ mới từ dung lượng trống.", "No drives. Press N to create one from free space."),
     ("Chưa phát hiện máy tính khác phản hồi trên LAN. Nhấn [S] để quét lại.", "No other computers responded on LAN. Press [S] to rescan."),
     ("Chưa phát hiện ổ cứng IDE/SATA (hỗ trợ ATA PIO và SATA/AHCI).", "No IDE/SATA disk detected (ATA PIO and SATA/AHCI supported)."),
     ("Chưa rõ", "Unknown"),
@@ -92,6 +116,7 @@ pub static ENGLISH: &[(&str, &str)] = &[
     ("Chỉ có thể Xóa một phân vùng đang chọn.", "Select a partition before deleting it."),
     ("Chỉ phân vùng NTFS mới mở được ở chế độ chỉ đọc.", "Only NTFS partitions can be opened in read-only mode."),
     ("Chỉ đọc", "Read-only"),
+    ("Chỉ đọc (đĩa cứu hộ)", "Read-only (rescue)"),
     ("Chọn ngôn ngữ giao diện", "Choose display language"),
     ("Chọn phân vùng hoặc Vùng trống để Tạo mới [N], Xóa [D], Định dạng [F], Cài đặt [Enter].", "Select a partition or free space: New [N], Delete [D], Format [F], Install [Enter]."),
     ("Chọn độ phân giải:", "Select a resolution:"),
@@ -117,6 +142,7 @@ pub static ENGLISH: &[(&str, &str)] = &[
     ("Cần xóa và tạo lại phân vùng 2 để chia trên 2 phân vùng (MBR/EBR).", "Delete and recreate partition 2 to use more than 2 partitions (MBR/EBR)."),
     ("Cổng mặc định:", "Default gateway:"),
     ("Danh sách ổ đĩa", "Drive list"),
+    ("Driver Btrfs đang được xây dựng.", "The Btrfs driver is under construction."),
     ("Dung lượng", "Capacity"),
     ("Dung lượng (MiB) - Tối thiểu {} MiB, Tối đa {} MiB:", "Size (MiB) - Minimum {} MiB, maximum {} MiB:"),
     ("Dung lượng bị tràn.", "Capacity overflow."),
@@ -179,6 +205,7 @@ pub static ENGLISH: &[(&str, &str)] = &[
     ("Không còn dung lượng trống.", "No free space available."),
     ("Không có FAT32 hợp lệ. Mở Thuộc tính [R] để xem phân vùng.", "No valid FAT32 volume. Open Properties [R] to view partitions."),
     ("Không có sự kiện phù hợp.", "No matching log events."),
+    ("Không khả dụng ({} chỉ đọc)", "Unavailable (read-only {})"),
     ("Không phát hiện ổ cứng IDE/SATA nào.", "No IDE/SATA disk detected."),
     ("Không phát hiện ổ cứng IDE/SATA. Kiểm tra ổ đã gắn và nhấn [S] để quét lại.", "No IDE/SATA disk detected. Check attached disks and press [S] to rescan."),
     ("Không phát hiện ổ cứng IDE/SATA. Nhấn [S] để quét lại.", "No IDE/SATA disk detected. Press [S] to rescan."),
@@ -307,10 +334,10 @@ pub static ENGLISH: &[(&str, &str)] = &[
     ("Nhấn [S] thu lại, [L] nhập tài khoản Windows, hoặc [Bksp] quay lại.", "Press [S] to retry, [L] for a Windows account, or [Bksp] to return."),
     ("Nhấp đúp / Enter vào thư mục chia sẻ để mở  |  L: Đổi tài khoản  |  Bksp: Quay lại", "Double-click / Enter: Open share  |  L: Change account  |  Bksp: Back"),
     ("Nhấp đúp / Enter: Mở   N: Ổ mới   PgUp/PgDn: Trang   R: Phân vùng", "Double-click / Enter: Open   N: New drive   PgUp/PgDn: Page   R: Partitions"),
-    ("Nhấp đúp / Enter: Mở FAT32   |   R: Phân vùng", "Double-click / Enter: Open FAT32   |   R: Partitions"),
-    ("Nhấp đúp / Enter: Mở FAT32   |   R: Phân vùng   |   Backspace: RAM", "Double-click / Enter: Open FAT32   |   R: Partitions   |   Backspace: RAM"),
     ("Nhấp đúp / Enter: Mở máy tính xem thư mục chia sẻ  |  S: Quét lại  |  N: Đổi tên", "Double-click / Enter: View computer shares  |  S: Rescan  |  N: Rename"),
     ("Nhấp đúp / Enter: Mở thư mục con hoặc xem tệp  |  Bksp: Quay lại", "Double-click / Enter: Open folder or view file  |  Bksp: Back"),
+    ("Nhấp đúp / Enter: Mở ổ đĩa   |   R: Phân vùng", "Double-click / Enter: Open drive   |   R: Partitions"),
+    ("Nhấp đúp / Enter: Mở ổ đĩa   |   R: Phân vùng   |   Backspace: RAM", "Double-click / Enter: Open drive   |   R: Partitions   |   Backspace: RAM"),
     ("Nhập dung lượng MiB và nhấn Enter để tạo phân vùng FAT32.", "Enter the size in MiB and press Enter to create a FAT32 partition."),
     ("Nhập tên máy tính mới (Enter = Lưu, Esc = Hủy)...", "Enter a new computer name (Enter = Save, Esc = Cancel)..."),
     ("Nhật ký hệ thống", "System Log"),
@@ -398,6 +425,7 @@ pub static ENGLISH: &[(&str, &str)] = &[
     ("Thuộc tính: {}", "Properties: {}"),
     ("Thành phần đường dẫn không phải thư mục.", "A path component is not a folder."),
     ("Thư mục", "Folder"),
+    ("Thư mục Btrfs có quá 64 mục (giới hạn danh sách hiện nay).", "The Btrfs folder has more than 64 entries (current listing limit)."),
     ("Thư mục FAT32 quá lớn.", "The FAT32 folder is too large."),
     ("Thư mục FAT32 vượt giới hạn 4096 mục.", "The FAT32 folder exceeds the 4096-entry limit."),
     ("Thư mục FAT32 đầy.", "The FAT32 folder is full."),
@@ -499,7 +527,7 @@ pub static ENGLISH: &[(&str, &str)] = &[
     ("{} MiB  |  Ổ đĩa {}  |  LBA {}", "{} MiB  |  Disk {}  |  LBA {}"),
     ("{} giây", "{} s"),
     ("{} máy", "{} computers"),
-    ("{} ổ FAT32  |  Trang {} / {}  |  Lăn chuột / PgUp / PgDn", "{} FAT32 drives  |  Page {} / {}  |  Wheel / PgUp / PgDn"),
+    ("{} ổ đĩa  |  Trang {} / {}  |  Lăn chuột / PgUp / PgDn", "{} drives  |  Page {} / {}  |  Wheel / PgUp / PgDn"),
     ("Áp dụng [Enter]", "Apply [Enter]"),
     ("Áp dụng trong phiên này; không cần khởi động lại.", "Applies to this session; no restart needed."),
     ("Đang chuẩn bị...", "Preparing..."),
@@ -643,7 +671,7 @@ pub static ENGLISH: &[(&str, &str)] = &[
     ("Ổ đĩa đã gặp lỗi I/O. Hãy khởi động lại trước khi ghi.", "The disk encountered an I/O error. Restart before writing."),
     ("Ổ đĩa đã ngắt kết nối.", "The disk was disconnected."),
     ("Ổ đĩa đã được ngắt gắn kết hoặc thay thế.", "The drive was unmounted or replaced."),
-    ("Ổ đĩa: <{}>   |   Hệ thống tệp: FAT32", "Drive: <{}>   |   Filesystem: FAT32"),
+    ("Ổ đĩa: <{}>   |   Hệ thống tệp: {}", "Drive: <{}>   |   Filesystem: {}"),
 ];
 
 #[macro_export]
@@ -894,10 +922,16 @@ macro_rules! tr_write {
             $crate::i18n::Language::English => core::write!($out, "{} computers" $(, $args)*),
         }
     };
-    ($out:expr, "{} ổ FAT32  |  Trang {} / {}  |  Lăn chuột / PgUp / PgDn" $(, $args:expr)* $(,)?) => {
+    ($out:expr, "{} ổ đĩa  |  Trang {} / {}  |  Lăn chuột / PgUp / PgDn" $(, $args:expr)* $(,)?) => {
         match $crate::i18n::language() {
-            $crate::i18n::Language::Vietnamese => core::write!($out, "{} ổ FAT32  |  Trang {} / {}  |  Lăn chuột / PgUp / PgDn" $(, $args)*),
-            $crate::i18n::Language::English => core::write!($out, "{} FAT32 drives  |  Page {} / {}  |  Wheel / PgUp / PgDn" $(, $args)*),
+            $crate::i18n::Language::Vietnamese => core::write!($out, "{} ổ đĩa  |  Trang {} / {}  |  Lăn chuột / PgUp / PgDn" $(, $args)*),
+            $crate::i18n::Language::English => core::write!($out, "{} drives  |  Page {} / {}  |  Wheel / PgUp / PgDn" $(, $args)*),
+        }
+    };
+    ($out:expr, "Không khả dụng ({} chỉ đọc)" $(, $args:expr)* $(,)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::Vietnamese => core::write!($out, "Không khả dụng ({} chỉ đọc)" $(, $args)*),
+            $crate::i18n::Language::English => core::write!($out, "Unavailable (read-only {})" $(, $args)*),
         }
     };
     ($out:expr, "Đăng nhập máy tính \\\\{}" $(, $args:expr)* $(,)?) => {
@@ -948,10 +982,10 @@ macro_rules! tr_write {
             $crate::i18n::Language::English => core::write!($out, "Disk #{} ({}){} | {} | SN: {} | {} MiB" $(, $args)*),
         }
     };
-    ($out:expr, "Ổ đĩa: <{}>   |   Hệ thống tệp: FAT32" $(, $args:expr)* $(,)?) => {
+    ($out:expr, "Ổ đĩa: <{}>   |   Hệ thống tệp: {}" $(, $args:expr)* $(,)?) => {
         match $crate::i18n::language() {
-            $crate::i18n::Language::Vietnamese => core::write!($out, "Ổ đĩa: <{}>   |   Hệ thống tệp: FAT32" $(, $args)*),
-            $crate::i18n::Language::English => core::write!($out, "Drive: <{}>   |   Filesystem: FAT32" $(, $args)*),
+            $crate::i18n::Language::Vietnamese => core::write!($out, "Ổ đĩa: <{}>   |   Hệ thống tệp: {}" $(, $args)*),
+            $crate::i18n::Language::English => core::write!($out, "Drive: <{}>   |   Filesystem: {}" $(, $args)*),
         }
     };
     ($out:expr, $format:literal $(, $args:expr)* $(,)?) => { core::write!($out, $format $(, $args)*) };

@@ -1,7 +1,7 @@
 //! Bounded, sliding-window directory & drive tree. Streams all drives and VFS folders.
 use crate::{
     canvas::GuiCanvas,
-    drive_manager::{Drive, DriveManager},
+    drive_manager::{Drive, DriveFs, DriveManager},
     partitions::{self, Code, Partition, CODE_LEN},
     ps2::InputEvent,
     vfs::{NodeId, Vfs},
@@ -56,6 +56,7 @@ impl DriveRef {
                 kind: self.kind,
             },
             code,
+            fs: DriveFs::from_kind(self.kind),
         })
     }
 }

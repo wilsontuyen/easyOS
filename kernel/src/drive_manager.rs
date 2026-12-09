@@ -1,5 +1,6 @@
 use crate::{
     ahci::DiskSource,
+    block::BlockDevice,
     canvas::GuiCanvas,
     explorer::draw_button,
     fat32::Volume,
@@ -33,11 +34,40 @@ impl Write for Text {
         Ok(())
     }
 }
+/// Hệ thống tệp của ổ trong danh sách: FAT32 (đọc/ghi), NTFS (chỉ đọc)
+/// hoặc Btrfs (chỉ đọc — đĩa NAS Synology qua md/LVM).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum DriveFs {
+    Fat32,
+    Ntfs,
+    Btrfs,
+}
+
+impl DriveFs {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Fat32 => "FAT32",
+            Self::Ntfs => "NTFS",
+            Self::Btrfs => "BTRFS",
+        }
+    }
+    /// FAT32 (0x0B/0x0C), NTFS (0x07), thành viên md GPT (0xFD); loại khác
+    /// không bao giờ xuất hiện trong danh sách nên mặc định về FAT32.
+    pub fn from_kind(kind: u8) -> Self {
+        match kind {
+            0x07 => Self::Ntfs,
+            0xfd => Self::Btrfs,
+            _ => Self::Fat32,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct Drive {
     pub disk: DiskSource,
     pub partition: Partition,
     pub code: Code,
+    pub fs: DriveFs,
 }
 pub enum Action {
     None,
@@ -46,6 +76,47 @@ pub enum Action {
     Close,
     Properties(u8),
     ContextMenu(Drive, usize, usize),
+}
+
+/// Nhãn volume của một ổ, cache theo (đĩa, vị trí phân vùng) để không phải
+/// đọc lại boot sector/MFT ở mỗi lần vẽ.
+struct LabelSlot {
+    disk: u8,
+    start: u32,
+    len: u8,
+    bytes: [u8; 32],
+}
+
+/// Đọc Volume Label của ổ theo loại hệ thống tệp; None nếu không có nhãn.
+fn read_volume_label(d: &mut DiskSource, drive: &Drive, out: &mut [u8]) -> Option<usize> {
+    match drive.fs {
+        DriveFs::Fat32 => {
+            let mut boot = [0u8; 512];
+            d.read(drive.partition.start as u64, &mut boot).ok()?;
+            if boot[510..512] != [0x55, 0xaa] || &boot[82..90] != b"FAT32   " {
+                return None;
+            }
+            let mut label = [0u8; 11];
+            label.copy_from_slice(&boot[71..82]);
+            for b in &mut label {
+                if !b.is_ascii_graphic() && *b != b' ' {
+                    *b = b' ';
+                }
+            }
+            let end = label.iter().rposition(|&c| c != b' ').map_or(0, |p| p + 1);
+            let n = end.min(out.len());
+            out[..n].copy_from_slice(&label[..n]);
+            (n > 0).then_some(n)
+        }
+        DriveFs::Ntfs => {
+            let n = crate::install_disk::ntfs_volume_label(d, drive.partition.start, out)?;
+            (n > 0).then_some(n)
+        }
+        DriveFs::Btrfs => {
+            let n = crate::btrfs::volume_label(d, drive.partition.start as u64, out)?;
+            (n > 0).then_some(n)
+        }
+    }
 }
 
 /// Draw a 24x20 metallic hard-drive icon (silver/slate casing, cyan platter spindle,
@@ -111,6 +182,50 @@ pub struct DriveManager {
     dialog: Option<Dialog>,
     epoch: u64,
     pub status: &'static str,
+    /// Nhãn của các ổ trên trang hiện tại (song song với items).
+    page_label_len: [u8; PAGE],
+    page_label_bytes: [[u8; 32]; PAGE],
+    labels: [Option<LabelSlot>; 32],
+    label_scan: usize,
+}
+/// Chữ ký NTFS hợp lệ trên sector khởi động của phân vùng (cùng kiểm tra với
+/// cửa sổ phân vùng — chỉ đọc 1 sector nên an toàn khi gọi trong khi liệt kê).
+fn ntfs_signature(d: &mut DiskSource, start: u32) -> bool {
+    let mut boot = [0u8; 512];
+    d.read(start as u64, &mut boot).is_ok()
+        && crate::install_disk::detect_fs_name(&boot) == Some("NTFS")
+}
+/// Dò chuỗi đĩa NAS (Synology/Linux): md superblock → LVM tuyến tính →
+/// chữ ký Btrfs. Trả về phân vùng mô tả vùng dữ liệu LV (kind 0xFD).
+fn md_lvm_btrfs(d: &mut DiskSource, p: Partition) -> Option<Partition> {
+    match crate::mdadm::data_area(d, p) {
+        Ok(crate::mdadm::MdCheck::Ok(area)) => {
+            match crate::lvm::find_lv(d, area.start_lba, area.sectors) {
+                Ok(Some(lv)) => {
+                    if crate::btrfs::probe(d, lv.start_lba) {
+                        return Some(Partition {
+                            start: lv.start_lba.min(u32::MAX as u64) as u32,
+                            sectors: lv.sectors.min(u32::MAX as u64) as u32,
+                            kind: 0xfd,
+                        });
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => crate::serial_println!("[DRIVES] LVM phân vùng {}: {}", p.start, e),
+            }
+        }
+        Ok(crate::mdadm::MdCheck::Unsupported { level, raid_disks }) => {
+            crate::serial_println!(
+                "[DRIVES] md phân vùng {}: RAID mức {} với {} đĩa chưa đọc được từ 1 đĩa.",
+                p.start,
+                level,
+                raid_disks
+            );
+        }
+        Ok(crate::mdadm::MdCheck::None) => {}
+        Err(e) => crate::serial_println!("[DRIVES] md phân vùng {}: {}", p.start, e),
+    }
+    None
 }
 fn raw(
     devices: &[Option<DiskSource>; 4],
@@ -118,13 +233,24 @@ fn raw(
 ) -> Result<()> {
     for disk in devices.iter().flatten() {
         let mut device = *disk;
-        partitions::visit(&mut device, |d, p| {
+        // Lỗi của một đĩa (GPT hỏng, MBR chồng chéo...) không được chặn
+        // các đĩa còn lại trong danh sách.
+        let per_disk = partitions::visit(&mut device, |d, p| {
             if matches!(p.kind, 0x0b | 0x0c) && Volume::mount(d, p.start, p.sectors).is_ok() {
                 let code = partitions::read_code(d, p)?;
                 visit(*disk, p, code)?;
+            } else if p.kind == 0x07 && ntfs_signature(d, p.start) {
+                // Ổ NTFS (cứu hộ) không mang mã Easy OS: nhận mã tự động bên dưới.
+                visit(*disk, p, None)?;
+            } else if let Some(lv) = md_lvm_btrfs(d, p) {
+                // Ổ Btrfs qua md/LVM (Synology): mã tự động, chỉ đọc.
+                visit(*disk, lv, None)?;
             }
             Ok(())
-        })?;
+        });
+        if let Err(e) = per_disk {
+            crate::serial_println!("[DRIVES] bỏ qua đĩa {}: {}", disk.index(), e);
+        }
     }
     Ok(())
 }
@@ -162,6 +288,7 @@ fn named(devices: &[Option<DiskSource>; 4], mut visit: impl FnMut(Drive) -> Resu
             disk,
             partition,
             code,
+            fs: DriveFs::from_kind(partition.kind),
         })
     })
 }
@@ -186,6 +313,16 @@ impl DriveManager {
     }
     pub fn disk_by_index(&self, index: u8) -> Option<DiskSource> {
         self.devices.iter().flatten().copied().find(|d| d.index() == index)
+    }
+    /// Số thứ tự HIỂN THỊ của đĩa vật lý (1..N theo thứ tự quét).
+    /// `DiskSource::index()` là số hiệu bus (ATA 0..3, AHCI 4+port) — dùng làm
+    /// khóa nội bộ, không phù hợp để hiển thị (1 ổ vật lý sẽ thành "Ổ đĩa 4").
+    fn display_ordinal(&self, disk: DiskSource) -> u8 {
+        self.devices
+            .iter()
+            .flatten()
+            .position(|d| d.index() == disk.index())
+            .map_or(disk.index(), |i| (i + 1) as u8)
     }
     pub fn sync_epoch(&mut self) {
         let now = partitions::drive_epoch();
@@ -215,6 +352,10 @@ impl DriveManager {
             dialog: None,
             epoch: partitions::drive_epoch(),
             status: "Nhấp đúp / Enter: Mở   N: Ổ mới   PgUp/PgDn: Trang   R: Phân vùng",
+            page_label_len: [0; PAGE],
+            page_label_bytes: [[0; 32]; PAGE],
+            labels: [const { None }; 32],
+            label_scan: 0,
         };
         if let Err(e) = this.refresh() {
             this.status = e;
@@ -257,7 +398,53 @@ impl DriveManager {
             self.selected = 0;
             self.page_start = 0;
         }
+        self.load_page_labels();
         Ok(())
+    }
+    /// Nạp nhãn cho các ổ hiển thị trên trang (cache theo đĩa + vị trí).
+    fn load_page_labels(&mut self) {
+        let rows = self.items;
+        for (i, item) in rows[..self.rows].iter().enumerate() {
+            let filled = match item {
+                Some(d) => self.cached_label(d).map_or(0, |(len, bytes)| {
+                    self.page_label_bytes[i] = bytes;
+                    len
+                }),
+                None => 0,
+            };
+            self.page_label_len[i] = filled;
+        }
+    }
+    /// Nhãn của một ổ: tra cache trước, chưa có thì đọc từ đĩa rồi lưu.
+    fn cached_label(&mut self, drive: &Drive) -> Option<(u8, [u8; 32])> {
+        let key_disk = drive.disk.index();
+        let key_start = drive.partition.start;
+        if let Some(slot) = self
+            .labels
+            .iter()
+            .flatten()
+            .find(|s| s.disk == key_disk && s.start == key_start)
+        {
+            return (slot.len > 0).then_some((slot.len, slot.bytes));
+        }
+        let mut disk = drive.disk;
+        let mut bytes = [0u8; 32];
+        let len = read_volume_label(&mut disk, drive, &mut bytes).unwrap_or(0);
+        let slot = match self.labels.iter().position(Option::is_none) {
+            Some(i) => i,
+            None => {
+                let i = self.label_scan % self.labels.len();
+                self.label_scan = self.label_scan.wrapping_add(1);
+                i
+            }
+        };
+        self.labels[slot] = Some(LabelSlot {
+            disk: key_disk,
+            start: key_start,
+            len: len as u8,
+            bytes,
+        });
+        (len > 0).then_some((len as u8, bytes))
     }
     /// Selected logical volume, including its assigned code and exact partition.
     pub(crate) fn selected_drive(&self) -> Option<Drive> {
@@ -670,7 +857,7 @@ impl DriveManager {
         let mut line = Text::new();
         let _ = crate::tr_write!(
             line,
-            "{} ổ FAT32  |  Trang {} / {}  |  Lăn chuột / PgUp / PgDn",
+            "{} ổ đĩa  |  Trang {} / {}  |  Lăn chuột / PgUp / PgDn",
             self.total,
             cur_page,
             total_pages
@@ -708,7 +895,7 @@ impl DriveManager {
             canvas.draw_text(
                 x + 34 + sidebar,
                 y + 148,
-                crate::i18n::tr("Chưa có FAT32. Nhấn N để tạo ổ mới từ dung lượng trống."),
+                crate::i18n::tr("Chưa có ổ đĩa. Nhấn N để tạo ổ mới từ dung lượng trống."),
                 crate::theme::NEUTRAL_500,
                 white,
             );
@@ -728,14 +915,28 @@ impl DriveManager {
                 }
                 draw_drive_icon(canvas, x + 25 + sidebar, ry + 16);
                 let mut title = Text::new();
-                let _ = write!(title, "<{}>  FAT32", d.code.text());
-                canvas.draw_text(x + 58 + sidebar, ry + 6, title.text(), fg, row_bg);
+                let _ = write!(title, "<{}>  {}", d.code.text(), d.fs.name());
+                if self.page_label_len.get(row).copied().unwrap_or(0) > 0 {
+                    let label = core::str::from_utf8(
+                        &self.page_label_bytes[row][..self.page_label_len[row] as usize],
+                    )
+                    .unwrap_or("");
+                    let _ = write!(title, "  |  {}", label);
+                }
+                canvas.draw_text_clipped(
+                    x + 58 + sidebar,
+                    ry + 6,
+                    title.text(),
+                    fg,
+                    row_bg,
+                    w - 58 - sidebar - 36,
+                );
                 let mut info = Text::new();
                 let _ = crate::tr_write!(
                     info,
                     "{} MiB  |  Ổ đĩa {}  |  LBA {}",
                     d.partition.sectors / 2048,
-                    d.disk.index(),
+                    self.display_ordinal(d.disk),
                     d.partition.start
                 );
                 canvas.draw_text(x + 58 + sidebar, ry + 28, info.text(), fg, row_bg);
@@ -767,7 +968,7 @@ impl DriveManager {
             let _ = crate::tr_write!(
                 device,
                 "Ổ cứng #{} (Trái/Phải để đổi)",
-                self.devices[d.device].unwrap().index()
+                d.device + 1
             );
             let size = core::str::from_utf8(&d.size[..d.size_len]).unwrap_or("");
             let code = core::str::from_utf8(&d.code[..d.code_len]).unwrap_or("");

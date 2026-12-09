@@ -216,6 +216,13 @@ pub fn visit<D: BlockDevice>(
     d: &mut D,
     mut callback: impl FnMut(&mut D, Partition) -> Result<()>,
 ) -> Result<()> {
+    let mut s = [0; 512];
+    d.read(0, &mut s)?;
+    for i in 0..4 {
+        if s[446 + i * 16 + 4] == 0xee {
+            return visit_gpt(d, callback);
+        }
+    }
     let b = mbr(d)?;
     for i in 0..4 {
         let p = record(&b, 446 + i * 16);
@@ -227,6 +234,112 @@ pub fn visit<D: BlockDevice>(
         } else {
             callback(d, p)?;
         }
+    }
+    Ok(())
+}
+
+/// Đĩa hiện tại dùng bảng GPT (mục bảo vệ 0xEE trong MBR).
+pub fn is_gpt(d: &mut impl BlockDevice) -> bool {
+    let mut s = [0; 512];
+    d.read(0, &mut s).is_ok() && (0..4).any(|i| s[446 + i * 16 + 4] == 0xee)
+}
+
+fn guid_kind(g: &[u8]) -> u8 {
+    // Bảng GPT: Linux RAID (thành viên md của Synology/NAS), Linux swap,
+    // EFI System; còn lại (basic data, Linux fs, không rõ) về 0x07 để
+    // tầng trên tự dò chữ ký (NTFS/md/Btrfs) trên dữ liệu thật.
+    if g == &[
+        0x0f, 0x88, 0x9d, 0xa1, 0xfc, 0x05, 0x3b, 0x4d, 0xb0, 0x09, 0x31, 0xf7, 0xf7, 0xa9, 0xfd,
+        0xbb,
+    ] {
+        0xfd
+    } else if g == &[
+        0x6d, 0xfd, 0x57, 0x06, 0xab, 0xa4, 0xc4, 0x43, 0x84, 0xe5, 0x09, 0x33, 0xc8, 0x4b, 0x4f,
+        0x4f,
+    ] {
+        0x82
+    } else if g == &[
+        0x28, 0x73, 0x2a, 0xc1, 0x1f, 0xf8, 0xd2, 0x11, 0xba, 0x4b, 0x00, 0xa0, 0xc9, 0x3e, 0xc9,
+        0x3b,
+    ] {
+        0xef
+    } else {
+        0x07
+    }
+}
+
+/// Đọc bảng GPT (mục đệm 0xEE): header LBA1 có CRC, bảng mục có CRC riêng,
+/// chỉ đọc. Giá trị LBA/sector dùng số học 64 bit rồi mới ép về u32 của
+/// Partition (đĩa >2 TiB sẽ bão hòa ở tầng hiển thị, tầng FS tự dùng u64).
+fn visit_gpt<D: BlockDevice>(
+    d: &mut D,
+    mut callback: impl FnMut(&mut D, Partition) -> Result<()>,
+) -> Result<()> {
+    let mut h = [0; 512];
+    d.read(1, &mut h)?;
+    if &h[0..8] != b"EFI PART" {
+        return Err("Mục GPT bảo vệ nhưng thiếu header EFI PART.");
+    }
+    let header_size = get(&h, 12) as usize;
+    if !(92..=512).contains(&header_size) {
+        return Err("GPT: kích thước header không hợp lệ.");
+    }
+    let mut clean = h;
+    clean[16..20].fill(0);
+    if crc32(&clean[..header_size]) != get(&h, 16) {
+        return Err("GPT bị hỏng (CRC header).");
+    }
+    let entries_lba = u64::from_le_bytes(h[72..80].try_into().unwrap());
+    let num_entries = get(&h, 80);
+    let entry_size = get(&h, 84);
+    let entries_crc = get(&h, 88);
+    if num_entries == 0 || num_entries > 128 || entry_size < 128 || entry_size > 512 {
+        return Err("GPT: bảng mục không hợp lệ.");
+    }
+    let table_len = num_entries as usize * entry_size as usize;
+    if table_len > 16384 {
+        return Err("GPT: bảng mục quá lớn.");
+    }
+    let mut table = [0u8; 16384];
+    let mut s = [0u8; 512];
+    for i in 0..table_len.div_ceil(512) {
+        d.read(entries_lba + i as u64, &mut s)?;
+        let at = i * 512;
+        let n = (table_len - at).min(512);
+        table[at..at + n].copy_from_slice(&s[..n]);
+    }
+    if crc32(&table[..table_len]) != entries_crc {
+        return Err("GPT bị hỏng (CRC bảng mục).");
+    }
+    for i in 0..num_entries as usize {
+        let e = &table[i * entry_size as usize..][..128];
+        let kind = guid_kind(&e[..16]);
+        if kind == 0 {
+            continue;
+        }
+        let first = u64::from_le_bytes(e[32..40].try_into().unwrap());
+        let last = u64::from_le_bytes(e[40..48].try_into().unwrap());
+        if first == 0 || last < first {
+            return Err("GPT: mục phân vùng không hợp lệ.");
+        }
+        let sectors = last - first + 1;
+        if last >= d.sectors() {
+            return Err("GPT: phân vùng vượt quá đĩa.");
+        }
+        for j in 0..i {
+            let o = &table[j * entry_size as usize..][..128];
+            let ofirst = u64::from_le_bytes(o[32..40].try_into().unwrap());
+            let olast = u64::from_le_bytes(o[40..48].try_into().unwrap());
+            if ofirst != 0 && olast >= ofirst && first <= olast && ofirst <= last {
+                return Err("GPT: các phân vùng chồng lên nhau.");
+            }
+        }
+        let p = Partition {
+            start: first.min(u32::MAX as u64) as u32,
+            sectors: sectors.min(u32::MAX as u64) as u32,
+            kind,
+        };
+        callback(d, p)?;
     }
     Ok(())
 }
@@ -290,6 +403,10 @@ pub fn free_space(d: &mut impl BlockDevice) -> Result<Space> {
     // Chi so va so sector o bang MBR la 32 bit, vung duoc dia chi toi da 2^32 sector (~2 TiB).
     if d.sectors() > u64::from(u32::MAX) {
         return Err("Ổ đĩa quá lớn cho bảng phân vùng MBR (tối đa 2 TiB).");
+    }
+    if is_gpt(d) {
+        // Ghi bảng MBR/EBR lên đĩa GPT sẽ phá bảng phân vùng của NAS/UEFI.
+        return Err("Ổ GPT: chưa hỗ trợ tạo phân vùng Easy OS.");
     }
     let b = mbr(d)?;
     let mut high = 2048u64;

@@ -118,6 +118,8 @@ mod ramfs;
 mod vfs;
 #[path = "../kernel/src/ntfs.rs"]
 mod ntfs;
+#[path = "../kernel/src/btrfs.rs"]
+mod btrfs;
 
 use ahci::DiskSource;
 use block::Sector;

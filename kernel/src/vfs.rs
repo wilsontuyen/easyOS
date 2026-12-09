@@ -172,6 +172,7 @@ struct Mount {
     pinned: bool,
     key: Option<(Disk, u32)>,
     ntfs: bool,
+    btrfs: bool,
 }
 impl Mount {
     const EMPTY: Self = Self {
@@ -181,6 +182,7 @@ impl Mount {
         pinned: false,
         key: None,
         ntfs: false,
+        btrfs: false,
     };
 }
 
@@ -188,6 +190,7 @@ pub struct Vfs {
     ram: RamFs,
     fat: [Fat32Fs; MOUNTS - 1],
     ntfs: [NtfsFs; MOUNTS - 1],
+    btrfs: [crate::btrfs::BtrfsFs; MOUNTS - 1],
     external: [Option<&'static mut dyn FileSystem>; MOUNTS - 1],
     mounts: [Mount; MOUNTS],
     tree_gen: u64,
@@ -198,6 +201,7 @@ impl Vfs {
         Self {
             ram: RamFs::empty(),
             fat: [const { Fat32Fs::empty() }; MOUNTS - 1],
+            btrfs: [const { crate::btrfs::BtrfsFs::empty() }; MOUNTS - 1],
             ntfs: [const { NtfsFs::empty() }; MOUNTS - 1],
             external: [const { None }; MOUNTS - 1],
             mounts: [Mount::EMPTY; MOUNTS],
@@ -229,6 +233,7 @@ impl Vfs {
             pinned: true,
             key: None,
             ntfs: false,
+            btrfs: false,
         };
     }
     pub fn root(&self) -> NodeId {
@@ -270,6 +275,8 @@ impl Vfs {
             Ok(&self.ram)
         } else if self.mounts[mount].ntfs {
             Ok(&self.ntfs[mount - 1])
+        } else if self.mounts[mount].btrfs {
+            Ok(&self.btrfs[mount - 1])
         } else if let Some(fs) = self.external[mount - 1].as_ref() {
             Ok(&**fs)
         } else {
@@ -284,6 +291,8 @@ impl Vfs {
             Ok(&mut self.ram)
         } else if self.mounts[mount].ntfs {
             Ok(&mut self.ntfs[mount - 1])
+        } else if self.mounts[mount].btrfs {
+            Ok(&mut self.btrfs[mount - 1])
         } else if let Some(ref mut fs) = self.external[mount - 1] {
             Ok(&mut **fs)
         } else {
@@ -491,6 +500,7 @@ impl Vfs {
         prefix: &str,
         key: Option<(Disk, u32)>,
         ntfs: bool,
+        btrfs: bool,
     ) -> Result<NodeId> {
         let generation = self.mounts[slot].generation.wrapping_add(1).max(1);
         self.mounts[slot] = Mount {
@@ -500,6 +510,7 @@ impl Vfs {
             pinned: true,
             key,
             ntfs,
+            btrfs,
         };
         self.tree_gen = self.tree_gen.wrapping_add(1);
         Ok(self.id(slot, self.backend(slot)?.root()))
@@ -521,7 +532,7 @@ impl Vfs {
         }
         let slot = self.available_mount()?;
         self.external[slot - 1] = Some(backend);
-        self.publish_mount(slot, prefix, None, false)
+        self.publish_mount(slot, prefix, None, false, false)
     }
     pub fn mount_fat32(
         &mut self,
@@ -549,7 +560,7 @@ impl Vfs {
         }
         let slot = self.available_mount()?;
         self.fat[slot - 1].mount(disk, start, sectors)?;
-        let root = self.publish_mount(slot, prefix, Some((disk, start)), false)?;
+        let root = self.publish_mount(slot, prefix, Some((disk, start)), false, false)?;
         if let Err(err) = self.load_directory(root) {
             self.mounts[slot].active = false;
             return Err(err);
@@ -590,9 +601,45 @@ impl Vfs {
         }
         let slot = self.available_mount()?;
         self.ntfs[slot - 1].mount(disk, start, sectors)?;
-        let root = self.publish_mount(slot, prefix, Some((disk, start)), true)?;
+        let root = self.publish_mount(slot, prefix, Some((disk, start)), true, false)?;
         crate::serial_println!(
             "[NTFS] mounted disk={} start={} root={}",
+            disk.index(),
+            start,
+            root
+        );
+        Ok(root)
+    }
+    /// Gắn một LV Btrfs ở chế độ chỉ-đọc (đĩa cứu hộ Synology).
+    pub fn mount_btrfs(
+        &mut self,
+        disk: impl Into<Disk>,
+        start: u32,
+        sectors: u32,
+        prefix: &str,
+    ) -> Result<NodeId> {
+        let disk = disk.into();
+        if let Some(slot) = self
+            .mounts
+            .iter()
+            .position(|m| m.active && m.key == Some((disk, start)))
+        {
+            self.mounts[slot].pinned = true;
+            return Ok(self.id(slot, self.backend(slot)?.root()));
+        }
+        Name::new(prefix)?;
+        if self
+            .mounts
+            .iter()
+            .any(|m| m.active && m.prefix.text().eq_ignore_ascii_case(prefix))
+        {
+            return Err("Điểm gắn kết đã tồn tại.");
+        }
+        let slot = self.available_mount()?;
+        self.btrfs[slot - 1].mount(disk, start, sectors)?;
+        let root = self.publish_mount(slot, prefix, Some((disk, start)), false, true)?;
+        crate::serial_println!(
+            "[BTRFS] mounted disk={} start={} root={}",
             disk.index(),
             start,
             root

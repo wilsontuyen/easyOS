@@ -1,0 +1,250 @@
+//! Đọc nhãn LVM2 ở chế độ chỉ-đọc: LABELONE → pv_header → metadata văn bản
+//! → vị trí LV tuyến tính. Đủ cho đĩa dữ liệu Synology (1 PV, LV tuyến tính);
+//! cấu hình phức tạp hơn (thin pool, stripe nhiều PV) được từ chối rõ ràng,
+//! không bao giờ đọc gần đúng.
+
+use crate::block::BlockDevice;
+
+const MDA_ID: [u8; 16] = *b" LVM2 x[5A%r0N*>";
+
+pub struct Lv {
+    /// LBA tuyệt đối trên đĩa nơi hệ thống tệp bắt đầu.
+    pub start_lba: u64,
+    /// Số sector (512B) của LV.
+    pub sectors: u64,
+}
+
+fn find(hay: &[u8], needle: &[u8], from: usize) -> Option<usize> {
+    if needle.is_empty() || hay.len() < needle.len() {
+        return None;
+    }
+    (from..=hay.len() - needle.len()).find(|&i| &hay[i..i + needle.len()] == needle)
+}
+
+/// Đọc số liền kề bắt đầu tại `at` (bỏ khoảng trắng đầu).
+fn digits(hay: &[u8], at: usize) -> Option<(u64, usize)> {
+    let mut i = at;
+    while i < hay.len() && (hay[i] == b' ' || hay[i] == b'\t') {
+        i += 1;
+    }
+    let start = i;
+    let mut value: u64 = 0;
+    while i < hay.len() && hay[i].is_ascii_digit() {
+        value = value.checked_mul(10)?.checked_add((hay[i] - b'0') as u64)?;
+        i += 1;
+    }
+    if i == start {
+        return None;
+    }
+    Some((value, i))
+}
+
+fn key_value(hay: &[u8], key: &[u8], from: usize) -> Option<(u64, usize)> {
+    let pos = find(hay, key, from)?;
+    digits(hay, pos + key.len())
+}
+
+/// CRC của LVM2 cho siêu dữ liệu: giống crc32 tiêu chuẩn nhưng hạt giống
+/// 0xF597A6CF và không đảo bit cuối.
+fn lvm_crc(bytes: &[u8]) -> u32 {
+    let mut crc: u32 = 0xf597_a6cf;
+    for &byte in bytes {
+        crc ^= byte as u32;
+        for _ in 0..8 {
+            crc = (crc >> 1) ^ (0xedb8_8320 & 0u32.wrapping_sub(crc & 1));
+        }
+    }
+    crc
+}
+
+/// Dò LV tuyến tính trong vùng dữ liệu md bắt đầu tại `base` (dài `max_sectors`
+/// sector). Ok(None) khi không có nhãn LVM2.
+pub fn find_lv(
+    d: &mut impl BlockDevice,
+    base: u64,
+    max_sectors: u64,
+) -> Result<Option<Lv>, &'static str> {
+    let mut s = [0u8; 512];
+    let mut label_off = None;
+    for i in 0..4u64 {
+        if base + i >= base + max_sectors {
+            break;
+        }
+        d.read(base + i, &mut s)?;
+        if &s[0..8] == b"LABELONE" {
+            label_off = Some(i);
+            break;
+        }
+    }
+    let Some(k) = label_off else {
+        return Ok(None);
+    };
+    if &s[24..32] != b"LVM2 001" {
+        return Err("LVM: nhãn không phải định dạng LVM2 001.");
+    }
+    let label_sector = u64::from_le_bytes(s[8..16].try_into().unwrap());
+    if label_sector != k {
+        return Err("LVM: nhãn ghi sai vị trí sector.");
+    }
+    let header_off = u32::from_le_bytes(s[20..24].try_into().unwrap()) as usize;
+    if header_off + 56 > 512 {
+        return Err("LVM: pv_header nằm ngoài sector nhãn.");
+    }
+    // pv_header: uuid[32], device_size u64, danh sách (offset, size) byte —
+    // khu siêu dữ liệu rồi khu dữ liệu, kết thúc bằng cặp 0.
+    let mut areas = [(0u64, 0u64); 2];
+    let mut count = 0usize;
+    let mut at = header_off + 40;
+    while at + 16 <= 512 && count < 2 {
+        let o = u64::from_le_bytes(s[at..at + 8].try_into().unwrap());
+        let len = u64::from_le_bytes(s[at + 8..at + 16].try_into().unwrap());
+        if o == 0 || len == 0 {
+            break;
+        }
+        areas[count] = (o, len);
+        count += 1;
+        at += 16;
+    }
+    if count < 2 {
+        return Err("LVM: pv_header thiếu khu siêu dữ liệu/dữ liệu.");
+    }
+    let (mda_off, _) = areas[0];
+    let (data_off, data_size) = areas[1];
+    let data_off_lba = data_off / 512;
+    if data_off % 512 != 0 || data_off_lba >= max_sectors {
+        return Err("LVM: khu dữ liệu lệch sector hoặc nằm ngoài md.");
+    }
+    // Xác thực pe_start (sector, từ đầu thiết bị) khớp khu dữ liệu.
+    // pe_start chỉ có trong metadata; kiểm tra sau khi tải văn bản.
+
+    // mda_header tại đầu khu siêu dữ liệu.
+    let mda_lba = mda_off / 512;
+    let mda_tail = (mda_off % 512) as usize;
+    if mda_tail + 64 > 512 {
+        return Err("LVM: mda_header nằm vắt qua ranh giới sector.");
+    }
+    let mut hdr = [0u8; 512];
+    d.read(base + mda_lba, &mut hdr)?;
+    if hdr[mda_tail..mda_tail + 16] != MDA_ID {
+        return Err("LVM: header khu siêu dữ liệu không hợp lệ.");
+    }
+    let raw = &hdr[mda_tail + 32..mda_tail + 64];
+    let text_rel = u64::from_le_bytes(raw[0..8].try_into().unwrap());
+    let text_len = u64::from_le_bytes(raw[8..16].try_into().unwrap());
+    let stored_crc = u32::from_le_bytes(raw[16..20].try_into().unwrap());
+    if text_len == 0 || text_len > 4096 {
+        return Err("LVM: siêu dữ liệu quá lớn hoặc rỗng.");
+    }
+    // Nạp văn bản siêu dữ liệu (điện thoại đúng ranh giới sector).
+    let text_start = mda_off + text_rel;
+    let first_lba = text_start / 512;
+    let blocks = ((text_start % 512) as usize + text_len as usize).div_ceil(512);
+    if first_lba + blocks as u64 > max_sectors {
+        return Err("LVM: siêu dữ liệu nằm ngoài md.");
+    }
+    let mut buf = [0u8; 512 + 4096];
+    let mut s = [0u8; 512];
+    for i in 0..blocks {
+        d.read(base + first_lba + i as u64, &mut s)?;
+        buf[i * 512..(i + 1) * 512].copy_from_slice(&s);
+    }
+    let skip = (text_start % 512) as usize;
+    let text = &buf[skip..skip + text_len as usize];
+    if lvm_crc(text) != stored_crc {
+        return Err("LVM: siêu dữ liệu hỏng (CRC).");
+    }
+    parse_lv(base, text, data_off_lba, data_size / 512, max_sectors)
+}
+
+/// Phân tích văn bản siêu dữ liệu: extent_size, các phân đoạn tuyến tính
+/// liền kề trên cùng PV → vị trí và kích thước LV.
+fn parse_lv(
+    base: u64,
+    text: &[u8],
+    data_off_lba: u64,
+    data_sectors: u64,
+    max_sectors: u64,
+) -> Result<Option<Lv>, &'static str> {
+    if find(text, b"logical_volumes {", 0).is_none() {
+        return Ok(None);
+    }
+    let (extent_size, _) =
+        key_value(text, b"extent_size = ", 0).ok_or("LVM: thiếu extent_size.")?;
+    if extent_size == 0 || extent_size > (1 << 20) {
+        return Err("LVM: extent_size không hợp lệ.");
+    }
+    if let Some((pe_start, _)) = key_value(text, b"pe_start = ", 0) {
+        if pe_start != data_off_lba {
+            return Err("LVM: pe_start lệch khỏi khu dữ liệu PV.");
+        }
+    }
+    // Mỗi phân đoạn: extent_count (liền trước) rồi stripes = ["pvX", N].
+    let mut seg_start = None;
+    let mut total: u64 = 0;
+    let mut prev_extent: u64 = 0;
+    let mut cursor = 0usize;
+    let mut segments = 0usize;
+    while let Some(pos) = find(text, b"stripes = [\"", cursor) {
+        let quote = find(text, b"\", ", pos).ok_or("LVM: phân đoạn thiếu PV.")?;
+        let (pv_extent, after) =
+            digits(text, quote + 3).ok_or("LVM: phân đoạn thiếu extent gốc.")?;
+        if text.get(after) != Some(&b']') {
+            return Err("LVM: phân đoạn stripe nhiều PV chưa được hỗ trợ.");
+        }
+        let (count, _) = {
+            let before = find_prev_key(text, pos, b"extent_count = ")
+                .ok_or("LVM: phân đoạn thiếu extent_count.")?;
+            digits(text, before + b"extent_count = ".len()).ok_or("LVM: extent_count sai.")?
+        };
+        if count == 0 {
+            return Err("LVM: extent_count bằng 0.");
+        }
+        match seg_start {
+            None => seg_start = Some(pv_extent),
+            Some(first) if pv_extent != first + total => {
+                return Err("LVM: các phân đoạn không liền kề.");
+            }
+            _ => {}
+        }
+        prev_extent = pv_extent;
+        total = total.checked_add(count).ok_or("LVM: LV tràn kích thước.")?;
+        segments += 1;
+        if segments > 8 {
+            return Err("LVM: quá nhiều phân đoạn.");
+        }
+        cursor = after;
+    }
+    let _ = prev_extent;
+    let Some(seg_base) = seg_start else {
+        return Ok(None);
+    };
+    let lv_sectors = total
+        .checked_mul(extent_size)
+        .ok_or("LVM: LV tràn kích thước.")?;
+    let start = data_off_lba
+        .checked_add(seg_base.checked_mul(extent_size).ok_or("LVM: LV tràn vị trí.")?)
+        .ok_or("LVM: LV tràn vị trí.")?;
+    if start >= max_sectors || lv_sectors > max_sectors.saturating_sub(start) {
+        return Err("LVM: LV vượt vùng dữ liệu md.");
+    }
+    let _ = data_sectors;
+    Ok(Some(Lv {
+        // `start` tính từ đầu thiết bị md (base trên đĩa); đổi sang LBA tuyệt đối.
+        start_lba: base + start,
+        sectors: lv_sectors,
+    }))
+}
+
+/// Vị trí của `key` gần nhất trước `pos`.
+fn find_prev_key(text: &[u8], pos: usize, key: &[u8]) -> Option<usize> {
+    let mut from = 0usize;
+    let mut found = None;
+    while let Some(p) = find(text, key, from) {
+        if p >= pos {
+            break;
+        }
+        found = Some(p);
+        from = p + 1;
+    }
+    found
+}

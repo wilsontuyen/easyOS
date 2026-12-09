@@ -2,7 +2,7 @@ use crate::ahci::DiskSource;
 use crate::block::BlockDevice;
 use core::fmt::Write;
 use crate::canvas::GuiCanvas;
-use crate::drive_manager::Drive;
+use crate::drive_manager::{Drive, DriveFs};
 use crate::install_disk::SECTORS_PER_MIB;
 use crate::installer_gui::{self, SetupOutcome};
 use crate::power::Action;
@@ -1889,7 +1889,7 @@ impl EasyExplorer {
             mode: AppMode::Normal,
             input_buf: [0u8; MAX_NAME_LEN],
             input_len: 0,
-            status_msg: "Nhấp đúp / Enter: Mở FAT32   |   R: Phân vùng   |   Backspace: RAM",
+            status_msg: "Nhấp đúp / Enter: Mở ổ đĩa   |   R: Phân vùng   |   Backspace: RAM",
             win_x,
             win_y,
             win_w,
@@ -2076,22 +2076,45 @@ impl EasyExplorer {
         if fs.is_root(self.current_dir) {
             self.view_type = ExplorerView::Disks;
             self.last_disk_click = None;
-            self.status_msg = "Nhấp đúp / Enter: Mở FAT32   |   R: Phân vùng";
+            self.status_msg = "Nhấp đúp / Enter: Mở ổ đĩa   |   R: Phân vùng";
         } else {
             match fs.parent(self.current_dir){Ok(parent)=>self.enter_directory(parent,fs),Err(err)=>self.status_msg=err}
         }
     }
 
     fn mount_drive(fs: &mut Vfs, drive: Drive) -> Result<NodeId, &'static str> {
-        let mut label = [0; crate::partitions::CODE_LEN + 2];
-        let len = drive.code.label(&mut label);
-        let label = core::str::from_utf8(&label[..len]).map_err(|_| "Mã ổ đĩa không hợp lệ.")?;
-        fs.mount_fat32(
-            drive.disk,
-            drive.partition.start,
-            drive.partition.sectors,
-            label,
-        )
+        match drive.fs {
+            DriveFs::Fat32 => {
+                let mut label = [0; crate::partitions::CODE_LEN + 2];
+                let len = drive.code.label(&mut label);
+                let label =
+                    core::str::from_utf8(&label[..len]).map_err(|_| "Mã ổ đĩa không hợp lệ.")?;
+                fs.mount_fat32(
+                    drive.disk,
+                    drive.partition.start,
+                    drive.partition.sectors,
+                    label,
+                )
+            }
+            DriveFs::Ntfs => {
+                let prefix = if fs.mounted_root("NT1").is_some() { "NT2" } else { "NT1" };
+                fs.mount_ntfs(
+                    drive.disk,
+                    drive.partition.start,
+                    drive.partition.sectors,
+                    prefix,
+                )
+            }
+            DriveFs::Btrfs => {
+                let prefix = if fs.mounted_root("BT1").is_some() { "BT2" } else { "BT1" };
+                fs.mount_btrfs(
+                    drive.disk,
+                    drive.partition.start,
+                    drive.partition.sectors,
+                    prefix,
+                )
+            }
+        }
     }
 
     fn open_drive(&mut self, drive: Drive, fs: &mut Vfs) {
@@ -2099,7 +2122,11 @@ impl EasyExplorer {
             Ok(root) => {
                 self.enter_directory(root, fs);
                 self.view_type = ExplorerView::Files;
-                self.status_msg = "FAT32: N tạo thư mục, F tạo tệp, Ctrl+S lưu xuống đĩa.";
+                self.status_msg = match drive.fs {
+                    DriveFs::Ntfs => "NTFS chỉ đọc: Enter mở, Esc về trước. Không ghi/xoá được.",
+                    DriveFs::Btrfs => "Btrfs chỉ đọc: Enter mở, Esc về trước. Không ghi/xoá được.",
+                    DriveFs::Fat32 => "FAT32: N tạo thư mục, F tạo tệp, Ctrl+S lưu xuống đĩa.",
+                };
             }
             Err(err) => {
                 self.status_msg = err;
@@ -2113,7 +2140,7 @@ impl EasyExplorer {
         if let Some(drive) = self.drives.selected_drive() {
             self.open_drive(drive, fs);
         } else {
-            self.status_msg = "Chưa chọn ổ đĩa FAT32.";
+            self.status_msg = "Chưa chọn ổ đĩa.";
         }
     }
 
@@ -3697,9 +3724,19 @@ impl EasyExplorer {
     fn open_drive_properties(&mut self, drive: crate::drive_manager::Drive) {
         let mut disk = drive.disk;
         let created = crate::partitions::read_created(&mut disk, drive.partition);
-        let space =
-            crate::fat32::Volume::mount(&mut disk, drive.partition.start, drive.partition.sectors)
-                .and_then(|vol| vol.space_usage(&mut disk));
+        // NTFS chỉ đọc: không đo được theo FAT; Btrfs: dung lượng thật từ superblock.
+        let space = match drive.fs {
+            DriveFs::Fat32 => crate::fat32::Volume::mount(
+                &mut disk,
+                drive.partition.start,
+                drive.partition.sectors,
+            )
+            .and_then(|vol| vol.space_usage(&mut disk)),
+            DriveFs::Btrfs => crate::btrfs::space_usage(&mut disk, drive.partition.start as u64)
+                .map(|(total, used)| (total, used, total.saturating_sub(used), 4096u32))
+                .ok_or("Btrfs: superblock hỏng (CRC)."),
+            DriveFs::Ntfs => Err("NTFS chỉ đọc"),
+        };
         serial_println!(
             "[DRIVE] properties code={} created={} space_ok={}",
             drive.code.text(),
@@ -4362,7 +4399,12 @@ impl EasyExplorer {
         // Drive icon + header summary
         crate::drive_manager::draw_drive_icon(canvas, x + 18, y + 48);
         let mut top1 = PropertiesLine::new();
-        let _ = crate::tr_write!(top1, "Ổ đĩa: <{}>   |   Hệ thống tệp: FAT32", dp.drive.code.text());
+        let _ = crate::tr_write!(
+            top1,
+            "Ổ đĩa: <{}>   |   Hệ thống tệp: {}",
+            dp.drive.code.text(),
+            dp.drive.fs.name()
+        );
         canvas.draw_text_clipped(x + 52, y + 45, top1.as_str(), ink, bg, w.saturating_sub(70));
 
         let mut top2 = PropertiesLine::new();
@@ -4469,15 +4511,40 @@ impl EasyExplorer {
                 canvas.draw_text_clipped(
                     val_x,
                     y + 254,
-                    crate::i18n::tr("Sẵn sàng (Đọc / Ghi)"),
+                    if dp.drive.fs == DriveFs::Fat32 {
+                        crate::i18n::tr("Sẵn sàng (Đọc / Ghi)")
+                    } else {
+                        crate::i18n::tr("Chỉ đọc (đĩa cứu hộ)")
+                    },
                     crate::theme::SUCCESS,
                     bg,
                     val_w,
                 );
             }
             Err(err) => {
-                canvas.draw_text(x + 18, y + 128, crate::i18n::tr("Dung lượng:"), sub, bg);
-                canvas.draw_text_clipped(val_x, y + 128, crate::i18n::tr(err), crate::theme::CRITICAL, bg, val_w);
+                if dp.drive.fs != DriveFs::Fat32 {
+                    // Ổ chỉ đọc (NTFS/Btrfs cứu hộ): dung lượng không đo được.
+                    canvas.draw_text(x + 18, y + 122, crate::i18n::tr("Dung lượng:"), sub, bg);
+                    let mut un = PropertiesLine::new();
+                    let _ = crate::tr_write!(
+                        un,
+                        "Không khả dụng ({} chỉ đọc)",
+                        dp.drive.fs.name()
+                    );
+                    canvas.draw_text_clipped(val_x, y + 122, un.as_str(), ink, bg, val_w);
+                    canvas.draw_text(x + 18, y + 254, crate::i18n::tr("Trạng thái:"), sub, bg);
+                    canvas.draw_text_clipped(
+                        val_x,
+                        y + 254,
+                        crate::i18n::tr("Chỉ đọc (đĩa cứu hộ)"),
+                        crate::theme::SUCCESS,
+                        bg,
+                        val_w,
+                    );
+                } else {
+                    canvas.draw_text(x + 18, y + 128, crate::i18n::tr("Dung lượng:"), sub, bg);
+                    canvas.draw_text_clipped(val_x, y + 128, crate::i18n::tr(err), crate::theme::CRITICAL, bg, val_w);
+                }
             }
         }
 
