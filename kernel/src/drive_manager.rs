@@ -34,13 +34,15 @@ impl Write for Text {
         Ok(())
     }
 }
-/// Hệ thống tệp của ổ trong danh sách: FAT32 (đọc/ghi), NTFS (chỉ đọc)
-/// hoặc Btrfs (chỉ đọc — đĩa NAS Synology qua md/LVM).
+/// Hệ thống tệp của ổ trong danh sách: FAT32 (đọc/ghi), NTFS/Btrfs/EXT
+/// (chỉ đọc — đĩa cứu hộ Windows/NAS Synology/Linux).
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum DriveFs {
     Fat32,
     Ntfs,
     Btrfs,
+    Ext,
+    Hfs,
 }
 
 impl DriveFs {
@@ -49,14 +51,18 @@ impl DriveFs {
             Self::Fat32 => "FAT32",
             Self::Ntfs => "NTFS",
             Self::Btrfs => "BTRFS",
+            Self::Ext => "EXT",
+            Self::Hfs => "HFS+",
         }
     }
-    /// FAT32 (0x0B/0x0C), NTFS (0x07), thành viên md GPT (0xFD); loại khác
-    /// không bao giờ xuất hiện trong danh sách nên mặc định về FAT32.
+    /// FAT32 (0x0B/0x0C), NTFS (0x07), thành viên md GPT (0xFD), Linux ext
+    /// (0x83), Mac HFS+ (0xAF); loại khác mặc định về FAT32.
     pub fn from_kind(kind: u8) -> Self {
         match kind {
             0x07 => Self::Ntfs,
             0xfd => Self::Btrfs,
+            0x83 => Self::Ext,
+            0xaf => Self::Hfs,
             _ => Self::Fat32,
         }
     }
@@ -114,6 +120,19 @@ fn read_volume_label(d: &mut DiskSource, drive: &Drive, out: &mut [u8]) -> Optio
         }
         DriveFs::Btrfs => {
             let n = crate::btrfs::volume_label(d, drive.partition.start as u64, out)?;
+            (n > 0).then_some(n)
+        }
+        DriveFs::Ext => {
+            let mut sb = [0u8; 512];
+            d.read(drive.partition.start as u64 + 2, &mut sb).ok()?;
+            let raw = &sb[120..136];
+            let end = raw.iter().position(|&c| c == 0).unwrap_or(raw.len());
+            let n = end.min(out.len());
+            out[..n].copy_from_slice(&raw[..n]);
+            (n > 0).then_some(n)
+        }
+        DriveFs::Hfs => {
+            let n = crate::hfs::volume_label(d, drive.partition.start as u64, out)?;
             (n > 0).then_some(n)
         }
     }
@@ -227,6 +246,17 @@ fn md_lvm_btrfs(d: &mut DiskSource, p: Partition) -> Option<Partition> {
     }
     None
 }
+/// Magic 0xEF53 của ext nằm tại byte 1024 (sector thứ 3 của phân vùng).
+fn ext_signature(d: &mut DiskSource, start: u32) -> bool {
+    let mut sb = [0u8; 512];
+    d.read(start as u64 + 2, &mut sb).is_ok() && u16::from_le_bytes([sb[56], sb[57]]) == 0xEF53
+}
+/// "H+"/"HX" của HFS+ cũng tại byte 1024 (offset 0, big-endian).
+fn hfs_signature(d: &mut DiskSource, start: u32) -> bool {
+    let mut sb = [0u8; 512];
+    d.read(start as u64 + 2, &mut sb).is_ok()
+        && matches!(u16::from_be_bytes([sb[0], sb[1]]), 0x482B | 0x4858)
+}
 fn raw(
     devices: &[Option<DiskSource>; 4],
     mut visit: impl FnMut(DiskSource, Partition, Option<Code>) -> Result<()>,
@@ -241,6 +271,12 @@ fn raw(
                 visit(*disk, p, code)?;
             } else if p.kind == 0x07 && ntfs_signature(d, p.start) {
                 // Ổ NTFS (cứu hộ) không mang mã Easy OS: nhận mã tự động bên dưới.
+                visit(*disk, p, None)?;
+            } else if p.kind == 0x83 && ext_signature(d, p.start) {
+                // Ổ EXT (Linux): không mang mã Easy OS, chỉ đọc.
+                visit(*disk, p, None)?;
+            } else if p.kind == 0xaf && hfs_signature(d, p.start) {
+                // Ổ HFS+ (Mac): không mang mã Easy OS, chỉ đọc.
                 visit(*disk, p, None)?;
             } else if let Some(lv) = md_lvm_btrfs(d, p) {
                 // Ổ Btrfs qua md/LVM (Synology): mã tự động, chỉ đọc.

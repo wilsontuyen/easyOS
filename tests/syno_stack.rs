@@ -44,6 +44,10 @@ mod mdadm;
 mod lvm;
 #[path = "../kernel/src/btrfs.rs"]
 mod btrfs;
+#[path = "../kernel/src/ext.rs"]
+mod ext;
+#[path = "../kernel/src/hfs.rs"]
+mod hfs;
 
 use block::{BlockDevice, Sector};
 use partitions::Partition;
@@ -324,7 +328,7 @@ fn gpt_partitions_and_kinds() {
     .expect("GPT hợp lệ phải đọc được");
     assert_eq!(found.len(), 3, "3 phân vùng GPT");
     assert_eq!((found[0].start, found[0].sectors, found[0].kind), (34, 2014, 0xef));
-    assert_eq!((found[1].start, found[1].sectors, found[1].kind), (2048, 2048, 0x07));
+    assert_eq!((found[1].start, found[1].sectors, found[1].kind), (2048, 2048, 0x83));
     assert_eq!(
         (found[2].start, found[2].sectors, found[2].kind),
         (raid.start, raid.sectors, 0xfd)
@@ -749,4 +753,710 @@ fn btrfs_rejects_corrupt_node() {
         fs.mount(ds, lv.start_lba as u32, 0).is_err(),
         "node CRC sai phải bị từ chối"
     );
+}
+
+// ============================================================================
+// EXT: ảnh ext4 tổng hợp (block 1 KiB, 1 nhóm, extent + indirect + sparse)
+// ============================================================================
+
+use ext::ExtFs;
+
+const EXT_BLOCKS: u64 = 8192; // 8 MiB với block 1 KiB
+const GDT_BLOCK: u64 = 2;
+const BITMAP_BLOCK: u64 = 3;
+const IBITMAP_BLOCK: u64 = 4;
+const ITABLE_BLOCK: u64 = 5;
+const ROOT_DIR_BLOCK: u64 = 70;
+const FILE_BLOCK: u64 = 71;
+const SUBDIR_BLOCK: u64 = 76;
+const SPARSE_A_BLOCK: u64 = 77;
+const SPARSE_B_BLOCK: u64 = 87;
+const INDIRECT_FILE_BLOCK: u64 = 92;
+const FILE_LEN: u64 = 5000;
+const SPARSE_LEN: u64 = 100_000;
+
+fn ext_put_inode(
+    d: &mut Disk,
+    base: u64,
+    itable_block: u64,
+    ino: u32,
+    mode: u16,
+    size: u64,
+    size_high: bool,
+    flags: u32,
+    iblock: &[u8],
+    iblocks_lo: u32,
+) {
+    let mut it = [0u8; 256];
+    it[0..2].copy_from_slice(&mode.to_le_bytes());
+    it[4..8].copy_from_slice(&(size as u32).to_le_bytes());
+    it[8..12].copy_from_slice(&1_700_000_000u32.to_le_bytes()); // atime
+    it[12..16].copy_from_slice(&1_700_000_100u32.to_le_bytes()); // ctime
+    it[16..20].copy_from_slice(&1_700_000_200u32.to_le_bytes()); // mtime
+    it[26..28].copy_from_slice(&1u16.to_le_bytes()); // links
+    it[28..32].copy_from_slice(&iblocks_lo.to_le_bytes());
+    it[32..36].copy_from_slice(&flags.to_le_bytes());
+    if size_high {
+        it[108..112].copy_from_slice(&((size >> 32) as u32).to_le_bytes());
+    }
+    let n = iblock.len().min(60);
+    it[40..40 + n].copy_from_slice(&iblock[..n]);
+    // Inode 1 bắt đầu ngay đầu bảng; mỗi inode 256 byte = nửa sector.
+    let byte = (ino as u64 - 1) * 256;
+    d.put_at_byte(base * 512 + itable_block * 1024 + byte, &it);
+}
+
+fn ext_extent_header(entries: u16, depth: u16) -> Vec<u8> {
+    let mut h = vec![0u8; 12];
+    h[0..2].copy_from_slice(&0xF30Au16.to_le_bytes());
+    h[2..4].copy_from_slice(&entries.to_le_bytes());
+    h[4..6].copy_from_slice(&4u16.to_le_bytes()); // max
+    h[6..8].copy_from_slice(&depth.to_le_bytes());
+    h
+}
+fn ext_extent_leaf(entry_index: usize, file_block: u32, disk_block: u64, len_blocks: u16) -> Vec<u8> {
+    let mut e = vec![0u8; 12];
+    e[0..4].copy_from_slice(&file_block.to_le_bytes());
+    e[4..6].copy_from_slice(&len_blocks.to_le_bytes());
+    e[6..8].copy_from_slice(&((disk_block >> 32) as u16).to_le_bytes());
+    e[8..12].copy_from_slice(&(disk_block as u32).to_le_bytes());
+    let _ = entry_index;
+    e
+}
+
+fn dirent(ino: u32, name: &[u8], ftype: u8, rec_len: u16) -> Vec<u8> {
+    let mut e = vec![0u8; rec_len as usize];
+    e[0..4].copy_from_slice(&ino.to_le_bytes());
+    e[4..6].copy_from_slice(&rec_len.to_le_bytes());
+    e[6] = name.len() as u8;
+    e[7] = ftype;
+    e[8..8 + name.len()].copy_from_slice(name);
+    e
+}
+
+/// Dựng phân vùng ext4 tổng hợp ở LBA `base` (block 1 KiB).
+fn build_ext_image(d: &mut Disk, base: u64) {
+    // Superblock tại byte 1024.
+    let mut sb = [0u8; 1024];
+    sb[0..4].copy_from_slice(&64u32.to_le_bytes()); // inodes_count
+    sb[4..8].copy_from_slice(&(EXT_BLOCKS as u32).to_le_bytes());
+    sb[12..16].copy_from_slice(&8000u32.to_le_bytes()); // free blocks
+    sb[20..24].copy_from_slice(&1u32.to_le_bytes()); // first_data_block
+    sb[24] = 0; // log_block_size = 0 → 1 KiB
+    sb[32..36].copy_from_slice(&(EXT_BLOCKS as u32).to_le_bytes()); // blocks_per_group
+    sb[40..44].copy_from_slice(&64u32.to_le_bytes()); // inodes_per_group
+    sb[56..58].copy_from_slice(&0xEF53u16.to_le_bytes()); // magic
+    sb[76..80].copy_from_slice(&1u32.to_le_bytes()); // rev_level
+    sb[84..88].copy_from_slice(&11u32.to_le_bytes()); // first_ino
+    sb[88..90].copy_from_slice(&256u16.to_le_bytes()); // inode_size
+    // incompat: FILETYPE | EXTENTS
+    sb[96..100].copy_from_slice(&(0x2u32 | 0x40).to_le_bytes());
+    let label = b"LINUXBOX";
+    sb[120..120 + label.len()].copy_from_slice(label);
+    d.put_at_byte(base * 512 + 1024, &sb);
+
+    // Group descriptor 0: block bitmap, inode bitmap, inode table.
+    let mut gd = [0u8; 32];
+    gd[0..4].copy_from_slice(&(BITMAP_BLOCK as u32).to_le_bytes());
+    gd[4..8].copy_from_slice(&(IBITMAP_BLOCK as u32).to_le_bytes());
+    gd[8..12].copy_from_slice(&(ITABLE_BLOCK as u32).to_le_bytes());
+    let mut gdt = [0u8; 1024];
+    gdt[..32].copy_from_slice(&gd);
+    d.put(base + GDT_BLOCK * 2, &gdt[..512]);
+    d.put(base + GDT_BLOCK * 2 + 1, &gdt[512..]);
+
+    // Root inode 2: extent 1 block tại ROOT_DIR_BLOCK.
+    let mut ib = ext_extent_header(1, 0);
+    ib.extend_from_slice(&ext_extent_leaf(0, 0, ROOT_DIR_BLOCK, 1));
+    ext_put_inode(d, base, ITABLE_BLOCK, 2, 0o40755, 1024, false, 0x80000, &ib, 2);
+
+    // Thư mục gốc: . .. file.txt subdir sparse.bin link.txt + filler.
+    let mut dir = Vec::new();
+    dir.extend_from_slice(&dirent(2, b".", 2, 12));
+    dir.extend_from_slice(&dirent(2, b"..", 2, 12));
+    dir.extend_from_slice(&dirent(11, b"file.txt", 1, 16));
+    dir.extend_from_slice(&dirent(12, b"subdir", 2, 16));
+    dir.extend_from_slice(&dirent(13, b"sparse.bin", 1, 20));
+    dir.extend_from_slice(&dirent(14, b"link.txt", 1, 16));
+    dir.extend_from_slice(&dirent(15, b"old.txt", 1, 16));
+    dir.extend_from_slice(&dirent(0, b"", 0, 1024 - 108)); // filler trống
+    let mut blk = [0u8; 1024];
+    blk[..dir.len()].copy_from_slice(&dir);
+    d.put(base + ROOT_DIR_BLOCK * 2, &blk[..512]);
+    d.put(base + ROOT_DIR_BLOCK * 2 + 1, &blk[512..]);
+
+    // file.txt (inode 11): extent 5 block tại FILE_BLOCK, pattern.
+    let mut ib = ext_extent_header(1, 0);
+    ib.extend_from_slice(&ext_extent_leaf(0, 0, FILE_BLOCK, 5));
+    ext_put_inode(d, base, ITABLE_BLOCK, 11, 0o100644, FILE_LEN, false, 0x80000, &ib, 10);
+    for b in 0..5u64 {
+        for h in 0..2u64 {
+            let mut sec = [0u8; 512];
+            for (i, c) in sec.iter_mut().enumerate() {
+                let off = (b * 1024 + h * 512 + i as u64) as usize;
+                *c = if off < FILE_LEN as usize {
+                    (off * 13 % 249) as u8
+                } else {
+                    0
+                };
+            }
+            d.put(base + (FILE_BLOCK + b) * 2 + h, &sec);
+        }
+    }
+
+    // subdir (inode 12): 1 block, chỉ . .. và deep.txt (rỗng, inode 16).
+    let mut ib = ext_extent_header(1, 0);
+    ib.extend_from_slice(&ext_extent_leaf(0, 0, SUBDIR_BLOCK, 1));
+    ext_put_inode(d, base, ITABLE_BLOCK, 12, 0o40755, 1024, false, 0x80000, &ib, 2);
+    let mut dir2 = Vec::new();
+    dir2.extend_from_slice(&dirent(12, b".", 2, 12));
+    dir2.extend_from_slice(&dirent(2, b"..", 2, 12));
+    dir2.extend_from_slice(&dirent(16, b"deep.txt", 1, 16));
+    dir2.extend_from_slice(&dirent(0, b"", 0, 1024 - 40));
+    let mut blk2 = [0u8; 1024];
+    blk2[..dir2.len()].copy_from_slice(&dir2);
+    d.put(base + SUBDIR_BLOCK * 2, &blk2[..512]);
+    d.put(base + SUBDIR_BLOCK * 2 + 1, &blk2[512..]);
+    // inode 16: rỗng, extent 0 mục.
+    let ib16 = ext_extent_header(0, 0);
+    ext_put_inode(d, base, ITABLE_BLOCK, 16, 0o100644, 0, false, 0x80000, &ib16, 0);
+
+    // sparse.bin (inode 13): 2 extent + khoảng thưa giữa, size 100 000.
+    let mut ib = ext_extent_header(2, 0);
+    ib.extend_from_slice(&ext_extent_leaf(0, 0, SPARSE_A_BLOCK, 10));
+    ib.extend_from_slice(&ext_extent_leaf(1, 20, SPARSE_B_BLOCK, 10));
+    ext_put_inode(d, base, ITABLE_BLOCK, 13, 0o100644, SPARSE_LEN, false, 0x80000, &ib, 40);
+    for b in 0..10u64 {
+        for h in 0..2u64 {
+            let mut sec = [0u8; 512];
+            for (i, c) in sec.iter_mut().enumerate() {
+                let off = (b * 1024 + h * 512 + i as u64) as usize;
+                *c = (off * 3 % 241) as u8;
+            }
+            d.put(base + (SPARSE_A_BLOCK + b) * 2 + h, &sec);
+            let mut sec2 = [0u8; 512];
+            for (i, c) in sec2.iter_mut().enumerate() {
+                let off = (b * 1024 + h * 512 + i as u64) as usize;
+                *c = (off * 5 % 239) as u8;
+            }
+            d.put(base + (SPARSE_B_BLOCK + b) * 2 + h, &sec2);
+        }
+    }
+
+    // link.txt (inode 14): symlink nhanh — đích trong i_block.
+    let target = b"file.txt";
+    ext_put_inode(d, base, ITABLE_BLOCK, 14, 0o120777, target.len() as u64, false, 0, target, 0);
+
+    // old.txt (inode 15): ext2 kiểu gián tiếp — 3 block trực tiếp.
+    let mut ib_direct = [0u8; 60];
+    ib_direct[0..4].copy_from_slice(&(INDIRECT_FILE_BLOCK as u32).to_le_bytes());
+    ib_direct[4..8].copy_from_slice(&(INDIRECT_FILE_BLOCK as u32 + 1).to_le_bytes());
+    ib_direct[8..12].copy_from_slice(&(INDIRECT_FILE_BLOCK as u32 + 2).to_le_bytes());
+    ext_put_inode(
+        d,
+        base,
+        ITABLE_BLOCK,
+        15,
+        0o100644,
+        3072,
+        false,
+        0,
+        &ib_direct,
+        6,
+    );
+    for b in 0..3u64 {
+        for h in 0..2u64 {
+            let mut sec = [0u8; 512];
+            for (i, c) in sec.iter_mut().enumerate() {
+                let off = (b * 1024 + h * 512 + i as u64) as usize;
+                *c = (off * 11 % 253) as u8;
+            }
+            d.put(base + (INDIRECT_FILE_BLOCK + b) * 2 + h, &sec);
+        }
+    }
+}
+
+fn ext_mount(d: &Disk, base_lba: u64) -> ExtFs {
+    let ds = ahci::DiskSource::install_map(20, &d.data);
+    let mut fs = ExtFs::empty();
+    fs.mount(ds, base_lba as u32, 0).expect("mount EXT");
+    fs
+}
+
+#[test]
+fn ext_probe_label_space() {
+    let mut d = Disk::new(16);
+    let base = 2048u64;
+    build_ext_image(&mut d, base);
+    // probe qua phân vùng thật (MBR giả lập không cần — tra trực tiếp).
+    assert!(ext::probe(&mut d, base));
+    let mut label = [0u8; 32];
+    let n = ext::volume_label(&mut d, base, &mut label).expect("nhãn");
+    assert_eq!(&label[..n], b"LINUXBOX");
+    let (total, free) = ext::space_usage(&mut d, base).expect("dung lượng");
+    assert_eq!(total, EXT_BLOCKS * 1024);
+    assert_eq!(free, 8000 * 1024);
+}
+
+#[test]
+fn ext_mount_readdir_read_lookup() {
+    let mut d = Disk::new(16);
+    let base = 2048u64;
+    build_ext_image(&mut d, base);
+    let mut fs = ext_mount(&d, base);
+
+    // readdir gốc: 5 mục (old.txt là tệp ext2 kiểu gián tiếp).
+    let mut names: Vec<(String, bool, u64)> = Vec::new();
+    use vfs::FileSystem as _;
+    fs.readdir(Inode::ROOT, &mut |_id, stat| {
+        names.push((stat.name.text().to_string(), stat.is_dir, stat.size));
+        Ok(())
+    })
+    .expect("readdir");
+    names.sort();
+    assert_eq!(
+        names,
+        vec![
+            ("file.txt".to_string(), false, FILE_LEN),
+            ("link.txt".to_string(), false, 8),
+            ("old.txt".to_string(), false, 3072),
+            ("sparse.bin".to_string(), false, SPARSE_LEN),
+            ("subdir".to_string(), true, 0),
+        ]
+    );
+
+    // lookup không phân biệt hoa thường → inode 11.
+    let id = fs.lookup(Inode::ROOT, "FILE.TXT").expect("lookup");
+    assert_eq!(id.index, 11);
+
+    // Đọc file.txt (extent): đúng pattern từng byte.
+    let mut buf = [0u8; 64];
+    let n = fs.read_at(id, 100, &mut buf).expect("read extent");
+    assert_eq!(n, 64);
+    for (i, b) in buf.iter().enumerate() {
+        assert_eq!(*b, ((100 + i) * 13 % 249) as u8);
+    }
+
+    // sparse.bin: khoảng thưa giữa 2 extent trả 0; biênextent đúng.
+    let sparse = fs.lookup(Inode::ROOT, "sparse.bin").expect("lookup sparse");
+    let mut buf = [0u8; 16];
+    let n = fs.read_at(sparse, 10 * 1024 - 4, &mut buf).expect("read edge");
+    assert_eq!(n, 16);
+    for (i, b) in buf.iter().enumerate() {
+        let off = 10 * 1024 - 4 + i;
+        let expected = if off < 10 * 1024 {
+            (off * 3 % 241) as u8
+        } else {
+            0
+        };
+        assert_eq!(*b, expected, "byte {} ", off);
+    }
+
+    // link.txt: symlink nhanh trả đích.
+    let link = fs.lookup(Inode::ROOT, "link.txt").expect("lookup link");
+    let mut buf = [0u8; 16];
+    let n = fs.read_at(link, 0, &mut buf).expect("read link");
+    assert_eq!(n, 8);
+    assert_eq!(&buf[..8], b"file.txt");
+
+    // old.txt: tệp ext2 kiểu gián tiếp (block trực tiếp).
+    let old = fs.lookup(Inode::ROOT, "old.txt").expect("lookup old");
+    let mut buf = [0u8; 32];
+    let n = fs.read_at(old, 2000, &mut buf).expect("read indirect");
+    assert_eq!(n, 32);
+    for (i, b) in buf.iter().enumerate() {
+        assert_eq!(*b, ((2000 + i) * 11 % 253) as u8);
+    }
+
+    // subdir → readdir con, deep.txt rỗng đọc 0 byte.
+    let sub = fs.lookup(Inode::ROOT, "subdir").expect("lookup subdir");
+    let mut sub_names = Vec::new();
+    fs.readdir(sub, &mut |_id, stat| {
+        sub_names.push(stat.name.text().to_string());
+        Ok(())
+    })
+    .expect("readdir subdir");
+    sub_names.sort();
+    assert_eq!(sub_names, vec!["deep.txt".to_string()]);
+    let deep = fs.lookup(sub, "deep.txt").expect("lookup deep");
+    let mut buf = [0u8; 8];
+    assert_eq!(fs.read_at(deep, 0, &mut buf).expect("read empty"), 0);
+
+    // Ghi bị chặn.
+    assert!(fs.write_at(id, 0, b"x").is_err());
+    assert!(fs.create(Inode::ROOT, "moi", false).is_err());
+}
+
+// ============================================================================
+// HFS+: ảnh tổng hợp (block 4 KiB, node 512B, catalog + overflow B-tree)
+// ============================================================================
+
+use hfs::HfsFs;
+
+const HFS_BLOCK: u64 = 4096;
+const HFS_SPB: u64 = 8; // sector mỗi block
+const CAT_BLOCK: u64 = 100; // catalog fork 32 block
+const OVF_BLOCK: u64 = 400; // overflow fork 16 block (xa dữ liệu 300-308)
+
+fn be16(v: u16) -> [u8; 2] {
+    v.to_be_bytes()
+}
+fn be32(v: u32) -> [u8; 4] {
+    v.to_be_bytes()
+}
+fn be64(v: u64) -> [u8; 8] {
+    v.to_be_bytes()
+}
+
+/// Node descriptor 14B + (tuỳ) trả vị trí ghi tiếp theo.
+struct NodeBuilder {
+    buf: [u8; 512],
+    used: usize, // byte dữ liệu đã dùng (từ đầu node)
+    nrec: usize,
+}
+impl NodeBuilder {
+    fn new(flink: u32, kind: u8, height: u8) -> Self {
+        let mut b = Self {
+            buf: [0; 512],
+            used: 14,
+            nrec: 0,
+        };
+        b.buf[0..4].copy_from_slice(&be32(flink));
+        b.buf[8] = kind;
+        b.buf[9] = height;
+        b
+    }
+    /// Ghi một bản ghi (kèm u16 keyLength nếu có khóa) và trả rec_off.
+    fn put(&mut self, bytes: &[u8]) -> usize {
+        assert!(self.used + bytes.len() <= 500, "node đầy");
+        let off = self.used;
+        self.buf[off..off + bytes.len()].copy_from_slice(bytes);
+        self.used = (off + bytes.len() + 1) & !1; // giữ cân bằng 2 byte
+        self.buf[512 - 2 * (self.nrec + 1)..512 - 2 * self.nrec]
+            .copy_from_slice(&be16(off as u16));
+        self.nrec += 1;
+        off
+    }
+    fn finish(mut self) -> [u8; 512] {
+        self.buf[10..12].copy_from_slice(&be16(self.nrec as u16));
+        self.buf
+    }
+}
+
+/// Khóa catalog: keyLength + parent + tên UTF-16BE. Trả về toàn bộ khóa.
+fn cat_key(parent: u32, name: &str) -> Vec<u8> {
+    let units: Vec<u8> = name.encode_utf16().flat_map(|u| be16(u)).collect();
+    let klen = 4 + 2 + units.len();
+    let mut v = Vec::with_capacity(2 + klen);
+    v.extend_from_slice(&be16(klen as u16));
+    v.extend_from_slice(&be32(parent));
+    v.extend_from_slice(&be16(name.chars().count() as u16));
+    v.extend_from_slice(&units);
+    v
+}
+
+/// Bản ghi thư mục 88B: id, created, modified, accessed (giây HFS).
+fn folder_rec(id: u32, created: u32) -> Vec<u8> {
+    let mut v = vec![0u8; 88];
+    v[0..2].copy_from_slice(&be16(1)); // kHFSPlusFolderRecord
+    v[40..44].copy_from_slice(&be32(id));
+    v[44..48].copy_from_slice(&be32(created));
+    v[48..52].copy_from_slice(&be32(created + 100));
+    v[56..60].copy_from_slice(&be32(created + 200));
+    v
+}
+
+/// Bản ghi tệp 248B: id, size, extents data fork (tối đa 8 cặp).
+fn file_rec(id: u32, size: u64, created: u32, extents: &[(u32, u32)]) -> Vec<u8> {
+    assert!(extents.len() <= 8);
+    let mut v = vec![0u8; 248];
+    v[0..2].copy_from_slice(&be16(2)); // kHFSPlusFileRecord
+    v[40..44].copy_from_slice(&be32(id));
+    v[44..48].copy_from_slice(&be32(created));
+    v[48..52].copy_from_slice(&be32(created + 100));
+    v[56..60].copy_from_slice(&be32(created + 200));
+    // dataFork @88: logicalSize u64, clump u32, totalBlocks u32, extents @16.
+    v[88..96].copy_from_slice(&be64(size));
+    for (i, (s, c)) in extents.iter().enumerate() {
+        let at = 104 + i * 8;
+        v[at..at + 4].copy_from_slice(&be32(*s));
+        v[at + 4..at + 8].copy_from_slice(&be32(*c));
+    }
+    v
+}
+
+/// Bản ghi thread 522B (bị bỏ qua khi readdir).
+fn thread_rec(kind: u16, parent: u32, name: &str) -> Vec<u8> {
+    let units: Vec<u8> = name.encode_utf16().flat_map(|u| be16(u)).collect();
+    let mut v = vec![0u8; 2 + 2 + 4 + 2 + units.len()];
+    v[0..2].copy_from_slice(&be16(kind));
+    v[4..8].copy_from_slice(&be32(parent));
+    v[8..10].copy_from_slice(&be16(name.chars().count() as u16));
+    v[10..].copy_from_slice(&units);
+    v
+}
+
+fn fork_data(total_blocks: u32, extents: &[(u32, u32)]) -> Vec<u8> {
+    let mut v = vec![0u8; 80];
+    v[0..8].copy_from_slice(&be64(total_blocks as u64 * HFS_BLOCK));
+    v[12..16].copy_from_slice(&be32(total_blocks));
+    for (i, (s, c)) in extents.iter().enumerate() {
+        let at = 16 + i * 8;
+        v[at..at + 4].copy_from_slice(&be32(*s));
+        v[at + 4..at + 8].copy_from_slice(&be32(*c));
+    }
+    v
+}
+
+/// Dựng phân vùng HFS+ tổng hợp ở LBA `base`.
+fn build_hfs_image(d: &mut Disk, base: u64) {
+    // Volume header tại byte 1024.
+    let mut vh = [0u8; 512];
+    vh[0..2].copy_from_slice(b"H+");
+    vh[2..4].copy_from_slice(&be16(4)); // version
+    vh[32..36].copy_from_slice(&be32(3)); // fileCount
+    vh[36..40].copy_from_slice(&be32(2)); // folderCount
+    vh[40..44].copy_from_slice(&be32(HFS_BLOCK as u32));
+    vh[44..48].copy_from_slice(&be32(2048)); // totalBlocks (8 MiB)
+    vh[48..52].copy_from_slice(&be32(500)); // freeBlocks
+    // catalogFile fork @272, extentsFile fork @192.
+    vh[192..272].copy_from_slice(&fork_data(16, &[(OVF_BLOCK as u32, 16)]));
+    vh[272..352].copy_from_slice(&fork_data(32, &[(CAT_BLOCK as u32, 32)]));
+    d.put_at_byte(base * 512 + 1024, &vh);
+
+    // Catalog node 0 (header).
+    let mut n = NodeBuilder::new(0, 1, 0);
+    let mut h = vec![0u8; 106];
+    h[0..2].copy_from_slice(&be16(1)); // treeDepth
+    h[2..6].copy_from_slice(&be32(2)); // rootNode
+    h[6..10].copy_from_slice(&be32(7)); // leafRecords
+    h[10..14].copy_from_slice(&be32(1)); // firstLeafNode
+    h[14..18].copy_from_slice(&be32(5)); // lastLeafNode
+    h[18..22].copy_from_slice(&be32(512)); // nodeSize
+    h[22..26].copy_from_slice(&be32(516)); // maxKeyLength
+    h[26..30].copy_from_slice(&be32(32)); // totalNodes
+    h[30..34].copy_from_slice(&be32(29)); // freeNodes
+    n.put(&h);
+    let n0 = n.finish();
+    d.put(base + CAT_BLOCK * HFS_SPB, &n0);
+
+    // Catalog node 1 (lá): MyDisk(root) + Docs. Chuỗi lá 1 → 2 → 3.
+    let mut n = NodeBuilder::new(2, 0xFF, 1);
+    let k = cat_key(1, "MyDisk");
+    let mut r = k.clone();
+    r.extend_from_slice(&folder_rec(2, 2_200_000_000));
+    n.put(&r);
+    let k = cat_key(2, "Docs");
+    let mut r = k.clone();
+    r.extend_from_slice(&folder_rec(10, 2_200_000_100));
+    n.put(&r);
+    let n1 = n.finish();
+    d.put(base + CAT_BLOCK * HFS_SPB + 1, &n1);
+
+    // Catalog node 2 (lá): hello.txt.
+    let mut n = NodeBuilder::new(3, 0xFF, 1);
+    let k = cat_key(2, "hello.txt");
+    let mut r = k.clone();
+    r.extend_from_slice(&file_rec(11, 3000, 2_200_000_200, &[(200, 1)]));
+    n.put(&r);
+    let n2 = n.finish();
+    d.put(base + CAT_BLOCK * HFS_SPB + 2, &n2);
+
+    // Catalog node 3 (lá): big.bin.
+    let mut n = NodeBuilder::new(4, 0xFF, 1);
+    let k = cat_key(2, "big.bin");
+    let mut r = k.clone();
+    r.extend_from_slice(&file_rec(12, 10_000, 2_200_000_300, &[(201, 1), (202, 2)]));
+    n.put(&r);
+    let n3 = n.finish();
+    d.put(base + CAT_BLOCK * HFS_SPB + 3, &n3);
+
+    // Catalog node 4 (lá): over.bin (8 extent chính).
+    let mut n = NodeBuilder::new(5, 0xFF, 1);
+    let extents: Vec<(u32, u32)> = (300..308).map(|b| (b, 1)).collect();
+    let k = cat_key(2, "over.bin");
+    let mut r = k.clone();
+    r.extend_from_slice(&file_rec(14, 36_864, 2_200_000_400, &extents));
+    n.put(&r);
+    let n4 = n.finish();
+    d.put(base + CAT_BLOCK * HFS_SPB + 4, &n4);
+
+    // Catalog node 5 (lá cuối): deep.txt + thread của tệp 11.
+    let mut n = NodeBuilder::new(0, 0xFF, 1);
+    let k = cat_key(10, "deep.txt");
+    let mut r = k.clone();
+    r.extend_from_slice(&file_rec(13, 5, 2_200_000_500, &[(205, 1)]));
+    n.put(&r);
+    let k = cat_key(11, "");
+    let mut r = k.clone();
+    r.extend_from_slice(&thread_rec(4, 2, "hello.txt"));
+    n.put(&r);
+    let n5 = n.finish();
+    d.put(base + CAT_BLOCK * HFS_SPB + 5, &n5);
+
+    // Overflow node 0 (header) + node 1 (lá): extent thứ 9 của tệp 14.
+    let mut n = NodeBuilder::new(0, 1, 0);
+    let mut h = vec![0u8; 106];
+    h[0..2].copy_from_slice(&be16(1)); // treeDepth
+    h[2..6].copy_from_slice(&be32(1)); // rootNode
+    h[10..14].copy_from_slice(&be32(1)); // firstLeafNode
+    h[18..22].copy_from_slice(&be32(512)); // nodeSize
+    n.put(&h);
+    let o0 = n.finish();
+    d.put(base + OVF_BLOCK * HFS_SPB, &o0);
+    let mut n = NodeBuilder::new(0, 0xFF, 1);
+    let mut k = Vec::new();
+    k.extend_from_slice(&be16(9u16)); // keyLength: fileID+fork+startBlock
+    k.extend_from_slice(&be32(14));
+    k.push(0); // fork data
+    k.extend_from_slice(&be32(8)); // startBlock (extent 9)
+    let mut r = k;
+    r.extend_from_slice(&be32(308));
+    r.extend_from_slice(&be32(1));
+    r.extend_from_slice(&[0u8; 56]);
+    n.put(&r);
+    let o1 = n.finish();
+    d.put(base + OVF_BLOCK * HFS_SPB + 1, &o1);
+
+    // Dữ liệu: block 200 (hello.txt 3000B), 201-203 (big.bin), 205 (deep.txt),
+    // 300-308 (over.bin 9 block).
+    for b in 0..1u64 {
+        for h in 0..HFS_SPB {
+            let mut sec = [0u8; 512];
+            for (i, c) in sec.iter_mut().enumerate() {
+                let off = b * HFS_BLOCK + h * 512 + i as u64;
+                *c = if off < 3000 { (off * 7 % 251) as u8 } else { 0xEE };
+            }
+            d.put(base + (200 + b) * HFS_SPB + h, &sec);
+        }
+    }
+    for b in 0..3u64 {
+        for h in 0..HFS_SPB {
+            let mut sec = [0u8; 512];
+            for (i, c) in sec.iter_mut().enumerate() {
+                let off = b * HFS_BLOCK + h * 512 + i as u64;
+                *c = if off < 10_000 - 4096 {
+                    (off * 11 % 253) as u8
+                } else {
+                    (off * 13 % 249) as u8
+                };
+            }
+            d.put(base + (201 + b) * HFS_SPB + h, &sec);
+        }
+    }
+    let mut sec = [0u8; 512];
+    sec[..5].copy_from_slice(b"Xin c");
+    d.put(base + 205 * HFS_SPB, &sec);
+    for b in 0..9u64 {
+        for h in 0..HFS_SPB {
+            let mut sec = [0u8; 512];
+            for (i, c) in sec.iter_mut().enumerate() {
+                let off = b * HFS_BLOCK + h * 512 + i as u64;
+                *c = (off * 17 % 249) as u8;
+            }
+            d.put(base + (300 + b) * HFS_SPB + h, &sec);
+        }
+    }
+}
+
+fn hfs_mount(d: &Disk, base_lba: u64) -> HfsFs {
+    let ds = ahci::DiskSource::install_map(40, &d.data);
+    let mut fs = HfsFs::empty();
+    fs.mount(ds, base_lba as u32, 0).expect("mount HFS+");
+    fs
+}
+
+#[test]
+fn hfs_probe_label_space() {
+    let mut d = Disk::new(16);
+    let base = 2048u64;
+    build_hfs_image(&mut d, base);
+    assert!(hfs::probe(&mut d, base));
+    let mut label = [0u8; 32];
+    let n = hfs::volume_label(&mut d, base, &mut label).expect("nhãn");
+    assert_eq!(&label[..n], b"MyDisk");
+    let (total, free) = hfs::space_usage(&mut d, base).expect("dung lượng");
+    assert_eq!(total, 2048 * 4096);
+    assert_eq!(free, 500 * 4096);
+}
+
+#[test]
+fn hfs_mount_readdir_read_lookup() {
+    let mut d = Disk::new(16);
+    let base = 2048u64;
+    build_hfs_image(&mut d, base);
+    let mut fs = hfs_mount(&d, base);
+
+    // readdir gốc: 4 mục (thread bị bỏ qua, bản ghi tên volume ở cha 1).
+    let mut names: Vec<(String, bool, u64)> = Vec::new();
+    use vfs::FileSystem as _;
+    fs.readdir(Inode::ROOT, &mut |_id, stat| {
+        names.push((stat.name.text().to_string(), stat.is_dir, stat.size));
+        Ok(())
+    })
+    .expect("readdir");
+    names.sort();
+    assert_eq!(
+        names,
+        vec![
+            ("Docs".to_string(), true, 0),
+            ("big.bin".to_string(), false, 10_000),
+            ("hello.txt".to_string(), false, 3000),
+            ("over.bin".to_string(), false, 36_864),
+        ]
+    );
+
+    // lookup không phân biệt hoa thường.
+    let id = fs.lookup(Inode::ROOT, "HELLO.TXT").expect("lookup");
+    assert_eq!(id.index, 11);
+
+    // stat: ngày HFS → Unix (2_200_000_200 - 2_082_844_800).
+    let st = fs.stat(id).expect("stat");
+    assert_eq!(st.created, 2_200_000_200u64 - 2_082_844_800u64);
+    assert_eq!(st.size, 3000);
+
+    // Đọc hello.txt: pattern từng byte, không lộ byte rác 0xEE sau size.
+    let mut buf = [0u8; 64];
+    let n = fs.read_at(id, 2936, &mut buf).expect("read cuối");
+    assert_eq!(n, 64);
+    for (i, b) in buf.iter().enumerate() {
+        assert_eq!(*b, ((2936 + i) * 7 % 251) as u8);
+    }
+
+    // big.bin: đọc vắt qua biên 2 extent (4096).
+    let big = fs.lookup(Inode::ROOT, "big.bin").expect("lookup big");
+    let mut buf = [0u8; 16];
+    let n = fs.read_at(big, 4090, &mut buf).expect("read biên");
+    assert_eq!(n, 16);
+    for (i, b) in buf.iter().enumerate() {
+        let off = 4090 + i;
+        let expected = if off < 10_000 - 4096 {
+            (off * 11 % 253) as u8
+        } else {
+            (off * 13 % 249) as u8
+        };
+        assert_eq!(*b, expected, "byte {}", off);
+    }
+
+    // over.bin: extent thứ 9 nằm trong B-tree overflow (biên 8 block).
+    let over = fs.lookup(Inode::ROOT, "over.bin").expect("lookup over");
+    let mut buf = [0u8; 16];
+    let n = fs.read_at(over, 32_762, &mut buf).expect("read overflow");
+    assert_eq!(n, 16);
+    for (i, b) in buf.iter().enumerate() {
+        let off = 32_762 + i;
+        assert_eq!(*b, (off * 17 % 249) as u8, "byte {}", off);
+    }
+
+    // Thư mục con + tệp rỗng gần đúng (deep.txt 5B).
+    let docs = fs.lookup(Inode::ROOT, "docs").expect("lookup docs");
+    let deep = fs.lookup(docs, "deep.txt").expect("lookup deep");
+    let mut buf = [0u8; 8];
+    let n = fs.read_at(deep, 0, &mut buf).expect("read deep");
+    assert_eq!(n, 5);
+    assert_eq!(&buf[..5], b"Xin c");
+
+    // Ghi bị chặn.
+    assert!(fs.write_at(id, 0, b"x").is_err());
+    assert!(fs.create(Inode::ROOT, "moi", false).is_err());
 }

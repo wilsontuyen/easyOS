@@ -120,6 +120,10 @@ mod vfs;
 mod ntfs;
 #[path = "../kernel/src/btrfs.rs"]
 mod btrfs;
+#[path = "../kernel/src/ext.rs"]
+mod ext;
+#[path = "../kernel/src/hfs.rs"]
+mod hfs;
 
 use ahci::DiskSource;
 use block::Sector;

@@ -2114,6 +2114,24 @@ impl EasyExplorer {
                     prefix,
                 )
             }
+            DriveFs::Ext => {
+                let prefix = if fs.mounted_root("EX1").is_some() { "EX2" } else { "EX1" };
+                fs.mount_ext(
+                    drive.disk,
+                    drive.partition.start,
+                    drive.partition.sectors,
+                    prefix,
+                )
+            }
+            DriveFs::Hfs => {
+                let prefix = if fs.mounted_root("HF1").is_some() { "HF2" } else { "HF1" };
+                fs.mount_hfs(
+                    drive.disk,
+                    drive.partition.start,
+                    drive.partition.sectors,
+                    prefix,
+                )
+            }
         }
     }
 
@@ -2125,6 +2143,8 @@ impl EasyExplorer {
                 self.status_msg = match drive.fs {
                     DriveFs::Ntfs => "NTFS chỉ đọc: Enter mở, Esc về trước. Không ghi/xoá được.",
                     DriveFs::Btrfs => "Btrfs chỉ đọc: Enter mở, Esc về trước. Không ghi/xoá được.",
+                    DriveFs::Ext => "EXT chỉ đọc: Enter mở, Esc về trước. Không ghi/xoá được.",
+                    DriveFs::Hfs => "HFS+ chỉ đọc: Enter mở, Esc về trước. Không ghi/xoá được.",
                     DriveFs::Fat32 => "FAT32: N tạo thư mục, F tạo tệp, Ctrl+S lưu xuống đĩa.",
                 };
             }
@@ -3735,6 +3755,12 @@ impl EasyExplorer {
             DriveFs::Btrfs => crate::btrfs::space_usage(&mut disk, drive.partition.start as u64)
                 .map(|(total, used)| (total, used, total.saturating_sub(used), 4096u32))
                 .ok_or("Btrfs: superblock hỏng (CRC)."),
+            DriveFs::Ext => crate::ext::space_usage(&mut disk, drive.partition.start as u64)
+                .map(|(total, free)| (total, total.saturating_sub(free), free, 4096u32))
+                .ok_or("Không phải phân vùng EXT hợp lệ."),
+            DriveFs::Hfs => crate::hfs::space_usage(&mut disk, drive.partition.start as u64)
+                .map(|(total, free)| (total, total.saturating_sub(free), free, 4096u32))
+                .ok_or("Không phải phân vùng HFS+ hợp lệ."),
             DriveFs::Ntfs => Err("NTFS chỉ đọc"),
         };
         serial_println!(

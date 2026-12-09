@@ -16,6 +16,8 @@ mod partitions;
 mod mdadm;
 mod lvm;
 mod btrfs;
+mod ext;
+mod hfs;
 mod drive_manager;
 mod directory_tree;
 mod pci;

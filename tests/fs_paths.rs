@@ -19,6 +19,12 @@ mod ramfs;
 mod ntfs;
 #[path = "../kernel/src/vfs.rs"]
 mod vfs;
+#[path = "../kernel/src/btrfs.rs"]
+mod btrfs;
+#[path = "../kernel/src/ext.rs"]
+mod ext;
+#[path = "../kernel/src/hfs.rs"]
+mod hfs;
 mod ahci { pub type DiskSource = crate::ata::Disk; }
 mod ata {
     use crate::block::{BlockDevice, Sector};
