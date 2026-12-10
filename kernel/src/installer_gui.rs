@@ -377,7 +377,11 @@ impl DiskSetup {
                 }; MAX_ROWS];
                 let count = self.plan.rows(&mut rows);
                 self.selected_row = if count > 1 { 1 } else { 0 };
-                self.status = shortcut_guide();
+                self.status = if plan.gpt_readonly {
+                    ilt("Ổ đĩa GPT trên 2 TiB chỉ hỗ trợ đọc cứu hộ trong Explorer, không hỗ trợ cài đặt trực tiếp.")
+                } else {
+                    shortcut_guide()
+                };
                 serial_println!(
                     "[SETUP] disk={} model={} sectors={} parts={} boot_installed={}",
                     disk.index(),
@@ -446,6 +450,9 @@ impl DiskSetup {
     }
 
     fn open_create_dialog(&mut self) {
+        if self.block_gpt_mutation() {
+            return;
+        }
         let mut rows = [RowKind::BootReserved {
             installed: false,
             sectors: DEFAULT_BOOT_SECTORS,
@@ -518,6 +525,9 @@ impl DiskSetup {
     }
 
     fn delete_selected(&mut self) {
+        if self.block_gpt_mutation() {
+            return;
+        }
         let mut rows = [RowKind::BootReserved {
             installed: false,
             sectors: DEFAULT_BOOT_SECTORS,
@@ -551,7 +561,20 @@ impl DiskSetup {
         }
     }
 
+    /// Đĩa GPT chỉ xem: chặn Tạo/Xóa/Định dạng/Cài/Xóa ổ, giải thích vì sao.
+    /// Trả về true khi đã chặn (status đã đặt).
+    fn block_gpt_mutation(&mut self) -> bool {
+        if !self.plan.gpt_readonly {
+            return false;
+        }
+        self.status = ilt("Ổ đĩa GPT trên 2 TiB chỉ hỗ trợ đọc cứu hộ trong Explorer, không hỗ trợ cài đặt trực tiếp.");
+        true
+    }
+
     fn format_selected(&mut self) {
+        if self.block_gpt_mutation() {
+            return;
+        }
         let mut rows = [RowKind::BootReserved {
             installed: false,
             sectors: DEFAULT_BOOT_SECTORS,
@@ -574,6 +597,9 @@ impl DiskSetup {
     }
 
     fn begin_confirm_install(&mut self) {
+        if self.block_gpt_mutation() {
+            return;
+        }
         if installer_image().is_none() {
             self.status = ilt("Hệ thống đang chạy từ ổ cứng. Hãy khởi động từ ISO để cài đặt.");
             return;
@@ -680,7 +706,7 @@ impl DiskSetup {
     }
 
     fn confirm_wipe(&mut self, target: WipeTarget) {
-        if self.is_busy() {
+        if self.is_busy() || self.block_gpt_mutation() {
             return;
         }
         let Some(disk) = self.current_disk() else {
@@ -1279,6 +1305,10 @@ impl DiskSetup {
 
     /// Mục menu có thể thực thi với dòng đang chọn hiện tại không?
     fn menu_enabled(&self, action: MenuAction) -> bool {
+        // Đĩa GPT chỉ xem: chỉ cho Quét lại / Hoàn tác.
+        if self.plan.gpt_readonly {
+            return matches!(action, MenuAction::Rescan | MenuAction::Undo);
+        }
         let mut rows = [RowKind::BootReserved {
             installed: false,
             sectors: DEFAULT_BOOT_SECTORS,
@@ -1683,6 +1713,7 @@ impl DiskSetup {
             Some(RowKind::Partition { index }) if self.plan.partitions[index].start >= self.plan.boot_sectors
         );
         let can_install = has_iso
+            && !self.plan.gpt_readonly
             && !self.plan.has_boot_conflict()
             && (can_new || can_fmt);
 

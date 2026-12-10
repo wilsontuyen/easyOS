@@ -24,7 +24,7 @@ fn checksum(name: &[u8]) -> u8 {
 }
 
 /// Discover data volumes independently of the installer's minimum disk size.
-pub fn find_partition(disk: &mut impl BlockDevice) -> Result<(u32, u32)> {
+pub fn find_partition(disk: &mut impl BlockDevice) -> Result<(u64, u64)> {
     let mut mbr = [0; 512];
     disk.read(0, &mut mbr)?;
     if mbr[510..] != [0x55, 0xaa] {
@@ -35,8 +35,10 @@ pub fn find_partition(disk: &mut impl BlockDevice) -> Result<(u32, u32)> {
         let kind = mbr[offset + 4];
         let start = u32_at(&mbr, offset + 8);
         let sectors = u32_at(&mbr, offset + 12);
-        if matches!(kind, 0x0b | 0x0c) && Volume::mount(disk, start, sectors).is_ok() {
-            return Ok((start, sectors));
+        if matches!(kind, 0x0b | 0x0c)
+            && Volume::mount(disk, u64::from(start), u64::from(sectors)).is_ok()
+        {
+            return Ok((u64::from(start), u64::from(sectors)));
         }
         if matches!(kind, 0x05 | 0x0f) {
             let end = start as u64 + sectors as u64;
@@ -57,9 +59,9 @@ pub fn find_partition(disk: &mut impl BlockDevice) -> Result<(u32, u32)> {
                 if matches!(ebr[450], 0x0b | 0x0c)
                     && first > ebr_lba
                     && first as u64 + length as u64 <= end
-                    && Volume::mount(disk, first, length).is_ok()
+                    && Volume::mount(disk, u64::from(first), u64::from(length)).is_ok()
                 {
-                    return Ok((first, length));
+                    return Ok((u64::from(first), u64::from(length)));
                 }
                 if !matches!(ebr[466], 0x05 | 0x0f) {
                     break;
@@ -121,16 +123,19 @@ pub struct Volume {
 }
 
 impl Volume {
-    pub fn mount(disk: &mut impl BlockDevice, start: u32, length: u32) -> Result<Self> {
+    pub fn mount(disk: &mut impl BlockDevice, start: u64, length: u64) -> Result<Self> {
         if start == 0
             || length == 0
-            || start as u64 + length as u64 > disk.sectors()
-            || start as u64 + length as u64 > u64::from(u32::MAX)
+            || start + length > disk.sectors()
+            || start + length > u64::from(u32::MAX)
         {
             return Err("Phân vùng vượt giới hạn ổ đĩa.");
         }
+        // BPB của FAT32 chỉ địa chỉ được 32 bit sector; mount đã chặn mọi giá
+        // trị vượt mốc nên ép về u32 để lưu trong Volume là an toàn.
+        let (start32, length32) = (start as u32, length as u32);
         let mut b = [0; 512];
-        disk.read(start as u64, &mut b)?;
+        disk.read(start, &mut b)?;
         let sectors = u32_at(&b, 32);
         let reserved = u16_at(&b, 14) as u32;
         let fats = b[16] as u32;
@@ -144,7 +149,7 @@ impl Volume {
             || reserved == 0
             || !(1..=2).contains(&fats)
             || fat_sectors == 0
-            || sectors > length
+            || sectors > length32
             || sectors as u64 <= overhead
             || u16_at(&b, 17) != 0
             || u16_at(&b, 22) != 0
@@ -163,7 +168,7 @@ impl Volume {
             return Err("Cấu trúc FAT32 không hợp lệ.");
         }
         let volume = Self {
-            start,
+            start: start32,
             sectors,
             reserved,
             fat_sectors,

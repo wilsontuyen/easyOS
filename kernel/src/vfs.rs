@@ -170,7 +170,7 @@ struct Mount {
     generation: u64,
     prefix: Name,
     pinned: bool,
-    key: Option<(Disk, u32)>,
+    key: Option<(Disk, u64)>,
     ntfs: bool,
     btrfs: bool,
     ext: bool,
@@ -220,7 +220,7 @@ impl Vfs {
     pub fn tree_generation(&self) -> u64 {
         self.tree_gen
     }
-    pub fn mounted_by_key(&self, disk: impl Into<Disk>, start: u32) -> Option<NodeId> {
+    pub fn mounted_by_key(&self, disk: impl Into<Disk>, start: u64) -> Option<NodeId> {
         let disk = disk.into();
         let slot = self
             .mounts
@@ -228,7 +228,7 @@ impl Vfs {
             .position(|m| m.active && m.key == Some((disk, start)))?;
         Some(self.id(slot, self.backend(slot).ok()?.root()))
     }
-    pub fn mount_key(&self, node: NodeId) -> Option<(Disk, u32)> {
+    pub fn mount_key(&self, node: NodeId) -> Option<(Disk, u64)> {
         let slot = self.validate(node).ok()?;
         self.mounts[slot].key
     }
@@ -266,6 +266,43 @@ impl Vfs {
             .iter()
             .position(|m| m.active && m.prefix.text().eq_ignore_ascii_case(prefix))?;
         Some(self.id(slot, self.backend(slot).ok()?.root()))
+    }
+    /// Tên gắn kết trống trong họ `base` (NT1, NT2, ... NT99) cho các ổ
+    /// chỉ-đọc: mount NTFS/Btrfs/Ext/HFS không bao giờ được gỡ trong phiên,
+    /// nên tên cố định (NT1/NT2) khiến phân vùng thứ ba trở lên báo
+    /// "Điểm gắn kết đã tồn tại" dù còn slot trống. Trả về lỗi khi 99 tên
+    /// đầu đều bị chiếm.
+    pub(crate) fn free_numbered_prefix(
+        base: &str,
+        taken: impl Fn(&str) -> bool,
+    ) -> Result<Name> {
+        for n in 1..=99u32 {
+            let mut buf = [0u8; 16];
+            buf[..base.len()].copy_from_slice(base.as_bytes());
+            let digits = {
+                let mut len = base.len();
+                let mut value = n;
+                let start = len;
+                while value > 0 {
+                    buf[len] = b'0' + (value % 10) as u8;
+                    len += 1;
+                    value /= 10;
+                }
+                buf[start..len].reverse();
+                len
+            };
+            let text = core::str::from_utf8(&buf[..digits]).unwrap_or(base);
+            if !taken(text) {
+                return Name::new(text);
+            }
+        }
+        Err("Điểm gắn kết đã tồn tại.")
+    }
+    /// Kiểm tra `prefix` có phải điểm gắn kết đang hoạt động không.
+    fn prefix_taken(&self, prefix: &str) -> bool {
+        self.mounts
+            .iter()
+            .any(|m| m.active && m.prefix.text().eq_ignore_ascii_case(prefix))
     }
     fn validate(&self, node: NodeId) -> Result<usize> {
         let mount = self
@@ -467,6 +504,9 @@ impl Vfs {
         let mut file = self.open(node)?;
         file.replace(data)?;
         file.sync()?;
+        // Kích thước file là một phần của danh sách thư mục — bump generation
+        // để các bộ đệm liệt kê (tree sidebar, listing của Explorer) đọc lại.
+        self.tree_gen = self.tree_gen.wrapping_add(1);
         let meta = self.stat(node)?;
         crate::serial_println!(
             "[FS] saved name={} bytes={} persistent={}",
@@ -516,7 +556,7 @@ impl Vfs {
         &mut self,
         slot: usize,
         prefix: &str,
-        key: Option<(Disk, u32)>,
+        key: Option<(Disk, u64)>,
         ntfs: bool,
         btrfs: bool,
         ext: bool,
@@ -559,8 +599,8 @@ impl Vfs {
     pub fn mount_fat32(
         &mut self,
         disk: impl Into<Disk>,
-        start: u32,
-        sectors: u32,
+        start: u64,
+        sectors: u64,
         prefix: &str,
     ) -> Result<NodeId> {
         let disk = disk.into();
@@ -600,8 +640,8 @@ impl Vfs {
     pub fn mount_ntfs(
         &mut self,
         disk: impl Into<Disk>,
-        start: u32,
-        sectors: u32,
+        start: u64,
+        sectors: u64,
         prefix: &str,
     ) -> Result<NodeId> {
         let disk = disk.into();
@@ -613,17 +653,18 @@ impl Vfs {
             self.mounts[slot].pinned = true;
             return Ok(self.id(slot, self.backend(slot)?.root()));
         }
-        Name::new(prefix)?;
-        if self
-            .mounts
-            .iter()
-            .any(|m| m.active && m.prefix.text().eq_ignore_ascii_case(prefix))
-        {
-            return Err("Điểm gắn kết đã tồn tại.");
-        }
+        let prefix = Self::free_numbered_prefix(prefix, |p| self.prefix_taken(p))?;
         let slot = self.available_mount()?;
         self.ntfs[slot - 1].mount(disk, start, sectors)?;
-        let root = self.publish_mount(slot, prefix, Some((disk, start)), true, false, false, false)?;
+        let root = self.publish_mount(
+            slot,
+            prefix.text(),
+            Some((disk, start)),
+            true,
+            false,
+            false,
+            false,
+        )?;
         crate::serial_println!(
             "[NTFS] mounted disk={} start={} root={}",
             disk.index(),
@@ -636,8 +677,8 @@ impl Vfs {
     pub fn mount_btrfs(
         &mut self,
         disk: impl Into<Disk>,
-        start: u32,
-        sectors: u32,
+        start: u64,
+        sectors: u64,
         prefix: &str,
     ) -> Result<NodeId> {
         let disk = disk.into();
@@ -649,17 +690,18 @@ impl Vfs {
             self.mounts[slot].pinned = true;
             return Ok(self.id(slot, self.backend(slot)?.root()));
         }
-        Name::new(prefix)?;
-        if self
-            .mounts
-            .iter()
-            .any(|m| m.active && m.prefix.text().eq_ignore_ascii_case(prefix))
-        {
-            return Err("Điểm gắn kết đã tồn tại.");
-        }
+        let prefix = Self::free_numbered_prefix(prefix, |p| self.prefix_taken(p))?;
         let slot = self.available_mount()?;
         self.btrfs[slot - 1].mount(disk, start, sectors)?;
-        let root = self.publish_mount(slot, prefix, Some((disk, start)), false, true, false, false)?;
+        let root = self.publish_mount(
+            slot,
+            prefix.text(),
+            Some((disk, start)),
+            false,
+            true,
+            false,
+            false,
+        )?;
         crate::serial_println!(
             "[BTRFS] mounted disk={} start={} root={}",
             disk.index(),
@@ -672,8 +714,8 @@ impl Vfs {
     pub fn mount_ext(
         &mut self,
         disk: impl Into<Disk>,
-        start: u32,
-        sectors: u32,
+        start: u64,
+        sectors: u64,
         prefix: &str,
     ) -> Result<NodeId> {
         let disk = disk.into();
@@ -685,17 +727,18 @@ impl Vfs {
             self.mounts[slot].pinned = true;
             return Ok(self.id(slot, self.backend(slot)?.root()));
         }
-        Name::new(prefix)?;
-        if self
-            .mounts
-            .iter()
-            .any(|m| m.active && m.prefix.text().eq_ignore_ascii_case(prefix))
-        {
-            return Err("Điểm gắn kết đã tồn tại.");
-        }
+        let prefix = Self::free_numbered_prefix(prefix, |p| self.prefix_taken(p))?;
         let slot = self.available_mount()?;
         self.ext[slot - 1].mount(disk, start, sectors)?;
-        let root = self.publish_mount(slot, prefix, Some((disk, start)), false, false, true, false)?;
+        let root = self.publish_mount(
+            slot,
+            prefix.text(),
+            Some((disk, start)),
+            false,
+            false,
+            true,
+            false,
+        )?;
         crate::serial_println!(
             "[EXT] mounted disk={} start={} root={}",
             disk.index(),
@@ -708,8 +751,8 @@ impl Vfs {
     pub fn mount_hfs(
         &mut self,
         disk: impl Into<Disk>,
-        start: u32,
-        sectors: u32,
+        start: u64,
+        sectors: u64,
         prefix: &str,
     ) -> Result<NodeId> {
         let disk = disk.into();
@@ -721,17 +764,18 @@ impl Vfs {
             self.mounts[slot].pinned = true;
             return Ok(self.id(slot, self.backend(slot)?.root()));
         }
-        Name::new(prefix)?;
-        if self
-            .mounts
-            .iter()
-            .any(|m| m.active && m.prefix.text().eq_ignore_ascii_case(prefix))
-        {
-            return Err("Điểm gắn kết đã tồn tại.");
-        }
+        let prefix = Self::free_numbered_prefix(prefix, |p| self.prefix_taken(p))?;
         let slot = self.available_mount()?;
         self.hfs[slot - 1].mount(disk, start, sectors)?;
-        let root = self.publish_mount(slot, prefix, Some((disk, start)), false, false, false, true)?;
+        let root = self.publish_mount(
+            slot,
+            prefix.text(),
+            Some((disk, start)),
+            false,
+            false,
+            false,
+            true,
+        )?;
         crate::serial_println!(
             "[HFS+] mounted disk={} start={} root={}",
             disk.index(),

@@ -60,7 +60,7 @@ impl Fat32Fs {
             writable: false,
         }
     }
-    pub fn mount(&mut self, mut disk: Disk, start: u32, sectors: u32) -> Result<()> {
+    pub fn mount(&mut self, mut disk: Disk, start: u64, sectors: u64) -> Result<()> {
         let volume = Volume::mount(&mut disk, start, sectors)?;
         self.disk = Some(disk);
         self.volume = Some(volume);

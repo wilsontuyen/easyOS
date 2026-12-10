@@ -572,10 +572,10 @@ fn decode(inode: Inode) -> (u64, u64) {
 impl BtrfsFs {
     /// Gắn một LV Btrfs (base = LBA đầu LV trên đĩa). Kiểm tra chặt chẽ
     /// superblock (CRC, cờ), dựng chunk map bootstrap, xác minh node gốc.
-    pub fn mount(&mut self, disk: Disk, base: u32, _sectors: u32) -> Result<()> {
+    pub fn mount(&mut self, disk: Disk, base: u64, _sectors: u64) -> Result<()> {
         let mut disk = disk;
         let mut sb = [0u8; 4096];
-        read_sb(&mut disk, base as u64, &mut sb).ok_or("Không phải phân vùng Btrfs hợp lệ.")?;
+        read_sb(&mut disk, base, &mut sb).ok_or("Không phải phân vùng Btrfs hợp lệ.")?;
         if u16_at(&sb, 196) != 0 {
             return Err("Btrfs: kiểu checksum chưa hỗ trợ (chỉ CRC32C).");
         }
@@ -604,7 +604,7 @@ impl BtrfsFs {
         fsid.copy_from_slice(&sb[32..48]);
         let mut core = Core {
             disk: Some(disk),
-            lv_lba: base as u64,
+            lv_lba: base,
             fsid,
             nodesize,
             root_bytenr,

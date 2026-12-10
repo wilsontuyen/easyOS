@@ -58,6 +58,8 @@ const MAX_RUN_BYTES: usize = 1024;
 const MAX_ATTR_LIST: usize = 1024;
 const MFT_ROOT: u64 = 5;
 const MAX_LISTED: usize = 64;
+/// Tín hiệu nội bộ: đã thu đủ 64 mục đầu — dừng duyệt index (không phải lỗi).
+const LIST_FULL: &str = "\u{1}NTFS-LIST-FULL";
 
 const ATTR_STANDARD: u32 = 0x10;
 const ATTR_ATTRIBUTE_LIST: u32 = 0x20;
@@ -347,9 +349,9 @@ impl NtfsFs {
         }
     }
 
-    pub fn mount(&mut self, mut disk: Disk, start: u32, _sectors: u32) -> Result<()> {
+    pub fn mount(&mut self, mut disk: Disk, start: u64, _sectors: u64) -> Result<()> {
         let mut bs: Sector = [0; 512];
-        disk.read(start as u64, &mut bs)?;
+        disk.read(start, &mut bs)?;
         if crate::install_disk::detect_fs_name(&bs) != Some("NTFS") {
             return Err("Không phải phân vùng NTFS hợp lệ.");
         }
@@ -407,7 +409,7 @@ impl NtfsFs {
         }
         let fs = Self {
             disk: Mutex::new(Some(disk)),
-            volume_lba: start as u64,
+            volume_lba: start,
             cluster_bytes,
             record_bytes,
             mft_runs: data_runs,
@@ -911,7 +913,11 @@ impl FileSystem for NtfsFs {
         // thời gian, cờ thư mục) — không phải đọc lại từng bản ghi MFT.
         let stat_parent = if inode == Inode::ROOT { Inode::ROOT } else { inode };
         let mut listed = 0usize;
-        self.for_each_dir_entry(disk, inode, &mut |mft_ref, content| {
+        // Thư mục lớn hơn 64 mục (System32, Program Files...): hiện 64 mục
+        // ĐẦU TIÊN rồi DỪNG NGAY việc duyệt $INDEX_ROOT/$INDEX_ALLOCATION
+        // (tín hiệu LIST_FULL) thay vì trả lỗi — lỗi làm danh sách trắng và
+        // duyệt nốt hàng trăm block INDX là hàng nghìn lần đọc sector PIO.
+        let listed_result = self.for_each_dir_entry(disk, inode, &mut |mft_ref, content| {
             let name_chars = content[0x40] as usize;
             let name_end = (0x42 + name_chars * 2).min(content.len());
             let mut buf = [0u8; 32];
@@ -919,10 +925,10 @@ impl FileSystem for NtfsFs {
             if len == 0 {
                 return Ok(());
             }
-            listed += 1;
-            if listed > MAX_LISTED {
-                return Err("Thư mục NTFS có quá 64 mục (giới hạn danh sách hiện nay).");
+            if listed >= MAX_LISTED {
+                return Err(LIST_FULL);
             }
+            listed += 1;
             let is_dir = (u32_at(content, 0x38) & 0x1000_0010) != 0;
             let size = if is_dir { 0 } else { u64_at(content, 0x30) };
             visit(
@@ -941,7 +947,11 @@ impl FileSystem for NtfsFs {
                     modified: filetime_to_unix(u64_at(content, 0x10)),
                 },
             )
-        })
+        });
+        match listed_result {
+            Err(e) if e == LIST_FULL => Ok(()),
+            other => other,
+        }
     }
     fn create(&mut self, _parent: Inode, _name: &str, _directory: bool) -> Result<Inode> {
         Err("NTFS chỉ hỗ trợ đọc (chế độ cứu hộ).")
@@ -997,9 +1007,9 @@ impl FileSystem for NtfsFs {
 /// mount đầy đủ. Ghi chuỗi UTF-8 (hỗ trợ cả tiếng Việt và nhãn > 11 ký tự như
 /// `"System Reserved"`) vào `out`, trả về `Some(len)` (`Some(0)` nếu phân vùng
 /// NTFS hợp lệ nhưng không đặt nhãn); trả về `None` nếu cấu trúc MFT hỏng.
-pub fn volume_label(d: &mut impl BlockDevice, start: u32, out: &mut [u8]) -> Option<usize> {
+pub fn volume_label(d: &mut impl BlockDevice, start: u64, out: &mut [u8]) -> Option<usize> {
     let mut bs: Sector = [0; 512];
-    d.read(start as u64, &mut bs).ok()?;
+    d.read(start, &mut bs).ok()?;
     if crate::install_disk::detect_fs_name(&bs) != Some("NTFS") {
         return None;
     }

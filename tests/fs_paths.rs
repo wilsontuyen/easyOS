@@ -13,6 +13,8 @@ mod fat32;
 mod fat32_fs;
 #[path = "../kernel/src/install_disk.rs"]
 mod install_disk;
+#[path = "../kernel/src/partitions.rs"]
+mod partitions;
 #[path = "../kernel/src/ramfs.rs"]
 mod ramfs;
 #[path = "../kernel/src/ntfs.rs"]

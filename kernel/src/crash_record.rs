@@ -91,7 +91,7 @@ impl Journal {
         if !matches!(p.kind, 0x0b | 0x0c) {
             return Ok(None);
         }
-        let Ok(layout) = FatLayout::new(p.start, p.sectors) else {
+        let Ok(layout) = FatLayout::new(p.start as u32, p.sectors as u32) else {
             return Ok(None);
         };
         d.read(p.start as u64, buffer)?;

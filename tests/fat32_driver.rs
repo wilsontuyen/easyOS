@@ -7,8 +7,22 @@ mod block;
 mod fat32;
 #[path = "../kernel/src/install_disk.rs"]
 mod install_disk;
+#[path = "../kernel/src/partitions.rs"]
+mod partitions;
 mod ntfs {
-    pub fn volume_label(_: &mut impl crate::block::BlockDevice, _: u32, _: &mut [u8]) -> Option<usize> {
+    pub fn volume_label(_: &mut impl crate::block::BlockDevice, _: u64, _: &mut [u8]) -> Option<usize> {
+        None
+    }
+}
+/// Bắt chước đúng hành vi trên đĩa của kernel/src/ext.rs: superblock tại byte
+/// 1024 của phân vùng (sector base+2), magic 0xEF53 tại offset 56.
+mod ext {
+    use crate::block::BlockDevice;
+    pub fn probe(d: &mut impl BlockDevice, base: u64) -> bool {
+        let mut s = [0u8; 512];
+        d.read(base + 2, &mut s).is_ok() && u16::from_le_bytes([s[56], s[57]]) == 0xEF53
+    }
+    pub fn volume_label(_: &mut impl crate::block::BlockDevice, _: u64, _: &mut [u8]) -> Option<usize> {
         None
     }
 }
@@ -68,7 +82,7 @@ fn fixture() -> (MemoryDisk, Volume) {
     disk.write(layout.start as u64 + 32, &fat).unwrap();
     disk.write(layout.start as u64 + 32 + layout.fat_sectors as u64, &fat)
         .unwrap();
-    let volume = Volume::mount(&mut disk, layout.start, layout.sectors).unwrap();
+    let volume = Volume::mount(&mut disk, u64::from(layout.start), u64::from(layout.sectors)).unwrap();
     (disk, volume)
 }
 fn entries(v: Volume, d: &mut MemoryDisk, dir: u32) -> Vec<Entry> {

@@ -185,7 +185,7 @@ fn build_gpt() -> (Disk, Partition) {
         d,
         Partition {
             start: 4096,
-            sectors: (last - 34 - 4096 + 1) as u32,
+            sectors: last - 34 - 4096 + 1,
             kind: 0xfd,
         },
     )
@@ -671,7 +671,7 @@ fn btrfs_mount_readdir_lookup_read() {
     let ds = ahci::DiskSource::install_map(9, &d.data);
 
     let mut fs = btrfs::BtrfsFs::empty();
-    fs.mount(ds, lv.start_lba as u32, 0).expect("mount Btrfs");
+    fs.mount(ds, lv.start_lba, 0).expect("mount Btrfs");
 
     // readdir gốc: 3 mục đúng tên/loại/kích thước.
     let mut names: Vec<(String, bool, u64)> = Vec::new();
@@ -750,7 +750,7 @@ fn btrfs_rejects_corrupt_node() {
     let ds = ahci::DiskSource::install_map(10, &d.data);
     let mut fs = btrfs::BtrfsFs::empty();
     assert!(
-        fs.mount(ds, lv.start_lba as u32, 0).is_err(),
+        fs.mount(ds, lv.start_lba, 0).is_err(),
         "node CRC sai phải bị từ chối"
     );
 }
@@ -979,7 +979,7 @@ fn build_ext_image(d: &mut Disk, base: u64) {
 fn ext_mount(d: &Disk, base_lba: u64) -> ExtFs {
     let ds = ahci::DiskSource::install_map(20, &d.data);
     let mut fs = ExtFs::empty();
-    fs.mount(ds, base_lba as u32, 0).expect("mount EXT");
+    fs.mount(ds, base_lba, 0).expect("mount EXT");
     fs
 }
 
@@ -1362,7 +1362,7 @@ fn build_hfs_image(d: &mut Disk, base: u64) {
 fn hfs_mount(d: &Disk, base_lba: u64) -> HfsFs {
     let ds = ahci::DiskSource::install_map(40, &d.data);
     let mut fs = HfsFs::empty();
-    fs.mount(ds, base_lba as u32, 0).expect("mount HFS+");
+    fs.mount(ds, base_lba, 0).expect("mount HFS+");
     fs
 }
 

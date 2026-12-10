@@ -205,6 +205,7 @@ pub static ENGLISH: &[(&str, &str)] = &[
     ("Ổ tiếp >", "Next disk >"),
     ("Ổ đích: Ổ đĩa #{} - {} ({} MiB)", "Target: Disk #{} - {} ({} MiB)"),
     ("Ổ đĩa #{} ({}){} | {} | SN: {} | {} MiB", "Disk #{} ({}){} | {} | SN: {} | {} MiB"),
+    ("Ổ đĩa GPT trên 2 TiB chỉ hỗ trợ đọc cứu hộ trong Explorer, không hỗ trợ cài đặt trực tiếp.", "GPT disks over 2 TiB are supported read-only for rescue in Explorer; direct installation is not supported."),
     ("Ổ đĩa quá nhỏ (dưới 64 MiB) hoặc quá lớn cho bảng MBR (trên 2 TiB).", "Disk too small (under 64 MiB) or too large for an MBR table (over 2 TiB)."),
     ("Ổ đĩa quá nhỏ cho vùng khởi động và FAT32.", "Disk too small for the boot area and FAT32."),
     ("Ổ đĩa đã ngắt kết nối.", "The disk has been disconnected."),

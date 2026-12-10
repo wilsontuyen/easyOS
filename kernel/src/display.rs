@@ -98,7 +98,8 @@ fn eligible_easyos_volume(d: &mut impl BlockDevice, p: Partition, buf: &mut Sect
     if !matches!(p.kind, 0x0b | 0x0c) {
         return false;
     }
-    let Ok(layout) = FatLayout::new(p.start, p.sectors) else {
+    // Phân vùng Easy OS luôn FAT32 ≤ 2 TiB (bảng MBR 32 bit).
+    let Ok(layout) = FatLayout::new(p.start as u32, p.sectors as u32) else {
         return false;
     };
     if d.read(p.start as u64, buf).is_err() {

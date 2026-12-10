@@ -108,6 +108,8 @@ mod timestamp;
 mod block;
 #[path = "../kernel/src/install_disk.rs"]
 mod install_disk;
+#[path = "../kernel/src/partitions.rs"]
+mod partitions;
 #[path = "../kernel/src/fat32.rs"]
 mod fat32;
 #[path = "../kernel/src/fat32_fs.rs"]
@@ -393,7 +395,7 @@ fn build_ntfs_image(label: &str, file_name: &str, file_content: &[u8]) -> Vec<u8
     img
 }
 
-fn read_label(d: &mut DiskSource, start: u32) -> Option<String> {
+fn read_label(d: &mut DiskSource, start: u64) -> Option<String> {
     let mut buf = [0u8; ntfs::LABEL_BYTES];
     let n = ntfs::volume_label(d, start, &mut buf)?;
     Some(core::str::from_utf8(&buf[..n]).unwrap().to_string())
@@ -403,13 +405,13 @@ fn read_label(d: &mut DiskSource, start: u32) -> Option<String> {
 fn ntfs_volume_label_reads_utf16_ascii_long_and_vietnamese() {
     let img = build_ntfs_image("WINDOWS-7", "HELLO.TXT", b"hello");
     let mut d = DiskSource::install(0, &img);
-    assert_eq!(read_label(&mut d, PART_LBA as u32).as_deref(), Some("WINDOWS-7"));
+    assert_eq!(read_label(&mut d, PART_LBA as u64).as_deref(), Some("WINDOWS-7"));
 
     // Nhãn dài > 11 ký tự (ví dụ phân vùng "System Reserved" 15 ký tự trên Windows)
     let img_long = build_ntfs_image("System Reserved", "HELLO.TXT", b"hello");
     let mut d_long = DiskSource::install(10, &img_long);
     assert_eq!(
-        read_label(&mut d_long, PART_LBA as u32).as_deref(),
+        read_label(&mut d_long, PART_LBA as u64).as_deref(),
         Some("System Reserved")
     );
 
@@ -417,7 +419,7 @@ fn ntfs_volume_label_reads_utf16_ascii_long_and_vietnamese() {
     let img_vi = build_ntfs_image("Dữ liệu Hệ thống", "HELLO.TXT", b"hello");
     let mut d_vi = DiskSource::install(11, &img_vi);
     assert_eq!(
-        read_label(&mut d_vi, PART_LBA as u32).as_deref(),
+        read_label(&mut d_vi, PART_LBA as u64).as_deref(),
         Some("Dữ liệu Hệ thống")
     );
 }
@@ -427,7 +429,7 @@ fn ntfs_mount_root_readdir_and_read_file() {
     let img = build_ntfs_image("DATA-VOL", "HELLO.TXT", b"hello ntfs");
     let d = DiskSource::install(1, &img);
     let mut fs = NtfsFs::empty();
-    fs.mount(d, PART_LBA as u32, (TOTAL_SECTORS - PART_LBA) as u32)
+    fs.mount(d, PART_LBA as u64, (TOTAL_SECTORS - PART_LBA) as u64)
         .expect("mount NTFS");
     let root = fs.root();
     let stat = fs.stat(root).expect("stat root");
@@ -539,7 +541,7 @@ fn ntfs_asymmetric_runlist_header_0x31_like_real_windows_ssd() {
 
     let mut d = DiskSource::install(20, &img);
     assert_eq!(
-        read_label(&mut d, PART_LBA as u32).as_deref(),
+        read_label(&mut d, PART_LBA as u64).as_deref(),
         Some("WD Green Win11")
     );
 }
@@ -555,7 +557,7 @@ fn ntfs_empty_label_is_blank_not_ntfs_string() {
     put(&mut img, 510, &[0x55, 0xAA]);
 
     let mut d = DiskSource::install(2, &img);
-    assert_eq!(read_label(&mut d, PART_LBA as u32).as_deref(), Some(""));
+    assert_eq!(read_label(&mut d, PART_LBA as u64).as_deref(), Some(""));
     let plan = install_disk::PartitionPlan::read_from_disk(&mut d, None).expect("plan");
     assert_eq!(plan.count, 1);
     assert_eq!(plan.partitions[0].fs_name, "NTFS");
@@ -598,5 +600,5 @@ fn ntfs_512b_cluster_volume_label() {
         &[resident_attr(0x60, 0, &utf16("RESERVED"))],
     );
     let mut d = DiskSource::install(3, &img);
-    assert_eq!(read_label(&mut d, PART_LBA as u32).as_deref(), Some("RESERVED"));
+    assert_eq!(read_label(&mut d, PART_LBA as u64).as_deref(), Some("RESERVED"));
 }

@@ -10,7 +10,19 @@ mod fat32;
 #[path = "../kernel/src/install_disk.rs"]
 mod install_disk;
 mod ntfs {
-    pub fn volume_label(_: &mut impl crate::block::BlockDevice, _: u32, _: &mut [u8]) -> Option<usize> {
+    pub fn volume_label(_: &mut impl crate::block::BlockDevice, _: u64, _: &mut [u8]) -> Option<usize> {
+        None
+    }
+}
+/// Bắt chước đúng hành vi trên đĩa của kernel/src/ext.rs: superblock tại byte
+/// 1024 của phân vùng (sector base+2), magic 0xEF53 tại offset 56.
+mod ext {
+    use crate::block::BlockDevice;
+    pub fn probe(d: &mut impl BlockDevice, base: u64) -> bool {
+        let mut s = [0u8; 512];
+        d.read(base + 2, &mut s).is_ok() && u16::from_le_bytes([s[56], s[57]]) == 0xEF53
+    }
+    pub fn volume_label(_: &mut impl crate::block::BlockDevice, _: u64, _: &mut [u8]) -> Option<usize> {
         None
     }
 }
@@ -58,13 +70,13 @@ fn disk() -> (Disk, partitions::Partition) {
     };
     let mut mbr = [0; 512];
     mbr[450] = p.kind;
-    mbr[454..458].copy_from_slice(&p.start.to_le_bytes());
-    mbr[458..462].copy_from_slice(&p.sectors.to_le_bytes());
+    mbr[454..458].copy_from_slice(&(p.start as u32).to_le_bytes());
+    mbr[458..462].copy_from_slice(&(p.sectors as u32).to_le_bytes());
     mbr[510..].copy_from_slice(&[0x55, 0xaa]);
     d.data.insert(0, mbr);
     d.data.insert(
         p.start as u64,
-        install_disk::FatLayout::new(p.start, p.sectors)
+        install_disk::FatLayout::new(p.start as u32, p.sectors as u32)
             .unwrap()
             .boot(b"TEST DATA  ", 42),
     );

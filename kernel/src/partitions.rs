@@ -99,8 +99,11 @@ impl Code {
 
 #[derive(Clone, Copy, Debug)]
 pub struct Partition {
-    pub start: u32,
-    pub sectors: u32,
+    /// LBA đầu của phân vùng — u64 để phủ hết đĩa GPT lớn (NAS 8 TB có các
+    /// phân vùng bắt đầu sau mốc 2 TiB mà u32 không diễn tả được). MBR/EBR
+    /// vốn chỉ lưu 32 bit nên giá trị của chúng luôn nằm gọn trong u64.
+    pub start: u64,
+    pub sectors: u64,
     pub kind: u8,
 }
 fn get(b: &[u8], o: usize) -> u32 {
@@ -112,23 +115,25 @@ fn put(b: &mut [u8], o: usize, n: u32) {
 fn record(b: &[u8], o: usize) -> Partition {
     Partition {
         kind: b[o + 4],
-        start: get(b, o + 8),
-        sectors: get(b, o + 12),
+        start: u64::from(get(b, o + 8)),
+        sectors: u64::from(get(b, o + 12)),
     }
 }
 fn extended(kind: u8) -> bool {
     matches!(kind, 0x05 | 0x0f)
 }
 fn end(p: Partition) -> u64 {
-    p.start as u64 + p.sectors as u64
+    p.start + p.sectors
 }
 fn table_entry(b: &mut [u8], o: usize, p: Partition) {
     b[o..o + 16].fill(0);
     b[o + 1..o + 4].copy_from_slice(&[0xfe, 0xff, 0xff]);
     b[o + 4] = p.kind;
     b[o + 5..o + 8].copy_from_slice(&[0xfe, 0xff, 0xff]);
-    put(b, o + 8, p.start);
-    put(b, o + 12, p.sectors);
+    // Mục MBR/EBR chỉ lưu được 32 bit; đường ghi này đã bị chặn ở đĩa > 2 TiB
+    // (free_space/recover_tail trả lỗi/số 0 trước khi tới đây).
+    put(b, o + 8, p.start as u32);
+    put(b, o + 12, p.sectors as u32);
 }
 fn mbr(d: &mut impl BlockDevice) -> Result<Sector> {
     let mut b = [0; 512];
@@ -155,7 +160,7 @@ fn mbr(d: &mut impl BlockDevice) -> Result<Sector> {
         }
         for j in 0..i {
             let p = record(&b, 446 + j * 16);
-            if p.kind != 0 && (a.start as u64) < end(p) && (p.start as u64) < end(a) {
+            if p.kind != 0 && a.start < end(p) && p.start < end(a) {
                 return Err("Các phân vùng MBR chồng lên nhau.");
             }
         }
@@ -166,12 +171,12 @@ fn walk_extended<D: BlockDevice>(
     d: &mut D,
     container: Partition,
     mut visit: impl FnMut(&mut D, Partition) -> Result<()>,
-) -> Result<(u32, u64)> {
+) -> Result<(u64, u64)> {
     let mut at = container.start;
-    let mut previous_end = at as u64;
+    let mut previous_end = at;
     loop {
         let mut b = [0; 512];
-        d.read(at as u64, &mut b)?;
+        d.read(at, &mut b)?;
         if b[510..] != [0x55, 0xaa] {
             return Err("Chuỗi EBR bị hỏng.");
         }
@@ -181,7 +186,7 @@ fn walk_extended<D: BlockDevice>(
         }
         let start = at.checked_add(local.start).ok_or("EBR bị tràn.")?;
         let p = Partition { start, ..local };
-        if start as u64 <= previous_end || end(p) > end(container) {
+        if start <= previous_end || end(p) > end(container) {
             return Err("Phân vùng logic chồng lên nhau.");
         }
         for offset in [478, 494] {
@@ -202,10 +207,10 @@ fn walk_extended<D: BlockDevice>(
             .start
             .checked_add(next.start)
             .ok_or("EBR bị tràn.")?;
-        if (target as u64) < previous_end
-            || target as u64 >= end(container)
+        if target < previous_end
+            || target >= end(container)
             || target <= at
-            || target as u64 + next.sectors as u64 > end(container)
+            || target + next.sectors > end(container)
         {
             return Err("Chuỗi EBR lặp hoặc vượt phân vùng.");
         }
@@ -245,6 +250,26 @@ pub fn is_gpt(d: &mut impl BlockDevice) -> bool {
 }
 
 fn guid_kind(g: &[u8]) -> u8 {
+    // Mục chưa dùng (GUID toàn 0): đĩa GPT thật (Windows/Linux/macOS) khai
+    // báo 128 mục dù chỉ dùng vài mục đầu — phải bỏ qua, nếu không visit_gpt
+    // dừng với lỗi "mục phân vùng không hợp lệ" ngay ở mục rỗng đầu tiên và
+    // mất toàn bộ các phân vùng sau nó.
+    if g == &[0; 16] {
+        return 0;
+    }
+    // Mục hệ thống của Windows, không có dữ liệu người dùng và Windows không
+    // gắn chữ: MSR (được tạo sau EFI) và khôi phục WinRE. ẩn đi — tương đương
+    // phân vùng recovery type 0x27 bị ẩn trên đĩa MBR của Windows 10 — để
+    // danh sách GPT khớp với danh sách MBR.
+    if g == &[
+        0x16, 0xe3, 0xc9, 0xe3, 0x5c, 0x0b, 0xb8, 0x4d, 0x81, 0x7d, 0xf9, 0x2d, 0xf0, 0x02, 0x15,
+        0xae,
+    ] || g == &[
+        0xa4, 0xbb, 0x94, 0xde, 0xaa, 0x06, 0xa4, 0x43, 0xbe, 0x80, 0xab, 0x6b, 0x4c, 0x9a, 0x5b,
+        0x0d,
+    ] {
+        return 0;
+    }
     // Bảng GPT: Linux RAID (thành viên md của Synology/NAS), Linux swap,
     // EFI System; còn lại (basic data, Linux fs, không rõ) về 0x07 để
     // tầng trên tự dò chữ ký (NTFS/md/Btrfs) trên dữ liệu thật.
@@ -281,8 +306,8 @@ fn guid_kind(g: &[u8]) -> u8 {
 }
 
 /// Đọc bảng GPT (mục đệm 0xEE): header LBA1 có CRC, bảng mục có CRC riêng,
-/// chỉ đọc. Giá trị LBA/sector dùng số học 64 bit rồi mới ép về u32 của
-/// Partition (đĩa >2 TiB sẽ bão hòa ở tầng hiển thị, tầng FS tự dùng u64).
+/// chỉ đọc. LBA/sector giữ nguyên 64 bit — Partition là u64 nên các phân vùng
+/// vượt mốc 2 TiB (NAS 8 TB) vẫn mang giá trị thật cho tầng FS/hiển thị.
 fn visit_gpt<D: BlockDevice>(
     d: &mut D,
     mut callback: impl FnMut(&mut D, Partition) -> Result<()>,
@@ -347,8 +372,8 @@ fn visit_gpt<D: BlockDevice>(
             }
         }
         let p = Partition {
-            start: first.min(u32::MAX as u64) as u32,
-            sectors: sectors.min(u32::MAX as u64) as u32,
+            start: first,
+            sectors,
             kind,
         };
         callback(d, p)?;
@@ -445,16 +470,16 @@ pub fn free_space(d: &mut impl BlockDevice) -> Result<Space> {
         for j in 0..4 {
             let other = record(&b, 446 + j * 16);
             if j != slot && other.kind != 0 && other.start > p.start {
-                limit = limit.min(other.start as u64);
+                limit = limit.min(other.start);
             }
         }
         (
             slot,
             Partition {
-                sectors: (limit - p.start as u64) as u32,
+                sectors: limit - p.start,
                 ..p
             },
-            Some(last),
+            Some(last as u32),
             tail,
             false,
         )
@@ -467,8 +492,8 @@ pub fn free_space(d: &mut impl BlockDevice) -> Result<Space> {
         (
             slot,
             Partition {
-                start: start as u32,
-                sectors: (d.sectors() - start) as u32,
+                start,
+                sectors: d.sectors() - start,
                 kind: 0x0f,
             },
             None,
@@ -506,15 +531,15 @@ pub fn create(d: &mut impl BlockDevice, mib: u32, code: Code) -> Result<Partitio
         return Err("Dung lượng không hợp lệ hoặc vượt vùng trống.");
     }
     let p = Partition {
-        start: space.ebr + 2048,
-        sectors: mib.checked_mul(2048).ok_or("Dung lượng quá lớn.")?,
+        start: u64::from(space.ebr + 2048),
+        sectors: u64::from(mib.checked_mul(2048).ok_or("Dung lượng quá lớn.")?),
         kind: 0x0c,
     };
-    let layout = FatLayout::new(p.start, p.sectors)?;
+    let layout = FatLayout::new(p.start as u32, p.sectors as u32)?;
     let mut label = [b' '; 11];
     let len = code.text().len().min(11);
     label[..len].copy_from_slice(&code.text().as_bytes()[..len]);
-    let boot = layout.boot(&label, crc32(code.text().as_bytes()) ^ p.start);
+    let boot = layout.boot(&label, crc32(code.text().as_bytes()) ^ p.start as u32);
     let zero = [0; 512];
     for s in 0..32 {
         d.write(p.start as u64 + s, &zero)?;
@@ -571,8 +596,8 @@ pub fn create(d: &mut impl BlockDevice, mib: u32, code: Code) -> Result<Partitio
             &mut previous,
             462,
             Partition {
-                start: space.ebr - space.container.start,
-                sectors: (end(space.container) - space.ebr as u64) as u32,
+                start: u64::from(space.ebr - space.container.start as u32),
+                sectors: end(space.container) - u64::from(space.ebr),
                 kind: 0x0f,
             },
         );
@@ -642,7 +667,7 @@ pub fn recover_tail(d: &mut impl BlockDevice) -> Result<usize> {
     for j in 0..4 {
         let other = record(&b, 446 + j * 16);
         if j != slot && other.kind != 0 && other.start > ext_p.start {
-            limit = limit.min(other.start as u64);
+            limit = limit.min(other.start);
         }
     }
     let first_cand = tail.div_ceil(2048) * 2048;
@@ -650,10 +675,10 @@ pub fn recover_tail(d: &mut impl BlockDevice) -> Result<usize> {
         return Ok(0);
     }
 
-    let mut cur_ebr = first_cand as u32;
+    let mut cur_ebr = first_cand;
     let mut prev_end = first_cand;
     let mut recovered = 0usize;
-    let mut first_part_sectors = 0u32;
+    let mut first_part_sectors = 0u64;
 
     for _ in 0..64 {
         let mut sec = [0u8; 512];
@@ -737,7 +762,7 @@ pub fn recover_tail(d: &mut impl BlockDevice) -> Result<usize> {
     let new_ext_end = prev_end.max(end(ext_p));
     let new_container = Partition {
         start: ext_p.start,
-        sectors: (new_ext_end - ext_p.start as u64) as u32,
+        sectors: new_ext_end - ext_p.start,
         kind: ext_p.kind,
     };
     if end(record(&b, 446 + slot * 16)) != end(new_container) {
@@ -749,7 +774,7 @@ pub fn recover_tail(d: &mut impl BlockDevice) -> Result<usize> {
         &mut prev_sec,
         462,
         Partition {
-            start: first_cand as u32 - ext_p.start,
+            start: first_cand - ext_p.start,
             sectors: 2048 + first_part_sectors,
             kind: 0x05,
         },

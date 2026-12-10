@@ -20,8 +20,8 @@ pub struct DriveRef {
     pub disk_index: u8,
     code_len: u8,
     code_bytes: [u8; CODE_LEN],
-    pub start: u32,
-    pub sectors: u32,
+    pub start: u64,
+    pub sectors: u64,
     pub kind: u8,
 }
 

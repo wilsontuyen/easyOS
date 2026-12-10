@@ -13,6 +13,8 @@ mod fat32;
 mod fat32_fs;
 #[path = "../kernel/src/install_disk.rs"]
 mod install_disk;
+#[path = "../kernel/src/partitions.rs"]
+mod partitions;
 #[path = "../kernel/src/ramfs.rs"]
 mod ramfs;
 #[path = "../kernel/src/ntfs.rs"]
@@ -382,4 +384,38 @@ fn ram_out_of_space_preserves_previous_content() {
     fs.open(b).unwrap().read(&mut out).unwrap();
     assert_eq!(&out, b"keep");
     assert_eq!(fs.stat(b).unwrap().size, 4);
+}
+
+/// Trước đây mount NTFS/Btrfs/Ext/HFS dùng tên cố định NT1/NT2 (chọn ở
+/// explorer) nên phân vùng chỉ-đọc thứ ba trở lên báo "Điểm gắn kết đã tồn
+/// tại" dù còn slot mount trống. Giờ VFS tự dò tên trống trong họ NT1..NT99.
+#[test]
+fn readonly_rescue_prefixes_number_past_taken_names() {
+    let taken = ["NT1", "NT2"];
+    let name = Vfs::free_numbered_prefix("NT", |p| taken.contains(&p)).unwrap();
+    assert_eq!(name.text(), "NT3");
+    let name = Vfs::free_numbered_prefix("HF", |_| false).unwrap();
+    assert_eq!(name.text(), "HF1");
+    let taken99 = |p: &str| {
+        (1..=99).any(|n| {
+            let mut buf = [0u8; 8];
+            let s = format!("NT{}", n);
+            buf[..s.len()].copy_from_slice(s.as_bytes());
+            p.as_bytes() == &buf[..s.len()]
+        })
+    };
+    assert!(Vfs::free_numbered_prefix("NT", taken99).is_err());
+}
+
+/// FAT32 giữ nguyên ngữ nghĩa mã ổ: trùng mã (kể cả khác hoa/thường) với một
+/// phân vùng khác vẫn phải báo lỗi — mã là định danh người dùng nhìn thấy.
+#[test]
+fn fat32_mount_keeps_exact_prefix_collision_error() {
+    let (disk, other) = (disk(10), disk(11));
+    let mut fs = filesystem();
+    fs.mount_fat32(disk, 2048, 73728, "<A1>").unwrap();
+    // Trùng mã (khác hoa/thường) trên phân vùng khác → vẫn lỗi như trước.
+    assert!(fs.mount_fat32(other, 2048, 73728, "<a1>").is_err());
+    let second = fs.mount_fat32(other, 2048, 73728, "<B2>").unwrap();
+    assert_eq!(fs.mounted_root("<B2>"), Some(second));
 }

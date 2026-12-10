@@ -77,7 +77,7 @@ pub const DISPLAY_LABEL_CAP: usize = 64;
 
 /// Đọc Volume Label UTF-8 của phân vùng NTFS (uỷ quyền cho `ntfs::volume_label`,
 /// đọc `$VOLUME_NAME` `0x60` của bản ghi MFT #3 `$Volume`).
-pub fn ntfs_volume_label(d: &mut impl BlockDevice, start: u32, out: &mut [u8]) -> Option<usize> {
+pub fn ntfs_volume_label(d: &mut impl BlockDevice, start: u64, out: &mut [u8]) -> Option<usize> {
     crate::ntfs::volume_label(d, start, out)
 }
 
@@ -297,6 +297,9 @@ pub struct PartitionPlan {
     pub deleted_any: bool,
     pub partitions: [UserPartition; MAX_PARTITIONS],
     pub count: usize,
+    /// Đĩa dùng bảng GPT: chỉ liệt kê để xem (kèm nhận diện FS/nhãn), khóa
+    /// mọi thao tác ghi — Easy OS khởi động kiểu BIOS/MBR nên không cài được.
+    pub gpt_readonly: bool,
 }
 
 impl PartitionPlan {
@@ -308,6 +311,7 @@ impl PartitionPlan {
             deleted_any: false,
             partitions: [UserPartition::empty(); MAX_PARTITIONS],
             count: 0,
+            gpt_readonly: false,
         }
     }
 
@@ -316,15 +320,25 @@ impl PartitionPlan {
         image_len: Option<usize>,
     ) -> Result<Self, &'static str> {
         let total = disk.sectors();
+        // O nho hon 64 MiB khong du cho vung khoi dong + FAT32.
+        if total < 131_072 {
+            return Err("Ổ đĩa quá nhỏ (dưới 64 MiB) hoặc quá lớn cho bảng MBR (trên 2 TiB).");
+        }
+        let mut sector = [0u8; 512];
+        disk.read(0, &mut sector)?;
+        // Đĩa GPT (mục bảo vệ 0xEE trong MBR): liệt kê chỉ xem kèm nhận diện
+        // FS/nhãn, không cho cài/sửa — bảng MBR lưu vị trí ở 32 bit nên đĩa
+        // vượt 2 TiB cũng không thể cài kiểu BIOS/MBR.
+        if (0..4).any(|i| sector[446 + i * 16 + 4] == 0xee) {
+            return Self::read_gpt_readonly(disk, total);
+        }
         // Bang phan vung MBR luu vi tri/so sector o o 32 bit, nen o toi da
         // duoc dia chi bang cac sector la 2^32 (~2 TiB). O 1 TB hoat dung
         // binh thuong; gioi han 128 GiB cu (LBA28) da bo.
-        if total < 131_072 || total > u64::from(u32::MAX) {
+        if total > u64::from(u32::MAX) {
             return Err("Ổ đĩa quá nhỏ (dưới 64 MiB) hoặc quá lớn cho bảng MBR (trên 2 TiB).");
         }
         let disk_sectors = total as u32;
-        let mut sector = [0u8; 512];
-        disk.read(0, &mut sector)?;
 
         let mut boot_installed = false;
         let mut detected_boot_end = DEFAULT_BOOT_SECTORS;
@@ -359,6 +373,7 @@ impl PartitionPlan {
             deleted_any: false,
             partitions: [UserPartition::empty(); MAX_PARTITIONS],
             count: 0,
+            gpt_readonly: false,
         };
 
         if sector[510..512] != [0x55, 0xaa] {
@@ -424,6 +439,36 @@ impl PartitionPlan {
         Ok(plan)
     }
 
+    /// Đĩa GPT: dựng plan chỉ xem từ bảng GPT (tái dùng trình đọc CRC của
+    /// partitions::visit — ánh xạ GUID → loại 0x07/0x83/0xEF/0xFD...). Phân
+    /// vùng nằm hoàn toàn trên 2 TiB hiển thị đúng; phần vượt giới hạn u32
+    /// của bảng MBR bị bỏ, phần còn lại của đĩa hiện như "vùng trống".
+    fn read_gpt_readonly(
+        disk: &mut impl BlockDevice,
+        total: u64,
+    ) -> Result<Self, &'static str> {
+        let mut plan = Self {
+            disk_sectors: total.min(u64::from(u32::MAX)) as u32,
+            boot_sectors: 0,
+            boot_installed: false,
+            deleted_any: false,
+            partitions: [UserPartition::empty(); MAX_PARTITIONS],
+            count: 0,
+            gpt_readonly: true,
+        };
+        let mut sector = [0u8; 512];
+        crate::partitions::visit(disk, |d, p| {
+            // Bảng của trình cài đặt là MBR 32-bit: chỉ nhận phân vùng gọn
+            // trong 2 TiB; các mục GPT ngoài mốc này không biểu diễn được.
+            if p.start > u64::from(u32::MAX) || p.sectors > u64::from(u32::MAX) {
+                return Ok(());
+            }
+            plan.try_insert_discovered(d, p.start as u32, p.sectors as u32, p.kind, &mut sector);
+            Ok(())
+        })?;
+        Ok(plan)
+    }
+
     fn try_insert_discovered(
         &mut self,
         disk: &mut impl BlockDevice,
@@ -464,10 +509,20 @@ impl PartitionPlan {
                 fs_name = name;
                 label = *b"           ";
                 if name == "NTFS" {
-                    if let Some(n) = ntfs_volume_label(disk, start, &mut utf8_label) {
+                    if let Some(n) = ntfs_volume_label(disk, u64::from(start), &mut utf8_label) {
                         utf8_label_len = n as u8;
                     }
                 }
+            }
+        }
+        if !existing_fat32 && fs_name.is_empty() && crate::ext::probe(disk, start as u64) {
+            // ext2/3/4: sector đầu là vùng boot trống, KHÔNG có chữ ký 0x55AA,
+            // nên phải dò superblock tại byte 1024 của phân vùng (sector base+2,
+            // magic 0xEF53) bất chấp sector đầu; nhãn = s_volume_name 16 byte.
+            fs_name = "EXT";
+            label = *b"           ";
+            if let Some(n) = crate::ext::volume_label(disk, start as u64, &mut utf8_label) {
+                utf8_label_len = n as u8;
             }
         }
         let pos = self.partitions[..self.count]
@@ -490,10 +545,13 @@ impl PartitionPlan {
     }
 
     pub fn uses_extended(&self) -> bool {
-        self.count > 2
-            || (self.count == 2
-                && self.partitions[1].start
-                    >= self.partitions[0].end().saturating_add(SECTORS_PER_MIB))
+        // Logic khe EBR 1 MiB trước phân vùng logic chỉ áp dụng cho MBR/EBR;
+        // đĩa GPT chỉ xem thì không tạo hàng "vùng trống" ảo.
+        !self.gpt_readonly
+            && (self.count > 2
+                || (self.count == 2
+                    && self.partitions[1].start
+                        >= self.partitions[0].end().saturating_add(SECTORS_PER_MIB)))
     }
 
     pub fn has_boot_conflict(&self) -> bool {
@@ -504,7 +562,7 @@ impl PartitionPlan {
 
     pub fn rows(&self, out: &mut [RowKind; MAX_ROWS]) -> usize {
         let mut len = 0;
-        let mut cursor = if self.has_boot_conflict() {
+        let mut cursor = if self.has_boot_conflict() || self.gpt_readonly {
             0
         } else {
             out[len] = RowKind::BootReserved {
@@ -590,6 +648,9 @@ impl PartitionPlan {
         unalloc_sectors: u32,
         size_mib: u32,
     ) -> Result<usize, &'static str> {
+        if self.gpt_readonly {
+            return Err("Ổ GPT chỉ xem được, không tạo phân vùng trong trình cài đặt.");
+        }
         if self.count >= MAX_PARTITIONS {
             return Err("Tối đa 32 phân vùng trên 1 ổ đĩa.");
         }
@@ -687,6 +748,9 @@ impl PartitionPlan {
     }
 
     pub fn delete_partition(&mut self, index: usize) -> Result<(), &'static str> {
+        if self.gpt_readonly {
+            return Err("Ổ GPT chỉ xem được, không xóa phân vùng trong trình cài đặt.");
+        }
         if index >= self.count {
             return Err("Phân vùng không tồn tại.");
         }
@@ -698,6 +762,9 @@ impl PartitionPlan {
     }
 
     pub fn format_partition(&mut self, index: usize) -> Result<(), &'static str> {
+        if self.gpt_readonly {
+            return Err("Ổ GPT chỉ xem được, không đánh dấu định dạng trong trình cài đặt.");
+        }
         if index >= self.count {
             return Err("Phân vùng không tồn tại.");
         }
@@ -715,6 +782,9 @@ impl PartitionPlan {
     }
 
     pub fn prepare_install(&mut self, selected: RowKind) -> Result<usize, &'static str> {
+        if self.gpt_readonly {
+            return Err("Ổ GPT chỉ xem được: Easy OS khởi động kiểu BIOS/MBR.");
+        }
         if self.has_boot_conflict() {
             return Err("Có phân vùng cũ chồng lên vùng khởi động đầu đĩa. Hãy Xóa [D] trước.");
         }
@@ -751,6 +821,9 @@ impl PartitionPlan {
     }
 
     pub fn validate_for_commit(&self) -> Result<(), &'static str> {
+        if self.gpt_readonly {
+            return Err("Ổ GPT chỉ xem được: Easy OS khởi động kiểu BIOS/MBR.");
+        }
         if self.count == 0 {
             return Err("Chưa có phân vùng nào để cài đặt.");
         }

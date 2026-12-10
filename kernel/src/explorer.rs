@@ -77,8 +77,9 @@ impl DiskInfo {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PartitionEntry {
-    pub start: u32,
-    pub sectors: u32,
+    /// LBA đầu phân vùng (u64 — đĩa GPT lớn có phân vùng sau mốc 2 TiB).
+    pub start: u64,
+    pub sectors: u64,
     pub part_type: u8,
     pub label: [u8; 11],
     pub utf8_label: [u8; crate::install_disk::DISPLAY_LABEL_CAP],
@@ -101,8 +102,8 @@ impl PartitionEntry {
             fs_name: "",
         }
     }
-    pub fn size_mib(&self) -> u32 {
-        self.sectors / SECTORS_PER_MIB as u32
+    pub fn size_mib(&self) -> u64 {
+        self.sectors / u64::from(SECTORS_PER_MIB)
     }
     pub fn label_text(&self) -> &str {
         if self.utf8_label_len > 0 {
@@ -239,6 +240,17 @@ fn stream_disk_partition_page(
                             utf8_label_len = n as u8;
                         }
                     }
+                }
+            }
+            if !existing_fat32 && fs_name.is_empty()
+                && crate::ext::probe(d, p.start)
+            {
+                // ext2/3/4: sector đầu không có 0x55AA (vùng boot trống) — dò
+                // superblock tại byte 1024 của phân vùng, lấy s_volume_name.
+                fs_name = "EXT";
+                label = *b"           ";
+                if let Some(n) = crate::ext::volume_label(d, p.start, &mut utf8_label) {
+                    utf8_label_len = n as u8;
                 }
             }
             page.items[page.len] = PartitionEntry {
@@ -928,6 +940,7 @@ pub fn render_easy_explorer(
     fs: &Vfs,
     current_dir: NodeId,
     children: &[NodeId],
+    metas: &[Option<Metadata>; MAX_NODES],
     children_count: usize,
     selected_idx: usize,
     hovered_idx: Option<usize>,
@@ -1003,8 +1016,12 @@ pub fn render_easy_explorer(
         let mut sz_buf = [0u8; 16];
         let start = list_start;
         for i in start..children_count.min(start + explorer_page_rows(win_h)) {
-            let node_id = children[i];
-            let Ok(metadata)=fs.stat(node_id) else{continue;};
+            // Metadata lấy từ bộ đệm listing (stat từng dòng mỗi khung hình
+            // với backend đọc đĩa làm GUI chậm như treo).
+            let metadata = match metas.get(i).copied().flatten() {
+                Some(m) => m,
+                None => continue,
+            };
             let is_dir = metadata.is_dir;
             let row_y = list_y + 8 + (i - start) * 28;
             let is_selected = i == selected_idx;
@@ -1488,7 +1505,7 @@ pub fn render_disk_partitions(
             if seg_w == 0 {
                 continue;
             }
-            let (seg_color, short_lbl) = if p.start < page.boot_sectors {
+            let (seg_color, short_lbl) = if p.start < u64::from(page.boot_sectors) {
                 (crate::theme::CRITICAL, crate::i18n::tr("Xung đột"))
             } else if p.existing_fat32 {
                 (crate::theme::TEAL_600, "FAT32")
@@ -1683,6 +1700,17 @@ pub struct EasyExplorer {
     pub selected_partition: usize,
     pub current_part_page: Option<DiskPartitionPage>,
     last_disk_click: Option<usize>,
+    /// Bộ đệm danh sách `current_dir`. Trước đây render gọi readdir + stat
+    /// từng mục MỖI KHUNG HÌNH, MouseMove gọi readdir MỖI SỰ KIỆN — với
+    /// backend đọc đĩa (EXT/NTFS/Btrfs/HFS) là hàng trăm lần đọc sector
+    /// Pascal/sự kiện → GUI trông như treo máy. Đọc lại chỉ khi đổi thư mục
+    /// hoặc cây VFS đổi generation (tạo/xóa/đổi tên/lưu file/gắn kết).
+    listing_valid: bool,
+    listing_dir: NodeId,
+    listing_gen: u64,
+    listing: [NodeId; MAX_NODES],
+    listing_meta: [Option<Metadata>; MAX_NODES],
+    listing_len: usize,
 }
 pub struct ExplorerProperties {
     pub target: NodeId,
@@ -1859,6 +1887,12 @@ impl EasyExplorer {
             list_start: 0,
             file_scroll: crate::scrollbar::ScrollState::new(),
             part_scroll: crate::scrollbar::ScrollState::new(),
+            listing_valid: false,
+            listing_dir: NodeId::ROOT,
+            listing_gen: 0,
+            listing: [NodeId::ROOT; MAX_NODES],
+            listing_meta: [const { None }; MAX_NODES],
+            listing_len: 0,
             network_view: false,
             net_level: NetLevel::Computers,
             net_peer_ip: [0; 4],
@@ -2016,6 +2050,41 @@ impl EasyExplorer {
         (self.win_x, self.win_y, self.win_w, self.win_h)
     }
 
+    /// Danh sách mục của `current_dir` (đã cache). Chỉ đọc lại khi đổi thư
+    /// mục hoặc generation cây VFS thay đổi; lỗi readdir cũng được cache để
+    /// backend chậm không bị hỏi lại liên tục. Trả bản sao để handler có thể
+    /// vừa dùng vừa mutate self.
+    fn listing(
+        &mut self,
+        fs: &mut Vfs,
+    ) -> ([NodeId; MAX_NODES], [Option<Metadata>; MAX_NODES], usize) {
+        let gen = fs.tree_generation();
+        if !self.listing_valid
+            || self.listing_dir != self.current_dir
+            || self.listing_gen != gen
+        {
+            let mut children = [NodeId::ROOT; MAX_NODES];
+            let count = match fs.readdir(self.current_dir, &mut children) {
+                Ok(n) => n,
+                Err(err) => {
+                    self.status_msg = err;
+                    0
+                }
+            };
+            let mut metas = [const { None }; MAX_NODES];
+            for (i, meta) in metas.iter_mut().enumerate().take(count) {
+                *meta = fs.stat(children[i]).ok();
+            }
+            self.listing = children;
+            self.listing_meta = metas;
+            self.listing_len = count;
+            self.listing_dir = self.current_dir;
+            self.listing_gen = gen;
+            self.listing_valid = true;
+        }
+        (self.listing, self.listing_meta, self.listing_len)
+    }
+
     fn enter_directory(&mut self, directory: NodeId, fs: &mut Vfs) {
         if let Err(err) = fs.load_directory(directory) {
             self.status_msg = err;
@@ -2097,7 +2166,10 @@ impl EasyExplorer {
                 )
             }
             DriveFs::Ntfs => {
-                let prefix = if fs.mounted_root("NT1").is_some() { "NT2" } else { "NT1" };
+                // Tên họ "NT": VFS tự chọn NT1, NT2, ... trống cho từng phân
+                // vùng (trước đây cố định NT1/NT2 nên phân vùng thứ ba báo
+                // "Điểm gắn kết đã tồn tại").
+                let prefix = "NT";
                 fs.mount_ntfs(
                     drive.disk,
                     drive.partition.start,
@@ -2106,7 +2178,7 @@ impl EasyExplorer {
                 )
             }
             DriveFs::Btrfs => {
-                let prefix = if fs.mounted_root("BT1").is_some() { "BT2" } else { "BT1" };
+                let prefix = "BT";
                 fs.mount_btrfs(
                     drive.disk,
                     drive.partition.start,
@@ -2115,7 +2187,7 @@ impl EasyExplorer {
                 )
             }
             DriveFs::Ext => {
-                let prefix = if fs.mounted_root("EX1").is_some() { "EX2" } else { "EX1" };
+                let prefix = "EX";
                 fs.mount_ext(
                     drive.disk,
                     drive.partition.start,
@@ -2124,7 +2196,7 @@ impl EasyExplorer {
                 )
             }
             DriveFs::Hfs => {
-                let prefix = if fs.mounted_root("HF1").is_some() { "HF2" } else { "HF1" };
+                let prefix = "HF";
                 fs.mount_hfs(
                     drive.disk,
                     drive.partition.start,
@@ -2136,9 +2208,30 @@ impl EasyExplorer {
     }
 
     fn open_drive(&mut self, drive: Drive, fs: &mut Vfs) {
+        // Checkpoint bền vững: treo ở bước nào sẽ còn lại trên đĩa để đọc
+        // qua Nhật ký hệ thống sau khởi động lại (xem crash_log.rs).
+        crate::crash_log::checkpoint(format_args!(
+            "CP open_drive mount begin start={} sectors={}",
+            drive.partition.start, drive.partition.sectors
+        ));
         match Self::mount_drive(fs, drive) {
             Ok(root) => {
+                crate::crash_log::checkpoint(format_args!(
+                    "CP open_drive mount ok root={}",
+                    root
+                ));
                 self.enter_directory(root, fs);
+                if self.current_dir == root {
+                    crate::crash_log::checkpoint(format_args!(
+                        "CP open_drive readdir ok root={}",
+                        root
+                    ));
+                } else {
+                    crate::crash_log::checkpoint(format_args!(
+                        "CP open_drive readdir failed root={}",
+                        root
+                    ));
+                }
                 self.view_type = ExplorerView::Files;
                 self.status_msg = match drive.fs {
                     DriveFs::Ntfs => "NTFS chỉ đọc: Enter mở, Esc về trước. Không ghi/xoá được.",
@@ -2149,6 +2242,10 @@ impl EasyExplorer {
                 };
             }
             Err(err) => {
+                crate::crash_log::checkpoint(format_args!(
+                    "CP open_drive mount failed: {}",
+                    err
+                ));
                 self.status_msg = err;
                 self.drives.status = err;
             }
@@ -2186,7 +2283,7 @@ impl EasyExplorer {
             self.status_msg = "Không truy cập được ổ đĩa.";
             return;
         };
-        let prefix = if fs.mounted_root("NT1").is_some() { "NT2" } else { "NT1" };
+        let prefix = "NT";
         match fs.mount_ntfs(disk, part.start, part.sectors, prefix) {
             Ok(root) => {
                 self.enter_directory(root, fs);
@@ -2610,8 +2707,9 @@ impl EasyExplorer {
             return;
         }
         if let InputEvent::MouseMove(mx, my) = event {
-            let mut children = [NodeId::ROOT; MAX_NODES];
-            let children_count = fs.readdir(self.current_dir, &mut children).unwrap_or(0);
+            // Dùng bộ đệm listing: readdir cho MỖI sự kiện chuột với backend
+            // đọc đĩa (EXT/NTFS...) từng làm GUI trông như treo máy.
+            let (children, _metas, children_count) = self.listing(fs);
             let rows = explorer_page_rows(self.win_h);
             let sidebar = crate::directory_tree::width(self.win_w);
             let list_x = self.win_x + 14 + sidebar;
@@ -2664,8 +2762,7 @@ impl EasyExplorer {
         }
 
         // 2. Nếu đang ở màn hình Desktop / Easy Explorer
-        let mut children = [NodeId::ROOT; MAX_NODES];
-        let children_count = match fs.readdir(self.current_dir,&mut children) { Ok(count)=>count, Err(err)=>{self.status_msg=err;0} };
+        let (children, _metas, children_count) = self.listing(fs);
         if self.selected_idx >= children_count && children_count > 0 {
             self.selected_idx = children_count - 1;
         }
@@ -3074,8 +3171,7 @@ impl EasyExplorer {
         // 3. Duyet thu muc thong qua VFS cho moi backend.
         else if self.is_visible {
 
-            let mut children = [NodeId::ROOT; MAX_NODES];
-            let children_count = match fs.readdir(self.current_dir,&mut children) { Ok(count)=>count, Err(err)=>{self.status_msg=err;0} };
+            let (children, metas, children_count) = self.listing(fs);
             let selected = if self.selected_idx >= children_count && children_count > 0 {
                 children_count - 1
             } else {
@@ -3093,6 +3189,7 @@ impl EasyExplorer {
                 fs,
                 self.current_dir,
                 &children,
+                &metas,
                 children_count,
                 selected,
                 hovered,
@@ -3673,6 +3770,8 @@ impl EasyExplorer {
                     self.open_properties(self.current_dir, fs);
                 }
                 _ => {
+                    // "Làm mới": buộc đọc lại listing (bỏ bộ đệm).
+                    self.listing_valid = false;
                     self.status_msg = "Đã làm mới danh sách.";
                 }
             }
@@ -4798,8 +4897,7 @@ impl EasyExplorer {
         }
         match self.view_type {
             ExplorerView::Files => {
-                let mut children = [NodeId::ROOT; MAX_NODES];
-                let children_count = fs.readdir(self.current_dir, &mut children).unwrap_or(0);
+                let (children, _metas, children_count) = self.listing(fs);
                 let rows = explorer_page_rows(self.win_h);
                 if let Some(next) = self.file_scroll.poll_hover(self.list_start, children_count, rows) {
                     self.list_start = next;

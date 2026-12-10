@@ -88,7 +88,7 @@ pub enum Action {
 /// đọc lại boot sector/MFT ở mỗi lần vẽ.
 struct LabelSlot {
     disk: u8,
-    start: u32,
+    start: u64,
     len: u8,
     bytes: [u8; 32],
 }
@@ -209,9 +209,9 @@ pub struct DriveManager {
 }
 /// Chữ ký NTFS hợp lệ trên sector khởi động của phân vùng (cùng kiểm tra với
 /// cửa sổ phân vùng — chỉ đọc 1 sector nên an toàn khi gọi trong khi liệt kê).
-fn ntfs_signature(d: &mut DiskSource, start: u32) -> bool {
+fn ntfs_signature(d: &mut DiskSource, start: u64) -> bool {
     let mut boot = [0u8; 512];
-    d.read(start as u64, &mut boot).is_ok()
+    d.read(start, &mut boot).is_ok()
         && crate::install_disk::detect_fs_name(&boot) == Some("NTFS")
 }
 /// Dò chuỗi đĩa NAS (Synology/Linux): md superblock → LVM tuyến tính →
@@ -222,9 +222,10 @@ fn md_lvm_btrfs(d: &mut DiskSource, p: Partition) -> Option<Partition> {
             match crate::lvm::find_lv(d, area.start_lba, area.sectors) {
                 Ok(Some(lv)) => {
                     if crate::btrfs::probe(d, lv.start_lba) {
+                        // LV trên đĩa lớn có thể nằm sau mốc 2 TiB — giữ nguyên 64 bit.
                         return Some(Partition {
-                            start: lv.start_lba.min(u32::MAX as u64) as u32,
-                            sectors: lv.sectors.min(u32::MAX as u64) as u32,
+                            start: lv.start_lba,
+                            sectors: lv.sectors,
                             kind: 0xfd,
                         });
                     }
@@ -247,14 +248,14 @@ fn md_lvm_btrfs(d: &mut DiskSource, p: Partition) -> Option<Partition> {
     None
 }
 /// Magic 0xEF53 của ext nằm tại byte 1024 (sector thứ 3 của phân vùng).
-fn ext_signature(d: &mut DiskSource, start: u32) -> bool {
+fn ext_signature(d: &mut DiskSource, start: u64) -> bool {
     let mut sb = [0u8; 512];
-    d.read(start as u64 + 2, &mut sb).is_ok() && u16::from_le_bytes([sb[56], sb[57]]) == 0xEF53
+    d.read(start + 2, &mut sb).is_ok() && u16::from_le_bytes([sb[56], sb[57]]) == 0xEF53
 }
 /// "H+"/"HX" của HFS+ cũng tại byte 1024 (offset 0, big-endian).
-fn hfs_signature(d: &mut DiskSource, start: u32) -> bool {
+fn hfs_signature(d: &mut DiskSource, start: u64) -> bool {
     let mut sb = [0u8; 512];
-    d.read(start as u64 + 2, &mut sb).is_ok()
+    d.read(start + 2, &mut sb).is_ok()
         && matches!(u16::from_be_bytes([sb[0], sb[1]]), 0x482B | 0x4858)
 }
 fn raw(
@@ -334,7 +335,7 @@ impl DriveManager {
         named(&self.devices,|drive|{if drive.code==code{if found.is_some(){return Err("Mã ổ đĩa bị trùng.");}found=Some(drive);}Ok(())})?;
         found.ok_or("Không tìm thấy ổ đĩa trong đường dẫn.")
     }
-    pub fn find_by_key(&self, disk_index: u8, start: u32) -> Option<Drive> {
+    pub fn find_by_key(&self, disk_index: u8, start: u64) -> Option<Drive> {
         let mut found = None;
         let _ = named(&self.devices, |drive| {
             if drive.disk.index() == disk_index && drive.partition.start == start {

@@ -56,6 +56,9 @@ const MAX_BLOCK: usize = 4096;
 /// Giới hạn số mục mỗi thư mục (đồng bộ MAX_DIRECTORY_ENTRIES của VFS).
 const MAX_LISTED: usize = 64;
 const NAME_MAX: usize = 32;
+/// Trần block quét tuyến tính cho một thư mục — đồng bộ với trần 64 mục
+/// hiển thị (mỗi block chứa ≥ 1 mục thật): quá trần nghĩa là size hỏng.
+const MAX_LINEAR_DIR_BLOCKS: u64 = 64;
 // Feature cờ phải TỪ CHỐI.
 const INCOMPAT_COMPRESSION: u32 = 1 << 0;
 const INCOMPAT_JOURNAL_DEV: u32 = 1 << 3;
@@ -116,8 +119,9 @@ struct Core {
     /// Bộ đệm group descriptor gần nhất (mỗi lần tra inode/block chỉ cần 1).
     cached_group: u32,
     cached_desc: [u8; 64],
-    /// Tên gần nhất theo inode (readdir ghi lại; stat trực tiếp tra).
-    name_cache: [(u32, [u8; NAME_MAX]); 32],
+    /// (thư mục cha, tên) gần nhất theo inode — readdir là nơi duy nhất gặp
+    /// cả hai (inode ext không lưu cha); stat() trực tiếp tra lại đây.
+    name_cache: [(u32, u32, [u8; NAME_MAX]); MAX_LISTED],
     name_scan: usize,
 }
 
@@ -142,6 +146,15 @@ fn read_sb(d: &mut impl BlockDevice, base: u64, sb: &mut [u8; 1024]) -> Option<(
 
 fn sb_u32(sb: &[u8; 1024], o: usize) -> u32 {
     u32_at(sb, o)
+}
+
+/// Ghép trường 32-bit thấp với trường cao (64BIT) của superblock.
+fn super64(lo: u32, hi: u32, incompat: u32) -> u64 {
+    if incompat & (1 << 7) != 0 {
+        lo as u64 | ((hi as u64) << 32)
+    } else {
+        lo as u64
+    }
 }
 
 /// Nhận diện nhanh cho danh sách ổ: magic 0xEF53 + block size hợp lý.
@@ -171,8 +184,9 @@ pub fn space_usage(d: &mut impl BlockDevice, base: u64) -> Option<(u64, u64)> {
     read_sb(d, base, &mut sb)?;
     let log = sb[24] as u64;
     let bs = 1024u64 << log;
-    let total = sb_u32(&sb, 4) as u64 * bs;
-    let free = (sb_u32(&sb, 12) as u64) * bs;
+    let incompat = sb_u32(&sb, 96);
+    let total = super64(sb_u32(&sb, 4), sb_u32(&sb, 336), incompat) * bs;
+    let free = super64(sb_u32(&sb, 12), sb_u32(&sb, 340), incompat) * bs;
     Some((total, free))
 }
 
@@ -196,7 +210,7 @@ impl ExtFs {
                 label: [0; 16],
                 cached_group: u32::MAX,
                 cached_desc: [0; 64],
-                name_cache: [(0, [0; NAME_MAX]); 32],
+                name_cache: [(0, 0, [0; NAME_MAX]); MAX_LISTED],
                 name_scan: 0,
             }),
             mounted: false,
@@ -204,10 +218,10 @@ impl ExtFs {
     }
 
     /// Gắn một phân vùng ext2/3/4 (base = LBA đầu phân vùng).
-    pub fn mount(&mut self, disk: Disk, base: u32, _sectors: u32) -> Result<()> {
+    pub fn mount(&mut self, disk: Disk, base: u64, _sectors: u64) -> Result<()> {
         let mut disk = disk;
         let mut sb = [0u8; 1024];
-        read_sb(&mut disk, base as u64, &mut sb).ok_or("Không phải phân vùng EXT hợp lệ.")?;
+        read_sb(&mut disk, base, &mut sb).ok_or("Không phải phân vùng EXT hợp lệ.")?;
         let log = sb[24] as u64;
         let block_size = 1024u64 << log;
         if block_size > MAX_BLOCK as u64 {
@@ -243,18 +257,27 @@ impl ExtFs {
             return Err("EXT: kích thước inode không hợp lệ.");
         }
         let first_data_block = sb_u32(&sb, 20) as u64;
-        let blocks_count = sb_u32(&sb, 4) as u64;
+        // INCOMPAT_64BIT: tổng số block có trường cao riêng (s_blocks_count_hi
+        // @336) — đĩa ext4 lớn (> 16 TiB) đọc thấp thôi là sai số nhóm.
+        let blocks_count = if incompat & (1 << 7) != 0 {
+            sb_u32(&sb, 4) as u64 | ((sb_u32(&sb, 336) as u64) << 32)
+        } else {
+            sb_u32(&sb, 4) as u64
+        };
         let group_count = blocks_count.saturating_sub(first_data_block).div_ceil(blocks_per_group);
         if group_count == 0 || group_count > 1 << 26 {
             return Err("EXT: số nhóm block không hợp lệ.");
         }
         let desc_size = if incompat & (1 << 7) != 0 {
-            // 64BIT: kích thước descriptor nằm ở s_desc_size (0xFE).
+            // 64BIT: kích thước descriptor nằm ở s_desc_size (0xFE). Hợp lệ:
+            // lũy thừa của 2 từ 64 đến block size. Trước đây ép cứng về 64 nên
+            // descriptor lớn hơn làm lệch TOÀN BỘ bảng group descriptor từ
+            // group 1 trở đi (đọc nhầm inode table trên phân vùng lớn).
             let s = u16_at(&sb, 254) as usize;
-            if s < 64 || s > 64 {
-                64
-            } else {
+            if s.is_power_of_two() && s >= 64 && s <= block_size as usize {
                 s
+            } else {
+                64
             }
         } else {
             32
@@ -263,11 +286,16 @@ impl ExtFs {
         if incompat & (1 << 2) != 0 {
             crate::serial_println!("[EXT] journal chưa phát lại (fs chưa unmount sạch?).");
         }
+        let free_blocks = if incompat & (1 << 7) != 0 {
+            sb_u32(&sb, 12) as u64 | ((sb_u32(&sb, 340) as u64) << 32)
+        } else {
+            sb_u32(&sb, 12) as u64
+        };
         let mut label = [0u8; 16];
         label.copy_from_slice(&sb[120..136]);
         let mut core = Core {
             disk: Some(disk),
-            part_lba: base as u64,
+            part_lba: base,
             block_size,
             sectors_per_block: block_size / 512,
             first_data_block,
@@ -278,11 +306,11 @@ impl ExtFs {
             desc_size,
             gdt_block: first_data_block + 1,
             total_bytes: blocks_count * block_size,
-            free_bytes: sb_u32(&sb, 12) as u64 * block_size,
+            free_bytes: free_blocks * block_size,
             label,
             cached_group: u32::MAX,
             cached_desc: [0; 64],
-            name_cache: [(0, [0; NAME_MAX]); 32],
+            name_cache: [(0, 0, [0; NAME_MAX]); MAX_LISTED],
             name_scan: 0,
         };
         // Xác minh: thư mục gốc (inode 2) đọc được và là thư mục.
@@ -334,22 +362,31 @@ impl Core {
         if self.cached_group == group {
             return Ok(self.cached_desc);
         }
-        let at = self.part_lba + self.gdt_block * self.sectors_per_block
-            + group as u64 * self.desc_size as u64 / 512;
+        // Tính theo BYTE offset trong GDT: descriptor là lũy thừa của 2 (≥ 64)
+        // nên không vắt qua ranh giới sector; cách chia/trước đây (% 512) chỉ
+        // đúng khi desc_size là ước của 512.
+        let byte_off = self.gdt_block * self.block_size + group as u64 * self.desc_size as u64;
+        let at = self.part_lba + byte_off / 512;
+        let off = (byte_off % 512) as usize;
         let disk = self.disk.as_mut().ok_or("EXT chưa gắn kết.")?;
         let mut s = [0u8; 512];
         disk.read(at, &mut s)?;
-        let off = (group as u64 * self.desc_size as u64 % 512) as usize;
         let mut desc = [0u8; 64];
-        desc[..self.desc_size].copy_from_slice(&s[off..off + self.desc_size]);
+        // Các trường ta đọc (block bitmap/inode table lo+hi) nằm trong 64 byte
+        // đầu; phần đuôi của descriptor lớn hơn không cần.
+        let take = self.desc_size.min(64).min(512 - off);
+        desc[..take].copy_from_slice(&s[off..off + take]);
         self.cached_group = group;
         self.cached_desc = desc;
         Ok(desc)
     }
 
-    /// Block bitmap của inode table / data theo group desc (32/64-bit).
+    /// Block (lo | hi<<32) theo group desc: trường *_hi nằm cách *_lo đúng
+    /// 32 byte (bg_block_bitmap_hi @32, bg_inode_table_hi @40...). Trước đây
+    /// đọc hi ở +20 — đó là bg_exclude_bitmap/itable_unused+checksum, có thể
+    /// khác 0 trên fs hiện đại (metadata_csum) → LBA inode table sai.
     fn desc_block(desc: &[u8], at: usize) -> u64 {
-        u32_at(desc, at) as u64 | ((u32_at(desc, at + 20) as u64) << 32)
+        u32_at(desc, at) as u64 | ((u32_at(desc, at + 32) as u64) << 32)
     }
 
     fn inode_table_block(&mut self, group: u32) -> Result<u64> {
@@ -399,9 +436,9 @@ impl Core {
 // ============================================================================
 
 impl Core {
-    /// Ghi tên inode vào cache (readdir gọi; stat trực tiếp tra lại).
-    fn remember_name(&mut self, ino: u32, name: &[u8; NAME_MAX]) {
-        for (ino2, buf2) in &mut self.name_cache {
+    /// Ghi (cha, tên) của inode vào cache (readdir gọi; stat trực tiếp tra lại).
+    fn remember_name(&mut self, dir_ino: u32, ino: u32, name: &[u8; NAME_MAX]) {
+        for (_, ino2, buf2) in &mut self.name_cache {
             if *ino2 == ino {
                 *buf2 = *name;
                 return;
@@ -409,7 +446,27 @@ impl Core {
         }
         let i = self.name_scan % self.name_cache.len();
         self.name_scan = self.name_scan.wrapping_add(1);
-        self.name_cache[i] = (ino, *name);
+        self.name_cache[i] = (dir_ino, ino, *name);
+    }
+
+    /// (cha, tên) đã nhớ của `ino`; tên ghi vào `out`, trả (cha, độ dài tên).
+    /// ext không lưu tên/cha trong inode — readdir là nơi duy nhất gặp, nên
+    /// stat() phải tra lại cache: không có tên thì danh sách tệp hiện toàn
+    /// icon trống; không có cha thì fs.path() đi lên không dừng (address bar
+    /// và phím "thư mục cha" hỏng).
+    fn cached_name(&self, ino: u32, out: &mut [u8; NAME_MAX]) -> (u32, usize) {
+        for (dir2, ino2, buf) in &self.name_cache {
+            if *ino2 == ino {
+                let end = buf
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(buf.len())
+                    .min(out.len());
+                out[..end].copy_from_slice(&buf[..end]);
+                return (*dir2, end);
+            }
+        }
+        (0, 0)
     }
 }
 
@@ -437,7 +494,10 @@ impl Core {
         };
         for h in hits[..count].iter().flatten() {
             if h.file_off <= pos && pos < h.file_off + h.len {
-                return Ok(h.block);
+                // Block đĩa = đầu extent + khoảng cách trong extent. Trước đây
+                // trả đầu extent cho MỌI block logic trong extent nên thư mục/
+                // tệp nằm trên extent nhiều block đọc toàn block đầu.
+                return Ok(h.block + (pos - h.file_off) / self.block_size);
             }
         }
         Ok(0)
@@ -457,6 +517,11 @@ impl Core {
         }
         let entries = u16_at(it, 42) as usize;
         let depth = u16_at(it, 46) as usize;
+        // Header gốc nằm trong i_block 60 byte: tối đa (60-12)/12 = 4 mục.
+        // Chặn sớm để không đọc ra ngoài mảng inode 152 byte.
+        if entries > 4 {
+            return Err("EXT: extent header hỏng (số mục).");
+        }
         if depth == 0 {
             for i in 0..entries {
                 let at = 52 + i * 12;
@@ -472,7 +537,7 @@ impl Core {
                 break;
             }
             let leaf = u32_at(it, at + 4) as u64 | ((u16_at(it, at + 8) as u64) << 32);
-            self.extents_node(leaf, pos, end_need, hits, &mut count)?;
+            self.extents_node(leaf, pos, end_need, hits, &mut count, 5)?;
         }
         Ok(count)
     }
@@ -511,6 +576,10 @@ impl Core {
     }
 
     /// Đọc một node extent (mọi depth) và gom dải giao với vùng đọc.
+    /// Node trên block KHÁC với header trong inode: header 12 byte ở đầu block
+    /// (magic @0, entries @2, max @4, depth @6), mục ngay sau @12. (Trước đây
+    /// dùng chìa offset của inode 40/42/46/52 nên mọi cây extent sâu ≥ 2 mức
+    /// đọc ra rác: tệp/thư mục thành toàn 0 hoặc trỏ sai block.)
     fn extents_node(
         &mut self,
         leaf: u64,
@@ -518,16 +587,23 @@ impl Core {
         end_need: u64,
         hits: &mut [Option<ExtHit>; 16],
         count: &mut usize,
+        depth_budget: usize,
     ) -> Result<()> {
+        if depth_budget == 0 {
+            return Err("EXT: cây extent sâu quá giới hạn.");
+        }
         let mut child = [0u8; MAX_BLOCK];
         self.read_block(leaf, &mut child)?;
         if u16_at(&child, 0) != ET_HEADER_MAGIC {
             return Err("EXT: node extent con hỏng.");
         }
-        let c_entries = u16_at(&child, 42) as usize;
-        let c_depth = u16_at(&child, 46) as usize;
+        let c_entries = u16_at(&child, 2) as usize;
+        let c_depth = u16_at(&child, 6) as usize;
+        if c_entries > (MAX_BLOCK - 12) / 12 {
+            return Err("EXT: node extent hỏng (số mục).");
+        }
         for j in 0..c_entries {
-            let a = 52 + j * 12;
+            let a = 12 + j * 12;
             let file_off = u32_at(&child, a) as u64 * self.block_size;
             if file_off >= end_need {
                 return Ok(());
@@ -536,7 +612,7 @@ impl Core {
                 self.push_leaf_extent(&child, a, pos, end_need, hits, count)?;
             } else {
                 let sub = u32_at(&child, a + 4) as u64 | ((u16_at(&child, a + 8) as u64) << 32);
-                self.extents_node(sub, pos, end_need, hits, count)?;
+                self.extents_node(sub, pos, end_need, hits, count, depth_budget - 1)?;
             }
         }
         Ok(())
@@ -699,7 +775,12 @@ fn htree_leaves(
         return Err("EXT: cây htree hỏng (countlimit).");
     }
     for i in 0..n {
-        let child = u32_at(&block0, 36 + i * 4) as u64;
+        // dx_entry dài 8 byte: block @0, hash @4 — mục thứ i tại 36 + i*8.
+        let child = u32_at(&block0, 36 + i * 8) as u64;
+        if child == 0 {
+            // Block 0 là dx_root — mục trỏ về đây là bảng hỏng.
+            return Err("EXT: cây htree hỏng (mục trỏ về block 0).");
+        }
         if levels == 0 {
             if *count < out.len() {
                 out[*count] = child as u32;
@@ -738,7 +819,11 @@ fn htree_node(
         return Err("EXT: node htree hỏng.");
     }
     for i in 0..n {
-        let child = u32_at(&node, 12 + i * 4 + 4) as u64;
+        // dx_entry dài 8 byte từ @12: block @0, hash @4 — mục thứ i tại 12+i*8.
+        let child = u32_at(&node, 12 + i * 8) as u64;
+        if child == 0 {
+            return Err("EXT: cây htree hỏng (mục trỏ về block 0).");
+        }
         if levels == 0 {
             if *count < out.len() {
                 out[*count] = child as u32;
@@ -786,36 +871,49 @@ impl Core {
         if flags & INDEX_FL != 0 || indexed {
             let mut leaves = [0u32; 128];
             let mut count = 0usize;
-            htree_leaves(self, &it, dir_blocks, &mut leaves, &mut count)?;
-            for &leaf in &leaves[..count] {
-                if listed >= MAX_LISTED {
-                    return Err("Thư mục EXT có quá 64 mục (giới hạn danh sách hiện nay).");
-                }
-                let lb = self.file_block_disk(&it, leaf as u64)?;
-                if lb == 0 {
-                    continue; // lá thưa — bỏ qua
-                }
-                let mut block = [0u8; MAX_BLOCK];
-                self.read_block(lb, &mut block)?;
-                let mut listed_ref = listed;
-                scan_dirent_block(&block, bs, 0, &mut |ino2, ftype, name| {
-                    if ino2 != 0 {
-                        listed_ref += 1;
-                        if listed_ref > MAX_LISTED {
-                            return Err(
-                                "Thư mục EXT có quá 64 mục (giới hạn danh sách hiện nay)."
-                            );
-                        }
-                        visit(ino2, ftype, name)?;
+            // Cấu trúc htree hỏng (thư mục 1 block mang INDEX_FL, đĩa dở dang
+            // chưa unmount sạch...) → rơi về quét tuyến tính như Linux
+            // (ERR_BAD_DX_DIR)
+            // thay vì báo lỗi mất luôn danh sách.
+            if htree_leaves(self, &it, dir_blocks, &mut leaves, &mut count).is_ok() {
+                // Thư mục lớn hơn 64 mục (System32, /usr/bin...): hiện 64 mục
+                // ĐẦU TIÊN rồi dừng êm — trả lỗi làm danh sách trắng hoàn toàn.
+                for &leaf in &leaves[..count] {
+                    if listed >= MAX_LISTED {
+                        break;
                     }
-                    Ok(())
-                })?;
-                listed = listed_ref;
+                    let lb = self.file_block_disk(&it, leaf as u64)?;
+                    if lb == 0 {
+                        continue; // lá thưa — bỏ qua
+                    }
+                    let mut block = [0u8; MAX_BLOCK];
+                    self.read_block(lb, &mut block)?;
+                    let mut listed_ref = listed;
+                    scan_dirent_block(&block, bs, 0, &mut |ino2, ftype, name| {
+                        if listed_ref >= MAX_LISTED {
+                            return Ok(()); // đủ trần — bỏ qua phần còn lại của block
+                        }
+                        if name == b"." || name == b".." {
+                            return Ok(());
+                        }
+                        listed_ref += 1;
+                        visit(ino2, ftype, name)
+                    })?;
+                    listed = listed_ref;
+                }
+                return Ok(());
             }
-            return Ok(());
         }
         // Tuyến tính: quét toàn bộ block theo chuỗi rec_len.
         for b in 0..dir_blocks {
+            // Trần quét: 64 mục hiển thị cần tối đa 64 block; quá trần nghĩa là
+            // size hỏng — dừng thay vì đọc đĩa hàng giờ.
+            if b >= MAX_LINEAR_DIR_BLOCKS {
+                return Err("Thư mục EXT quá lớn hoặc hỏng (size không hợp lệ).");
+            }
+            if listed >= MAX_LISTED {
+                break; // đủ 64 mục đầu — dừng êm, không đọc thêm block
+            }
             let db = self.file_block_disk(&it, b)?;
             if db == 0 {
                 continue; // block thưa — không có mục nào
@@ -824,14 +922,14 @@ impl Core {
             self.read_block(db, &mut block)?;
             let mut listed_ref = listed;
             let ok = scan_dirent_block(&block, bs, 0, &mut |ino2, ftype, name| {
-                if ino2 != 0 {
-                    listed_ref += 1;
-                    if listed_ref > MAX_LISTED {
-                        return Err("Thư mục EXT có quá 64 mục (giới hạn danh sách hiện nay).");
-                    }
-                    visit(ino2, ftype, name)?;
+                if listed_ref >= MAX_LISTED {
+                    return Ok(()); // đủ trần — bỏ qua phần còn lại của block
                 }
-                Ok(())
+                if name == b"." || name == b".." {
+                    return Ok(());
+                }
+                listed_ref += 1;
+                visit(ino2, ftype, name)
             })?;
             listed = listed_ref;
             if !ok {
@@ -853,9 +951,10 @@ fn stat_of_inode(it: &[u8; 152], is_dir: bool) -> (u64, u64, u64, u64, u64) {
     } else {
         u32_at(it, 4) as u64 | ((u32_at(it, 108) as u64) << 32)
     };
-    let atime = ext_time(u32_at(it, 8), u32_at(it, 132));
-    let mtime = ext_time(u32_at(it, 16), u32_at(it, 140));
-    let ctime = ext_time(u32_at(it, 12), u32_at(it, 136));
+    // Thứ tự trên đĩa: ctime_extra @132, mtime_extra @136, atime_extra @140.
+    let atime = ext_time(u32_at(it, 8), u32_at(it, 140));
+    let mtime = ext_time(u32_at(it, 16), u32_at(it, 136));
+    let ctime = ext_time(u32_at(it, 12), u32_at(it, 132));
     // crtime @144 + extra @148.
     let crtime = ext_time(u32_at(it, 144), u32_at(it, 148));
     (size, atime, mtime, ctime, crtime)
@@ -911,7 +1010,30 @@ impl FileSystem for ExtFs {
             return Err("EXT: inode không hợp lệ.");
         }
         let mut guard = self.core.lock();
-        guard.stat_internal(ino, "")
+        // (Cha, tên) từ cache readdir — readdir ghi trước khi Explorer vẽ;
+        // inode chưa qua readdir thì tên rỗng, cha = chính nó (hành vi cũ).
+        let mut name_buf = [0u8; NAME_MAX];
+        let (parent_ino, name_len) = guard.cached_name(ino, &mut name_buf);
+        let name = core::str::from_utf8(&name_buf[..name_len]).unwrap_or("");
+        let mut st = guard.stat_internal(ino, name)?;
+        if parent_ino >= 2 {
+            // Cha là thư mục gốc (inode 2) → trả handle ROOT của VFS để
+            // is_root()/phím "thư mục cha" hoạt động đúng.
+            st.parent = if parent_ino == ROOT_INO {
+                Inode::ROOT
+            } else {
+                Inode {
+                    index: parent_ino as usize,
+                    generation: 1,
+                }
+            };
+        } else {
+            // Không có (cha, tên) trong cache (inode chưa qua readdir): trỏ về
+            // gốc thay vì chính nó — parent == chính nó làm Vfs::path đi lên
+            // không dừng (64 vòng rồi cắt cụt đường dẫn).
+            st.parent = Inode::ROOT;
+        }
+        Ok(st)
     }
     fn readdir(
         &mut self,
@@ -932,10 +1054,15 @@ impl FileSystem for ExtFs {
         let mut count = 0usize;
         guard.for_each_entry(dir_ino, &mut |ino, ftype, name| {
             if count >= MAX_LISTED {
-                return Err("Thư mục EXT có quá 64 mục (giới hạn danh sách hiện nay).");
+                return Ok(()); // for_each_entry đã cap — phòng vệ, không lỗi
             }
+            // Cắt 32 byte tại ranh giới UTF-8: cắt giữa ký tự đa byte sẽ làm
+            // from_utf8 fail ở dưới và mục bị bỏ hẳn khỏi danh sách.
             let mut buf = [0u8; NAME_MAX];
-            let end = name.len().min(NAME_MAX);
+            let mut end = name.len().min(NAME_MAX);
+            while end > 0 && name[end - 1] & 0xc0 == 0x80 {
+                end -= 1;
+            }
             buf[..end].copy_from_slice(&name[..end]);
             names[count] = (buf, ftype);
             inos[count] = ino;
@@ -951,7 +1078,7 @@ impl FileSystem for ExtFs {
             if name.is_empty() || name == "." || name == ".." {
                 continue;
             }
-            guard.remember_name(inos[i], &buf);
+            guard.remember_name(dir_ino, inos[i], &buf);
             let mut st = guard.stat_internal(inos[i], name)?;
             // Ưu tiên loại từ dirent (đúng cả khi FILETYPE tắt và inode lỗi).
             let is_dir = match ftype {
@@ -1003,13 +1130,22 @@ impl FileSystem for ExtFs {
         }
         let size = u32_at(&it, 4) as u64 | ((u32_at(&it, 108) as u64) << 32);
         let want = (out.len() as u64).min(size.saturating_sub(offset)) as usize;
-        // Symlink nhanh: đích nằm ngay trong i_block.
-        if mode & 0o170000 == 0o120000 && u32_at(&it, 28) == 0 {
-            let avail = (60usize).min(size as usize);
-            let s = (offset as usize).min(avail);
-            let e = (s + want).min(avail);
-            out[..e - s].copy_from_slice(&it[40 + s..40 + e]);
-            return Ok(e - s);
+        // Symlink nhanh: đích nằm ngay trong i_block. Điều kiện: i_blocks chỉ
+        // gồm block Extended Attributes (i_file_acl @104) hoặc bằng 0 — symlink
+        // có xattr thì i_blocks = 1 (block xattr) dù đích vẫn nằm trong i_block.
+        if mode & 0o170000 == 0o120000 {
+            let ea_blocks = if u32_at(&it, 104) != 0 {
+                guard.block_size / 512
+            } else {
+                0
+            };
+            if u32_at(&it, 28) as u64 == ea_blocks {
+                let avail = (60usize).min(size as usize);
+                let s = (offset as usize).min(avail);
+                let e = (s + want).min(avail);
+                out[..e - s].copy_from_slice(&it[40 + s..40 + e]);
+                return Ok(e - s);
+            }
         }
         let mut hits = [None; 16];
         let count = if u32_at(&it, 32) & EXTENTS_FL != 0 {

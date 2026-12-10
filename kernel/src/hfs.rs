@@ -541,7 +541,43 @@ impl Core {
         Ok(())
     }
 
+    /// Bản ghi thư mục/tệp tại một offset của node lá hiện hành; None với
+    /// các loại bản ghi khác (thread record...). Dùng chung cho scan/find.
+    fn rec_at(&self, rec_off: usize, len: usize) -> Option<CatRec> {
+        let klen = u16_at(&self.node_buf, rec_off) as usize;
+        if klen < 6 {
+            return None;
+        }
+        let rect_at = rec_off + 2 + klen;
+        if rect_at + 2 > len {
+            return None;
+        }
+        let rect = u16_at(&self.node_buf, rect_at);
+        if rect != REC_FOLDER && rect != REC_FILE {
+            return None;
+        }
+        if rect_at + 44 > len {
+            return None;
+        }
+        let mut e = CatRec {
+            parent: u32_at(&self.node_buf, rec_off + 2),
+            // Thư mục & tệp đều lưu id (folderID/fileID) tại offset 40.
+            id: u32_at(&self.node_buf, rect_at + 40),
+            rect,
+            name: [0; NAME_MAX],
+            name_len: 0,
+            data: [0; 248],
+            data_len: 0,
+        };
+        e.name_len = key_name(&self.node_buf, rec_off + 6, &mut e.name);
+        let end = (rect_at + 248).min(len);
+        e.data_len = end - rect_at;
+        e.data[..e.data_len].copy_from_slice(&self.node_buf[rect_at..end]);
+        Some(e)
+    }
+
     /// Duyệt lá catalog, gom bản ghi khớp bộ lọc (một trong hai Some).
+    /// Dừng sớm khi `out` đầy (không đọc tiếp chuỗi lá).
     fn scan_catalog(
         &mut self,
         want_parent: Option<u32>,
@@ -569,28 +605,12 @@ impl Core {
                 if rec_off + 8 > len {
                     continue;
                 }
-                let klen = u16_at(&self.node_buf, rec_off) as usize;
-                if klen < 6 {
+                let Some(e) = self.rec_at(rec_off, len) else {
                     continue;
-                }
-                let rect_at = rec_off + 2 + klen;
-                if rect_at + 2 > len {
-                    continue;
-                }
-                let rect = u16_at(&self.node_buf, rect_at);
-                let parent = u32_at(&self.node_buf, rec_off + 2);
-                // Thư mục & tệp đều lưu id (folderID/fileID) tại offset 40.
-                let rec_id = if rect == REC_FOLDER || rect == REC_FILE {
-                    if rect_at + 44 > len {
-                        continue;
-                    }
-                    Some(u32_at(&self.node_buf, rect_at + 40))
-                } else {
-                    None
                 };
                 let matched = match (want_parent, want_id) {
-                    (Some(p), _) => parent == p && (rect == REC_FOLDER || rect == REC_FILE),
-                    (_, Some(i)) => rec_id == Some(i),
+                    (Some(p), _) => e.parent == p,
+                    (_, Some(i)) => e.id == i,
                     _ => false,
                 };
                 if !matched {
@@ -599,19 +619,6 @@ impl Core {
                 if count >= out.len() {
                     return Ok(count); // đã đầy — caller xử lý phần dư
                 }
-                let mut e = CatRec {
-                    parent,
-                    id: rec_id.unwrap_or(0),
-                    rect,
-                    name: [0; NAME_MAX],
-                    name_len: 0,
-                    data: [0; 248],
-                    data_len: 0,
-                };
-                e.name_len = key_name(&self.node_buf, rec_off + 6, &mut e.name);
-                let end = (rect_at + 248).min(len);
-                e.data_len = end - rect_at;
-                e.data[..e.data_len].copy_from_slice(&self.node_buf[rect_at..end]);
                 out[count] = Some(e);
                 count += 1;
             }
@@ -620,11 +627,78 @@ impl Core {
         Ok(count)
     }
 
-    /// Thống kê một CNID (quét catalog); `name` để tra trực tiếp hiển thị.
+    /// Tìm con trực tiếp theo tên trên TOÀN chuỗi lá (không giới hạn 64 mục
+    /// đầu) — tệp nằm sau vị trí 64 của thư mục lớn vẫn tra được, dừng ngay
+    /// khi gặp tên khớp.
+    fn find_child(
+        &mut self,
+        dir_id: u32,
+        target: &[u8; NAME_MAX],
+        tlen: usize,
+        fold: bool,
+    ) -> Result<Option<CatRec>> {
+        let cat = self.cat;
+        let ns = self.cat_node_size;
+        if ns == 0 {
+            return Err("HFS+ chưa gắn kết.");
+        }
+        let mut cur = self.cat_first_leaf;
+        let mut hops = 0u32;
+        while cur != 0 && hops < 65536 {
+            hops += 1;
+            let len = self.read_node(&cat, ns, cur as u64)?;
+            let flink = u32_at(&self.node_buf, 0);
+            if self.node_buf[8] as i8 != NODE_LEAF {
+                return Err("HFS+: cấu trúc catalog hỏng.");
+            }
+            let nrec = u16_at(&self.node_buf, 10) as usize;
+            for r in 0..nrec {
+                let rec_off = u16_at(&self.node_buf, len - 2 * (r + 1)) as usize;
+                if rec_off + 8 > len {
+                    continue;
+                }
+                let Some(e) = self.rec_at(rec_off, len) else {
+                    continue;
+                };
+                if e.parent != dir_id {
+                    continue;
+                }
+                let hit = if fold {
+                    ascii_lower(&e.name[..e.name_len]) == ascii_lower(&target[..tlen])
+                } else {
+                    e.name[..e.name_len] == target[..tlen]
+                };
+                if hit {
+                    return Ok(Some(e));
+                }
+            }
+            cur = flink;
+        }
+        Ok(None)
+    }
+
+    /// Thống kê một CNID (quét catalog); `name` rỗng → lấy tên thật từ bản
+    /// ghi (stat trước readdir vẫn hiện đúng tên).
     fn stat_internal(&mut self, id: u32, name: &str) -> Result<Stat> {
         let mut recs = [None, None];
         self.scan_catalog(None, Some(id), &mut recs)?;
         let e = recs.iter().flatten().next().ok_or("HFS+: không tìm thấy mục.")?;
+        // Cha lấy từ bản ghi catalog (CNID cha); trước đây gán parent = chính
+        // nó làm Vfs::path đi lên không dừng. Bản ghi gốc có cha =
+        // kHFSRootParentID (1) → trả handle ROOT của VFS.
+        let parent = if e.parent <= ROOT_PARENT_ID || e.parent == ROOT_ID {
+            Inode::ROOT
+        } else {
+            Inode {
+                index: e.parent as usize,
+                generation: 1,
+            }
+        };
+        let name = if name.is_empty() {
+            core::str::from_utf8(&e.name[..e.name_len]).unwrap_or("")
+        } else {
+            name
+        };
         let is_dir = e.rect == REC_FOLDER;
         let data = &e.data[..e.data_len];
         let (size, created, modified, accessed) = if is_dir {
@@ -647,10 +721,7 @@ impl Core {
             is_dir,
             size: if is_dir { 0 } else { size },
             readonly: true,
-            parent: Inode {
-                index: id as usize,
-                generation: 1,
-            },
+            parent,
             created,
             accessed,
             modified,
@@ -722,8 +793,7 @@ impl HfsFs {
         }
     }
 
-    pub fn mount(&mut self, mut disk: Disk, base: u32, _sectors: u32) -> Result<()> {
-        let base = base as u64;
+    pub fn mount(&mut self, mut disk: Disk, base: u64, _sectors: u64) -> Result<()> {
         let mut vh = [0u8; 512];
         read_vh(&mut disk, base, &mut vh).ok_or("Không phải phân vùng HFS+ hợp lệ.")?;
         let block_size = u32_at(&vh, 40) as u64;
@@ -871,11 +941,10 @@ impl FileSystem for HfsFs {
         };
         let stat_parent = if inode == Inode::ROOT { Inode::ROOT } else { inode };
         let mut guard = self.core.lock();
-        let mut recs = [None; MAX_LISTED + 1];
+        // Thư mục lớn hơn 64 mục: hiện 64 mục ĐẦU TIÊN thay vì trả lỗi
+        // (lỗi làm danh sách trắng hoàn toàn); scan_catalog dừng sớm khi đầy.
+        let mut recs = [None; MAX_LISTED];
         let n = guard.scan_catalog(Some(dir_id), None, &mut recs)?;
-        if n > MAX_LISTED {
-            return Err("Thư mục HFS+ có quá 64 mục (giới hạn danh sách hiện nay).");
-        }
         for e in recs[..n].iter().flatten() {
             let st = stat_of_rec(e, stat_parent)?;
             visit(
@@ -907,25 +976,15 @@ impl FileSystem for HfsFs {
         let tb = name.as_bytes();
         let tlen = tb.len().min(NAME_MAX);
         target[..tlen].copy_from_slice(&tb[..tlen]);
-        let mut recs = [None; MAX_LISTED + 1];
-        let n = guard.scan_catalog(Some(dir_id), None, &mut recs)?;
-        if n > MAX_LISTED {
-            return Err("Thư mục HFS+ có quá 64 mục (giới hạn danh sách hiện nay).");
+        // Tra tên trên toàn chuỗi lá — thư mục lớn (hơn 64 mục) vẫn tìm được
+        // tệp nằm sau vị trí 64.
+        match guard.find_child(dir_id, &target, tlen, fold)? {
+            Some(e) => Ok(Inode {
+                index: e.id as usize,
+                generation: 1,
+            }),
+            None => Err("Không tìm thấy mục."),
         }
-        for e in recs[..n].iter().flatten() {
-            let hit = if fold {
-                ascii_lower(&e.name[..e.name_len]) == ascii_lower(&target[..tlen])
-            } else {
-                e.name[..e.name_len] == target[..tlen]
-            };
-            if hit {
-                return Ok(Inode {
-                    index: e.id as usize,
-                    generation: 1,
-                });
-            }
-        }
-        Err("Không tìm thấy mục.")
     }
     fn create(&mut self, _parent: Inode, _name: &str, _directory: bool) -> Result<Inode> {
         Err("HFS+ chỉ hỗ trợ đọc (chế độ cứu hộ).")

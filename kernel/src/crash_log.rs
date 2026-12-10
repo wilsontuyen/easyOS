@@ -35,8 +35,12 @@ pub fn init() {
                         );
                         let mut text = crash_record::message(&state.buffer);
                         if !text.is_empty() {
+                            // "CP " là checkpoint chẩn đoán (Explorer mở ổ...) —
+                            // dấu vết vị trí treo, không phải lỗi nghiêm trọng.
                             if text.contains("POWER") {
                                 crate::log::log_warn("Previous power diagnostic recovered from disk:");
+                            } else if text.contains("CP ") {
+                                crate::log::log_info("Checkpoint recovered from disk:");
                             } else {
                                 crate::log::log_error("Previous fatal error recovered from disk:");
                             }
@@ -48,6 +52,8 @@ pub fn init() {
                                 }
                                 if text.contains("POWER") {
                                     crate::log::log_warn(&text[..n]);
+                                } else if text.contains("CP ") {
+                                    crate::log::log_info(&text[..n]);
                                 } else {
                                     crate::log::log_error(&text[..n]);
                                 }
