@@ -3,6 +3,11 @@
 macro_rules! serial_println {
     ($($args:tt)*) => {{}};
 }
+pub mod log {
+    pub fn log_info(msg: &str) {}
+    pub fn log_warn(msg: &str) {}
+    pub fn log_error(msg: &str) {}
+}
 #[path = "../kernel/src/timestamp.rs"]
 mod timestamp;
 #[path = "../kernel/src/block.rs"]

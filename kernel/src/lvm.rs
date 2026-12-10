@@ -7,6 +7,28 @@ use crate::block::BlockDevice;
 
 const MDA_ID: [u8; 16] = *b" LVM2 x[5A%r0N*>";
 
+struct LogBuf([u8; 160], usize);
+impl core::fmt::Write for LogBuf {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        let b = s.as_bytes();
+        let n = b.len().min(self.0.len() - self.1);
+        self.0[self.1..self.1 + n].copy_from_slice(&b[..n]);
+        self.1 += n;
+        Ok(())
+    }
+}
+/// Ghi log LVM vào Nhật ký hệ thống (xem được trong Easy OS trên máy thật).
+fn log_line(warn: bool, args: core::fmt::Arguments<'_>) {
+    let mut buf = LogBuf([0; 160], 0);
+    let _ = core::fmt::Write::write_fmt(&mut buf, args);
+    let text = core::str::from_utf8(&buf.0[..buf.1]).unwrap_or("[LVM]");
+    if warn {
+        crate::log::log_warn(text);
+    } else {
+        crate::log::log_info(text);
+    }
+}
+
 pub struct Lv {
     /// LBA tuyệt đối trên đĩa nơi hệ thống tệp bắt đầu.
     pub start_lba: u64,
@@ -132,9 +154,20 @@ pub fn find_lv(
     let text_rel = u64::from_le_bytes(raw[0..8].try_into().unwrap());
     let text_len = u64::from_le_bytes(raw[8..16].try_into().unwrap());
     let stored_crc = u32::from_le_bytes(raw[16..20].try_into().unwrap());
-    if text_len == 0 || text_len > 4096 {
-        return Err("LVM: siêu dữ liệu quá lớn hoặc rỗng.");
+    if text_len == 0 {
+        return Err("LVM: siêu dữ liệu rỗng.");
     }
+    // Metadata > 4 KiB (DSM nhiều LV/thin-pool) không phải lỗi: phân tích
+    // phần đầu 4 KiB (bỏ kiểm tra CRC vì CRC tính trên trọn văn bản); thiếu
+    // thông tin phân đoạn thì tầng trên quét vùng dữ liệu md dự phòng.
+    let truncated = text_len > 4096;
+    if truncated {
+        log_line(true, format_args!(
+            "[LVM] metadata dài {} byte — phân tích 4096 byte đầu, bỏ CRC.",
+            text_len
+        ));
+    }
+    let text_len = text_len.min(4096);
     // Nạp văn bản siêu dữ liệu (điện thoại đúng ranh giới sector).
     let text_start = mda_off + text_rel;
     let first_lba = text_start / 512;
@@ -150,7 +183,9 @@ pub fn find_lv(
     }
     let skip = (text_start % 512) as usize;
     let text = &buf[skip..skip + text_len as usize];
-    if lvm_crc(text) != stored_crc {
+    // Metadata bị cắt (>4 KiB) thì CRC gốc tính trên trọn văn bản không khớp
+    // nữa — bỏ kiểm tra CRC (đã log cảnh báo ở trên).
+    if !truncated && lvm_crc(text) != stored_crc {
         return Err("LVM: siêu dữ liệu hỏng (CRC).");
     }
     parse_lv(base, text, data_off_lba, data_size / 512, max_sectors)
@@ -175,7 +210,12 @@ fn parse_lv(
     }
     if let Some((pe_start, _)) = key_value(text, b"pe_start = ", 0) {
         if pe_start != data_off_lba {
-            return Err("LVM: pe_start lệch khỏi khu dữ liệu PV.");
+            // Vị trí LV được tính từ khu dữ liệu trong pv_header (data_off);
+            // lệch pe_start chỉ là cảnh báo, không từ chối cả volume.
+            log_line(true, format_args!(
+                "[LVM] pe_start = {} lệch khu dữ liệu {} — dùng khu dữ liệu pv_header.",
+                pe_start, data_off_lba
+            ));
         }
     }
     // Mỗi phân đoạn: extent_count (liền trước) rồi stripes = ["pvX", N].
@@ -202,7 +242,14 @@ fn parse_lv(
         match seg_start {
             None => seg_start = Some(pv_extent),
             Some(first) if pv_extent != first + total => {
-                return Err("LVM: các phân đoạn không liền kề.");
+                // Nhiều LV (DSM thin-pool + data) có các nhóm phân đoạn rời
+                // nhau: chế độ cứu hộ chỉ cần chỗ BẮT ĐẦU dữ liệu volume —
+                // dùng nhóm liền kề đầu tiên thay vì từ chối cả volume.
+                log_line(true, format_args!(
+                    "[LVM] phân đoạn không liền kề tại extent {} — dùng nhóm đầu tiên.",
+                    pv_extent
+                ));
+                break;
             }
             _ => {}
         }
@@ -228,6 +275,15 @@ fn parse_lv(
         return Err("LVM: LV vượt vùng dữ liệu md.");
     }
     let _ = data_sectors;
+    // start = pe_start/khu dữ liệu PV (data_off_lba) + start_extent ×
+    // extent_size (đều theo sector 512B) — trỏ thẳng tới đầu LV dữ liệu.
+    log_line(
+        false,
+        format_args!(
+            "[LVM] LV: extent_size={} sector, start_extent={}, start_lba={}, sectors={}",
+            extent_size, seg_base, base + start, lv_sectors
+        ),
+    );
     Ok(Some(Lv {
         // `start` tính từ đầu thiết bị md (base trên đĩa); đổi sang LBA tuyệt đối.
         start_lba: base + start,

@@ -10,6 +10,11 @@ macro_rules! serial_println {
     ($($arg:tt)*) => {{ let _ = format_args!($($arg)*); }};
 }
 
+pub mod log {
+    pub fn log_info(msg: &str) {}
+    pub fn log_warn(msg: &str) {}
+    pub fn log_error(msg: &str) {}
+}
 #[path = "../kernel/src/timestamp.rs"]
 mod timestamp;
 #[path = "../kernel/src/block.rs"]
@@ -376,7 +381,14 @@ fn build_image(d: &mut Disk, base: u64) {
 }
 
 fn mount(d: &Disk, base: u64) -> ExtFs {
-    let ds = ahci::DiskSource::install_map(31, &d.data);
+    mount_id(d, base, 31)
+}
+
+/// Mỗi test phải dùng `id` RIÊNG: IMAGES là map tĩnh dùng chung, các test chạy
+/// song song trên nhiều thread — cùng id là image của test này bị test khác
+/// ghi đè giữa chừng (race flaky, từng lỡ pass nhờ trúng thời điểm).
+fn mount_id(d: &Disk, base: u64, id: u8) -> ExtFs {
+    let ds = ahci::DiskSource::install_map(id, &d.data);
     let mut fs = ExtFs::empty();
     fs.mount(ds, base, 0).expect("mount EXT");
     fs
@@ -440,7 +452,7 @@ fn ext_stat_returns_readdir_name_and_parent() {
     let mut d = Disk::new(600);
     let base = 2048u64;
     build_image(&mut d, base);
-    let mut fs = mount(&d, base);
+    let mut fs = mount_id(&d, base, 32);
 
     let readme = fs.lookup(Inode::ROOT, "readme.txt").expect("lookup");
     let st = fs.stat(readme).expect("stat");
@@ -481,7 +493,7 @@ fn ext_64bit_flag_desc_size_mounts_and_lists() {
     sb[254..256].copy_from_slice(&64u16.to_le_bytes()); // s_desc_size
     d.data.insert(sb_sector, sb);
 
-    let mut fs = mount(&d, base);
+    let mut fs = mount_id(&d, base, 33);
     let mut names = Vec::new();
     fs.readdir(Inode::ROOT, &mut |_id, stat| {
         names.push(stat.name.text().to_string());
@@ -497,4 +509,86 @@ fn ext_64bit_flag_desc_size_mounts_and_lists() {
     let mut ds = ahci::DiskSource::install_map(99, &d.data);
     let (total, _) = ext::space_usage(&mut ds, base).expect("space_usage");
     assert_eq!(total, 131_072 * 4096);
+}
+
+/// Tệp trên cây extent depth 3: gốc trong inode (depth 3) → N1 (depth 2) →
+/// N2 (depth 1) → N3A/N3B (depth 0, lá). Đệ quy extents_node dùng CHUNG 2
+/// buffer trong Core (stack syscall GUI chỉ 16 KiB — trước đây mỗi tầng tự
+/// cấp [u8; 4096] trên stack → tràn stack khi mở tệp/thư mục ext4 đĩa lớn):
+/// N3A/N3B nạp vào buffer sel=false ĐÈ node N1 (cũng sel=false) nên N1 phải
+/// được nạp lại sau đệ quy để đọc tiếp mục 2 — test này bắt lỗi nếu quên.
+#[test]
+fn ext_read_file_through_depth3_extent_tree() {
+    let mut d = Disk::new(600);
+    let base = 2048u64;
+    build_image(&mut d, base);
+
+    let n1 = 84u64;
+    let n2a = 85u64;
+    let n2b = 86u64;
+    let n3a = 87u64;
+    let n3b = 88u64;
+    let data_a = 100u64;
+    let data_b = 101u64;
+    let data_c = 102u64;
+
+    // N1 (depth 2): 2 mục → N2A (block 0), N2B (block 1).
+    let mut blk = ext_header(2, 2);
+    blk.extend_from_slice(&index_entry(0, n2a));
+    blk.extend_from_slice(&index_entry(1, n2b));
+    put_block(&mut d, base, n1, &blk);
+
+    // N2A (depth 1): 1 mục → N3A.
+    let mut blk = ext_header(1, 1);
+    blk.extend_from_slice(&index_entry(0, n3a));
+    put_block(&mut d, base, n2a, &blk);
+
+    // N2B (depth 1): 1 mục → N3B.
+    let mut blk = ext_header(1, 1);
+    blk.extend_from_slice(&index_entry(1, n3b));
+    put_block(&mut d, base, n2b, &blk);
+
+    // Lá depth 0: N3A giữ block dữ liệu 0; N3B giữ block 1 và 2.
+    let mut blk = ext_header(1, 0);
+    blk.extend_from_slice(&leaf_extent(0, data_a, 1));
+    put_block(&mut d, base, n3a, &blk);
+
+    let mut blk = ext_header(2, 0);
+    blk.extend_from_slice(&leaf_extent(1, data_b, 1));
+    blk.extend_from_slice(&leaf_extent(2, data_c, 1));
+    put_block(&mut d, base, n3b, &blk);
+
+    // Mỗi block dữ liệu một pattern riêng — đọc trộn block sẽ lộ ngay.
+    for (block, fill) in [(data_a, 0xA1u8), (data_b, 0xB2u8), (data_c, 0xC3u8)] {
+        let buf = [fill; BS as usize];
+        put_block(&mut d, base, block, &buf);
+    }
+
+    // inode 8: header gốc depth 3, 1 index → N1.
+    let mut ib = ext_header(1, 3);
+    ib.extend_from_slice(&index_entry(0, n1));
+    put_inode(&mut d, base, 8, 0o100644, 3 * BS, 0x80000, &ib);
+
+    // Ghi đè block gốc với thêm mục "d2file" → inode 8.
+    let mut root_blk = Vec::new();
+    root_blk.extend_from_slice(&dirent(2, b".", 2, 12));
+    root_blk.extend_from_slice(&dirent(2, b"..", 2, 12));
+    root_blk.extend_from_slice(&dirent(5, b"many", 2, 20));
+    root_blk.extend_from_slice(&dirent(6, b"deep", 2, 20));
+    root_blk.extend_from_slice(&dirent(7, b"readme.txt", 1, 24));
+    root_blk.extend_from_slice(&dirent(8, b"d2file", 1, 24));
+    root_blk.extend_from_slice(&dirent(0, b"", 0, BS as u16 - root_blk.len() as u16));
+    put_block(&mut d, base, 96, &root_blk);
+
+    let mut fs = mount_id(&d, base, 34);
+    let f = fs.lookup(Inode::ROOT, "d2file").expect("lookup d2file");
+    let mut out = vec![0u8; 3 * BS as usize];
+    let got = fs.read_at(f, 0, &mut out).expect("read_at qua cây depth 3");
+    assert_eq!(got, 3 * BS as usize);
+    assert!(out[..BS as usize].iter().all(|&b| b == 0xA1), "block 0 sai");
+    assert!(
+        out[BS as usize..2 * BS as usize].iter().all(|&b| b == 0xB2),
+        "block 1 sai (N1 không được nạp lại sau khi N3A đè buffer?)"
+    );
+    assert!(out[2 * BS as usize..].iter().all(|&b| b == 0xC3), "block 2 sai");
 }

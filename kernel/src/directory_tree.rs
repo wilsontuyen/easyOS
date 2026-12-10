@@ -460,7 +460,9 @@ impl DirectoryTree {
         error: &mut Option<&'static str>,
         emit: &mut dyn FnMut(Row),
     ) {
-        let mut stack = [(NodeId::ROOT, 0u8); 32];
+        // 16 phần tử là đủ cho sidebar (đóng khung ở depth < 12 và số hàng
+        // hiển thị có hạn); guard `sp < stack.len()` bên dưới chặn tràn.
+        let mut stack = [(NodeId::ROOT, 0u8); 16];
         let mut sp = 1usize;
         stack[0] = (root, root_depth);
 
@@ -472,7 +474,7 @@ impl DirectoryTree {
                 depth,
             });
             if expanded.contains(&node) && depth < 12 {
-                let mut children = [NodeId::ROOT; 32];
+                let mut children = [NodeId::ROOT; 16];
                 let mut count = 0usize;
                 if let Err(err) = fs.visit_dir(node, &mut |entry| {
                     if entry.metadata.is_dir && count < children.len() {

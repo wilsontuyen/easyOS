@@ -191,17 +191,18 @@ fn build_gpt() -> (Disk, Partition) {
     )
 }
 
-/// Ghi siêu khối md v1.2 vào phân vùng thành viên.
+/// Ghi siêu khối md v1.2 vào phân vùng thành viên (bố cục mdp_superblock_1
+/// thật: data_offset tại byte 128, data_size tại 136).
 fn put_md_sb(d: &mut Disk, part: &Partition, level: i32, raid_disks: u32, data_offset: u64) {
     let mut b = [0u8; 512];
     le32(&mut b, 0, 0xa92b_4efc);
     le32(&mut b, 4, 1); // major version
     le(&mut b, 64, 1_700_000_000); // ctime
-    le(&mut b, 72, (level as u32) as u64);
+    le32(&mut b, 72, level as u32);
     le32(&mut b, 88, 512); // chunksize
     le32(&mut b, 92, raid_disks);
-    le(&mut b, 192, data_offset);
-    le(&mut b, 200, part.sectors as u64 - data_offset - 8);
+    le(&mut b, 128, data_offset);
+    le(&mut b, 136, part.sectors as u64 - data_offset - 8);
     d.put(part.start as u64 + 8, &b);
 }
 
@@ -578,10 +579,19 @@ fn inode_item(size: u64, mode: u32) -> Vec<u8> {
     it[112..120].copy_from_slice(&1_700_000_200u64.to_le_bytes()); // ctime
     it
 }
-fn inode_ref(parent: u64) -> Vec<u8> {
+/// INODE_REF bố cục thật: index u64 tại 0..8, name_len u16 tại 8..10, tên từ
+/// byte 10 (parent_dirid nằm ở OFFSET của key, không nằm trong payload).
+fn inode_ref(index: u64) -> Vec<u8> {
     let mut r = vec![0u8; 10];
-    r[0..8].copy_from_slice(&parent.to_le_bytes());
+    r[0..8].copy_from_slice(&index.to_le_bytes());
     r[8..10].copy_from_slice(&0u16.to_le_bytes());
+    r
+}
+/// INODE_REF kèm tên inode trong thư mục cha (stat() phải trích xuất được).
+fn inode_ref_named(index: u64, name: &[u8]) -> Vec<u8> {
+    let mut r = inode_ref(index);
+    r[8..10].copy_from_slice(&(name.len() as u16).to_le_bytes());
+    r.extend_from_slice(name);
     r
 }
 fn dir_item(child_objid: u64, name: &[u8], dir_type: u8) -> Vec<u8> {
@@ -617,18 +627,19 @@ fn put_btrfs_tree(d: &mut Disk, base_lba: u64) {
     let big_len: u64 = 100_000;
     let inline_data: &[u8] = &[0x58, 0x69, 0x6e, 0x20, 0x63, 0x68, 0xc3, 0xa0, 0x6f, 0x21, 0x21]; // "Xin chào!!"
     let items: Vec<(u64, u8, u64, Vec<u8>)> = vec![
+        // INODE_REF đúng quy ước đĩa thật: offset của key = parent_dirid.
         (256, 1, 0, inode_item(0, 0o040755)),
-        (256, 12, 0, inode_ref(256)),
+        (256, 12, 256, inode_ref(0)),
         (256, 96, 0, dir_item(257, b"thu_muc", 2)),
         (256, 96, 1, dir_item(258, b"inline.txt", 1)),
         (256, 96, 2, dir_item(259, b"bigfile.txt", 1)),
         (257, 1, 0, inode_item(0, 0o040755)),
-        (257, 12, 0, inode_ref(256)),
+        (257, 12, 256, inode_ref(0)),
         (258, 1, 0, inode_item(11, 0o100644)),
-        (258, 12, 0, inode_ref(256)),
+        (258, 12, 256, inode_ref_named(0, b"inline.txt")),
         (258, 108, 0, file_extent_inline(inline_data)),
         (259, 1, 0, inode_item(big_len, 0o100644)),
-        (259, 12, 0, inode_ref(256)),
+        (259, 12, 256, inode_ref(0)),
         (259, 108, 0, file_extent_regular(DATA_LOGICAL, big_len)),
     ];
     let refs: Vec<(u64, u8, u64, &[u8])> = items
@@ -697,10 +708,11 @@ fn btrfs_mount_readdir_lookup_read() {
     let (tree, objid) = (id.index >> 44, id.index & ((1usize << 44) - 1));
     assert_eq!((tree as u64, objid as u64), (5, 258));
 
-    // stat: cha theo INODE_REF, thời gian từ inode.
+    // stat: cha theo INODE_REF.offset, tên từ payload INODE_REF, thời gian từ inode.
     let st = fs.stat(id).expect("stat");
     assert_eq!(st.size, 11);
     assert_eq!(st.modified, 1_700_000_100);
+    assert_eq!(st.name.text(), "inline.txt", "tên từ INODE_REF");
     let parent = st.parent;
     assert_eq!(parent.index & ((1usize << 44) - 1), 256);
 
@@ -753,6 +765,323 @@ fn btrfs_rejects_corrupt_node() {
         fs.mount(ds, lv.start_lba, 0).is_err(),
         "node CRC sai phải bị từ chối"
     );
+}
+
+#[test]
+fn btrfs_maps_logical_inside_chunk_from_chunk_tree() {
+    // Chunk 2 chỉ tồn tại trên chunk tree (không có trong sys_chunk_array):
+    // đọc tệp tại logical GIỮA chunk buộc map_logical phải lùi một mục sau
+    // seek — seek dừng ở chunk KẾ TIẾP vì offset của chunk chứa logical nhỏ
+    // hơn logical. Trước khi sửa, đọc mọi tệp ngoài chunk bootstrap đều lỗi
+    // "không ánh xạ được địa chỉ logic".
+    let (mut d, part) = build_gpt();
+    put_md_sb(&mut d, &part, 1, 2, 2048);
+    let area = match mdadm::data_area(&mut d, part).unwrap() {
+        mdadm::MdCheck::Ok(a) => a,
+        _ => panic!(),
+    };
+    put_lvm(&mut d, area.start_lba, false);
+    let lv = lvm::find_lv(&mut d, area.start_lba, area.sectors)
+        .unwrap()
+        .expect("LV");
+
+    const CHUNK2_LOGICAL: u64 = 64 << 20;
+    const CHUNK2_PHYS: u64 = 1 << 20; // chunk 2 nằm lệch 1 MiB trên đĩa
+    const FILE_LOGICAL: u64 = CHUNK2_LOGICAL + (12 << 20); // giữa chunk 2
+    const FILE_LEN2: u64 = 4096;
+
+    put_btrfs_full(&mut d, lv.start_lba, "SYNOLOGY");
+    // Ghi lại lá chunk tree với 2 chunk: chunk bootstrap + chunk 2.
+    let chunk0 = btrfs_chunk_item();
+    let mut chunk1 = btrfs_chunk_item();
+    chunk1[0..8].copy_from_slice(&(64u64 << 20).to_le_bytes());
+    // btrfs_chunk.stripe[0]: devid ở 48..56, physical offset ở 56..64.
+    chunk1[56..64].copy_from_slice(&CHUNK2_PHYS.to_le_bytes());
+    put_leaf(
+        &mut d,
+        lv.start_lba,
+        CHUNK_ROOT_BT,
+        &[
+            (256, 228, 0, &chunk0),
+            (256, 228, CHUNK2_LOGICAL, &chunk1),
+        ],
+    );
+    // Cây fs: 1 tệp có extent tại logical giữa chunk 2.
+    let data: Vec<u8> = (0..FILE_LEN2 as usize).map(|i| (i * 11 % 253) as u8).collect();
+    put_leaf(
+        &mut d,
+        lv.start_lba,
+        FS_TREE_BT,
+        &[
+            (256, 1, 0, &inode_item(0, 0o040755)),
+            (256, 12, 256, &inode_ref(0)),
+            (256, 96, 0, &dir_item(257, b"trong_chunk.bin", 1)),
+            (257, 1, 0, &inode_item(FILE_LEN2, 0o100644)),
+            (257, 12, 256, &inode_ref(0)),
+            (257, 108, 0, &file_extent_regular(FILE_LOGICAL, FILE_LEN2)),
+        ],
+    );
+    // Dữ liệu trên đĩa: physical = CHUNK2_PHYS + (logical − chunk2_logical).
+    let file_phys = CHUNK2_PHYS + (FILE_LOGICAL - CHUNK2_LOGICAL);
+    let lba = lv.start_lba + file_phys / 512;
+    for (i, s) in data.chunks(512).enumerate() {
+        let mut sec = [0u8; 512];
+        sec[..s.len()].copy_from_slice(s);
+        d.put(lba + i as u64, &sec);
+    }
+    let ds = ahci::DiskSource::install_map(11, &d.data);
+    let mut fs = btrfs::BtrfsFs::empty();
+    fs.mount(ds, lv.start_lba, 0).expect("mount Btrfs");
+    let id = fs.lookup(Inode::ROOT, "trong_chunk.bin").expect("lookup");
+    let mut buf = [0u8; 64];
+    let n = fs.read_at(id, 100, &mut buf).expect("đọc tệp giữa chunk 2");
+    assert_eq!(n, 64);
+    for (i, b) in buf.iter().enumerate() {
+        assert_eq!(*b, ((100 + i) * 11 % 253) as u8);
+    }
+}
+
+#[test]
+fn btrfs_readdir_stops_at_64_entries() {
+    // Thư mục 70 mục (cùng trỏ 1 inode để lá gọn): readdir phải trả Ok với
+    // đúng 64 mục đầu thay vì lỗi "quá 64 mục".
+    let (mut d, part) = build_gpt();
+    put_md_sb(&mut d, &part, 1, 2, 2048);
+    let area = match mdadm::data_area(&mut d, part).unwrap() {
+        mdadm::MdCheck::Ok(a) => a,
+        _ => panic!(),
+    };
+    put_lvm(&mut d, area.start_lba, false);
+    let lv = lvm::find_lv(&mut d, area.start_lba, area.sectors)
+        .unwrap()
+        .expect("LV");
+    put_btrfs_full(&mut d, lv.start_lba, "SYNOLOGY");
+    let mut items: Vec<(u64, u8, u64, Vec<u8>)> = vec![
+        (256, 1, 0, inode_item(0, 0o040755)),
+        (256, 12, 256, inode_ref(0)),
+    ];
+    for i in 0..70u64 {
+        let name = format!("e{:03}", i);
+        items.push((256, 96, i, dir_item(257, name.as_bytes(), 1)));
+    }
+    items.push((257, 1, 0, inode_item(2, 0o100644)));
+    items.push((257, 12, 256, inode_ref(0)));
+    items.push((257, 108, 0, file_extent_inline(b"hi")));
+    let refs: Vec<(u64, u8, u64, &[u8])> = items
+        .iter()
+        .map(|(a, b, c, v)| (*a, *b, *c, v.as_slice()))
+        .collect();
+    put_leaf(&mut d, lv.start_lba, FS_TREE_BT, &refs);
+    let ds = ahci::DiskSource::install_map(12, &d.data);
+    let mut fs = btrfs::BtrfsFs::empty();
+    fs.mount(ds, lv.start_lba, 0).expect("mount Btrfs");
+    let mut count = 0usize;
+    fs.readdir(Inode::ROOT, &mut |_id, stat| {
+        assert_eq!(stat.name.text(), format!("e{:03}", count));
+        count += 1;
+        Ok(())
+    })
+    .expect("readdir phải dừng êm ở 64 mục");
+    assert_eq!(count, 64, "chỉ duyệt đúng MAX_LISTED mục đầu");
+}
+
+#[test]
+fn btrfs_mount_accepts_lzo_zstd_incompat_flags() {
+    // Synology DSM bật sẵn cờ nén LZO|ZSTD trên superblock (offset 188) dù
+    // phần lớn tệp không nén: mount phải chấp nhận, tệp thường vẫn đọc được.
+    let (mut d, part) = build_gpt();
+    put_md_sb(&mut d, &part, 1, 2, 2048);
+    let area = match mdadm::data_area(&mut d, part).unwrap() {
+        mdadm::MdCheck::Ok(a) => a,
+        _ => panic!(),
+    };
+    put_lvm(&mut d, area.start_lba, false);
+    let lv = lvm::find_lv(&mut d, area.start_lba, area.sectors)
+        .unwrap()
+        .expect("LV");
+    put_btrfs_tree(&mut d, lv.start_lba);
+    let mut sb = [0u8; 4096];
+    for (i, s) in sb.chunks_mut(512).enumerate() {
+        s.copy_from_slice(&d.data.get(&(lv.start_lba + 128 + i as u64)).copied().unwrap());
+    }
+    sb[188..196].copy_from_slice(&((1u64 << 3) | (1u64 << 4)).to_le_bytes());
+    let csum = crc32c(&sb[32..4096]);
+    sb[0..4].copy_from_slice(&csum.to_le_bytes());
+    for (i, s) in sb.chunks(512).enumerate() {
+        let mut sec = [0u8; 512];
+        sec[..s.len()].copy_from_slice(s);
+        d.put(lv.start_lba + 128 + i as u64, &sec);
+    }
+    let ds = ahci::DiskSource::install_map(13, &d.data);
+    let mut fs = btrfs::BtrfsFs::empty();
+    fs.mount(ds, lv.start_lba, 0).expect("mount với cờ LZO/ZSTD");
+    let mut names = 0usize;
+    fs.readdir(Inode::ROOT, &mut |_id, _stat| {
+        names += 1;
+        Ok(())
+    })
+    .expect("readdir sau mount");
+    assert_eq!(names, 3);
+}
+
+#[test]
+fn btrfs_mount_allows_num_devices_above_one() {
+    // Rút 1 ổ khỏi SHR/RAID 1 nhiều khay: superblock ghi num_devices > 1 dù
+    // dữ liệu nguyên vẹn trên devid 1 — probe/mount phải chấp nhận.
+    let (mut d, part) = build_gpt();
+    put_md_sb(&mut d, &part, 1, 2, 2048);
+    let area = match mdadm::data_area(&mut d, part).unwrap() {
+        mdadm::MdCheck::Ok(a) => a,
+        _ => panic!(),
+    };
+    put_lvm(&mut d, area.start_lba, false);
+    let lv = lvm::find_lv(&mut d, area.start_lba, area.sectors)
+        .unwrap()
+        .expect("LV");
+    put_btrfs_tree(&mut d, lv.start_lba);
+    let mut sb = [0u8; 4096];
+    for (i, s) in sb.chunks_mut(512).enumerate() {
+        s.copy_from_slice(&d.data.get(&(lv.start_lba + 128 + i as u64)).copied().unwrap());
+    }
+    sb[136..144].copy_from_slice(&2u64.to_le_bytes()); // num_devices = 2
+    let csum = crc32c(&sb[32..4096]);
+    sb[0..4].copy_from_slice(&csum.to_le_bytes());
+    for (i, s) in sb.chunks(512).enumerate() {
+        let mut sec = [0u8; 512];
+        sec[..s.len()].copy_from_slice(s);
+        d.put(lv.start_lba + 128 + i as u64, &sec);
+    }
+    assert!(btrfs::probe(&mut d, lv.start_lba), "probe num_devices=2");
+    let ds = ahci::DiskSource::install_map(14, &d.data);
+    let mut fs = btrfs::BtrfsFs::empty();
+    fs.mount(ds, lv.start_lba, 0).expect("mount num_devices=2");
+    let mut names = 0usize;
+    fs.readdir(Inode::ROOT, &mut |_id, _stat| {
+        names += 1;
+        Ok(())
+    })
+    .expect("readdir");
+    assert_eq!(names, 3);
+}
+
+#[test]
+fn btrfs_mount_tolerates_sys_chunk_array_padding() {
+    // Superblock Synology thật: sys_chunk_array_size trùm cả vùng đệm 0 ở
+    // cuối mảng — mount phải dừng êm ở padding thay vì báo "mục lạ".
+    let (mut d, part) = build_gpt();
+    put_md_sb(&mut d, &part, 1, 2, 2048);
+    let area = match mdadm::data_area(&mut d, part).unwrap() {
+        mdadm::MdCheck::Ok(a) => a,
+        _ => panic!(),
+    };
+    put_lvm(&mut d, area.start_lba, false);
+    let lv = lvm::find_lv(&mut d, area.start_lba, area.sectors)
+        .unwrap()
+        .expect("LV");
+    put_btrfs_tree(&mut d, lv.start_lba);
+    let mut sb = [0u8; 4096];
+    for (i, s) in sb.chunks_mut(512).enumerate() {
+        s.copy_from_slice(&d.data.get(&(lv.start_lba + 128 + i as u64)).copied().unwrap());
+    }
+    sb[160..164].copy_from_slice(&2048u32.to_le_bytes()); // trùm cả padding
+    let csum = crc32c(&sb[32..4096]);
+    sb[0..4].copy_from_slice(&csum.to_le_bytes());
+    for (i, s) in sb.chunks(512).enumerate() {
+        let mut sec = [0u8; 512];
+        sec[..s.len()].copy_from_slice(s);
+        d.put(lv.start_lba + 128 + i as u64, &sec);
+    }
+    let ds = ahci::DiskSource::install_map(15, &d.data);
+    let mut fs = btrfs::BtrfsFs::empty();
+    fs.mount(ds, lv.start_lba, 0).expect("mount với padding sys_chunk_array");
+    let mut names = 0usize;
+    fs.readdir(Inode::ROOT, &mut |_id, _stat| {
+        names += 1;
+        Ok(())
+    })
+    .expect("readdir sau mount");
+    assert_eq!(names, 3);
+}
+
+#[test]
+fn syno_resolve_volume_plain_btrfs_partition_without_md() {
+    // Volume DSM Basic (không md, không LVM): Btrfs ngay tại đầu phân vùng —
+    // probe trần phải tìm thấy trước khi dò md.
+    let (mut d, part) = build_gpt();
+    put_btrfs_tree(&mut d, part.start as u64);
+    let v = mdadm::resolve_volume(&mut d, part)
+        .expect("đọc đĩa")
+        .expect("volume Btrfs trần");
+    assert_eq!(v.kind, 0xfd);
+    assert_eq!(v.start_lba, part.start as u64);
+    assert_eq!(v.sectors, part.sectors as u64);
+}
+
+#[test]
+fn syno_resolve_volume_btrfs_through_md_lvm() {
+    // Chuỗi Synology đầy đủ: phân vùng thành viên md → LVM → volume Btrfs.
+    let (mut d, part) = build_gpt();
+    put_md_sb(&mut d, &part, 1, 2, 2048);
+    let area = match mdadm::data_area(&mut d, part).unwrap() {
+        mdadm::MdCheck::Ok(a) => a,
+        _ => panic!(),
+    };
+    put_lvm(&mut d, area.start_lba, true);
+    let v = mdadm::resolve_volume(&mut d, part)
+        .expect("đọc md")
+        .expect("volume Btrfs");
+    assert_eq!(v.kind, 0xfd);
+    assert_eq!(v.start_lba, area.start_lba + LVM_DATA_OFF / 512);
+}
+
+#[test]
+fn syno_resolve_volume_md_without_lvm_direct_btrfs() {
+    // DSM đóng gói md TRỰC TIẾP không qua LVM: Btrfs ngay tại đầu vùng dữ liệu.
+    let (mut d, part) = build_gpt();
+    put_md_sb(&mut d, &part, 1, 2, 2048);
+    let base = part.start as u64 + 2048;
+    put_btrfs_tree(&mut d, base);
+    let v = mdadm::resolve_volume(&mut d, part)
+        .expect("đọc md")
+        .expect("volume Btrfs");
+    assert_eq!(v.kind, 0xfd);
+    assert_eq!(v.start_lba, base);
+    assert_eq!(v.sectors, part.sectors as u64 - 2048 - 8);
+}
+
+#[test]
+fn syno_resolve_volume_scans_1mib_steps_without_lvm() {
+    // Btrfs nằm lệch 2 MiB vào vùng dữ liệu md: quét bước 1 MiB phải tìm ra.
+    let (mut d, part) = build_gpt();
+    put_md_sb(&mut d, &part, 1, 2, 2048);
+    let base = part.start as u64 + 2048 + 2 * 2048;
+    put_btrfs_tree(&mut d, base);
+    let v = mdadm::resolve_volume(&mut d, part)
+        .expect("đọc md")
+        .expect("volume Btrfs sau quét");
+    assert_eq!(v.kind, 0xfd);
+    assert_eq!(v.start_lba, base);
+}
+
+#[test]
+fn syno_resolve_volume_ext_inside_md_lvm() {
+    // Volume EXT4 qua md+LVM (kiểu volume Synology cũ): kind 0x83, start đầu LV.
+    let (mut d, part) = build_gpt();
+    put_md_sb(&mut d, &part, 1, 2, 2048);
+    let area = match mdadm::data_area(&mut d, part).unwrap() {
+        mdadm::MdCheck::Ok(a) => a,
+        _ => panic!(),
+    };
+    put_lvm(&mut d, area.start_lba, false);
+    let lv = lvm::find_lv(&mut d, area.start_lba, area.sectors)
+        .unwrap()
+        .expect("LV");
+    build_ext_image(&mut d, lv.start_lba);
+    let v = mdadm::resolve_volume(&mut d, part)
+        .expect("đọc md")
+        .expect("volume EXT");
+    assert_eq!(v.kind, 0x83);
+    assert_eq!(v.start_lba, lv.start_lba);
 }
 
 // ============================================================================

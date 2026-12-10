@@ -1634,6 +1634,38 @@ enum NetLevel {
     Folder,
 }
 
+/// Số slot cache danh sách thư mục của Explorer (LRU).
+const DIR_CACHE_SLOTS: usize = 8;
+
+/// Cache danh sách thư mục DÙNG CHUNG cho mọi cửa sổ Explorer: cùng VFS nên
+/// cùng dữ liệu, và đặt ngoài `EasyExplorer` vì `open()` dựng bản tạm
+/// `EasyExplorer::new()` trên stack syscall — 8 slot (~56 KiB) trong cấu trúc
+/// làm mở BẤT KỲ cửa sổ nào cũng tràn stack (canary 0xa5 đáy stack vỡ, chỉ
+/// phát hiện muộn ở yêu cầu tắt/khởi động lại).
+static DIR_CACHE: spin::Mutex<[DirCacheSlot; DIR_CACHE_SLOTS]> = spin::Mutex::new([const {
+    DirCacheSlot {
+        valid: false,
+        dir: NodeId::ROOT,
+        gen: 0,
+        children: [NodeId::ROOT; MAX_NODES],
+        metas: [const { None }; MAX_NODES],
+        len: 0,
+    }
+}; DIR_CACHE_SLOTS]);
+
+/// Một slot cache danh sách thư mục: hợp lệ khi `dir` khớp thư mục đang mở
+/// và generation cây VFS chưa đổi (tạo/xóa/đổi tên/lưu file/gắn kết đều
+/// tăng generation — khóa an toàn của toàn bộ cache).
+#[derive(Clone, Copy)]
+struct DirCacheSlot {
+    valid: bool,
+    dir: NodeId,
+    gen: u64,
+    children: [NodeId; MAX_NODES],
+    metas: [Option<Metadata>; MAX_NODES],
+    len: usize,
+}
+
 pub struct EasyExplorer {
     pub(crate) address: crate::address_bar::AddressBar,
     pub(crate) drives: crate::drive_manager::DriveManager,
@@ -1700,17 +1732,13 @@ pub struct EasyExplorer {
     pub selected_partition: usize,
     pub current_part_page: Option<DiskPartitionPage>,
     last_disk_click: Option<usize>,
-    /// Bộ đệm danh sách `current_dir`. Trước đây render gọi readdir + stat
-    /// từng mục MỖI KHUNG HÌNH, MouseMove gọi readdir MỖI SỰ KIỆN — với
-    /// backend đọc đĩa (EXT/NTFS/Btrfs/HFS) là hàng trăm lần đọc sector
-    /// Pascal/sự kiện → GUI trông như treo máy. Đọc lại chỉ khi đổi thư mục
-    /// hoặc cây VFS đổi generation (tạo/xóa/đổi tên/lưu file/gắn kết).
-    listing_valid: bool,
-    listing_dir: NodeId,
-    listing_gen: u64,
-    listing: [NodeId; MAX_NODES],
-    listing_meta: [Option<Metadata>; MAX_NODES],
-    listing_len: usize,
+    // Bộ đệm listing `current_dir` đã chuyển ra static DIR_CACHE dùng chung:
+    // trước đây render gọi readdir + stat từng mục MỖI KHUNG HÌNH, MouseMove
+    // gọi readdir MỖI SỰ KIỆN — với backend đọc đĩa (EXT/NTFS/Btrfs/HFS) là
+    // hàng trăm lần đọc sector/sự kiện → GUI trông như treo máy. Đọc lại chỉ
+    // khi đổi thư mục hoặc cây VFS đổi generation (tạo/xóa/đổi tên/lưu file/
+    // gắn kết). Cache phải nằm ngoài EasyExplorer để `open()` dựng bản tạm
+    // `EasyExplorer::new()` trên stack syscall không tràn.
 }
 pub struct ExplorerProperties {
     pub target: NodeId,
@@ -1887,12 +1915,6 @@ impl EasyExplorer {
             list_start: 0,
             file_scroll: crate::scrollbar::ScrollState::new(),
             part_scroll: crate::scrollbar::ScrollState::new(),
-            listing_valid: false,
-            listing_dir: NodeId::ROOT,
-            listing_gen: 0,
-            listing: [NodeId::ROOT; MAX_NODES],
-            listing_meta: [const { None }; MAX_NODES],
-            listing_len: 0,
             network_view: false,
             net_level: NetLevel::Computers,
             net_peer_ip: [0; 4],
@@ -2054,41 +2076,89 @@ impl EasyExplorer {
     /// mục hoặc generation cây VFS thay đổi; lỗi readdir cũng được cache để
     /// backend chậm không bị hỏi lại liên tục. Trả bản sao để handler có thể
     /// vừa dùng vừa mutate self.
+    /// Danh sách thư mục hiện tại, chép thẳng vào buffer của người gọi.
+    /// Trước đây hàm trả 2 mảng ~5,5 KiB bằng giá trị và chép cả
+    /// `DirCacheSlot` ~5,6 KiB ra stack cục bộ — cộng dồn ~16 KiB trên stack
+    /// syscall 16 KiB của GUI, tràn ngay khi mở ổ EXT (readdir backend còn
+    /// đang chạy dưới). Trả về số mục (`children_count`).
     fn listing(
         &mut self,
         fs: &mut Vfs,
-    ) -> ([NodeId; MAX_NODES], [Option<Metadata>; MAX_NODES], usize) {
+        children: &mut [NodeId; MAX_NODES],
+        metas: &mut [Option<Metadata>; MAX_NODES],
+    ) -> usize {
         let gen = fs.tree_generation();
-        if !self.listing_valid
-            || self.listing_dir != self.current_dir
-            || self.listing_gen != gen
+        // Tra 8 slot LRU: trúng (đúng thư mục + generation cây VFS chưa đổi)
+        // trả ngay từ RAM — chuyển qua lại giữa các ổ/thư mục không readdir/
+        // stat lại từ đĩa. Chỉ giữ khóa trong lúc chép, không ôm qua readdir.
         {
-            let mut children = [NodeId::ROOT; MAX_NODES];
-            let count = match fs.readdir(self.current_dir, &mut children) {
-                Ok(n) => n,
-                Err(err) => {
-                    self.status_msg = err;
-                    0
-                }
-            };
-            let mut metas = [const { None }; MAX_NODES];
-            for (i, meta) in metas.iter_mut().enumerate().take(count) {
-                *meta = fs.stat(children[i]).ok();
+            let cache = &mut *DIR_CACHE.lock();
+            if let Some(idx) = cache
+                .iter()
+                .position(|s| s.valid && s.dir == self.current_dir && s.gen == gen)
+            {
+                let len = cache[idx].len;
+                children[..len].copy_from_slice(&cache[idx].children[..len]);
+                metas[..len].copy_from_slice(&cache[idx].metas[..len]);
+                // Đẩy slot trúng về đầu. copy_within(0..idx, 1) ghi đè slot idx
+                // (nếu idx ≥ 1) — dữ liệu đã chép ra buffer người gọi nên dựng
+                // lại slot đầu từ đó, không cần bản DirCacheSlot tạm trên stack.
+                cache.copy_within(0..idx, 1);
+                let s0 = &mut cache[0];
+                s0.valid = true;
+                s0.dir = self.current_dir;
+                s0.gen = gen;
+                s0.len = len;
+                s0.children[..len].copy_from_slice(&children[..len]);
+                s0.children[len..].fill(NodeId::ROOT);
+                s0.metas[..len].copy_from_slice(&metas[..len]);
+                s0.metas[len..].fill(None);
+                return len;
             }
-            self.listing = children;
-            self.listing_meta = metas;
-            self.listing_len = count;
-            self.listing_dir = self.current_dir;
-            self.listing_gen = gen;
-            self.listing_valid = true;
         }
-        (self.listing, self.listing_meta, self.listing_len)
+        let count = match fs.readdir(self.current_dir, children) {
+            Ok(n) => n,
+            Err(err) => {
+                self.status_msg = err;
+                0
+            }
+        };
+        for (i, meta) in metas.iter_mut().enumerate().take(count) {
+            *meta = fs.stat(children[i]).ok();
+        }
+        // Bình thường hóa phần ngoài count để slot giữ bất biến như bản dựng
+        // bằng mảng mới (children = ROOT, metas = None ngoài vùng dữ liệu).
+        children[count..].fill(NodeId::ROOT);
+        metas[count..].fill(None);
+        // Đẩy tất cả sang phải một slot, bỏ slot cuối (lâu nhất không dùng).
+        {
+            let cache = &mut *DIR_CACHE.lock();
+            cache.copy_within(0..DIR_CACHE_SLOTS - 1, 1);
+            let s0 = &mut cache[0];
+            s0.valid = true;
+            s0.dir = self.current_dir;
+            s0.gen = gen;
+            s0.children = *children;
+            s0.metas = *metas;
+            s0.len = count;
+        }
+        count
     }
 
     fn enter_directory(&mut self, directory: NodeId, fs: &mut Vfs) {
-        if let Err(err) = fs.load_directory(directory) {
-            self.status_msg = err;
-            return;
+        // Thư mục đã nằm trong cache hợp lệ (generation khớp) → bỏ qua
+        // load_directory (một lần readdir thừa trên đĩa); listing của nó
+        // cũng đã sẵn sàng trong cache.
+        let gen = fs.tree_generation();
+        let cached = DIR_CACHE
+            .lock()
+            .iter()
+            .any(|s| s.valid && s.dir == directory && s.gen == gen);
+        if !cached {
+            if let Err(err) = fs.load_directory(directory) {
+                self.status_msg = err;
+                return;
+            }
         }
         self.current_dir = directory;
         self.selected_idx = 0;
@@ -2709,7 +2779,9 @@ impl EasyExplorer {
         if let InputEvent::MouseMove(mx, my) = event {
             // Dùng bộ đệm listing: readdir cho MỖI sự kiện chuột với backend
             // đọc đĩa (EXT/NTFS...) từng làm GUI trông như treo máy.
-            let (children, _metas, children_count) = self.listing(fs);
+            let mut children = [NodeId::ROOT; MAX_NODES];
+            let mut metas = [const { None }; MAX_NODES];
+            let children_count = self.listing(fs, &mut children, &mut metas);
             let rows = explorer_page_rows(self.win_h);
             let sidebar = crate::directory_tree::width(self.win_w);
             let list_x = self.win_x + 14 + sidebar;
@@ -2762,7 +2834,9 @@ impl EasyExplorer {
         }
 
         // 2. Nếu đang ở màn hình Desktop / Easy Explorer
-        let (children, _metas, children_count) = self.listing(fs);
+        let mut children = [NodeId::ROOT; MAX_NODES];
+        let mut metas = [const { None }; MAX_NODES];
+        let children_count = self.listing(fs, &mut children, &mut metas);
         if self.selected_idx >= children_count && children_count > 0 {
             self.selected_idx = children_count - 1;
         }
@@ -3171,7 +3245,9 @@ impl EasyExplorer {
         // 3. Duyet thu muc thong qua VFS cho moi backend.
         else if self.is_visible {
 
-            let (children, metas, children_count) = self.listing(fs);
+            let mut children = [NodeId::ROOT; MAX_NODES];
+            let mut metas = [const { None }; MAX_NODES];
+            let children_count = self.listing(fs, &mut children, &mut metas);
             let selected = if self.selected_idx >= children_count && children_count > 0 {
                 children_count - 1
             } else {
@@ -3770,8 +3846,10 @@ impl EasyExplorer {
                     self.open_properties(self.current_dir, fs);
                 }
                 _ => {
-                    // "Làm mới": buộc đọc lại listing (bỏ bộ đệm).
-                    self.listing_valid = false;
+                    // "Làm mới": buộc đọc lại listing (xóa toàn bộ cache).
+                    for slot in DIR_CACHE.lock().iter_mut() {
+                        slot.valid = false;
+                    }
                     self.status_msg = "Đã làm mới danh sách.";
                 }
             }
@@ -4897,7 +4975,9 @@ impl EasyExplorer {
         }
         match self.view_type {
             ExplorerView::Files => {
-                let (children, _metas, children_count) = self.listing(fs);
+                let mut children = [NodeId::ROOT; MAX_NODES];
+                let mut metas = [const { None }; MAX_NODES];
+                let children_count = self.listing(fs, &mut children, &mut metas);
                 let rows = explorer_page_rows(self.win_h);
                 if let Some(next) = self.file_scroll.poll_hover(self.list_start, children_count, rows) {
                     self.list_start = next;

@@ -419,7 +419,9 @@ fn installer_plan_for_gpt_disk_is_readonly_and_lists_partitions() {
 }
 
 /// Phân vùng GPT bắt đầu sau mốc 2 TiB (NAS 8 TB): visit trả LBA 64 bit đầy
-/// đủ; trình cài đặt (MBR 32-bit) bỏ mục này khỏi plan chỉ xem.
+/// đủ; plan chỉ xem của trình cài đặt liệt kê phân vùng với vị trí/kích thước
+/// thật (trước đây bị bỏ vì bảng MBR 32-bit) và vùng trống cuối đĩa đúng
+/// tổng (trước đây bị cắt còn ~2 TiB, mất hơn 6 TiB hiển thị).
 #[test]
 fn gpt_partition_beyond_2tib_keeps_full_64bit_lba() {
     let mut disk = Disk::new(7_812_500); // ~8 TB
@@ -437,5 +439,26 @@ fn gpt_partition_beyond_2tib_keeps_full_64bit_lba() {
 
     let plan = install_disk::PartitionPlan::read_from_disk(&mut disk, None).unwrap();
     assert!(plan.gpt_readonly);
-    assert_eq!(plan.count, 0);
+    assert_eq!(plan.count, 1);
+    assert_eq!(plan.partitions[0].start, 5_000_000_000);
+    assert_eq!(plan.partitions[0].sectors, 100_000_001);
+    assert_eq!(plan.disk_sectors, 7_812_500 * 2048);
+    // Hàng vùng trống cuối đĩa: từ hết phân vùng tới cuối ổ, đúng 64 bit.
+    let mut rows = [install_disk::RowKind::BootReserved {
+        installed: false,
+        sectors: 0,
+    }; install_disk::MAX_ROWS];
+    let len = plan.rows(&mut rows);
+    let tail = rows[..len].iter().rev().find_map(|r| match r {
+        install_disk::RowKind::Unallocated { start, sectors } => Some((*start, *sectors)),
+        _ => None,
+    });
+    let part_end: u64 = 5_000_000_000 + 100_000_001;
+    let expected_start = part_end.div_ceil(2048) * 2048; // thẳng hàng 1 MiB
+    assert_eq!(
+        tail,
+        Some((expected_start, plan.disk_sectors - expected_start)),
+        "vùng trống cuối đĩa phải đủ 10,9 tỷ sector (~5,2 TiB), không bị cắt u32"
+    );
+    assert!(tail.unwrap().1 > u64::from(u32::MAX));
 }

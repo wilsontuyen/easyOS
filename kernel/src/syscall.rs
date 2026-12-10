@@ -20,13 +20,20 @@ const IA32_STAR: u32 = 0xC000_0081;
 const IA32_LSTAR: u32 = 0xC000_0082;
 const IA32_FMASK: u32 = 0xC000_0084;
 
+/// Kích thước stack dùng chung cho GUI kernel và System Call từ User Mode.
+/// GUI dựng bản tạm cấu trúc lớn (`EasyExplorer::new()` ~30 KiB rồi move vào
+/// `Window` trong `open()`) cùng độ sâu render — 64 KiB từng tràn khi mở cửa
+/// sổ; 256 KiB đủ cho mẫu hình "bản tạm + bản move" và tăng trưởng tương lai.
+pub const SYSCALL_STACK_SIZE: usize = 256 * 1024;
+const _: () = assert!(SYSCALL_STACK_SIZE == 262144, "syscall_entry asm lệch kích thước stack");
+
 /// Bộ đệm stack riêng của Kernel khi xử lý System Call từ User Mode
 #[allow(dead_code)]
 #[repr(align(16))]
-struct SyscallStack([u8; 64 * 1024]);
+struct SyscallStack([u8; SYSCALL_STACK_SIZE]);
 
 #[no_mangle]
-static mut KERNEL_SYSCALL_STACK: SyscallStack = SyscallStack([0; 64 * 1024]);
+static mut KERNEL_SYSCALL_STACK: SyscallStack = SyscallStack([0; SYSCALL_STACK_SIZE]);
 
 static GUI_STACK_GUARD: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
@@ -35,7 +42,7 @@ pub fn init_gui_stack_guard() {
     let base = core::ptr::addr_of_mut!(KERNEL_SYSCALL_STACK).cast::<u8>();
     let sp: usize;
     unsafe { core::arch::asm!("mov {}, rsp", out(reg) sp, options(nomem, nostack, preserves_flags)); }
-    if sp > base as usize + 128 && sp < base as usize + 64 * 1024 {
+    if sp > base as usize + 128 && sp < base as usize + SYSCALL_STACK_SIZE {
         unsafe { core::ptr::write_bytes(base, 0xa5, 128); }
         GUI_STACK_GUARD.store(true, core::sync::atomic::Ordering::Relaxed);
     }
@@ -97,8 +104,9 @@ global_asm!(
     ".global syscall_entry",
     "syscall_entry:",
     // 1. Lưu User RSP vào biến scratch và chuyển ngay sang Kernel Syscall Stack
+    // (offset = SYSCALL_STACK_SIZE — const assert phía trên giữ hai chỗ khớp)
     "mov [rip + USER_RSP_SCRATCH], rsp",
-    "lea rsp, [rip + KERNEL_SYSCALL_STACK + 65536]",
+    "lea rsp, [rip + KERNEL_SYSCALL_STACK + 262144]",
     // A completed yield must not redirect a later, ordinary syscall.
     "mov qword ptr [rip + YIELD_REQUESTED], 0",
     "mov qword ptr [rip + YIELD_TARGET_CTX], 0",

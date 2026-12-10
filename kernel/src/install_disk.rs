@@ -230,10 +230,20 @@ impl FatLayout {
     }
 }
 
+/// FatLayout từ vị trí/kích thước 64 bit của plan. Đĩa MBR bị chặn ở 2 TiB nên
+/// giá trị luôn nằm gọn trong 32 bit; nếu không, trả lỗi thay vì cắt cụt.
+fn fat_layout(start: u64, sectors: u64) -> Result<FatLayout, &'static str> {
+    let start = u32::try_from(start).map_err(|_| "Phân vùng vượt giới hạn FAT32 (2 TiB).")?;
+    let sectors = u32::try_from(sectors).map_err(|_| "Phân vùng vượt giới hạn FAT32 (2 TiB).")?;
+    FatLayout::new(start, sectors)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct UserPartition {
-    pub start: u32,
-    pub sectors: u32,
+    /// u64 để bảng chỉ xem của đĩa GPT (NAS 8 TB) giữ nguyên vị trí/kích thước
+    /// thật của các phân vùng vượt mốc 2 TiB; đĩa MBR vốn ≤ 2 TiB.
+    pub start: u64,
+    pub sectors: u64,
     pub part_type: u8,
     pub needs_format: bool,
     pub existing_fat32: bool,
@@ -259,12 +269,12 @@ impl UserPartition {
         }
     }
 
-    pub fn end(&self) -> u32 {
+    pub fn end(&self) -> u64 {
         self.start.saturating_add(self.sectors)
     }
 
-    pub fn size_mib(&self) -> u32 {
-        self.sectors / SECTORS_PER_MIB
+    pub fn size_mib(&self) -> u64 {
+        self.sectors / u64::from(SECTORS_PER_MIB)
     }
 
     pub fn label_text(&self) -> &str {
@@ -286,12 +296,16 @@ impl UserPartition {
 pub enum RowKind {
     BootReserved { installed: bool, sectors: u32 },
     Partition { index: usize },
-    Unallocated { start: u32, sectors: u32 },
+    /// Vị trí/số sector u64: đĩa GPT lớn (NAS 8 TB) có vùng trống vượt 2 TiB
+    /// mà u32 không diễn tả được (trước đây bị cắt còn ~2 TiB khi hiển thị).
+    Unallocated { start: u64, sectors: u64 },
 }
 
 #[derive(Clone, Copy)]
 pub struct PartitionPlan {
-    pub disk_sectors: u32,
+    /// u64: đĩa GPT lớn hiển thị đúng tổng dung lượng (đĩa MBR bị chặn ở 2 TiB
+    /// nên giá trị luôn nằm gọn trong 32 bit).
+    pub disk_sectors: u64,
     pub boot_sectors: u32,
     pub boot_installed: bool,
     pub deleted_any: bool,
@@ -338,7 +352,7 @@ impl PartitionPlan {
         if total > u64::from(u32::MAX) {
             return Err("Ổ đĩa quá nhỏ (dưới 64 MiB) hoặc quá lớn cho bảng MBR (trên 2 TiB).");
         }
-        let disk_sectors = total as u32;
+        let disk_sectors = total;
 
         let mut boot_installed = false;
         let mut detected_boot_end = DEFAULT_BOOT_SECTORS;
@@ -362,7 +376,7 @@ impl PartitionPlan {
             Some(len) => boot_reserved_sectors(len)?.max(if boot_installed { detected_boot_end } else { 0 }),
             None => detected_boot_end,
         };
-        if disk_sectors <= boot_sectors + MIN_FAT32_SECTORS {
+        if disk_sectors <= u64::from(boot_sectors) + u64::from(MIN_FAT32_SECTORS) {
             return Err("Ổ đĩa quá nhỏ cho vùng khởi động và FAT32.");
         }
 
@@ -399,7 +413,9 @@ impl PartitionPlan {
             }
             if matches!(kind, 0x05 | 0x0f) {
                 let ext_base = start;
-                let ext_end = start.saturating_add(len).min(disk_sectors);
+                let ext_end = start
+                    .saturating_add(len)
+                    .min(u32::try_from(disk_sectors).unwrap_or(u32::MAX));
                 let mut cur_ebr = ext_base;
                 for _ in 0..MAX_PARTITIONS {
                     if cur_ebr < 1 || cur_ebr >= ext_end || plan.count >= MAX_PARTITIONS {
@@ -417,7 +433,13 @@ impl PartitionPlan {
                     let ns = get32(&sector, 462 + 8).unwrap_or(0);
                     if lk != 0 && ls > 0 && ln > 0 {
                         let abs_start = cur_ebr.saturating_add(ls);
-                        plan.try_insert_discovered(disk, abs_start, ln, lk, &mut sector);
+                        plan.try_insert_discovered(
+                            disk,
+                            u64::from(abs_start),
+                            u64::from(ln),
+                            lk,
+                            &mut sector,
+                        );
                     }
                     if matches!(nk, 0x05 | 0x0f) && ns > 0 {
                         if plan.count >= MAX_PARTITIONS {
@@ -433,7 +455,7 @@ impl PartitionPlan {
                     }
                 }
             } else {
-                plan.try_insert_discovered(disk, start, len, kind, &mut sector);
+                plan.try_insert_discovered(disk, u64::from(start), u64::from(len), kind, &mut sector);
             }
         }
         Ok(plan)
@@ -441,14 +463,14 @@ impl PartitionPlan {
 
     /// Đĩa GPT: dựng plan chỉ xem từ bảng GPT (tái dùng trình đọc CRC của
     /// partitions::visit — ánh xạ GUID → loại 0x07/0x83/0xEF/0xFD...). Phân
-    /// vùng nằm hoàn toàn trên 2 TiB hiển thị đúng; phần vượt giới hạn u32
-    /// của bảng MBR bị bỏ, phần còn lại của đĩa hiện như "vùng trống".
+    /// vùng giữ nguyên LBA/kích thước 64 bit: các mục vượt mốc 2 TiB (NAS 8 TB)
+    /// hiển thị đúng thay vì bị bỏ/cắt; mọi thao tác ghi vẫn bị khóa.
     fn read_gpt_readonly(
         disk: &mut impl BlockDevice,
         total: u64,
     ) -> Result<Self, &'static str> {
         let mut plan = Self {
-            disk_sectors: total.min(u64::from(u32::MAX)) as u32,
+            disk_sectors: total,
             boot_sectors: 0,
             boot_installed: false,
             deleted_any: false,
@@ -458,12 +480,7 @@ impl PartitionPlan {
         };
         let mut sector = [0u8; 512];
         crate::partitions::visit(disk, |d, p| {
-            // Bảng của trình cài đặt là MBR 32-bit: chỉ nhận phân vùng gọn
-            // trong 2 TiB; các mục GPT ngoài mốc này không biểu diễn được.
-            if p.start > u64::from(u32::MAX) || p.sectors > u64::from(u32::MAX) {
-                return Ok(());
-            }
-            plan.try_insert_discovered(d, p.start as u32, p.sectors as u32, p.kind, &mut sector);
+            plan.try_insert_discovered(d, p.start, p.sectors, p.kind, &mut sector);
             Ok(())
         })?;
         Ok(plan)
@@ -472,8 +489,8 @@ impl PartitionPlan {
     fn try_insert_discovered(
         &mut self,
         disk: &mut impl BlockDevice,
-        start: u32,
-        sectors: u32,
+        start: u64,
+        sectors: u64,
         part_type: u8,
         buf: &mut Sector,
     ) {
@@ -494,7 +511,7 @@ impl PartitionPlan {
         let mut label = *b"RAW PART   ";
         let mut utf8_label = [0u8; DISPLAY_LABEL_CAP];
         let mut utf8_label_len = 0u8;
-        if disk.read(start as u64, buf).is_ok() && buf[510..512] == [0x55, 0xaa] {
+        if disk.read(start, buf).is_ok() && buf[510..512] == [0x55, 0xaa] {
             if &buf[82..90] == b"FAT32   " && get16(buf, 11) == Some(512) {
                 existing_fat32 = true;
                 label.copy_from_slice(&buf[71..82]);
@@ -509,19 +526,19 @@ impl PartitionPlan {
                 fs_name = name;
                 label = *b"           ";
                 if name == "NTFS" {
-                    if let Some(n) = ntfs_volume_label(disk, u64::from(start), &mut utf8_label) {
+                    if let Some(n) = ntfs_volume_label(disk, start, &mut utf8_label) {
                         utf8_label_len = n as u8;
                     }
                 }
             }
         }
-        if !existing_fat32 && fs_name.is_empty() && crate::ext::probe(disk, start as u64) {
+        if !existing_fat32 && fs_name.is_empty() && crate::ext::probe(disk, start) {
             // ext2/3/4: sector đầu là vùng boot trống, KHÔNG có chữ ký 0x55AA,
             // nên phải dò superblock tại byte 1024 của phân vùng (sector base+2,
             // magic 0xEF53) bất chấp sector đầu; nhãn = s_volume_name 16 byte.
             fs_name = "EXT";
             label = *b"           ";
-            if let Some(n) = crate::ext::volume_label(disk, start as u64, &mut utf8_label) {
+            if let Some(n) = crate::ext::volume_label(disk, start, &mut utf8_label) {
                 utf8_label_len = n as u8;
             }
         }
@@ -551,13 +568,13 @@ impl PartitionPlan {
             && (self.count > 2
                 || (self.count == 2
                     && self.partitions[1].start
-                        >= self.partitions[0].end().saturating_add(SECTORS_PER_MIB)))
+                        >= self.partitions[0].end().saturating_add(u64::from(SECTORS_PER_MIB))))
     }
 
     pub fn has_boot_conflict(&self) -> bool {
         self.partitions[..self.count]
             .iter()
-            .any(|p| p.start < self.boot_sectors)
+            .any(|p| p.start < u64::from(self.boot_sectors))
     }
 
     pub fn rows(&self, out: &mut [RowKind; MAX_ROWS]) -> usize {
@@ -570,21 +587,25 @@ impl PartitionPlan {
                 sectors: self.boot_sectors,
             };
             len += 1;
-            self.boot_sectors
+            u64::from(self.boot_sectors)
         };
 
         for idx in 0..self.count {
             let p = &self.partitions[idx];
             // Logical partitions (idx >= 1 when extended container is active) keep a 1 MiB EBR header right before p.start.
             let logical_meta = if self.uses_extended() && idx >= 1 {
-                SECTORS_PER_MIB
+                u64::from(SECTORS_PER_MIB)
             } else {
                 0
             };
             let gap_end = p.start.saturating_sub(logical_meta);
-            if gap_end > cursor && gap_end - cursor >= SECTORS_PER_MIB && len < MAX_ROWS {
-                let aligned_start = cursor.div_ceil(SECTORS_PER_MIB) * SECTORS_PER_MIB;
-                if gap_end > aligned_start && gap_end - aligned_start >= SECTORS_PER_MIB {
+            if gap_end > cursor && gap_end - cursor >= u64::from(SECTORS_PER_MIB) && len < MAX_ROWS
+            {
+                let aligned_start =
+                    cursor.div_ceil(u64::from(SECTORS_PER_MIB)) * u64::from(SECTORS_PER_MIB);
+                if gap_end > aligned_start
+                    && gap_end - aligned_start >= u64::from(SECTORS_PER_MIB)
+                {
                     out[len] = RowKind::Unallocated {
                         start: aligned_start,
                         sectors: gap_end - aligned_start,
@@ -599,9 +620,9 @@ impl PartitionPlan {
             cursor = cursor.max(p.end());
         }
 
-        let aligned_tail = cursor.div_ceil(SECTORS_PER_MIB) * SECTORS_PER_MIB;
+        let aligned_tail = cursor.div_ceil(u64::from(SECTORS_PER_MIB)) * u64::from(SECTORS_PER_MIB);
         if self.disk_sectors > aligned_tail
-            && self.disk_sectors - aligned_tail >= SECTORS_PER_MIB
+            && self.disk_sectors - aligned_tail >= u64::from(SECTORS_PER_MIB)
             && len < MAX_ROWS
         {
             out[len] = RowKind::Unallocated {
@@ -614,11 +635,16 @@ impl PartitionPlan {
     }
 
     /// Returns maximum creatable partition size in MiB inside the given Unallocated region.
-    pub fn max_new_mib(&self, unalloc_start: u32, unalloc_sectors: u32) -> u32 {
+    /// Toán học 64 bit (vùng trống trên đĩa GPT lớn có thể vượt 2 TiB); kết quả
+    /// kẹp ở u32 vì đây là số MiB nhập qua hộp thoại tạo phân vùng.
+    pub fn max_new_mib(&self, unalloc_start: u64, unalloc_sectors: u64) -> u32 {
         if self.count >= MAX_PARTITIONS {
             return 0;
         }
-        let start = unalloc_start.max(self.boot_sectors).div_ceil(SECTORS_PER_MIB) * SECTORS_PER_MIB;
+        let start = unalloc_start
+            .max(u64::from(self.boot_sectors))
+            .div_ceil(u64::from(SECTORS_PER_MIB))
+            * u64::from(SECTORS_PER_MIB);
         let end = unalloc_start.saturating_add(unalloc_sectors);
         if end <= start {
             return 0;
@@ -630,22 +656,25 @@ impl PartitionPlan {
             .unwrap_or(self.count);
         let need_ebr_here = new_count >= 2 && pos >= 1;
         let prev_end = if pos == 0 {
-            self.boot_sectors
+            u64::from(self.boot_sectors)
         } else {
             self.partitions[pos - 1].end()
         };
-        let extra_gap = if need_ebr_here && start < prev_end.saturating_add(SECTORS_PER_MIB) {
-            SECTORS_PER_MIB
+        let extra_gap = if need_ebr_here
+            && start < prev_end.saturating_add(u64::from(SECTORS_PER_MIB))
+        {
+            u64::from(SECTORS_PER_MIB)
         } else {
             0
         };
-        end.saturating_sub(start.saturating_add(extra_gap)) / SECTORS_PER_MIB
+        let mib = end.saturating_sub(start.saturating_add(extra_gap)) / u64::from(SECTORS_PER_MIB);
+        mib.min(u64::from(u32::MAX)) as u32
     }
 
     pub fn create_partition(
         &mut self,
-        unalloc_start: u32,
-        unalloc_sectors: u32,
+        unalloc_start: u64,
+        unalloc_sectors: u64,
         size_mib: u32,
     ) -> Result<usize, &'static str> {
         if self.gpt_readonly {
@@ -684,12 +713,15 @@ impl PartitionPlan {
                     } else {
                         self.partitions[idx - 1].end()
                     };
-                    if self.partitions[idx].start < prev_end.saturating_add(SECTORS_PER_MIB) {
+                    if self.partitions[idx].start
+                        < prev_end.saturating_add(u64::from(SECTORS_PER_MIB))
+                    {
                         if self.partitions[idx].needs_format
-                            && self.partitions[idx].sectors >= MIN_FAT32_SECTORS + SECTORS_PER_MIB
+                            && self.partitions[idx].sectors
+                                >= u64::from(MIN_FAT32_SECTORS) + u64::from(SECTORS_PER_MIB)
                         {
-                            self.partitions[idx].start += SECTORS_PER_MIB;
-                            self.partitions[idx].sectors -= SECTORS_PER_MIB;
+                            self.partitions[idx].start += u64::from(SECTORS_PER_MIB);
+                            self.partitions[idx].sectors -= u64::from(SECTORS_PER_MIB);
                         } else {
                             return Err("Cần xóa và tạo lại phân vùng 2 để chia trên 2 phân vùng (MBR/EBR).");
                         }
@@ -698,37 +730,41 @@ impl PartitionPlan {
             }
         }
 
-        let mut start = unalloc_start.max(self.boot_sectors).div_ceil(SECTORS_PER_MIB) * SECTORS_PER_MIB;
+        let mut start = unalloc_start
+            .max(u64::from(self.boot_sectors))
+            .div_ceil(u64::from(SECTORS_PER_MIB))
+            * u64::from(SECTORS_PER_MIB);
         let new_count = self.count + 1;
         if new_count >= 2 && pos >= 1 {
             let prev_end = self.partitions[pos - 1].end();
-            if start < prev_end.saturating_add(SECTORS_PER_MIB) {
-                start = prev_end.saturating_add(SECTORS_PER_MIB);
+            if start < prev_end.saturating_add(u64::from(SECTORS_PER_MIB)) {
+                start = prev_end.saturating_add(u64::from(SECTORS_PER_MIB));
             }
         }
 
         let mut avail_end = region_end;
         if new_count >= 2 && pos == 0 && self.count > 0 {
             let next_start = self.partitions[0].start;
-            if avail_end > next_start.saturating_sub(SECTORS_PER_MIB) {
+            if avail_end > next_start.saturating_sub(u64::from(SECTORS_PER_MIB)) {
                 if self.partitions[0].needs_format
-                    && self.partitions[0].sectors >= MIN_FAT32_SECTORS + SECTORS_PER_MIB
+                    && self.partitions[0].sectors
+                        >= u64::from(MIN_FAT32_SECTORS) + u64::from(SECTORS_PER_MIB)
                 {
-                    self.partitions[0].start += SECTORS_PER_MIB;
-                    self.partitions[0].sectors -= SECTORS_PER_MIB;
+                    self.partitions[0].start += u64::from(SECTORS_PER_MIB);
+                    self.partitions[0].sectors -= u64::from(SECTORS_PER_MIB);
                 } else {
-                    avail_end = next_start.saturating_sub(SECTORS_PER_MIB);
+                    avail_end = next_start.saturating_sub(u64::from(SECTORS_PER_MIB));
                 }
             }
         }
 
         let avail_sectors = avail_end.checked_sub(start).ok_or("Không đủ không gian tạo phân vùng.")?;
         let sectors = if size_mib >= max_mib {
-            (avail_sectors / SECTORS_PER_MIB) * SECTORS_PER_MIB
+            (avail_sectors / u64::from(SECTORS_PER_MIB)) * u64::from(SECTORS_PER_MIB)
         } else {
-            (chosen_mib * SECTORS_PER_MIB).min(avail_sectors)
+            (u64::from(chosen_mib) * u64::from(SECTORS_PER_MIB)).min(avail_sectors)
         };
-        FatLayout::new(start, sectors)?;
+        fat_layout(start, sectors)?;
 
         self.partitions.copy_within(pos..self.count, pos + 1);
         let label = format_default_label(b"EASY PART", b"EASY PRT", pos + 1);
@@ -768,10 +804,10 @@ impl PartitionPlan {
         if index >= self.count {
             return Err("Phân vùng không tồn tại.");
         }
-        if self.partitions[index].start < self.boot_sectors {
+        if self.partitions[index].start < u64::from(self.boot_sectors) {
             return Err("Phân vùng nay chồng lên vùng khởi động. Hãy Xóa [D] và Tạo mới [N].");
         }
-        FatLayout::new(self.partitions[index].start, self.partitions[index].sectors)?;
+        fat_layout(self.partitions[index].start, self.partitions[index].sectors)?;
         self.partitions[index].part_type = 0x0c;
         self.partitions[index].needs_format = true;
         self.partitions[index].utf8_label_len = 0;
@@ -803,10 +839,10 @@ impl PartitionPlan {
                     return Err("Phân vùng đã chọn không hợp lệ.");
                 }
                 let p = &mut self.partitions[index];
-                if p.start < self.boot_sectors {
+                if p.start < u64::from(self.boot_sectors) {
                     return Err("Phân vùng chọn nằm trong vùng khởi động đầu đĩa.");
                 }
-                FatLayout::new(p.start, p.sectors)?;
+                fat_layout(p.start, p.sectors)?;
                 if !p.existing_fat32 {
                     p.needs_format = true;
                 }
@@ -839,11 +875,11 @@ impl PartitionPlan {
                 return Err("Các phân vùng bị chồng lấn nhau.");
             }
             if p.needs_format {
-                FatLayout::new(p.start, p.sectors)?;
+                fat_layout(p.start, p.sectors)?;
             }
             if self.uses_extended() && i >= 1 {
                 let prev_end = self.partitions[i - 1].end();
-                if p.start < prev_end.saturating_add(SECTORS_PER_MIB) {
+                if p.start < prev_end.saturating_add(u64::from(SECTORS_PER_MIB)) {
                     return Err("Thiếu khoảng EBR 1 MiB cho phân vùng mở rộng.");
                 }
             }
@@ -854,18 +890,18 @@ impl PartitionPlan {
     pub fn build_ebr(&self, index: usize) -> Sector {
         let mut ebr = [0u8; 512];
         let p = &self.partitions[index];
-        write_mbr_entry(&mut ebr, 446, 0, p.part_type, SECTORS_PER_MIB, p.sectors);
+        write_mbr_entry(&mut ebr, 446, 0, p.part_type, SECTORS_PER_MIB, p.sectors as u32);
         if index + 1 < self.count {
-            let ext_base = self.partitions[1].start - SECTORS_PER_MIB;
+            let ext_base = self.partitions[1].start - u64::from(SECTORS_PER_MIB);
             let next_p = &self.partitions[index + 1];
-            let next_ebr = next_p.start - SECTORS_PER_MIB;
+            let next_ebr = next_p.start - u64::from(SECTORS_PER_MIB);
             write_mbr_entry(
                 &mut ebr,
                 462,
                 0,
                 0x05,
-                next_ebr - ext_base,
-                SECTORS_PER_MIB + next_p.sectors,
+                (next_ebr - ext_base) as u32,
+                (u64::from(SECTORS_PER_MIB) + next_p.sectors) as u32,
             );
         }
         ebr[510..512].copy_from_slice(&[0x55, 0xaa]);
@@ -880,15 +916,15 @@ impl PartitionPlan {
         mbr[478..510].fill(0);
         if self.count >= 1 {
             let p0 = &self.partitions[0];
-            write_mbr_entry(&mut mbr, 478, 0, p0.part_type, p0.start, p0.sectors);
+            write_mbr_entry(&mut mbr, 478, 0, p0.part_type, p0.start as u32, p0.sectors as u32);
         }
         if self.uses_extended() {
-            let ext_base = self.partitions[1].start - SECTORS_PER_MIB;
+            let ext_base = self.partitions[1].start - u64::from(SECTORS_PER_MIB);
             let ext_end = self.partitions[self.count - 1].end();
-            write_mbr_entry(&mut mbr, 494, 0, 0x0f, ext_base, ext_end - ext_base);
+            write_mbr_entry(&mut mbr, 494, 0, 0x0f, ext_base as u32, (ext_end - ext_base) as u32);
         } else if self.count == 2 {
             let p1 = &self.partitions[1];
-            write_mbr_entry(&mut mbr, 494, 0, p1.part_type, p1.start, p1.sectors);
+            write_mbr_entry(&mut mbr, 494, 0, p1.part_type, p1.start as u32, p1.sectors as u32);
         }
         mbr[510..512].copy_from_slice(&[0x55, 0xaa]);
         mbr
@@ -1001,7 +1037,7 @@ impl Job {
         }
         for i in 0..plan.count {
             if plan.partitions[i].needs_format {
-                let layout = FatLayout::new(plan.partitions[i].start, plan.partitions[i].sectors)?;
+                let layout = fat_layout(plan.partitions[i].start, plan.partitions[i].sectors)?;
                 total += 32 + 2 * layout.fat_sectors as u64 + 2 * layout.cluster_sectors as u64 + 6;
             }
         }
@@ -1076,13 +1112,13 @@ impl Job {
 
     fn part_layout(&self, idx: usize) -> Result<(FatLayout, [u8; 11], u32), &'static str> {
         let p = &self.plan.partitions[idx];
-        let layout = FatLayout::new(p.start, p.sectors)?;
+        let layout = fat_layout(p.start, p.sectors)?;
         let vol_id = 0x4541_5350u32.wrapping_add(idx as u32);
         Ok((layout, p.label, vol_id))
     }
 
     pub fn step(&mut self, disk: &mut impl BlockDevice) -> Result<(), &'static str> {
-        if disk.sectors() != self.plan.disk_sectors as u64 {
+        if disk.sectors() != self.plan.disk_sectors {
             return Err("Dung lượng ổ đĩa đã thay đổi trong lúc ghi.");
         }
         let mut buffer = [0u8; 512];
@@ -1176,7 +1212,7 @@ impl Job {
                 }
                 Phase::WriteEbr(idx) => {
                     let ebr = self.plan.build_ebr(idx);
-                    let lba = (self.plan.partitions[idx].start - SECTORS_PER_MIB) as u64;
+                    let lba = self.plan.partitions[idx].start - u64::from(SECTORS_PER_MIB);
                     disk.write(lba, &ebr)?;
                     disk.flush()?;
                     if idx + 1 < self.plan.count {
@@ -1189,7 +1225,7 @@ impl Job {
                 }
                 Phase::WipeTail => {
                     buffer.fill(0);
-                    disk.write(self.plan.disk_sectors as u64 - 33 + c, &buffer)?;
+                    disk.write(self.plan.disk_sectors - 33 + c, &buffer)?;
                     self.cursor += 1;
                     if self.cursor == 33 {
                         disk.flush()?;
@@ -1239,7 +1275,7 @@ impl Job {
                 }
                 Phase::VerifyEbr(idx) => {
                     let expected = self.plan.build_ebr(idx);
-                    let lba = (self.plan.partitions[idx].start - SECTORS_PER_MIB) as u64;
+                    let lba = self.plan.partitions[idx].start - u64::from(SECTORS_PER_MIB);
                     disk.read(lba, &mut buffer)?;
                     if buffer != expected {
                         return Err("Bảng phân vùng mở rộng EBR đọc lại không khớp.");
@@ -1255,7 +1291,7 @@ impl Job {
                         let tail_ebr = (self.plan.partitions[self.plan.count - 1].end() as u64)
                             .div_ceil(SECTORS_PER_MIB as u64)
                             * SECTORS_PER_MIB as u64;
-                        if tail_ebr < self.plan.disk_sectors as u64 {
+                        if tail_ebr < self.plan.disk_sectors {
                             buffer.fill(0);
                             let _ = disk.write(tail_ebr, &buffer);
                         }

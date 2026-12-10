@@ -726,6 +726,21 @@ pub fn run_gui(boot_info: &'static mut BootInfo) -> ! {
             });
             need_cursor_redraw = false;
         }
+        // Chẩn đoán tràn stack GUI: cảnh báo MỘT LẦN ở khung hình đầu tiên
+        // canary đáy stack syscall bị đè, kèm vị trí chuột để định vị thao tác
+        // gây tràn — thay vì chỉ phát hiện muộn tại yêu cầu tắt/khởi động lại.
+        static STACK_WARNED: core::sync::atomic::AtomicBool =
+            core::sync::atomic::AtomicBool::new(false);
+        if !STACK_WARNED.load(core::sync::atomic::Ordering::Relaxed)
+            && !syscall::gui_stack_intact()
+        {
+            STACK_WARNED.store(true, core::sync::atomic::Ordering::Relaxed);
+            crate::serial_println!(
+                "[GUI] stack guard broken (mouse=({},{}))",
+                ps2.mouse_x,
+                ps2.mouse_y
+            );
+        }
         if let Some(action) = explorer.take_power_request() {
             assert!(syscall::gui_stack_intact(), "GUI stack overflow before power request");
             if let Err(message) = power::execute(action) {

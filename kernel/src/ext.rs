@@ -123,6 +123,13 @@ struct Core {
     /// cả hai (inode ext không lưu cha); stat() trực tiếp tra lại đây.
     name_cache: [(u32, u32, [u8; NAME_MAX]); MAX_LISTED],
     name_scan: usize,
+    /// Hai buffer block dùng chung cho duyệt thư mục/cây extent/gián tiếp.
+    /// Stack syscall của GUI chỉ 16 KiB — các mảng [u8; MAX_BLOCK] cục bộ ở
+    /// mỗi tầng đệ quy (extents_node × 5, htree_node × 3, for_each_entry...)
+    /// cộng dồn tràn stack ngay khi mở thư mục ext4 trên đĩa lớn.
+    /// `sel=false` → `blk_buf`, `sel=true` → `scratch_buf`.
+    blk_buf: [u8; MAX_BLOCK],
+    scratch_buf: [u8; MAX_BLOCK],
 }
 
 pub struct ExtFs {
@@ -212,6 +219,8 @@ impl ExtFs {
                 cached_desc: [0; 64],
                 name_cache: [(0, 0, [0; NAME_MAX]); MAX_LISTED],
                 name_scan: 0,
+                blk_buf: [0; MAX_BLOCK],
+                scratch_buf: [0; MAX_BLOCK],
             }),
             mounted: false,
         }
@@ -293,32 +302,35 @@ impl ExtFs {
         };
         let mut label = [0u8; 16];
         label.copy_from_slice(&sb[120..136]);
-        let mut core = Core {
-            disk: Some(disk),
-            part_lba: base,
-            block_size,
-            sectors_per_block: block_size / 512,
-            first_data_block,
-            blocks_per_group,
-            inodes_per_group,
-            inode_size,
-            group_count,
-            desc_size,
-            gdt_block: first_data_block + 1,
-            total_bytes: blocks_count * block_size,
-            free_bytes: free_blocks * block_size,
-            label,
-            cached_group: u32::MAX,
-            cached_desc: [0; 64],
-            name_cache: [(0, 0, [0; NAME_MAX]); MAX_LISTED],
-            name_scan: 0,
-        };
+        // Khởi tạo TRỰC TIẾP các trường trong self.core (mutation tại chỗ)
+        // thay vì dựng Core cục bộ ~11 KiB rồi move qua Mutex: struct Core
+        // chứa name_cache + 2 buffer 4 KiB — đặt cả struct trên stack syscall
+        // 16 KiB của GUI là tràn stack ngay khi mount.
+        let mut g = self.core.lock();
+        g.disk = Some(disk);
+        g.part_lba = base;
+        g.block_size = block_size;
+        g.sectors_per_block = block_size / 512;
+        g.first_data_block = first_data_block;
+        g.blocks_per_group = blocks_per_group;
+        g.inodes_per_group = inodes_per_group;
+        g.inode_size = inode_size;
+        g.group_count = group_count;
+        g.desc_size = desc_size;
+        g.gdt_block = first_data_block + 1;
+        g.total_bytes = blocks_count * block_size;
+        g.free_bytes = free_blocks * block_size;
+        g.label = label;
+        g.cached_group = u32::MAX;
+        g.cached_desc = [0; 64];
+        g.name_cache = [(0, 0, [0; NAME_MAX]); MAX_LISTED];
+        g.name_scan = 0;
         // Xác minh: thư mục gốc (inode 2) đọc được và là thư mục.
-        let (root_mode, _) = core.inode_head(ROOT_INO)?;
+        let (root_mode, _) = g.inode_head(ROOT_INO)?;
         if root_mode & 0o170000 != 0o040000 {
             return Err("EXT: thư mục gốc không hợp lệ.");
         }
-        self.core = Mutex::new(core);
+        drop(g);
         self.mounted = true;
         Ok(())
     }
@@ -327,6 +339,18 @@ impl ExtFs {
 // ============================================================================
 // ĐỌC BLOCK / GROUP DESCRIPTOR / INODE
 // ============================================================================
+
+/// Đọc `count` sector 512B vào `buf`. Hàm tự do (không mượn `self`) để nạp
+/// vào buffer của `Core` với split-borrow: `disk` và buffer là hai trường
+/// khác nhau của cùng struct.
+fn read_sectors(disk: &mut impl BlockDevice, lba: u64, count: u64, buf: &mut [u8]) -> Result<()> {
+    let mut s = [0u8; 512];
+    for i in 0..count {
+        disk.read(lba + i, &mut s)?;
+        buf[i as usize * 512..(i as usize + 1) * 512].copy_from_slice(&s);
+    }
+    Ok(())
+}
 
 impl Core {
     fn disk_mut(&mut self) -> Result<&mut Disk> {
@@ -338,20 +362,30 @@ impl Core {
         self.part_lba + block * self.sectors_per_block
     }
 
-    fn read_block(&mut self, block: u64, buf: &mut [u8]) -> Result<()> {
+    /// Nạp block vào một trong hai buffer dùng chung của `Core`
+    /// (`sel=false` → `blk_buf`, `sel=true` → `scratch_buf`).
+    /// Không cấp phát gì trên stack; buffer là trường nên split-borrow với
+    /// `disk` được hợp lệ.
+    fn load(&mut self, block: u64, sel: bool) -> Result<()> {
         let bs = self.block_size as usize;
-        if buf.len() < bs {
-            return Err("EXT: bộ đệm block quá nhỏ.");
-        }
-        let lba = self.block_lba(block);
+        let lba = self.part_lba + block * self.sectors_per_block;
         let spb = self.sectors_per_block;
         let disk = self.disk.as_mut().ok_or("EXT chưa gắn kết.")?;
-        let mut s = [0u8; 512];
-        for i in 0..spb {
-            disk.read(lba + i, &mut s)?;
-            buf[i as usize * 512..(i as usize + 1) * 512].copy_from_slice(&s);
+        let target: &mut [u8] = match sel {
+            false => &mut self.blk_buf[..bs],
+            true => &mut self.scratch_buf[..bs],
+        };
+        read_sectors(disk, lba, spb, target)
+    }
+
+    /// Đọc-only view của buffer dùng chung. Chỉ số hóa từng lần ngắn (mượn
+    /// kết thúc ở cuối biểu thức) — không giữ mượn qua lời gọi `&mut self`.
+    fn buf(&self, sel: bool) -> &[u8] {
+        if sel {
+            &self.scratch_buf
+        } else {
+            &self.blk_buf
         }
-        Ok(())
     }
 
     /// Group descriptor của một nhóm (đọc theo nhu cầu, cache 1 mục).
@@ -537,7 +571,7 @@ impl Core {
                 break;
             }
             let leaf = u32_at(it, at + 4) as u64 | ((u16_at(it, at + 8) as u64) << 32);
-            self.extents_node(leaf, pos, end_need, hits, &mut count, 5)?;
+            self.extents_node(leaf, pos, end_need, hits, &mut count, 5, false)?;
         }
         Ok(count)
     }
@@ -580,6 +614,7 @@ impl Core {
     /// (magic @0, entries @2, max @4, depth @6), mục ngay sau @12. (Trước đây
     /// dùng chìa offset của inode 40/42/46/52 nên mọi cây extent sâu ≥ 2 mức
     /// đọc ra rác: tệp/thư mục thành toàn 0 hoặc trỏ sai block.)
+    #[allow(clippy::too_many_arguments)]
     fn extents_node(
         &mut self,
         leaf: u64,
@@ -588,32 +623,46 @@ impl Core {
         hits: &mut [Option<ExtHit>; 16],
         count: &mut usize,
         depth_budget: usize,
+        sel: bool,
     ) -> Result<()> {
         if depth_budget == 0 {
             return Err("EXT: cây extent sâu quá giới hạn.");
         }
-        let mut child = [0u8; MAX_BLOCK];
-        self.read_block(leaf, &mut child)?;
-        if u16_at(&child, 0) != ET_HEADER_MAGIC {
-            return Err("EXT: node extent con hỏng.");
-        }
-        let c_entries = u16_at(&child, 2) as usize;
-        let c_depth = u16_at(&child, 6) as usize;
+        // Node nằm trong buffer dùng chung của Core (không [u8; 4096] trên
+        // stack); con nạp vào buffer KIA, cháu trở lên đè lại buffer của TA
+        // → nạp lại node hiện tại sau đệ quy nếu còn mục để duyệt tiếp.
+        self.load(leaf, sel)?;
+        let (c_entries, c_depth) = {
+            let b = self.buf(sel);
+            if u16_at(b, 0) != ET_HEADER_MAGIC {
+                return Err("EXT: node extent con hỏng.");
+            }
+            (u16_at(b, 2) as usize, u16_at(b, 6) as usize)
+        };
         if c_entries > (MAX_BLOCK - 12) / 12 {
             return Err("EXT: node extent hỏng (số mục).");
         }
-        for j in 0..c_entries {
+        let mut j = 0usize;
+        while j < c_entries {
             let a = 12 + j * 12;
-            let file_off = u32_at(&child, a) as u64 * self.block_size;
+            // Chép 12 byte mục ra local nhỏ: mượn buffer kết thúc ngay, không
+            // vắt qua lời gọi &mut self (đệ quy/đọc đĩa) bên dưới.
+            let mut ent = [0u8; 12];
+            ent.copy_from_slice(&self.buf(sel)[a..a + 12]);
+            let file_off = u32_at(&ent, 0) as u64 * self.block_size;
             if file_off >= end_need {
                 return Ok(());
             }
             if c_depth == 0 {
-                self.push_leaf_extent(&child, a, pos, end_need, hits, count)?;
+                self.push_leaf_extent(&ent, 0, pos, end_need, hits, count)?;
             } else {
-                let sub = u32_at(&child, a + 4) as u64 | ((u16_at(&child, a + 8) as u64) << 32);
-                self.extents_node(sub, pos, end_need, hits, count, depth_budget - 1)?;
+                let sub = u32_at(&ent, 4) as u64 | ((u16_at(&ent, 8) as u64) << 32);
+                self.extents_node(sub, pos, end_need, hits, count, depth_budget - 1, !sel)?;
+                if j + 1 < c_entries {
+                    self.load(leaf, sel)?;
+                }
             }
+            j += 1;
         }
         Ok(())
     }
@@ -663,12 +712,13 @@ impl Core {
                 continue;
             }
             let ptr_block = u32_at(it, ptr_at) as u64;
-            self.indirect_walk(ptr_block, range_off, bpp, depth, pos, end_need, hits, &mut count)?;
+            self.indirect_walk(ptr_block, range_off, bpp, depth, pos, end_need, hits, &mut count, false)?;
         }
         Ok(count)
     }
 
     /// Duyệt khối con trỏ: phần tử là block con (0 = lỗ thưa cả dải con).
+    #[allow(clippy::too_many_arguments)]
     fn indirect_walk(
         &mut self,
         block: u64,
@@ -679,6 +729,7 @@ impl Core {
         end_need: u64,
         hits: &mut [Option<ExtHit>; 16],
         count: &mut usize,
+        sel: bool,
     ) -> Result<()> {
         if block == 0 {
             let len = bpp.pow(depth) * self.block_size;
@@ -692,18 +743,23 @@ impl Core {
             }
             return Ok(());
         }
-        let mut child = [0u8; MAX_BLOCK];
-        self.read_block(block, &mut child)?;
+        // Khối con trỏ nằm trong buffer dùng chung của Core (sel); khối con
+        // nạp vào buffer KIA, cháu đè lại buffer của TA → nạp lại sau đệ quy.
+        self.load(block, sel)?;
         let sub_span = bpp.pow(depth - 1) * self.block_size;
-        for i in 0..bpp as usize {
+        let n = bpp as usize;
+        let mut i = 0usize;
+        while i < n {
             let file_off = range_off + i as u64 * sub_span;
             if file_off >= end_need {
                 return Ok(());
             }
             if file_off + sub_span <= pos {
+                i += 1;
                 continue;
             }
-            let b = u32_at(&child, i * 4) as u64;
+            // Đọc con trỏ ra local — mượn buffer kết thúc trước khi đệ quy.
+            let b = u32_at(self.buf(sel), i * 4) as u64;
             if depth == 1 {
                 if *count >= hits.len() {
                     return Err("EXT: tệp quá phân mảnh cho một lần đọc.");
@@ -711,8 +767,12 @@ impl Core {
                 hits[*count] = Some(ExtHit { file_off, len: sub_span, block: b });
                 *count += 1;
             } else {
-                self.indirect_walk(b, file_off, bpp, depth - 1, pos, end_need, hits, count)?;
+                self.indirect_walk(b, file_off, bpp, depth - 1, pos, end_need, hits, count, !sel)?;
+                if i + 1 < n {
+                    self.load(block, sel)?;
+                }
             }
+            i += 1;
         }
         Ok(())
     }
@@ -758,25 +818,28 @@ fn htree_leaves(
     count: &mut usize,
 ) -> Result<()> {
     let bs = core.block_size as usize;
-    let mut block0 = [0u8; MAX_BLOCK];
     let b0 = core.file_block_disk(it, 0)?;
     if b0 == 0 {
         return Err("EXT: thư mục htree thiếu block gốc.");
     }
-    core.read_block(b0, &mut block0)?;
-    let levels = block0[30] as usize;
+    // dx_root nằm trong blk_buf (sel=false); htree_node CHỈ nạp scratch_buf
+    // nên block gốc còn nguyên xuyên suốt vòng lặp dưới (không cần nạp lại).
+    core.load(b0, false)?;
+    let levels = core.buf(false)[30] as usize;
     if levels > 2 {
         return Err("EXT: htree sâu quá 3 cấp.");
     }
     // Con trỏ của dx_root: countlimit @32 (limit,count), entries từ @36.
-    let n = u16_at(&block0, 34) as usize;
-    let limit = u16_at(&block0, 32) as usize;
+    let (n, limit) = {
+        let b = core.buf(false);
+        (u16_at(b, 34) as usize, u16_at(b, 32) as usize)
+    };
     if n == 0 || n > limit || 36 + n * 8 > bs {
         return Err("EXT: cây htree hỏng (countlimit).");
     }
     for i in 0..n {
         // dx_entry dài 8 byte: block @0, hash @4 — mục thứ i tại 36 + i*8.
-        let child = u32_at(&block0, 36 + i * 8) as u64;
+        let child = u32_at(core.buf(false), 36 + i * 8) as u64;
         if child == 0 {
             // Block 0 là dx_root — mục trỏ về đây là bảng hỏng.
             return Err("EXT: cây htree hỏng (mục trỏ về block 0).");
@@ -810,17 +873,20 @@ fn htree_node(
     if disk_b == 0 {
         return Err("EXT: node htree nằm trên block thưa.");
     }
-    let mut node = [0u8; MAX_BLOCK];
-    core.read_block(disk_b, &mut node)?;
+    // Node htree nằm trong scratch_buf; node con CŨNG nạp vào scratch_buf
+    // (đè node cha) → nạp lại node hiện tại sau mỗi lần đệ quy nếu còn mục.
+    core.load(disk_b, true)?;
     // dx_node: fake dirent "." rec_len = block_size, countlimit @8, entries @12.
-    let n = u16_at(&node, 10) as usize;
-    let limit = u16_at(&node, 8) as usize;
+    let (n, limit) = {
+        let b = core.buf(true);
+        (u16_at(b, 10) as usize, u16_at(b, 8) as usize)
+    };
     if n > limit || 12 + n * 8 > bs {
         return Err("EXT: node htree hỏng.");
     }
     for i in 0..n {
         // dx_entry dài 8 byte từ @12: block @0, hash @4 — mục thứ i tại 12+i*8.
-        let child = u32_at(&node, 12 + i * 8) as u64;
+        let child = u32_at(core.buf(true), 12 + i * 8) as u64;
         if child == 0 {
             return Err("EXT: cây htree hỏng (mục trỏ về block 0).");
         }
@@ -831,6 +897,9 @@ fn htree_node(
             }
         } else {
             htree_node(core, it, child, dir_blocks, levels - 1, out, count)?;
+            if i + 1 < n {
+                core.load(disk_b, true)?;
+            }
         }
     }
     Ok(())
@@ -857,16 +926,16 @@ impl Core {
         }
         let mut listed = 0usize;
         // Thư mục htree: block 0 chỉ chứa . và .. — thật mục nằm ở các lá.
-        let mut block0 = [0u8; MAX_BLOCK];
         let b0 = self.file_block_disk(&it, 0)?;
         if b0 != 0 {
-            self.read_block(b0, &mut block0)?;
+            self.load(b0, false)?; // blk_buf
         }
         let indexed = dir_blocks > 1
             && (u32_at(&it, 32) & INDEX_FL != 0 || {
                 // ".." rec_len phủ hết block 0 = dấu hiệu dx_root (thư mục
-                // tuyến tính thì ".." có rec_len 12).
-                u16_at(&block0, 16) as usize == bs - 12
+                // tuyến tính thì ".." có rec_len 12). Block 0 thưa thì không
+                // phải dx_root (blk_buf còn giữ dữ liệu cũ — không được đọc).
+                b0 != 0 && u16_at(self.buf(false), 16) as usize == bs - 12
             });
         if flags & INDEX_FL != 0 || indexed {
             let mut leaves = [0u32; 128];
@@ -886,19 +955,21 @@ impl Core {
                     if lb == 0 {
                         continue; // lá thưa — bỏ qua
                     }
-                    let mut block = [0u8; MAX_BLOCK];
-                    self.read_block(lb, &mut block)?;
+                    self.load(lb, true)?; // scratch_buf
                     let mut listed_ref = listed;
-                    scan_dirent_block(&block, bs, 0, &mut |ino2, ftype, name| {
-                        if listed_ref >= MAX_LISTED {
-                            return Ok(()); // đủ trần — bỏ qua phần còn lại của block
-                        }
-                        if name == b"." || name == b".." {
-                            return Ok(());
-                        }
-                        listed_ref += 1;
-                        visit(ino2, ftype, name)
-                    })?;
+                    {
+                        let buf = &self.buf(true)[..bs];
+                        scan_dirent_block(buf, bs, 0, &mut |ino2, ftype, name| {
+                            if listed_ref >= MAX_LISTED {
+                                return Ok(()); // đủ trần — bỏ qua phần còn lại của block
+                            }
+                            if name == b"." || name == b".." {
+                                return Ok(());
+                            }
+                            listed_ref += 1;
+                            visit(ino2, ftype, name)
+                        })?;
+                    }
                     listed = listed_ref;
                 }
                 return Ok(());
@@ -918,19 +989,21 @@ impl Core {
             if db == 0 {
                 continue; // block thưa — không có mục nào
             }
-            let mut block = [0u8; MAX_BLOCK];
-            self.read_block(db, &mut block)?;
+            self.load(db, true)?; // scratch_buf
             let mut listed_ref = listed;
-            let ok = scan_dirent_block(&block, bs, 0, &mut |ino2, ftype, name| {
-                if listed_ref >= MAX_LISTED {
-                    return Ok(()); // đủ trần — bỏ qua phần còn lại của block
-                }
-                if name == b"." || name == b".." {
-                    return Ok(());
-                }
-                listed_ref += 1;
-                visit(ino2, ftype, name)
-            })?;
+            let ok = {
+                let buf = &self.buf(true)[..bs];
+                scan_dirent_block(buf, bs, 0, &mut |ino2, ftype, name| {
+                    if listed_ref >= MAX_LISTED {
+                        return Ok(()); // đủ trần — bỏ qua phần còn lại của block
+                    }
+                    if name == b"." || name == b".." {
+                        return Ok(());
+                    }
+                    listed_ref += 1;
+                    visit(ino2, ftype, name)
+                })?
+            };
             listed = listed_ref;
             if !ok {
                 break; // chuỗi kết thúc sớm (block cuối chưa dùng hết)

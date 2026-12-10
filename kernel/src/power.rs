@@ -1,4 +1,7 @@
-//! VM-tested ACPI S5 / reset, with an 8042 reset fallback. No general AML execution.
+//! ACPI S5 / reset with an 8042 reset fallback. No general AML execution.
+//! The firmware sequence runs with interrupts disabled and stays quiet for a
+//! bounded window after the S5 write, so a slow S5 transition on real hardware
+//! is not disturbed; if the firmware refuses, the GUI dialog reports E00x.
 use crate::acpi_power::{self, Controls};
 use bootloader_api::BootInfo;
 use spin::Mutex;
@@ -99,10 +102,22 @@ impl Tables<'_> {
                 continue;
             };
             let (mut controls, dsdt_address) = acpi_power::fadt(table)?;
-            if let Some((a, b)) = self
+            let sleep = self
                 .table(dsdt_address, b"DSDT")
                 .and_then(acpi_power::sleep_types)
-            {
+                .or_else(|| {
+                    // Some firmware keeps _S5_ in an SSDT instead of the DSDT.
+                    root[36..].chunks_exact(stride).find_map(|entry| {
+                        let address = if stride == 8 {
+                            acpi_power::u64_at(entry, 0)?
+                        } else {
+                            acpi_power::u32_at(entry, 0)? as u64
+                        };
+                        let ssdt = self.table(address, b"SSDT")?;
+                        acpi_power::aml_sleep_types(ssdt.get(36..)?)
+                    })
+                });
+            if let Some((a, b)) = sleep {
                 controls.sleep_a = a;
                 controls.sleep_b = b;
             } else {
@@ -136,11 +151,17 @@ pub fn init(boot: &BootInfo) {
 }
 
 fn settle() {
-    // Bounded I/O delay; never leave the GUI in an infinite loop if firmware refuses.
+    // Bounded I/O delay (~1 ms); never leave the GUI in an infinite loop if firmware refuses.
     for _ in 0..1_000 {
         unsafe {
             let _ = Port::<u8>::new(0x80).read();
         }
+    }
+}
+
+fn wait_ms(millis: usize) {
+    for _ in 0..millis {
+        settle();
     }
 }
 
@@ -159,50 +180,86 @@ pub fn execute(action: Action) -> Result<(), &'static str> {
             let Some(c) = config.filter(|c| c.pm1a != 0) else {
                 return Err("POWER E001: Không có ACPI S5 hợp lệ trên máy này.");
             };
-            unsafe {
-                if Port::<u16>::new(c.pm1a).read() & 1 == 0 && c.smi_port != 0 && c.acpi_enable != 0
-                {
-                    Port::<u8>::new(c.smi_port).write(c.acpi_enable);
-                    for _ in 0..100_000 {
-                        if Port::<u16>::new(c.pm1a).read() & 1 != 0 {
-                            break;
-                        }
-                        core::hint::spin_loop();
-                    }
-                    if Port::<u16>::new(c.pm1a).read() & 1 == 0 {
+            // The whole firmware sequence runs with interrupts disabled: timer,
+            // USB and NIC activity during the S5 transition can leave real
+            // firmware half-switched (screen frozen, power still on).
+            x86_64::instructions::interrupts::without_interrupts(|| unsafe {
+                if Port::<u16>::new(c.pm1a).read() & 1 == 0 {
+                    if c.smi_port == 0 || c.acpi_enable == 0 {
                         return Err("POWER E002: Firmware không bật được ACPI.");
                     }
+                    crate::crash_log::checkpoint(format_args!(
+                        "POWER Shutdown: ACPI enable via SMI {:#x}",
+                        c.smi_port
+                    ));
+                    Port::<u8>::new(c.smi_port).write(c.acpi_enable);
+                    // SMI latency on real boards is far above a bare spin loop;
+                    // poll ~100 ms through the I/O delay instead.
+                    let mut enabled = false;
+                    for _ in 0..100 {
+                        settle();
+                        if Port::<u16>::new(c.pm1a).read() & 1 != 0 {
+                            enabled = true;
+                            break;
+                        }
+                    }
+                    if !enabled {
+                        return Err("POWER E002: Firmware không bật được ACPI.");
+                    }
+                    settle();
                 }
                 let preserved = Port::<u16>::new(c.pm1a).read() & !((7 << 10) | (1 << 13));
-                crate::serial_println!("[POWER] S5 write pm1a={:#x} value={:#x}", c.pm1a, preserved | c.sleep_a | (1 << 13));
+                crate::serial_println!(
+                    "[POWER] S5 write pm1a={:#x} value={:#x}",
+                    c.pm1a,
+                    preserved | c.sleep_a | (1 << 13)
+                );
+                crate::crash_log::checkpoint(format_args!(
+                    "POWER Shutdown: S5 write pm1a={:#x} typ={:#x}",
+                    c.pm1a,
+                    c.sleep_a >> 10
+                ));
                 Port::<u16>::new(c.pm1a).write(preserved | c.sleep_a | (1 << 13));
                 if c.pm1b != 0 {
                     let preserved = Port::<u16>::new(c.pm1b).read() & !((7 << 10) | (1 << 13));
                     Port::<u16>::new(c.pm1b).write(preserved | c.sleep_b | (1 << 13));
                 }
-            }
-            settle();
-            Err("POWER E003: Firmware không thực hiện tắt máy.")
+                // Stay quiet: firmware cuts power here, typically well under a
+                // second. Only if it is still running after 3 s do we report E003.
+                wait_ms(3_000);
+                Err("POWER E003: Firmware không thực hiện tắt máy.")
+            })
         }
         Action::Restart => {
-            if let Some(c) = config.filter(|c| c.reset_port != 0) {
-                crate::serial_println!("[POWER] reset write port={:#x} value={:#x}", c.reset_port, c.reset_value);
-                unsafe {
-                    Port::<u8>::new(c.reset_port).write(c.reset_value);
-                }
-                settle();
-            }
-            crate::serial_println!("[POWER] 8042 reset: waiting for input buffer");
-            for _ in 0..100_000 {
-                if unsafe { Port::<u8>::new(0x64).read() } & 2 == 0 {
+            x86_64::instructions::interrupts::without_interrupts(|| {
+                if let Some(c) = config.filter(|c| c.reset_port != 0) {
+                    crate::serial_println!(
+                        "[POWER] reset write port={:#x} value={:#x}",
+                        c.reset_port,
+                        c.reset_value
+                    );
+                    crate::crash_log::checkpoint(format_args!(
+                        "POWER Restart: reset write port={:#x}",
+                        c.reset_port
+                    ));
                     unsafe {
-                        crate::serial_println!("[POWER] 8042 reset write");
-                        Port::<u8>::new(0x64).write(0xfe);
+                        Port::<u8>::new(c.reset_port).write(c.reset_value);
                     }
-                    settle();
-                    break;
+                    wait_ms(500);
                 }
-            }
+                crate::serial_println!("[POWER] 8042 reset: waiting for input buffer");
+                crate::crash_log::checkpoint(format_args!("POWER Restart: 8042 reset"));
+                for _ in 0..100_000 {
+                    if unsafe { Port::<u8>::new(0x64).read() } & 2 == 0 {
+                        unsafe {
+                            crate::serial_println!("[POWER] 8042 reset write");
+                            Port::<u8>::new(0x64).write(0xfe);
+                        }
+                        wait_ms(500);
+                        break;
+                    }
+                }
+            });
             Err("POWER E004: Firmware không thực hiện khởi động lại.")
         }
     }

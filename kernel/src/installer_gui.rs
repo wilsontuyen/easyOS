@@ -7,8 +7,8 @@ use crate::ahci::DiskSource;
 use crate::block::BlockDevice;
 use crate::canvas::GuiCanvas;
 use crate::install_disk::{
-    Job, PartitionPlan, Phase, RowKind, WipeTarget, DEFAULT_BOOT_SECTORS, MAX_ROWS,
-    MIN_FAT32_MIB, SECTORS_PER_MIB, wipe_mbr, wipe_whole_disk,
+    Job, PartitionPlan, Phase, RowKind, UserPartition, WipeTarget, DEFAULT_BOOT_SECTORS,
+    DISPLAY_LABEL_CAP, MAX_ROWS, MIN_FAT32_MIB, SECTORS_PER_MIB, wipe_mbr, wipe_whole_disk,
 };
 use crate::installer_lang::{self, confirm_phrase, ilt, ConfirmKind, InstallLang};
 use crate::log::{log_error, log_info};
@@ -20,6 +20,60 @@ static INSTALLER_IMAGE: Mutex<Option<&'static [u8]>> = Mutex::new(None);
 static SETUP_COMPLETED_HIDDEN: AtomicBool = AtomicBool::new(false);
 static LANGUAGE_PICKED: AtomicBool = AtomicBool::new(false);
 static mut SETUP_SINGLETON: DiskSetup = DiskSetup::empty();
+
+/// Bảng chỉ xem của đĩa GPT: phân vùng RAW của NAS Synology (thường type
+/// 0x07/0xFD) bọc md superblock 1.2 → LVM2 → volume Btrfs/EXT trước khi tới
+/// hệ tệp. Dò chuỗi đó (không có LVM thì quét bước 1 MiB) để hàng phân vùng
+/// hiển thị volume đúng vị trí/kích thước 64 bit kèm nhãn, thay vì
+/// "RAW PART". Chỉ đọc, không ghi.
+fn resolve_gpt_synology_volume(disk: &mut DiskSource, plan: &mut PartitionPlan) {
+    for idx in 0..plan.count {
+        let p = plan.partitions[idx];
+        // Chỉ dò phân vùng chưa nhận diện được ở offset 0 ("RAW PART"):
+        // FAT32/NTFS/EXT nhận diện trực tiếp đã có fs_name.
+        if !p.fs_name.is_empty() || p.existing_fat32 || p.needs_format {
+            continue;
+        }
+        let member = crate::partitions::Partition {
+            start: p.start,
+            sectors: p.sectors,
+            kind: p.part_type,
+        };
+        let Some(lv) = crate::drive_manager::md_lvm_btrfs(disk, member) else {
+            continue;
+        };
+        let mut utf8_label = [0u8; DISPLAY_LABEL_CAP];
+        let (fs_name, label_len) = match lv.kind {
+            0xfd => (
+                "BTRFS",
+                crate::btrfs::volume_label(disk, lv.start, &mut utf8_label).unwrap_or(0),
+            ),
+            _ => (
+                "EXT",
+                crate::ext::volume_label(disk, lv.start, &mut utf8_label).unwrap_or(0),
+            ),
+        };
+        serial_println!(
+            "[SETUP] GPT md/LVM volume: member_start={} start={} sectors={} {} label_len={}",
+            p.start,
+            lv.start,
+            lv.sectors,
+            fs_name,
+            label_len
+        );
+        plan.partitions[idx] = UserPartition {
+            start: lv.start,
+            sectors: lv.sectors,
+            part_type: lv.kind,
+            needs_format: false,
+            existing_fat32: false,
+            fs_name,
+            label: *b"           ",
+            utf8_label,
+            utf8_label_len: label_len as u8,
+        };
+    }
+}
 
 pub fn open_singleton() {
     unsafe {
@@ -249,8 +303,8 @@ enum Mode {
     SelectLanguage,
     Browse,
     CreateSize {
-        start: u32,
-        sectors: u32,
+        start: u64,
+        sectors: u64,
         max_mib: u32,
         replace_on_type: bool,
     },
@@ -368,7 +422,10 @@ impl DiskSetup {
         };
         let img_len = installer_image().map(|b| b.len());
         match PartitionPlan::read_from_disk(&mut disk, img_len) {
-            Ok(plan) => {
+            Ok(mut plan) => {
+                if plan.gpt_readonly {
+                    resolve_gpt_synology_volume(&mut disk, &mut plan);
+                }
                 self.plan = plan;
                 self.plan_error = None;
                 let mut rows = [RowKind::BootReserved {
@@ -1327,7 +1384,7 @@ impl DiskSetup {
             MenuAction::Delete => matches!(sel, Some(RowKind::Partition { .. })),
             MenuAction::Format => {
                 matches!(sel, Some(RowKind::Partition { index })
-                    if self.plan.partitions[index].start >= self.plan.boot_sectors)
+                    if self.plan.partitions[index].start >= u64::from(self.plan.boot_sectors))
             }
             MenuAction::Undo | MenuAction::Rescan => self.current_disk().is_some(),
             MenuAction::WipeMbr | MenuAction::WipeQuick | MenuAction::WipeAll => {
@@ -1339,7 +1396,7 @@ impl DiskSetup {
                     && (matches!(sel, Some(RowKind::Unallocated { start, sectors })
                         if self.plan.max_new_mib(start, sectors) >= MIN_FAT32_MIB)
                         || matches!(sel, Some(RowKind::Partition { index })
-                            if self.plan.partitions[index].start >= self.plan.boot_sectors))
+                            if self.plan.partitions[index].start >= u64::from(self.plan.boot_sectors)))
             }
         }
     }
@@ -1496,15 +1553,15 @@ impl DiskSetup {
             let usable_px = bar_w.saturating_sub(2);
             let min_seg = (usable_px / (row_count * 2).max(1)).clamp(4, 24) as u64;
             for i in 0..row_count {
-                let row_sectors = match rows[i] {
-                    RowKind::BootReserved { sectors, .. } => sectors,
+                let row_sectors: u64 = match rows[i] {
+                    RowKind::BootReserved { sectors, .. } => u64::from(sectors),
                     RowKind::Partition { index } => self.plan.partitions[index].sectors,
                     RowKind::Unallocated { sectors, .. } => sectors,
                 };
                 let seg_w = if i + 1 == row_count {
                     (bar_x + 1 + usable_px).saturating_sub(cur_px)
                 } else {
-                    ((row_sectors as u64 * usable_px as u64) / self.plan.disk_sectors as u64)
+                    ((row_sectors * usable_px as u64) / self.plan.disk_sectors)
                         .max(min_seg)
                         .min((bar_x + 1 + usable_px).saturating_sub(cur_px) as u64)
                         as usize
@@ -1516,7 +1573,7 @@ impl DiskSetup {
                     RowKind::BootReserved { .. } => (crate::theme::ACCENT_DEEP, ilt("Khởi động")),
                     RowKind::Partition { index } => {
                         let p = &self.plan.partitions[index];
-                        if p.start < self.plan.boot_sectors {
+                        if p.start < u64::from(self.plan.boot_sectors) {
                             (crate::theme::CRITICAL, ilt("Xung đột"))
                         } else if p.needs_format {
                             (crate::theme::ACCENT_MID, "FAT32*")
@@ -1669,7 +1726,7 @@ impl DiskSetup {
                         let _ = write!(line, "{} MiB", p.size_mib());
                         canvas.draw_text(tbl_x + tbl_w - 226, ry + 5, line.text(), fg, row_bg);
 
-                        let st = if p.start < self.plan.boot_sectors {
+                        let st = if p.start < u64::from(self.plan.boot_sectors) {
                             ilt("Cần Xóa [D]")
                         } else if p.needs_format {
                             ilt("Sẽ định dạng")
@@ -1690,7 +1747,7 @@ impl DiskSetup {
                         );
                         canvas.draw_text(tbl_x + tbl_w - 330, ry + 5, ilt("Trống"), sub_fg, row_bg);
                         line.len = 0;
-                        let _ = write!(line, "{} MiB", sectors / SECTORS_PER_MIB);
+                        let _ = write!(line, "{} MiB", sectors / u64::from(SECTORS_PER_MIB));
                         canvas.draw_text(tbl_x + tbl_w - 226, ry + 5, line.text(), fg, row_bg);
                         canvas.draw_text(tbl_x + tbl_w - 122, ry + 5, ilt("Sẵn sàng"), sub_fg, row_bg);
                     }
@@ -1710,7 +1767,7 @@ impl DiskSetup {
         );
         let can_fmt = matches!(
             sel,
-            Some(RowKind::Partition { index }) if self.plan.partitions[index].start >= self.plan.boot_sectors
+            Some(RowKind::Partition { index }) if self.plan.partitions[index].start >= u64::from(self.plan.boot_sectors)
         );
         let can_install = has_iso
             && !self.plan.gpt_readonly

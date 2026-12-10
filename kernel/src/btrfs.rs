@@ -3,8 +3,9 @@
 //! sys_chunk_array + tra(chunk tree) khi thiếu), B-tree (root/fs/chunk),
 //! readdir qua DIR_INDEX, đọc tệp qua EXTENT_DATA (inline/regular/prealloc,
 //! lỗ thưa = 0), subvolume qua root tree.
-//! Không hỗ trợ: ghi, nén zstd/lzo/zlib, RAID đa thiết bị, default-subvolume
-//! khác FS_TREE.
+//! Không hỗ trợ: ghi, đọc tệp đã nén (zlib/lzo/zstd — mount vẫn chấp nhận cờ
+//! superblock của Synology), RAID đa thiết bị/parity, default-subvolume khác
+//! FS_TREE.
 use crate::{
     ahci::DiskSource as Disk,
     block::BlockDevice,
@@ -106,6 +107,29 @@ pub fn crc32c(bytes: &[u8]) -> u32 {
 
 fn u16_at(b: &[u8], o: usize) -> u16 {
     u16::from_le_bytes(b[o..o + 2].try_into().unwrap())
+}
+
+struct LogBuf([u8; 160], usize);
+impl core::fmt::Write for LogBuf {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        let b = s.as_bytes();
+        let n = b.len().min(self.0.len() - self.1);
+        self.0[self.1..self.1 + n].copy_from_slice(&b[..n]);
+        self.1 += n;
+        Ok(())
+    }
+}
+/// Ghi log Btrfs vào Nhật ký hệ thống (xem được trong Easy OS trên máy thật);
+/// `warn` = log_error/log_warn, ngược lại log_info.
+fn log_line(warn: bool, args: core::fmt::Arguments<'_>) {
+    let mut buf = LogBuf([0; 160], 0);
+    let _ = core::fmt::Write::write_fmt(&mut buf, args);
+    let text = core::str::from_utf8(&buf.0[..buf.1]).unwrap_or("[BTRFS]");
+    if warn {
+        crate::log::log_error(text);
+    } else {
+        crate::log::log_info(text);
+    }
 }
 fn u32_at(b: &[u8], o: usize) -> u32 {
     u32::from_le_bytes(b[o..o + 4].try_into().unwrap())
@@ -210,7 +234,7 @@ pub fn probe(d: &mut impl BlockDevice, base: u64) -> bool {
     }
     let nodesize = u32_at(&sb, 148) as u64;
     u16_at(&sb, 196) == 0
-        && u64_at(&sb, 136) == 1
+        && u64_at(&sb, 136) > 0
         && u64_at(&sb, 112) > 0
         && nodesize.is_power_of_two()
         && (4096..=65536).contains(&nodesize)
@@ -271,6 +295,10 @@ impl Core {
                 offset: logical,
             },
         )?;
+        // seek dừng ở slot đầu có offset >= logical; nếu logical nằm GIỮA một
+        // chunk (offset < logical) thì chunk chứa nó là mục liền trước — lùi
+        // một mục trước khi duyệt tới, nếu không sẽ bỏ sót chính chunk cần tìm.
+        self.prev_item(&mut path, &mut node)?;
         loop {
             let Some((key, off, len)) = self.next_item(&mut path, &mut node)? else {
                 break;
@@ -281,7 +309,20 @@ impl Core {
             if len < 48 || logical < key.offset {
                 continue;
             }
+            let num_stripes = u16_at(&node, off + 44) as usize;
+            if num_stripes == 0 || len < 48 + num_stripes * 32 {
+                continue;
+            }
             if logical < key.offset + u64_at(&node, off) {
+                // DUP (mọi stripe cùng devid 1) đọc được từ đĩa này; chunk có
+                // stripe trên thiết bị khác → RAID nhiều đĩa, từ chối rõ ràng.
+                for s in 0..num_stripes {
+                    if u64_at(&node, off + 48 + s * 32) != 1 {
+                        return Err(
+                            "Btrfs: hệ tệp trải nhiều thiết bị (RAID0/5/6/10) chưa hỗ trợ.",
+                        );
+                    }
+                }
                 found = Some(Chunk {
                     logical: key.offset,
                     length: u64_at(&node, off),
@@ -460,10 +501,61 @@ impl Core {
         Ok(false)
     }
 
+    /// Mục liền trước vị trí hiện tại của path (path được đặt đứng trên mục
+    /// đó); None khi đã ở mục đầu tiên của cây. Đối xứng với `advance`:
+    /// leo lên tìm cấp có slot > 0, lùi một slot rồi đi xuống hết nhánh phải.
+    fn prev_item(&mut self, path: &mut Path, node: &mut [u8]) -> Result<Option<(Key, usize, usize)>> {
+        let (leaf, slot) = path.entries[0];
+        if slot > 0 {
+            path.entries[0].1 = slot - 1;
+            self.read_node(leaf, node)?;
+            let n = u32_at(node, 96) as usize;
+            if (slot - 1) as usize >= n {
+                return Ok(None);
+            }
+            return Ok(Some(leaf_item(node, (slot - 1) as usize)));
+        }
+        for level in 1..path.depth {
+            let (bytenr, slot) = path.entries[level];
+            if slot == 0 {
+                continue;
+            }
+            let mut inner = [0u8; MAX_NODES];
+            self.read_node(bytenr, &mut inner)?;
+            let prev = slot - 1;
+            path.entries[level].1 = prev;
+            let mut child = internal_child(&inner, prev as usize).1;
+            let mut l = level - 1;
+            while l > 0 {
+                self.read_node(child, &mut inner)?;
+                let n = u32_at(&inner, 96) as usize;
+                if n == 0 {
+                    return Err("Btrfs: node trong rỗng.");
+                }
+                path.entries[l] = (child, (n - 1) as u16);
+                child = internal_child(&inner, n - 1).1;
+                l -= 1;
+            }
+            self.read_node(child, node)?;
+            let n = u32_at(node, 96) as usize;
+            if n == 0 {
+                return Ok(None);
+            }
+            path.entries[0] = (child, (n - 1) as u16);
+            return Ok(Some(leaf_item(node, n - 1)));
+        }
+        Ok(None)
+    }
+
     // ---- Inode ------------------------------------------------------------
 
-    /// Thông tin inode: INODE_ITEM (size, mode, thời gian) + INODE_REF (cha).
-    fn inode_info(&mut self, tree: u64, objid: u64) -> Result<(u64, u32, u64, u64, u64, u64)> {
+    /// Thông tin inode: INODE_ITEM (size, mode, thời gian) + INODE_REF
+    /// (thư mục cha = k.offset, tên riêng của inode trong thư mục cha).
+    fn inode_info(
+        &mut self,
+        tree: u64,
+        objid: u64,
+    ) -> Result<(u64, u32, u64, u64, u64, u64, [u8; NAME_MAX], usize)> {
         let tree_root = self.tree_root(tree)?;
         let mut out = [0u8; 136];
         let got = self.find_item(
@@ -478,48 +570,82 @@ impl Core {
         if got.is_none() || got.unwrap() < 116 {
             return Err("Btrfs: inode không tồn tại hoặc hỏng.");
         }
-        let parent = if objid == ROOT_DIR_OBJECTID {
-            objid
-        } else {
-            let mut r = [0u8; 32];
-            if let Some(n) = self.find_item(
+        let mut parent = objid;
+        let mut name_bytes = [0u8; NAME_MAX];
+        let mut name_len = 0usize;
+        if objid != ROOT_DIR_OBJECTID {
+            // INODE_REF có offset = parent_dirid (không phải 0), nên không thể
+            // find_item khớp chính xác: seek từ offset 0 rồi duyệt tới mục
+            // INODE_REF đầu tiên của objectid này. Payload: index u64 tại
+            // 0..8, name_len u16 tại 8..10, tên UTF-8 từ 10 — lấy tên để
+            // stat() hiển thị đúng tên inode (đường dẫn thanh địa chỉ).
+            let mut node = [0u8; MAX_NODES];
+            let mut path = self.seek(
                 tree_root,
                 Key {
                     objectid: objid,
                     typ: KEY_INODE_REF,
                     offset: 0,
                 },
-                &mut r,
-            )? {
-                if n >= 8 {
-                    u64_at(&r, 0)
-                } else {
-                    objid
+            )?;
+            loop {
+                let Some((k, off, len)) = self.next_item(&mut path, &mut node)? else {
+                    break;
+                };
+                if k.objectid != objid {
+                    break;
                 }
-            } else {
-                objid
+                if k.typ != KEY_INODE_REF {
+                    continue;
+                }
+                parent = k.offset;
+                if len > 10 {
+                    let payload = &node[off..off + len];
+                    let raw_len = u16_at(payload, 8) as usize;
+                    if let Some(raw) = payload.get(10..10 + raw_len) {
+                        let mut end = raw.len().min(NAME_MAX);
+                        while end > 0 && raw[end - 1] & 0xc0 == 0x80 {
+                            end -= 1;
+                        }
+                        if let Ok(name) = core::str::from_utf8(&raw[..end]) {
+                            name_bytes[..name.len()].copy_from_slice(name.as_bytes());
+                            name_len = name.len();
+                        }
+                    }
+                }
+                break;
             }
-        };
+        }
         Ok((
-            u64_at(&out, 0),     // size
-            u32_at(&out, 28),    // mode
-            u64_at(&out, 88),    // atime sec
-            u64_at(&out, 100),   // mtime sec
-            u64_at(&out, 112),   // ctime sec
-            parent,              // thư mục cha
+            u64_at(&out, 0),  // size
+            u32_at(&out, 28), // mode
+            u64_at(&out, 88), // atime sec
+            u64_at(&out, 100), // mtime sec
+            u64_at(&out, 112), // ctime sec
+            parent,           // thư mục cha (INODE_REF.offset)
+            name_bytes,       // tên inode trong thư mục cha
+            name_len,
         ))
     }
 
     fn stat_internal(&mut self, tree: u64, objid: u64) -> Result<Stat> {
-        let (size, mode, atime, mtime, ctime, parent_dirid) = self.inode_info(tree, objid)?;
+        let (size, mode, atime, mtime, ctime, parent_dirid, name_bytes, name_len) =
+            self.inode_info(tree, objid)?;
         let is_dir = mode & 0o170000 == 0o040000;
         let parent = if (tree, objid) == (FS_TREE, ROOT_DIR_OBJECTID) {
             Inode::ROOT
         } else {
             encode(tree, parent_dirid)
         };
+        // Tên từ INODE_REF (readdir sẽ ghi đè bằng tên DIR_INDEX); trống nếu
+        // inode không có INODE_REF (gốc subvolume).
+        let name = if name_len > 0 {
+            Name::new(core::str::from_utf8(&name_bytes[..name_len]).unwrap_or(""))?
+        } else {
+            Name::EMPTY
+        };
         Ok(Stat {
-            name: Name::EMPTY,
+            name,
             is_dir,
             size: if is_dir { 0 } else { size },
             readonly: true,
@@ -586,14 +712,25 @@ impl BtrfsFs {
         let nodesize = u32_at(&sb, 148);
         let num_devices = u64_at(&sb, 136);
         let incompat = u64_at(&sb, 188);
-        if num_devices != 1 {
-            return Err("Btrfs: hệ tệp nhiều thiết bị (RAID) chưa hỗ trợ.");
+        // SHR/RAID 1 rút 1 ổ vẫn ghi num_devices > 1 nhưng dữ liệu nguyên vẹn
+        // trên thiết bị devid 1 — chấp nhận; chunk trải nhiều thiết bị bị chặn
+        // ở kiểm tra stripe khi dựng chunk map (dưới đây và trong map_logical).
+        if num_devices == 0 {
+            return Err("Btrfs: superblock không hợp lệ (num_devices = 0).");
         }
         if nodesize == 0 || nodesize > MAX_NODES as u32 || !nodesize.is_power_of_two() {
             return Err("Btrfs: nodesize ngoài 1-16 KiB chưa hỗ trợ.");
         }
-        if incompat & (INCOMPAT_COMPRESS_LZO | INCOMPAT_COMPRESS_ZSTD | INCOMPAT_RAID56) != 0 {
-            return Err("Btrfs: volume dùng nén LZO/ZSTD hoặc RAID56 chưa hỗ trợ.");
+        // Synology DSM bật sẵn cờ nén LZO/ZSTD trên superblock dù phần lớn tệp
+        // không nén (compression == 0 từng extent): chỉ cờ này không phải lý do
+        // từ chối mount. Tệp nén cụ thể vẫn bị chặn an toàn trong read_at.
+        if incompat & (INCOMPAT_COMPRESS_LZO | INCOMPAT_COMPRESS_ZSTD) != 0 {
+            crate::serial_println!(
+                "[BTRFS] volume bật cờ nén LZO/ZSTD: mount chỉ-đọc, tệp nén sẽ bị từ chối khi đọc."
+            );
+        }
+        if incompat & INCOMPAT_RAID56 != 0 {
+            return Err("Btrfs: volume dùng parity RAID56 chưa hỗ trợ.");
         }
         let root_bytenr = u64_at(&sb, 80);
         let chunk_root_bytenr = u64_at(&sb, 88);
@@ -628,16 +765,41 @@ impl BtrfsFs {
         while at + 17 <= end {
             let key = Key::at(&sb, at);
             at += 17;
+            // Vùng đệm 0 cuối sys_chunk_array (DSM ghi array_size trùm cả
+            // phần đệm): dừng êm thay vì báo mục lạ.
+            if key.objectid == 0 && key.typ == 0 && key.offset == 0 {
+                break;
+            }
             let item_len = match key.typ {
                 KEY_CHUNK_ITEM => {
                     if at + 48 > end {
                         return Err("Btrfs: sys_chunk_array hỏng.");
                     }
                     let num_stripes = u16_at(&sb, at + 44) as usize;
+                    if num_stripes == 0 || num_stripes > 16 {
+                        // Lệch chuẩn (btrfs_chunk chỉ hợp lý tới vài stripe
+                        // DUP/RAID1) → array hỏng, không đọc gần đúng.
+                        log_line(
+                            true,
+                            format_args!(
+                                "[BTRFS] sys_chunk_array: num_stripes={} lạ tại at={} end={}.",
+                                num_stripes, at, end
+                            ),
+                        );
+                        return Err("Btrfs: sys_chunk_array hỏng.");
+                    }
                     if key.objectid == FIRST_CHUNK_TREE_OBJECTID
-                        && num_stripes >= 1
                         && at + 48 + num_stripes * 32 <= end
                     {
+                        // DUP (2 stripe cùng devid 1) được phép; stripe trên
+                        // thiết bị khác (RAID0/1/5/6/10 thật) → từ chối.
+                        for s in 0..num_stripes {
+                            if u64_at(&sb, at + 48 + s * 32) != 1 {
+                                return Err(
+                                    "Btrfs: hệ tệp trải nhiều thiết bị (RAID0/5/6/10) chưa hỗ trợ.",
+                                );
+                            }
+                        }
                         core.push_chunk(Chunk {
                             logical: key.offset,
                             length: u64_at(&sb, at),
@@ -647,7 +809,31 @@ impl BtrfsFs {
                     48 + num_stripes * 32
                 }
                 KEY_DEV_ITEM => 98,
-                _ => return Err("Btrfs: sys_chunk_array có mục lạ."),
+                _ => {
+                    // Mục không nhận ra: log đủ ngữ cảnh để chẩn đoán trên
+                    // Nhật ký hệ thống (superblock Synology thật có thể có
+                    // loại mục ngoài CHUNK_ITEM/DEV_ITEM).
+                    log_line(
+                        true,
+                        format_args!(
+                            "[BTRFS] sys_chunk_array mục lạ: at={} end={} key=({}, type={}, offset={}).",
+                            at - 17,
+                            end,
+                            key.objectid,
+                            key.typ,
+                            key.offset
+                        ),
+                    );
+                    crate::serial_println!(
+                        "[BTRFS] sys_chunk_array mục lạ: at={} end={} key=({}, type={}, offset={}).",
+                        at - 17,
+                        end,
+                        key.objectid,
+                        key.typ,
+                        key.offset
+                    );
+                    return Err("Btrfs: sys_chunk_array có mục lạ.");
+                }
             };
             at += item_len;
         }
@@ -746,7 +932,9 @@ impl FileSystem for BtrfsFs {
             }
             listed += 1;
             if listed > MAX_LISTED {
-                return Err("Thư mục Btrfs có quá 64 mục (giới hạn danh sách hiện nay).");
+                // Giới hạn 64 mục của VFS: dừng êm (như thư mục lớn NTFS/ext),
+                // không báo lỗi vì nội dung còn lại vẫn nguyên vẹn trên đĩa.
+                break;
             }
             let loc = Key::at(payload, 0);
             // Subvolume: location trỏ ROOT_ITEM → cây con, inode gốc 256.
@@ -787,7 +975,7 @@ impl FileSystem for BtrfsFs {
         }
         let mut guard = self.core.lock();
         let tree_root = guard.tree_root(tree)?;
-        let (size, mode, _, _, _, _) = guard.inode_info(tree, objid)?;
+        let (size, mode, _, _, _, _, _, _) = guard.inode_info(tree, objid)?;
         if mode & 0o170000 == 0o040000 {
             return Err("Không thể đọc thư mục như tệp.");
         }

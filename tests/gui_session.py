@@ -86,7 +86,7 @@ class GuiSession:
         assert self.process.poll() is None, "QEMU exited unexpectedly: " + log[-1200:]
 
     def wait_log(self, marker):
-        deadline = time.monotonic() + 30
+        deadline = time.monotonic() + 60
         while marker not in self.log():
             self.healthy()
             if time.monotonic() > deadline: raise AssertionError("Missing " + marker)

@@ -93,7 +93,11 @@ pub fn sleep_types(dsdt: &[u8]) -> Option<(u16, u16)> {
     if dsdt.get(..4)? != b"DSDT" || !checksum(dsdt) {
         return None;
     }
-    let aml = dsdt.get(36..)?;
+    aml_sleep_types(dsdt.get(36..)?)
+}
+
+/// Scan raw AML for a literal Name(_S5_, Package(...)); shared by DSDT and SSDT.
+pub fn aml_sleep_types(aml: &[u8]) -> Option<(u16, u16)> {
     for i in 1..aml.len().saturating_sub(5) {
         if aml.get(i..i + 4) != Some(&b"_S5_"[..]) {
             continue;
@@ -159,6 +163,13 @@ mod tests {
             assert_eq!(sleep_types(&dsdt), None);
         }
     }
+    #[test]
+    fn ssdt_body_sleep_package() {
+        let body = &b"\x08\\_S5_\x12\x06\x04\x0A\x05\x00\x00"[..];
+        assert_eq!(aml_sleep_types(body), Some((5 << 10, 0)));
+        assert_eq!(aml_sleep_types(&body[..body.len() - 1]), None);
+    }
+
     #[test]
     fn rejects_non_names_and_invalid_sleep_type() {
         for body in [
