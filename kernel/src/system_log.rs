@@ -64,6 +64,10 @@ impl SystemLog {
             KeyEvent::Char('i') | KeyEvent::Char('I') => self.set_filter(Some(LogLevel::Info)),
             KeyEvent::Char('w') | KeyEvent::Char('W') => self.set_filter(Some(LogLevel::Warn)),
             KeyEvent::Char('e') | KeyEvent::Char('E') => self.set_filter(Some(LogLevel::Error)),
+            KeyEvent::Char('x') | KeyEvent::Char('X') => {
+                // Export log to FAT32 USB
+                let _ = crate::log::export_log_to_any_fat32();
+            }
             KeyEvent::Home | KeyEvent::CtrlHome => { self.follow = false; self.offset = 0; }
             KeyEvent::End | KeyEvent::CtrlEnd => self.follow = true,
             KeyEvent::Up | KeyEvent::PageUp => {

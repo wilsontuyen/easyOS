@@ -2476,10 +2476,10 @@ impl DiskSetup {
     fn render_scan_status(&self, canvas: &mut GuiCanvas, x: usize, y: usize, w: usize, h: usize) {
         let white = crate::theme::WHITE;
         if self.scanning {
-            if let crate::drive_manager::ScanState::Scanning { disk, total } =
+            if let crate::drive_manager::ScanState::Scanning { disk, total, part_done, part_total } =
                 crate::drive_manager::scan_state()
             {
-                let bw = 420.min(w.saturating_sub(40));
+                let bw = 460.min(w.saturating_sub(40));
                 // Lớp phủ gọn đúng MỘT dòng chữ (cao 36px = font 16 + viền 10):
                 // chỉ dòng tiến độ giữa thẻ, không tiêu đề, không dòng phụ.
                 let bh = crate::text::FONT_HEIGHT + 20;
@@ -2487,10 +2487,15 @@ impl DiskSetup {
                 let by = y + (h.saturating_sub(bh)) / 2;
                 canvas.draw_flat_card(bx, by, bw, bh, white, crate::theme::ACCENT);
                 let mut line = Line::new();
+                let pct = if part_total > 0 { (part_done * 100) / part_total } else { 0 };
                 // Dòng có số động dùng tr_write (bảng ngôn ngữ hệ thống —
                 // installer đặt cùng ngôn ngữ khi chọn); ilt_write chỉ nhận
                 // chuỗi tĩnh.
-                let _ = crate::tr_write!(line, "Đang quét ổ {}/{}... Vui lòng đợi!", disk, total);
+                let _ = crate::tr_write!(
+                    line,
+                    "Đang quét ổ {}/{}... {}% Vui lòng đợi!",
+                    disk, total, pct
+                );
                 let tw = GuiCanvas::text_width(line.text());
                 let ty = by + bh.saturating_sub(crate::text::FONT_HEIGHT) / 2;
                 canvas.draw_text(

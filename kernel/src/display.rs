@@ -747,6 +747,16 @@ fn set_mode_vmware(
 }
 
 pub fn set_mode(canvas: &mut GuiCanvas, width: usize, height: usize) -> Result<(), &'static str> {
+    let result = set_mode_inner(canvas, width, height);
+    if result.is_ok() {
+        // stride/width/height (và có thể cả base) đã đổi: cập nhật đường khẩn
+        // để màn hình lỗi không tính địa chỉ dòng theo thông số cũ.
+        sync_emergency_screen(canvas);
+    }
+    result
+}
+
+fn set_mode_inner(canvas: &mut GuiCanvas, width: usize, height: usize) -> Result<(), &'static str> {
     if width % 8 != 0 {
         return Err("Chiều rộng phải chia hết cho 8.");
     }
@@ -854,32 +864,57 @@ use spin::Mutex as EmergencyMutex;
 
 struct EmergencyFb {
     base: u64,
+    /// Số PIXEL mỗi dòng (đơn vị `FrameBufferInfo::stride` của bootloader_api),
+    /// KHÔNG phải byte và có thể lớn hơn `width` khi phần cứng đệm dòng.
     stride: usize,
     width: usize,
     height: usize,
     bpp: usize,
+    /// Số byte tối đa được phép ghi từ `base` (chặn ghi tràn framebuffer).
+    byte_len: usize,
     bgr: bool,
 }
 
 static EMERGENCY_FB: EmergencyMutex<Option<EmergencyFb>> = EmergencyMutex::new(None);
 
-/// Ghi chú framebuffer cho đường khẩn — gọi một lần sau khi canvas dựng xong.
+/// Ghi chú framebuffer cho đường khẩn — gọi sau khi canvas dựng xong và LẠI sau
+/// mỗi lần đổi độ phân giải (stride/width/height thay đổi theo chế độ mới).
 pub fn arm_emergency_screen(base: *const u8, info: FrameBufferInfo) {
     *EMERGENCY_FB.lock() = Some(EmergencyFb {
         base: base as u64,
-        stride: info.stride,
+        stride: info.stride.max(info.width),
         width: info.width,
         height: info.height,
         bpp: info.bytes_per_pixel,
+        byte_len: info.byte_len,
         bgr: matches!(info.pixel_format, bootloader_api::info::PixelFormat::Bgr),
     });
 }
 
-fn emergency_pixel(fb: &EmergencyFb, x: usize, y: usize, r: u8, g: u8, b: u8) {
+/// Đồng bộ lại đường khẩn với canvas hiện hành (sau `set_mode`).
+pub fn sync_emergency_screen(canvas: &GuiCanvas) {
+    let mut info = canvas.info;
+    info.byte_len = info.byte_len.min(canvas.vram.len());
+    arm_emergency_screen(canvas.vram.as_ptr(), info);
+}
+
+/// Offset byte của pixel (x, y): `(y * stride + x) * bpp`, stride tính bằng
+/// pixel. Trả `None` nếu ngoài biên hoặc tràn số hoặc vượt `byte_len`.
+fn emergency_offset(fb: &EmergencyFb, x: usize, y: usize) -> Option<usize> {
     if x >= fb.width || y >= fb.height || fb.bpp < 3 {
-        return;
+        return None;
     }
-    let offset = (y * fb.stride + x) * fb.bpp;
+    let offset = y
+        .checked_mul(fb.stride)?
+        .checked_add(x)?
+        .checked_mul(fb.bpp)?;
+    (offset.checked_add(fb.bpp)? <= fb.byte_len).then_some(offset)
+}
+
+fn emergency_pixel(fb: &EmergencyFb, x: usize, y: usize, r: u8, g: u8, b: u8) {
+    let Some(offset) = emergency_offset(fb, x, y) else {
+        return;
+    };
     let ptr = (fb.base + offset as u64) as *mut u8;
     unsafe {
         if fb.bgr {
@@ -897,32 +932,37 @@ fn emergency_pixel(fb: &EmergencyFb, x: usize, y: usize, r: u8, g: u8, b: u8) {
     }
 }
 
-/// Vẽ tối đa 4 dòng thông báo khẩn (font 8x14) trong khung tối góc trái trên.
+/// Vẽ tối đa 4 dòng thông báo khẩn trong khung tối góc trái trên. Dùng đúng
+/// kích thước glyph của font UI (`FONT_WIDTH` x `FONT_HEIGHT`, mỗi glyph là
+/// `FONT_WIDTH * FONT_HEIGHT` byte cường độ, hàng liên tiếp) và `stride` thật.
 pub fn emergency_screen(lines: [&str; 4]) {
     let Some(fb) = EMERGENCY_FB.try_lock() else { return };
     let Some(fb) = fb.as_ref() else { return };
+    let cw = crate::text::FONT_WIDTH;
+    let ch = crate::text::FONT_HEIGHT;
     // Khung nền tối phủ vùng chữ + viền.
-    let band_h = 14 * lines.len() + 24;
+    let band_h = ch * lines.len() + 24;
+    let band_w = fb.width.min(96 * cw + 48);
     for y in 0..band_h.min(fb.height) {
-        for x in 0..(fb.width.min(96 * 8)) {
-            let border = y < 2 || y + 3 >= band_h || x < 2 || x + 3 >= fb.width.min(96 * 8);
+        for x in 0..band_w {
+            let border = y < 2 || y + 3 >= band_h || x < 2 || x + 3 >= band_w;
             let (r, g, b) = if border { (0xE8, 0x8A, 0x3A) } else { (0x14, 0x12, 0x18) };
             emergency_pixel(fb, x, y, r, g, b);
         }
     }
+    let max_cols = band_w.saturating_sub(48) / cw;
     for (row, line) in lines.iter().enumerate() {
-        let chars = line.as_bytes();
-        let max_cols = (fb.width.saturating_sub(48)) / 8;
-        for (col, byte) in chars.iter().take(max_cols).enumerate() {
-            let glyph = crate::text::glyph_or_fallback(*byte as char);
-            // 112 byte = 14 hàng x 8 cột cường độ (đậm nhạt), giống canvas.draw_text.
-            for (glyph_row, pixels) in glyph.chunks_exact(8).enumerate() {
+        // `cells` gộp ký tự + dấu thành một ô, đúng như canvas.draw_text.
+        for (col, c) in crate::text::cells(line).take(max_cols).enumerate() {
+            let glyph = crate::text::font_glyph(c).or_else(|| crate::text::font_glyph('?'));
+            let Some(glyph) = glyph else { continue };
+            for (glyph_row, pixels) in glyph.chunks_exact(cw).enumerate() {
                 for (bit, &intensity) in pixels.iter().enumerate() {
                     if intensity > 0 {
                         emergency_pixel(
                             fb,
-                            24 + col * 8 + bit,
-                            12 + row * 14 + glyph_row,
+                            24 + col * cw + bit,
+                            12 + row * ch + glyph_row,
                             0xF2,
                             0xF2,
                             0xF2,

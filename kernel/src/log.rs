@@ -255,3 +255,141 @@ pub fn test_live_update() {
         serial_println!("[LOG TEST] Live event appended");
     }
 }
+
+/// Helper struct để format string không dùng format! macro (no_std).
+struct LogBuf([u8; 256], usize);
+impl core::fmt::Write for LogBuf {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        let b = s.as_bytes();
+        let n = b.len().min(self.0.len() - self.1);
+        self.0[self.1..self.1 + n].copy_from_slice(&b[..n]);
+        self.1 += n;
+        Ok(())
+    }
+}
+
+/// Xuất toàn bộ nhật ký ra file trên ổ FAT32 (dùng cho debug trên máy thật).
+/// `disk` phải là ổ FAT32 đã mount. Tạo file `EASYOS_LOG_YYYYMMDD_HHMMSS.TXT`.
+pub fn export_log_to_file(disk: &mut crate::ahci::DiskSource, part_start: u64) -> Result<(), &'static str> {
+    use crate::fat32::Volume;
+
+    // Mount FAT32 volume
+    let mut vol = Volume::mount(disk, part_start, 0)
+        .map_err(|_| "Không mount được phân vùng FAT32")?;
+
+    // Tạo tên file với timestamp
+    let dt = crate::rtc::now();
+    let mut filename_buf = LogBuf([0; 256], 0);
+    let _ = core::fmt::Write::write_fmt(&mut filename_buf, format_args!(
+        "EASYOS_LOG_{:04}{:02}{:02}_{:02}{:02}{:02}.TXT",
+        dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second
+    ));
+    let filename = core::str::from_utf8(&filename_buf.0[..filename_buf.1]).unwrap_or("EASYOS_LOG.TXT");
+
+    // Tạo file trong thư mục gốc (cluster = vol.root)
+    let mut entry = vol.create(disk, vol.root, filename, false)
+        .map_err(|_| "Không tạo được file log")?;
+
+    // Ghi header
+    let header = "=== EASY OS SYSTEM LOG EXPORT ===\r\n";
+    vol.write_file(disk, &mut entry, header.as_bytes())
+        .map_err(|_| "Ghi header thất bại")?;
+
+    // Ghi từng entry
+    let logger = crate::log::LOGGER.lock();
+    let mut offset = header.len() as u64;
+
+    for i in 0..logger.count {
+        let idx = (logger.head + i) % crate::log::LOG_CAPACITY;
+        let e = logger.entries[idx];
+        let msg = core::str::from_utf8(&e.msg[..e.msg_len]).unwrap_or("<invalid utf8>");
+        let t = e.timestamp;
+        let mut line_buf = LogBuf([0; 256], 0);
+        let _ = core::fmt::Write::write_fmt(&mut line_buf, format_args!(
+            "[{:04}-{:02}-{:02} {:02}:{:02}:{:02}] [#{}] {}: {}\r\n",
+            t.year, t.month, t.day, t.hour, t.minute, t.second,
+            e.seq, e.level.as_str(), msg
+        ));
+        let line = core::str::from_utf8(&line_buf.0[..line_buf.1]).unwrap_or("");
+        vol.write_file(disk, &mut entry, line.as_bytes())
+            .map_err(|_| "Ghi entry thất bại")?;
+    }
+
+    // Ghi footer
+    let footer = "=== END LOG EXPORT ===\r\n";
+    vol.write_file(disk, &mut entry, footer.as_bytes())
+        .map_err(|_| "Ghi footer thất bại")?;
+
+    crate::serial_println!("[LOG] Exported {} entries to {}", logger.count, filename);
+    Ok(())
+}
+
+/// Tự động tìm ổ FAT32 (Easy OS hoặc bất kỳ ổ FAT32 nào) và xuất log ra đó.
+/// Dùng khi người dùng nhấn [X] trong System Log viewer.
+pub fn export_log_to_any_fat32() -> Result<(), &'static str> {
+    // Lấy danh sách ổ đã quét từ DriveManager
+    use crate::drive_manager::{scan_drives_snapshot, DriveFs};
+    use crate::ahci::DiskSource;
+    use crate::fat32::Volume;
+
+    const DRIVE_CACHE_LEN: usize = 64;
+    let mut drives = [const { None }; DRIVE_CACHE_LEN];
+    let count = scan_drives_snapshot(&mut drives);
+
+    // Tìm ổ FAT32 đầu tiên
+    for i in 0..count.min(DRIVE_CACHE_LEN) {
+        if let Some(mut drive) = drives[i] {
+            if drive.fs == crate::drive_manager::DriveFs::Fat32 {
+                // Mount FAT32 volume
+                let mut vol = Volume::mount(&mut drive.disk, drive.partition.start, drive.partition.sectors)
+                    .map_err(|_| "Không mount được phân vùng FAT32")?;
+
+                // Tạo tên file với timestamp
+                let dt = crate::rtc::now();
+                let mut filename_buf = crate::log::LogBuf([0; 256], 0);
+                let _ = core::fmt::Write::write_fmt(&mut filename_buf, format_args!(
+                    "EASYOS_LOG_{:04}{:02}{:02}_{:02}{:02}{:02}.TXT",
+                    dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second
+                ));
+                let filename = core::str::from_utf8(&filename_buf.0[..filename_buf.1]).unwrap_or("EASYOS_LOG.TXT");
+
+                // Tạo file trong thư mục gốc
+                let mut entry = vol.create(&mut drive.disk, vol.root, filename, false)
+                    .map_err(|_| "Không tạo được file log")?;
+
+                // Ghi header
+                let header = "=== EASY OS SYSTEM LOG EXPORT ===\r\n";
+                vol.write_file(&mut drive.disk, &mut entry, header.as_bytes())
+                    .map_err(|_| "Ghi header thất bại")?;
+
+                // Ghi từng entry
+                let logger = crate::log::LOGGER.lock();
+
+                for i in 0..logger.count {
+                    let idx = (logger.head + i) % crate::log::LOG_CAPACITY;
+                    let e = logger.entries[idx];
+                    let msg = core::str::from_utf8(&e.msg[..e.msg_len]).unwrap_or("<invalid utf8>");
+                    let t = e.timestamp;
+                    let mut line_buf = crate::log::LogBuf([0; 256], 0);
+                    let _ = core::fmt::Write::write_fmt(&mut line_buf, format_args!(
+                        "[{:04}-{:02}-{:02} {:02}:{:02}:{:02}] [#{}] {}: {}\r\n",
+                        t.year, t.month, t.day, t.hour, t.minute, t.second,
+                        e.seq, e.level.as_str(), msg
+                    ));
+                    let line = core::str::from_utf8(&line_buf.0[..line_buf.1]).unwrap_or("");
+                    vol.write_file(&mut drive.disk, &mut entry, line.as_bytes())
+                        .map_err(|_| "Ghi entry thất bại")?;
+                }
+
+                // Ghi footer
+                let footer = "=== END LOG EXPORT ===\r\n";
+                vol.write_file(&mut drive.disk, &mut entry, footer.as_bytes())
+                    .map_err(|_| "Ghi footer thất bại")?;
+
+                crate::serial_println!("[LOG] Exported {} entries to {} on drive {}", logger.count, filename, drive.code.text());
+                return Ok(());
+            }
+        }
+    }
+    Err("Không tìm thấy ổ FAT32 để xuất log")
+}
