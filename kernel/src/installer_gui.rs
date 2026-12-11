@@ -78,6 +78,9 @@ fn resolve_gpt_synology_volume(disk: &mut DiskSource, plan: &mut PartitionPlan) 
 pub fn open_singleton() {
     unsafe {
         let setup = &mut *core::ptr::addr_of_mut!(SETUP_SINGLETON);
+        // Đóng rồi mở lại Setup coi như bắt đầu lại từ đầu: bảng chọn ngôn ngữ
+        // LUÔN hiện lại sau khi quét xong (poll_scan đọc cờ này).
+        LANGUAGE_PICKED.store(false, Ordering::Relaxed);
         setup.selected_disk = 0;
         setup.selected_row = 0;
         setup.backup_plan = None;
@@ -85,13 +88,33 @@ pub fn open_singleton() {
         setup.job = None;
         setup.menu = None;
         setup.menu_hover = None;
-        // Luôn mở bằng bảng chọn ngôn ngữ: đóng rồi mở lại Setup coi như bắt đầu
-        // lại từ đầu. Mặc định tiếng Việt: Enter hay Esc đều vào với tiếng Việt,
-        // muốn tiếng Anh phải bấm nút 2 hoặc phím E/2.
-        setup.mode = Mode::SelectLanguage;
         setup.hover_lang = None;
         // Lựa chọn mặc định trên bảng: Tiếng Việt (Enter/Esc đều vào tiếng Việt).
         setup.lang_sel = true;
+        // Quét ổ dùng CHUNG với Explorer (một lõi trong drive_manager). Khi
+        // ĐANG quét: bảng chọn ngôn ngữ TẮT, chỉ có lớp phủ "Đang quét ổ k/x"
+        // trên màn hình chính; quét XONG poll_scan mới chuyển sang
+        // SelectLanguage. Nếu quét đã xong từ trước (Explorer mở trước) thì
+        // bảng ngôn ngữ hiện ngay.
+        crate::drive_manager::ensure_scan();
+        setup.disks = crate::drive_manager::scan_devices_snapshot();
+        setup.plans = [const { None }; 4];
+        setup.plans_built = 0;
+        setup.scan_gen = crate::drive_manager::scan_generation();
+        let already_done = matches!(
+            crate::drive_manager::scan_state(),
+            crate::drive_manager::ScanState::Done { .. }
+        );
+        setup.scanning = !already_done;
+        if already_done {
+            // Bảng chọn ngôn ngữ ngay (đóng rồi mở lại Setup coi như bắt đầu
+            // lại từ đầu); kết quả có sẵn: chọn đĩa đầu tiên, bảng phân vùng
+            // từng đĩa được dựng tiếp diễn từ cache chung ở các khung sau.
+            setup.mode = Mode::SelectLanguage;
+            setup.finish_scan_select();
+        } else {
+            setup.mode = Mode::Browse;
+        }
         let disk_count = setup.disks.iter().flatten().count();
         serial_println!("[SETUP] opened disks={} language_picked={}", disk_count, LANGUAGE_PICKED.load(Ordering::Relaxed));
         log_info("Easy OS Setup opened");
@@ -352,6 +375,20 @@ pub struct DiskSetup {
     menu: Option<(usize, usize)>,
     /// Mục menu đang được rê chuột: index trong MENU_ACTIONS.
     menu_hover: Option<usize>,
+    /// Bảng phân vùng đã dựng cho từng đĩa (từ kết quả quét nền dùng chung
+    /// với Explorer — mỗi khung hình dựng một đĩa sau khi lõi quét xong nó).
+    plans: [Option<PartitionPlan>; 4],
+    /// Đang quét nền (lõi dùng chung đang chạy, lớp phủ tiến độ đang hiện).
+    scanning: bool,
+    /// Số slot đĩa của lõi quét dùng chung đã dựng xong bảng phân vùng.
+    plans_built: usize,
+    /// Bộ đếm phiên quét của lõi dùng chung lúc lần đồng bộ cuối — đổi giá
+    /// trị nghĩa là có phiên quét mới (bắt đầu hoặc vừa kết thúc).
+    scan_gen: u64,
+    // KHÔNG có hộp thoại tổng kết "Máy bạn có x ổ và y phân vùng" ở Installer:
+    // luồng mở là quét nền (lớp phủ) → xong mới hiện bảng chọn ngôn ngữ →
+    // Browse (thông tin ổ/phân vùng có sẵn trên bảng chính). Explorer giữ
+    // hộp thoại tổng kết riêng trong DriveManager.
 }
 
 impl DiskSetup {
@@ -372,6 +409,10 @@ impl DiskSetup {
             lang_sel: true,
             menu: None,
             menu_hover: None,
+            plans: [const { None }; 4],
+            scanning: false,
+            plans_built: 0,
+            scan_gen: 0,
         }
     }
 
@@ -392,20 +433,160 @@ impl DiskSetup {
         LANGUAGE_PICKED.store(true, Ordering::Relaxed);
         self.mode = Mode::Browse;
         self.hover_lang = None;
-        self.rescan_disks();
         self.status = shortcut_guide();
+        if self.scanning {
+            // Quét nền (bắt đầu từ lúc mở Setup) vẫn chạy: giao diện chính hiện
+            // ngay với lớp phủ tiến độ; xong sẽ có hộp thoại tổng kết (poll_scan).
+        } else {
+            // Quét đã xong từ trước: nạp bảng phân vùng của đĩa đang chọn từ cache.
+            self.finish_scan_select();
+        }
     }
 
     fn current_disk(&self) -> Option<DiskSource> {
         self.disks.get(self.selected_disk).and_then(|&d| d)
     }
 
+    /// Quét lại (nút [S] / menu chuột phải): bắt đầu lại phiên quét trên lõi
+    /// dùng chung (Explorer cũng thấy kết quả mới), dựng lại cache bảng phân
+    /// vùng từng đĩa — hiện lớp phủ tiến độ thay vì đứng hình.
     fn rescan_disks(&mut self) {
-        self.disks = crate::ahci::scan_disks();
+        crate::drive_manager::begin_rescan();
+        self.disks = crate::drive_manager::scan_devices_snapshot();
         if self.disks[self.selected_disk].is_none() {
             if let Some(first) = self.disks.iter().position(Option::is_some) {
                 self.selected_disk = first;
             }
+        }
+        self.plans = [const { None }; 4];
+        self.plans_built = 0;
+        self.scan_gen = crate::drive_manager::scan_generation();
+        self.scanning = true;
+    }
+
+    /// Quét nền dùng lõi CHUNG với Explorer: mỗi lần gọi bước tiếp MỘT đĩa
+    /// trên lõi (partitions::visit — nặng), rồi dựng bảng phân vùng cho MỘT
+    /// đĩa lõi vừa quét xong (đọc bảng GPT/MBR + dò volume md/LVM — nhẹ).
+    /// Xong hết các đĩa thì hiện bảng chọn ngôn ngữ (nếu chưa chọn).
+    fn poll_scan(&mut self) -> bool {
+        crate::drive_manager::ensure_scan();
+        let mut dirty = crate::drive_manager::scan_step();
+        // Dựng cache bảng phân vùng cho đúng một đĩa lõi quét đã xong (kèm dò
+        // volume md/LVM trên GPT) — một đĩa mỗi khung, không chặn vẽ.
+        let next_slot = crate::drive_manager::scan_next_slot().min(self.disks.len());
+        if self.plans_built < next_slot {
+            let idx = self.plans_built;
+            self.plans_built += 1;
+            if let Some(mut disk) = self.disks[idx] {
+                let img_len = installer_image().map(|b| b.len());
+                match PartitionPlan::read_from_disk(&mut disk, img_len) {
+                    Ok(mut plan) => {
+                        if plan.gpt_readonly {
+                            resolve_gpt_synology_volume(&mut disk, &mut plan);
+                        }
+                        self.plans[idx] = Some(plan);
+                        serial_println!(
+                            "[SETUP] scanned disk {} parts={} gpt_readonly={}",
+                            idx + 1,
+                            plan.count,
+                            plan.gpt_readonly
+                        );
+                    }
+                    Err(err) => {
+                        self.plans[idx] = None;
+                        serial_println!("[SETUP] scan disk {} failed: {}", idx + 1, err);
+                    }
+                }
+                if idx == self.selected_disk {
+                    // Cache của đĩa đang chọn vừa sẵn sàng: nạp lên bảng (không
+                    // đọc lại đĩa).
+                    self.load_selected_from_cache();
+                }
+            }
+            dirty = true;
+        }
+        // Đổi phiên quét trên lõi dùng chung (bộ đếm gen tăng khi bắt đầu một
+        // phiên mới — tạo/xóa phân vùng ở Explorer hoặc Quét lại — và khi kết
+        // thúc): vừa kết thúc thì MỚI hiện bảng chọn ngôn ngữ (nếu chưa chọn),
+        // bắt đầu phiên mới thì dựng cache lại.
+        let gen = crate::drive_manager::scan_generation();
+        if gen != self.scan_gen {
+            self.scan_gen = gen;
+            match crate::drive_manager::scan_state() {
+                crate::drive_manager::ScanState::Done {
+                    disks, partitions, ..
+                } => {
+                    self.scanning = false;
+                    // Quét xong: người dùng chưa chọn ngôn ngữ → hiện bảng chọn
+                    // NGAY (trong lúc quét chỉ có lớp phủ); đã chọn rồi (quét
+                    // lại sau thao tác) thì ở lại Browse với bảng mới.
+                    if !LANGUAGE_PICKED.load(Ordering::Relaxed) {
+                        self.mode = Mode::SelectLanguage;
+                        self.hover_lang = None;
+                        self.lang_sel = true;
+                    }
+                    self.finish_scan_select();
+                    serial_println!("[SETUP] scan done disks={} parts={}", disks, partitions);
+                }
+                _ => {
+                    self.disks = crate::drive_manager::scan_devices_snapshot();
+                    self.plans = [const { None }; 4];
+                    self.plans_built = 0;
+                    self.scanning = true;
+                }
+            }
+            dirty = true;
+        }
+        dirty
+    }
+
+    /// Sau khi quét xong: chọn đĩa có mặt đầu tiên (nếu đĩa đang chọn trống)
+    /// và dựng bảng phân vùng của nó từ cache — không đọc lại đĩa.
+    fn finish_scan_select(&mut self) {
+        if self.disks.get(self.selected_disk).and_then(|&d| d).is_none() {
+            if let Some(first) = self.disks.iter().position(Option::is_some) {
+                self.selected_disk = first;
+            }
+        }
+        self.load_selected_from_cache();
+    }
+
+    /// Dựng bảng phân vùng đang chọn từ cache quét; chưa có cache mà vòng
+    /// dựng cache còn chưa tới đĩa này thì chờ (poll_scan sẽ nạp khi tới),
+    /// chỉ đọc trực tiếp như cách cũ khi vòng dựng đã chạy hết (đĩa mới gắn
+    /// sau khi quét, lỗi đọc lúc quét).
+    fn load_selected_from_cache(&mut self) {
+        if let Some(plan) = self.plans.get(self.selected_disk).copied().flatten() {
+            self.plan = plan;
+            self.plan_error = None;
+            if let Some(disk) = self.current_disk() {
+                // Log cùng định dạng reload_selected_disk để kiểm thử (ahci_probe)
+                // nhận biết đĩa được chọn bất kể bảng đến từ cache hay đọc trực tiếp.
+                serial_println!(
+                    "[SETUP] disk={} model={} sectors={} parts={} boot_installed={}",
+                    disk.index(),
+                    disk.model_text(),
+                    disk.sectors(),
+                    self.plan.count,
+                    self.plan.boot_installed
+                );
+            }
+            let mut rows = [RowKind::BootReserved {
+                installed: false,
+                sectors: DEFAULT_BOOT_SECTORS,
+            }; MAX_ROWS];
+            let count = self.plan.rows(&mut rows);
+            self.selected_row = if count > 1 { 1 } else { 0 };
+            self.status = if plan.gpt_readonly {
+                ilt("Ổ đĩa GPT trên 2 TiB chỉ hỗ trợ đọc cứu hộ trong Explorer, không hỗ trợ cài đặt trực tiếp.")
+            } else {
+                shortcut_guide()
+            };
+            return;
+        }
+        let building = self.plans_built < crate::drive_manager::scan_next_slot();
+        if building && self.current_disk().is_some() {
+            return;
         }
         self.reload_selected_disk();
     }
@@ -426,6 +607,8 @@ impl DiskSetup {
                 if plan.gpt_readonly {
                     resolve_gpt_synology_volume(&mut disk, &mut plan);
                 }
+                // Ghi tiếp vào cache quét để chuyển đĩa/khởi động lại không đọc nữa.
+                self.plans[self.selected_disk] = Some(plan);
                 self.plan = plan;
                 self.plan_error = None;
                 let mut rows = [RowKind::BootReserved {
@@ -449,6 +632,7 @@ impl DiskSetup {
                 );
             }
             Err(err) => {
+                self.plans[self.selected_disk] = None;
                 self.plan = PartitionPlan::empty();
                 self.plan_error = Some(err);
                 self.selected_row = 0;
@@ -458,7 +642,7 @@ impl DiskSetup {
     }
 
     fn cycle_disk(&mut self, forward: bool) {
-        if self.is_busy() {
+        if self.is_busy() || self.scanning {
             return;
         }
         for step in 1..=4 {
@@ -470,7 +654,8 @@ impl DiskSetup {
             if self.disks[idx].is_some() {
                 if idx != self.selected_disk {
                     self.selected_disk = idx;
-                    self.reload_selected_disk();
+                    // Chuyển đĩa dùng bảng đã quét trong cache — không đọc lại đĩa.
+                    self.load_selected_from_cache();
                 }
                 return;
             }
@@ -886,8 +1071,11 @@ impl DiskSetup {
         match self.mode {
             Mode::Installing => {}
             Mode::Wiping { .. } => return self.poll_wipe(),
-            Mode::SelectLanguage => return false,
-            _ => return false,
+            Mode::Done => return false,
+            // Các chế độ chờ (kể cả bảng ngôn ngữ): quét nền dùng chung với
+            // Explorer + dựng cache bảng phân vùng chạy tiếp; gần như miễn
+            // phí khi đã xong hết.
+            _ => return self.poll_scan(),
         }
         let Some(mut disk) = self.current_disk() else {
             self.job = None;
@@ -1004,6 +1192,11 @@ impl DiskSetup {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent, h: usize) -> SetupOutcome {
+        // Đang quét nền: lớp phủ tiến độ đang hiện, bảng chọn ngôn ngữ chưa
+        // lên (chỉ hiện sau khi quét xong) — chờ đợi, không nhận phím.
+        if self.scanning {
+            return SetupOutcome::Continue;
+        }
         match self.mode {
             Mode::SelectLanguage => {
                 match key {
@@ -1212,6 +1405,11 @@ impl DiskSetup {
         if mx < x || my < y || mx >= x + w || my >= y + h {
             return SetupOutcome::Continue;
         }
+        // Đang quét nền: lớp phủ tiến độ đang hiện, bảng chọn ngôn ngữ chưa
+        // lên (chỉ hiện sau khi quét xong) — chờ đợi, không nhận click.
+        if self.scanning {
+            return SetupOutcome::Continue;
+        }
 
         // Menu chuột phải đang mở: click vào mục thì thực thi, click ra ngoài thì đóng.
         if let Some((mx0, my0)) = self.menu {
@@ -1418,6 +1616,11 @@ impl DiskSetup {
     /// Chuột phải trên cửa sổ Setup: mở menu thao tác tại con trỏ (chỉ chế độ Browse).
     pub fn handle_right_click(&mut self, mx: usize, my: usize, x: usize, y: usize, w: usize, h: usize) {
         self.menu_hover = None;
+        // Đang quét: không mở menu chuột phải.
+        if self.scanning {
+            self.menu = None;
+            return;
+        }
         if mx < x || my < y || mx >= x + w || my >= y + h || !matches!(self.mode, Mode::Browse) {
             self.menu = None;
             return;
@@ -2228,6 +2431,46 @@ impl DiskSetup {
                         ry += MENU_ROW_H;
                     }
                 }
+            }
+        }
+
+        // Lớp phủ tiến độ quét (vẽ sau cùng, đè mọi nội dung): CHỈ hiện khi
+        // đang quét — lúc này bảng chọn ngôn ngữ còn bị tắt; quét xong mới
+        // chuyển sang SelectLanguage (xem poll_scan).
+        if self.scanning {
+            self.render_scan_status(canvas, x, y, w, h);
+        }
+    }
+
+    /// Lớp phủ giữa cửa sổ khi quét nền từng đĩa (số liệu từ lõi quét dùng
+    /// chung với Explorer). Installer KHÔNG có hộp thoại tổng kết: quét xong
+    /// chuyển sang bảng chọn ngôn ngữ (xem poll_scan/open_singleton).
+    fn render_scan_status(&self, canvas: &mut GuiCanvas, x: usize, y: usize, w: usize, h: usize) {
+        let white = crate::theme::WHITE;
+        if self.scanning {
+            if let crate::drive_manager::ScanState::Scanning { disk, total } =
+                crate::drive_manager::scan_state()
+            {
+                let bw = 420.min(w.saturating_sub(40));
+                let bh = 110;
+                let bx = x + (w.saturating_sub(bw)) / 2;
+                let by = y + (h.saturating_sub(bh)) / 2;
+                // Lớp phủ KHÔNG tiêu đề: chỉ một dòng tiến độ giữa thẻ.
+                canvas.draw_flat_card(bx, by, bw, bh, white, crate::theme::ACCENT);
+                let mut line = Line::new();
+                // Dòng có số động dùng tr_write (bảng ngôn ngữ hệ thống —
+                // installer đặt cùng ngôn ngữ khi chọn); ilt_write chỉ nhận
+                // chuỗi tĩnh.
+                let _ = crate::tr_write!(line, "Đang quét ổ {}/{}... Vui lòng đợi!", disk, total);
+                let tw = GuiCanvas::text_width(line.text());
+                let ty = by + bh.saturating_sub(crate::text::FONT_HEIGHT) / 2;
+                canvas.draw_text(
+                    bx + (bw.saturating_sub(tw)) / 2,
+                    ty,
+                    line.text(),
+                    crate::theme::NEUTRAL_900,
+                    white,
+                );
             }
         }
     }

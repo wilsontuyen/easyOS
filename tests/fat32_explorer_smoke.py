@@ -79,6 +79,8 @@ def main():
         if not s.windows():
             s.key('f10'); s.key('right'); s.key('ret')
             s.wait_log('kind=My System')
+            # Quét ổ nền từng đĩa: chờ xong rồi Xác nhận hộp thoại tổng kết
+            s.ack_scan_summary()
     OUT.mkdir(parents=True,exist_ok=True)
     disk = OUT / 'data.raw'
     prefix,suffix = fixture(disk)

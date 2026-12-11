@@ -1,6 +1,7 @@
 """Real EBR/FAT32 creation, custom namespaces, pagination and persistence in QEMU."""
 from pathlib import Path
 import struct
+import time
 import zlib
 from gui_session import GuiSession
 from fat32_explorer_smoke import type_text, directory
@@ -9,14 +10,33 @@ ROOT=Path(__file__).resolve().parents[1]
 OUT=ROOT/'Logs'/'explorer_drives_smoke'
 EXPECTED=['K000','A1','C1','B99','A1000','B1','AA1','D7','A2']
 
+def open_my_system(s):
+    """Mở cửa sổ My System (Easy Explorer) rồi chờ quét ổ nền xong + Xác nhận."""
+    if not s.windows():
+        s.click(68, 60)
+        s.click(68, 60)
+    s.ack_scan_summary()
+
 def create(s,code):
     s.key('n')
     for _ in range(10):s.key('backspace')
     type_text(s,'36');s.key('down')
     if code:type_text(s,code)
     before=s.log().count('[DRIVE] created code=')
+    # Baseline "scan done" TRƯỚC Enter: phiên quét lại sau tạo phải vượt mốc này
+    # (không đếm tuyệt đối — các lần scan done trước đó đã đổi số lần lặp).
+    baseline=s.log().count('[DRIVES] scan done')
     s.key('ret')
-    return before
+    return before,baseline
+
+def wait_rescan(s,created,baseline):
+    """Tạo phân vùng xong tự chạy quét lại nền: chờ phiên MỚI hoàn tất."""
+    if s.log().count('[DRIVE] created code=')>created:
+        deadline=time.monotonic()+60
+        while s.log().count('[DRIVES] scan done')<=baseline:
+            s.healthy()
+            assert time.monotonic()<deadline,'Rescan after create timed out'
+            time.sleep(0.1)
 
 def volumes(path):
     result=[]
@@ -41,20 +61,24 @@ def main():
     with disk.open('wb') as f:f.truncate(512*1024*1024)
     args=['-drive',f'file={disk},if=ide,index=0,media=disk,format=raw']
     with GuiSession('explorer_drives_smoke/create',cdrom=True,extra_args=args) as s:
+        open_my_system(s)
         s.shot('empty_drive_list')
-        create(s,'k000');s.wait_log('[DRIVE] created code=K000')
+        created,baseline=create(s,'k000');s.wait_log('[DRIVE] created code=K000')
+        wait_rescan(s,created,baseline)
         s.shot('first_real_partition')
         s.key('ret');s.key('n');type_text(s,'userdocs');s.key('ret');s.key('ret')
         s.key('f');s.key('ret');s.key('ret');type_text(s,'keep');s.key('s','ctrl')
         s.wait_log('[FS] saved name=note.txt bytes=4 persistent=true')
         s.key('esc');s.key('backspace');s.key('backspace')
         for code,expected in zip(['','c1','b99','a1000','b1','aa1','d7',''],EXPECTED[1:]):
-            create(s,code);s.wait_log('[DRIVE] created code='+expected+' ')
+            created,baseline=create(s,code)
+            s.wait_log('[DRIVE] created code='+expected+' ')
+            wait_rescan(s,created,baseline)
         assert s.log().count('[DRIVE] created code=')==9
         s.shot('page_two_custom_codes')
         before=disk.read_bytes()
-        count=create(s,'k000');s.shot('duplicate_rejected')
-        assert s.log().count('[DRIVE] created code=')==count
+        created,baseline=create(s,'k000');s.shot('duplicate_rejected')
+        assert s.log().count('[DRIVE] created code=')==created
         assert disk.read_bytes()==before,'duplicate creation changed disk'
         s.key('esc')
         # Visit nine volumes with only one browser open: inactive mounts must be evicted.
@@ -73,6 +97,7 @@ def main():
         s.healthy()
     found=volumes(disk);assert [v[0] for v in found]==EXPECTED,found
     with GuiSession('explorer_drives_smoke/reboot',cdrom=True,extra_args=args) as s:
+        open_my_system(s)
         s.shot('codes_after_reboot');s.key('end');s.shot('last_page_after_reboot')
         s.key('home');s.key('ret');s.key('ret');s.key('ret')
         note=max(s.windows());assert s.windows()[note]['kind']=='Easy Note'

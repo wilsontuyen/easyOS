@@ -7,7 +7,12 @@ def newest(session): return max(session.windows())
 
 def main():
     with GuiSession("windows_smoke") as s:
+        if not s.windows():
+            s.click(68, 60)
+            s.click(68, 60)
+            s.wait_log("opened id=1")
         first = newest(s)
+        s.ack_scan_summary()  # Chờ quét ổ nền xong + Xác nhận tổng kết
         root = s.content(s.shot("initial_root"), first, address=True)
         s.key("n", "ctrl")
         second = newest(s)

@@ -203,7 +203,6 @@ pub struct DriveManager {
     hovered: Option<usize>,
     pane_hovered: bool,
     dialog: Option<Dialog>,
-    epoch: u64,
     pub status: &'static str,
     /// Nhãn của các ổ trên trang hiện tại (song song với items).
     page_label_len: [u8; PAGE],
@@ -213,6 +212,17 @@ pub struct DriveManager {
     /// Danh sách ổ đã quét (RAM): chỉ nạp lại khi quét lại có chủ đích.
     cached_drives: [Option<Drive>; DRIVE_CACHE_LEN],
     cached_count: usize,
+    /// Thế hệ kết quả quét toàn cục mà cửa sổ đã nạp; `poll_scan` so sánh với
+    /// `scan_generation()` để nhận biết phiên quét mới bắt đầu / hoàn tất.
+    seen_gen: u64,
+    /// Thế hệ mà cửa sổ đã bấm Xác nhận hộp thoại tổng kết quét.
+    ack_gen: u64,
+    /// Cửa sổ đã được xem hộp thoại tổng kết (hoặc mở khi quét đã xong từ
+    /// trước): các phiên quét lại sau này chỉ làm mới danh sách, không popup
+    /// chèn thêm — hộp thoại thuộc về luồng "mở app → quét → báo kết quả".
+    summary_seen: bool,
+    /// Ổ cần chọn khi phiên quét hiện hành xong (sau khi tạo phân vùng mới).
+    pending_select: Option<(u8, u64)>,
 }
 /// Chữ ký NTFS hợp lệ trên sector khởi động của phân vùng (cùng kiểm tra với
 /// cửa sổ phân vùng — chỉ đọc 1 sector nên an toàn khi gọi trong khi liệt kê).
@@ -226,8 +236,8 @@ fn ntfs_signature(d: &mut DiskSource, start: u64) -> bool {
 /// không được lặp lại mỗi lần liệt kê ổ (Explorer và trình cài đặt cùng gọi
 /// liên tục). Kết quả None (không có volume) cũng được cache; lỗi đọc đĩa thì
 /// không cache để thử lại. Đĩa cứu hộ chỉ đọc nên kết quả không đổi trong bo.
-static VOLUME_CACHE: Mutex<[(u8, u64, Option<(u64, u64, u8)>); 12]> =
-    Mutex::new([(0, 0, None); 12]);
+static VOLUME_CACHE: Mutex<[(u8, u64, Option<(u64, u64, u8)>); 32]> =
+    Mutex::new([(0, 0, None); 32]);
 
 /// Dò chuỗi đĩa NAS (Synology/Linux): md superblock → LVM tuyến tính →
 /// volume Btrfs/EXT (không có LVM thì quét bước 1 MiB — xem `mdadm::
@@ -257,7 +267,20 @@ pub fn md_lvm_btrfs(d: &mut DiskSource, p: Partition) -> Option<Partition> {
             return None; // lỗi đọc đĩa: không cache, lần sau thử lại.
         }
     };
-    let slot = (key.0 as usize).wrapping_add(key.1 as usize) % 12;
+    let slot = {
+        let mut cache = VOLUME_CACHE.lock();
+        // Cùng (đĩa, phân vùng) → cập nhật đúng slot của nó; chưa có thì chiếm
+        // slot TRỐNG trước. Chỉ khi đầy hết mới thay bằng hash — trước đây luôn
+        // hash nên hai phân vùng khác nhau va chạm slot, đè kết quả của nhau
+        // → dò md/LVM/quét 2048 MiB lặp lại vô ích ở mỗi lần liệt kê ổ.
+        match cache.iter().position(|e| (e.0, e.1) == key) {
+            Some(i) => i,
+            None => match cache.iter().position(|e| e.2.is_none()) {
+                Some(i) => i,
+                None => (key.0 as usize).wrapping_add(key.1 as usize) % 32,
+            },
+        }
+    };
     VOLUME_CACHE.lock()[slot] = (key.0, key.1, resolved);
     resolved.map(|(start, sectors, kind)| Partition {
         start,
@@ -265,6 +288,334 @@ pub fn md_lvm_btrfs(d: &mut DiskSource, p: Partition) -> Option<Partition> {
         kind,
     })
 }
+
+// ============================================================================
+// QUÉT Ổ NỀN (progressive scan) — dùng chung cho mọi cửa sổ Explorer
+// ============================================================================
+/// Trạng thái quét toàn cục mà giao diện đọc để vẽ lớp phủ tiến độ / hộp thoại
+/// tổng kết: "Đang quét ổ k/x... Vui lòng đợi!" rồi "Máy bạn có x ổ và y phân
+/// vùng". `drives` là số ổ logic nhận diện được (FAT32/NTFS/Btrfs/EXT/HFS).
+pub enum ScanState {
+    /// Chưa có cửa sổ nào yêu cầu danh sách ổ.
+    Idle,
+    /// Đang quét đĩa vật lý thứ `disk` / tổng `total` (hiển thị 1-based).
+    Scanning { disk: usize, total: usize },
+    /// Quét xong: `disks` ổ vật lý, `drives` ổ logic, `partitions` phân vùng.
+    Done {
+        disks: usize,
+        drives: usize,
+        partitions: usize,
+    },
+}
+
+/// Lõi quét dùng chung: liệt kê đĩa vật lý một lần (nhanh), rồi quét TỪNG ĐĨA
+/// (partitions::visit + dò FAT32/NTFS/md-LVM-Btrfs/EXT/HFS — hàng nghìn lần
+/// đọc sector ngẫu nhiên) qua các lần `scan_step()` xen kẽ khung hình GUI.
+/// Nhờ vậy cửa sổ mở lên NGAY với lớp phủ tiến độ thay vì đứng hình chục giây.
+/// Kết quả dùng chung cho mọi cửa sổ; mã tự động được gán sau khi quét đủ mọi
+/// đĩa (thuần RAM, cho kết quả như thuật toán quét đồng bộ cũ).
+struct ScanCore {
+    started: bool,
+    done: bool,
+    /// Tăng mỗi khi bắt đầu lại hoặc kết thúc một phiên quét; cửa sổ so sánh
+    /// để nạp kết quả mới và hiện hộp thoại tổng kết đúng một lần.
+    gen: u64,
+    /// Bỏ qua lần scan_step đầu tiên sau khi bắt đầu: khung hình đầu tiên chỉ
+    /// vẽ lớp phủ "Đang quét ổ 1/x" lên màn hình, đĩa đầu tiên quét ở khung sau.
+    yield_one_frame: bool,
+    devices: [Option<DiskSource>; 4],
+    drives: [Option<Drive>; DRIVE_CACHE_LEN],
+    count: usize,
+    /// Tổng số phân vùng nhìn thấy trên mọi đĩa (mọi loại, gồm cả EFI/mở rộng).
+    partitions_total: usize,
+    /// Ổ chưa có mã (NTFS/Btrfs/EXT/HFS và FAT32 trống mã) — gán mã tự động
+    /// sau khi quét xong hết các đĩa, theo đúng thứ tự quét.
+    pending: [Option<(DiskSource, Partition)>; DRIVE_CACHE_LEN],
+    pending_count: usize,
+    /// Chỉ số devices của đĩa kế tiếp cần quét.
+    next_disk: usize,
+    disk_total: usize,
+    epoch: u64,
+}
+
+static SCAN: Mutex<ScanCore> = Mutex::new(ScanCore {
+    started: false,
+    done: false,
+    gen: 0,
+    yield_one_frame: false,
+    devices: [None; 4],
+    drives: [const { None }; DRIVE_CACHE_LEN],
+    count: 0,
+    partitions_total: 0,
+    pending: [const { None }; DRIVE_CACHE_LEN],
+    pending_count: 0,
+    next_disk: 0,
+    disk_total: 0,
+    epoch: 0,
+});
+
+fn start_locked(scan: &mut ScanCore, epoch: u64) {
+    let mut devices = crate::ahci::scan_disks();
+    for dev in devices.iter_mut().flatten() {
+        let _ = partitions::recover_tail(dev);
+    }
+    scan.started = true;
+    scan.done = false;
+    scan.gen = scan.gen.wrapping_add(1);
+    scan.yield_one_frame = true;
+    scan.devices = devices;
+    scan.drives = [const { None }; DRIVE_CACHE_LEN];
+    scan.count = 0;
+    scan.partitions_total = 0;
+    scan.pending = [const { None }; DRIVE_CACHE_LEN];
+    scan.pending_count = 0;
+    scan.next_disk = 0;
+    scan.disk_total = scan.devices.iter().flatten().count();
+    scan.epoch = epoch;
+    crate::serial_println!("[DRIVES] scan begin disks={}", scan.disk_total);
+}
+
+/// Đảm bảo có dữ liệu ổ dùng chung: chưa từng quét, quét xong nhưng epoch phân
+/// vùng đã đổi (tạo/xóa/ghi bảng) hoặc đang quét mà epoch đổi → bắt đầu phiên
+/// quét mới; đang quét hoặc đã xong đúng epoch thì giữ nguyên kết quả.
+pub fn ensure_scan() {
+    let mut scan = SCAN.lock();
+    let epoch = partitions::drive_epoch();
+    if scan.started && scan.epoch == epoch {
+        return;
+    }
+    start_locked(&mut scan, epoch);
+}
+
+/// Quét lại có chủ đích (nút [S] Quét lại, sau khi tạo phân vùng): luôn bắt
+/// đầu một phiên quét mới từ đĩa đầu tiên.
+pub fn begin_rescan() {
+    let mut scan = SCAN.lock();
+    start_locked(&mut scan, partitions::drive_epoch());
+}
+
+pub fn scan_started() -> bool {
+    SCAN.lock().started
+}
+
+pub fn scan_generation() -> u64 {
+    SCAN.lock().gen
+}
+
+pub fn scan_epoch() -> u64 {
+    SCAN.lock().epoch
+}
+
+pub fn scan_state() -> ScanState {
+    let scan = SCAN.lock();
+    if !scan.started {
+        ScanState::Idle
+    } else if !scan.done {
+        // Số hiệu 1-based của đĩa kế tiếp TRONG các đĩa có mặt (slot trống
+        // giữa mảng devices không được tính).
+        let disk = scan.devices[..scan.next_disk.min(scan.devices.len())]
+            .iter()
+            .flatten()
+            .count()
+            + 1;
+        ScanState::Scanning {
+            disk: disk.max(1),
+            total: scan.disk_total.max(1),
+        }
+    } else {
+        ScanState::Done {
+            disks: scan.disk_total,
+            drives: scan.count,
+            partitions: scan.partitions_total,
+        }
+    }
+}
+
+/// Chép danh sách ổ đã quét vào bộ đệm của người gọi; trả về số ổ đếm được
+/// (có thể lớn hơn độ dài bộ đệm nếu vượt 64 — bộ đệm giữ 64 ổ đầu).
+pub fn scan_drives_snapshot(dest: &mut [Option<Drive>; DRIVE_CACHE_LEN]) -> usize {
+    let scan = SCAN.lock();
+    dest.copy_from_slice(&scan.drives);
+    scan.count
+}
+
+pub fn scan_devices_snapshot() -> [Option<DiskSource>; 4] {
+    SCAN.lock().devices
+}
+
+/// Số slot đĩa đã quét xong (chỉ số `next_disk` trong `devices`) — Installer
+/// dựng cache bảng phân vùng cho đúng các đĩa này, mỗi khung hình một đĩa.
+pub fn scan_next_slot() -> usize {
+    SCAN.lock().next_disk
+}
+
+/// Quét tiếp MỘT đĩa vật lý (gọi xen kẽ khung hình GUI). Trả true khi có bước
+/// tiến (một đĩa quét xong hoặc phiên hoàn tất) — cần vẽ lại lớp phủ.
+pub fn scan_step() -> bool {
+    let mut guard = SCAN.lock();
+    let scan = &mut *guard;
+    if !scan.started || scan.done {
+        return false;
+    }
+    if scan.yield_one_frame {
+        // Nhường một khung: lớp phủ "Đang quét ổ 1/x" phải kịp hiển thị trước
+        // khi bắt tay đọc đĩa đầu tiên (có thể mất hàng giây trên HDD).
+        scan.yield_one_frame = false;
+        return false;
+    }
+    while scan.next_disk < scan.devices.len() && scan.devices[scan.next_disk].is_none() {
+        scan.next_disk += 1;
+    }
+    if scan.next_disk >= scan.devices.len() {
+        finish_scan(scan);
+        return true;
+    }
+    let ordinal = scan.next_disk;
+    let mut device = scan.devices[ordinal].unwrap();
+    scan_one_disk(&mut device, scan);
+    scan.next_disk += 1;
+    crate::serial_println!(
+        "[DRIVES] scanned disk {} (bus {}) drives={} parts={}",
+        ordinal + 1,
+        device.index(),
+        scan.count,
+        scan.partitions_total
+    );
+    while scan.next_disk < scan.devices.len() && scan.devices[scan.next_disk].is_none() {
+        scan.next_disk += 1;
+    }
+    if scan.next_disk >= scan.devices.len() {
+        finish_scan(scan);
+    }
+    true
+}
+
+/// Quét MỘT đĩa vật lý: duyệt bảng phân vùng và nhận diện ổ (FAT32/NTFS/md-
+/// LVM-Btrfs/EXT/HFS). Lỗi một đĩa không chặn các đĩa khác; lỗi một phân vùng
+/// không chặn các phân vùng khác trên cùng đĩa (giữ đúng hành vi của raw() cũ).
+fn scan_one_disk(disk: &mut DiskSource, scan: &mut ScanCore) {
+    // Bản sao DiskSource cho lệnh push trong closure: `disk` đang bị visit()
+    // mượn &mut nên không thể dùng lại bên trong closure.
+    let src = *disk;
+    let per_disk = partitions::visit(disk, |d, p| {
+        scan.partitions_total = scan.partitions_total.saturating_add(1);
+        let outcome = || -> Result<()> {
+            if matches!(p.kind, 0x0b | 0x0c) && Volume::mount(d, p.start, p.sectors).is_ok() {
+                let code = partitions::read_code(d, p)?;
+                if let Some(code) = code {
+                    push_final(
+                        scan,
+                        Drive {
+                            disk: src,
+                            partition: p,
+                            code,
+                            fs: DriveFs::from_kind(p.kind),
+                        },
+                    );
+                } else {
+                    // Ổ FAT32 không mang mã Easy OS: gán tự động như ổ không mã.
+                    push_pending(scan, src, p);
+                }
+            } else if p.kind == 0x07 && ntfs_signature(d, p.start) {
+                // Ổ NTFS (cứu hộ) không mang mã Easy OS: nhận mã tự động ở bước cuối.
+                push_pending(scan, src, p);
+            } else if let Some(lv) = md_lvm_btrfs(d, p) {
+                // Giải chuỗi md/LVM TRƯỚC nhánh EXT: phân vùng bọc md của Synology
+                // mang type 0xFD hoặc 0x83, và start_lba thật của volume nằm trong
+                // vùng dữ liệu md (+12864 KiB v.v.) — nhận nhầm nhánh EXT sẽ mount
+                // sai đầu volume. Trượt md (phân vùng EXT trần) thì kết quả None,
+                // rơi xuống nhánh EXT bên dưới; lần dò đầu được cache nên không quét lại.
+                push_pending(scan, src, lv);
+            } else if p.kind == 0x83 && ext_signature(d, p.start) {
+                // Ổ EXT (Linux): không mang mã Easy OS, chỉ đọc.
+                push_pending(scan, src, p);
+            } else if p.kind == 0xaf && hfs_signature(d, p.start) {
+                // Ổ HFS+ (Mac): không mang mã Easy OS, chỉ đọc.
+                push_pending(scan, src, p);
+            }
+            Ok(())
+        }();
+        if let Err(e) = outcome {
+            crate::serial_println!(
+                "[DRIVES] bỏ qua phân vùng {} đĩa {}: {}",
+                p.start,
+                src.index(),
+                e
+            );
+        }
+        Ok(())
+    });
+    if let Err(e) = per_disk {
+        crate::serial_println!("[DRIVES] bỏ qua đĩa {}: {}", disk.index(), e);
+    }
+}
+
+fn push_pending(scan: &mut ScanCore, disk: DiskSource, partition: Partition) {
+    if scan.pending_count < scan.pending.len() {
+        scan.pending[scan.pending_count] = Some((disk, partition));
+        scan.pending_count += 1;
+    }
+}
+
+fn push_final(scan: &mut ScanCore, drive: Drive) {
+    if scan.count < scan.drives.len() {
+        scan.drives[scan.count] = Some(drive);
+    }
+    scan.count += 1;
+}
+
+/// Kết thúc phiên quét: gán mã tự động cho các ổ chưa có mã theo thứ tự quét,
+/// bỏ qua các mã tự động đã bị các ổ FAT32 chiếm — cùng kết quả với vòng lặp
+/// `named()` cũ nhưng tính thuần RAM trên danh sách đã quét, không đọc lại đĩa.
+fn finish_scan(scan: &mut ScanCore) {
+    let mut taken = [None; DRIVE_CACHE_LEN];
+    let mut taken_len = 0usize;
+    for drive in scan.drives[..scan.count.min(scan.drives.len())].iter().flatten() {
+        if let Some(n) = drive.code.automatic_ordinal() {
+            if taken_len < taken.len() {
+                taken[taken_len] = Some(n);
+                taken_len += 1;
+            }
+        }
+    }
+    let mut ordinal = 0u64;
+    for i in 0..scan.pending_count.min(scan.pending.len()) {
+        let Some((disk, partition)) = scan.pending[i].take() else {
+            continue;
+        };
+        while taken[..taken_len].iter().flatten().any(|&n| n == ordinal) {
+            let Some(next) = ordinal.checked_add(1) else {
+                break; // hết mã tự động (thực tế không xảy ra với <64 ổ)
+            };
+            ordinal = next;
+        }
+        let code = Code::automatic(ordinal);
+        ordinal = ordinal.saturating_add(1);
+        push_final(
+            scan,
+            Drive {
+                disk,
+                partition,
+                code,
+                fs: DriveFs::from_kind(partition.kind),
+            },
+        );
+    }
+    scan.pending = [const { None }; DRIVE_CACHE_LEN];
+    scan.pending_count = 0;
+    scan.done = true;
+    scan.gen = scan.gen.wrapping_add(1);
+    // Log kết thúc phiên ở MỌI đường kết thúc (đĩa cuối quét xong ở nhánh đuôi
+    // của scan_step hay máy không có đĩa nào ở nhánh đầu) — smoke test đợi
+    // marker này để xác nhận hộp thoại tổng kết.
+    crate::serial_println!(
+        "[DRIVES] scan done disks={} drives={} parts={}",
+        scan.disk_total,
+        scan.count,
+        scan.partitions_total
+    );
+}
+
 /// Magic 0xEF53 của ext nằm tại byte 1024 (sector thứ 3 của phân vùng).
 fn ext_signature(d: &mut DiskSource, start: u64) -> bool {
     let mut sb = [0u8; 512];
@@ -276,89 +627,10 @@ fn hfs_signature(d: &mut DiskSource, start: u64) -> bool {
     d.read(start + 2, &mut sb).is_ok()
         && matches!(u16::from_be_bytes([sb[0], sb[1]]), 0x482B | 0x4858)
 }
-fn raw(
-    devices: &[Option<DiskSource>; 4],
-    mut visit: impl FnMut(DiskSource, Partition, Option<Code>) -> Result<()>,
-) -> Result<()> {
-    for disk in devices.iter().flatten() {
-        let mut device = *disk;
-        // Lỗi của một đĩa (GPT hỏng, MBR chồng chéo...) không được chặn
-        // các đĩa còn lại trong danh sách; lỗi của MỘT phân vùng (đọc sector
-        // hỏng, dò volume lỗi...) cũng không được chặn các phân vùng khác
-        // trên cùng đĩa — nếu không, một mục hỏng làm mất cả các ổ sau nó.
-        let per_disk = partitions::visit(&mut device, |d, p| {
-            let outcome = || -> Result<()> {
-                if matches!(p.kind, 0x0b | 0x0c) && Volume::mount(d, p.start, p.sectors).is_ok() {
-                    let code = partitions::read_code(d, p)?;
-                    visit(*disk, p, code)?;
-                } else if p.kind == 0x07 && ntfs_signature(d, p.start) {
-                    // Ổ NTFS (cứu hộ) không mang mã Easy OS: nhận mã tự động bên dưới.
-                    visit(*disk, p, None)?;
-                } else if p.kind == 0x83 && ext_signature(d, p.start) {
-                    // Ổ EXT (Linux): không mang mã Easy OS, chỉ đọc.
-                    visit(*disk, p, None)?;
-                } else if p.kind == 0xaf && hfs_signature(d, p.start) {
-                    // Ổ HFS+ (Mac): không mang mã Easy OS, chỉ đọc.
-                    visit(*disk, p, None)?;
-                } else if let Some(lv) = md_lvm_btrfs(d, p) {
-                    // Ổ Btrfs/EXT qua md/LVM hoặc trần (Synology): mã tự động, chỉ đọc.
-                    visit(*disk, lv, None)?;
-                }
-                Ok(())
-            }();
-            if let Err(e) = outcome {
-                crate::serial_println!("[DRIVES] bỏ qua phân vùng {} đĩa {}: {}", p.start, disk.index(), e);
-            }
-            Ok(())
-        });
-        if let Err(e) = per_disk {
-            crate::serial_println!("[DRIVES] bỏ qua đĩa {}: {}", disk.index(), e);
-        }
-    }
-    Ok(())
-}
-fn named(devices: &[Option<DiskSource>; 4], mut visit: impl FnMut(Drive) -> Result<()>) -> Result<()> {
-    let mut ordinal = 0u64;
-    let mut reserved = [false; 256];
-    let mut reserved_base = u64::MAX;
-    raw(devices, |disk, partition, code| {
-        let code = if let Some(code) = code {
-            code
-        } else {
-            loop {
-                let candidate = Code::automatic(ordinal);
-                let base = ordinal / 256 * 256;
-                if reserved_base != base {
-                    reserved.fill(false);
-                    raw(devices, |_, _, code| {
-                        if let Some(n) = code.and_then(|c| c.automatic_ordinal()) {
-                            if n >= base && n - base < 256 {
-                                reserved[(n - base) as usize] = true;
-                            }
-                        }
-                        Ok(())
-                    })?;
-                    reserved_base = base;
-                }
-                let taken = reserved[(ordinal - base) as usize];
-                ordinal = ordinal.checked_add(1).ok_or("Đã hết mã tự động.")?;
-                if !taken {
-                    break candidate;
-                }
-            }
-        };
-        visit(Drive {
-            disk,
-            partition,
-            code,
-            fs: DriveFs::from_kind(partition.kind),
-        })
-    })
-}
 impl DriveManager {
     pub fn find(&self, code: Code) -> Result<Drive> {
         let mut found = None;
-        for drive in self.cached_drives[..self.cached_count].iter().flatten() {
+        for drive in self.cached_drives[..self.cached_drives.len().min(self.cached_count)].iter().flatten() {
             if drive.code == code {
                 if found.is_some() {
                     return Err("Mã ổ đĩa bị trùng.");
@@ -369,14 +641,14 @@ impl DriveManager {
         found.ok_or("Không tìm thấy ổ đĩa trong đường dẫn.")
     }
     pub fn find_by_key(&self, disk_index: u8, start: u64) -> Option<Drive> {
-        self.cached_drives[..self.cached_count]
+        self.cached_drives[..self.cached_drives.len().min(self.cached_count)]
             .iter()
             .flatten()
             .find(|d| d.disk.index() == disk_index && d.partition.start == start)
             .copied()
     }
     pub fn visit_all(&self, mut visit: impl FnMut(Drive) -> Result<()>) -> Result<()> {
-        for drive in self.cached_drives[..self.cached_count].iter().flatten() {
+        for drive in self.cached_drives[..self.cached_drives.len().min(self.cached_count)].iter().flatten() {
             visit(*drive)?;
         }
         Ok(())
@@ -394,21 +666,18 @@ impl DriveManager {
             .position(|d| d.index() == disk.index())
             .map_or(disk.index(), |i| (i + 1) as u8)
     }
+    /// Epoch phân vùng đổi (tạo/xóa/ghi bảng bởi cửa sổ khác) → bắt đầu phiên
+    /// quét mới; kết quả và lớp phủ tiến độ được cập nhật qua `poll_scan`.
     pub fn sync_epoch(&mut self) {
-        let now = partitions::drive_epoch();
-        if self.epoch != now {
-            self.devices = crate::ahci::scan_disks();
-            self.scan_drives();
-            if let Err(e) = self.refresh() {
-                self.status = e;
-            }
-            self.epoch = partitions::drive_epoch();
+        if scan_epoch() != partitions::drive_epoch() {
+            ensure_scan();
         }
     }
-    pub fn new(mut devices: [Option<DiskSource>; 4], height: usize) -> Self {
-        for dev in devices.iter_mut().flatten() {
-            let _ = partitions::recover_tail(dev);
-        }
+    pub fn new(devices: [Option<DiskSource>; 4], height: usize) -> Self {
+        // Không quét tại đây — cửa sổ phải hiện lên NGAY. Lõi quét dùng chung
+        // chạy nền từng đĩa qua `poll_scan()`; `devices` do `sync_from_scan`
+        // nạp từ lõi quét khi cửa sổ gọi begin/sync (xem EasyExplorer).
+        let gen = scan_generation();
         let mut this = Self {
             devices,
             items: [None; PAGE],
@@ -421,7 +690,6 @@ impl DriveManager {
             hovered: None,
             pane_hovered: false,
             dialog: None,
-            epoch: partitions::drive_epoch(),
             status: "Nhấp đúp / Enter: Mở   N: Ổ mới   PgUp/PgDn: Trang   R: Phân vùng",
             page_label_len: [0; PAGE],
             page_label_bytes: [[0; 32]; PAGE],
@@ -429,8 +697,12 @@ impl DriveManager {
             label_scan: 0,
             cached_drives: [const { None }; DRIVE_CACHE_LEN],
             cached_count: 0,
+            seen_gen: gen,
+            ack_gen: gen,
+            // Mở cửa sổ khi quét đã xong từ trước: không hiện tổng kết nữa.
+            summary_seen: matches!(scan_state(), ScanState::Done { .. }),
+            pending_select: None,
         };
-        this.scan_drives();
         if let Err(e) = this.refresh() {
             this.status = e;
         }
@@ -445,17 +717,75 @@ impl DriveManager {
             self.status = e;
         }
     }
-    /// Quét toàn bộ đĩa vật lý và nạp danh sách ổ vào cache RAM. Chỉ gọi khi
-    /// khởi động, bấm [S] Quét lại, hoặc `sync_epoch` thấy epoch phân vùng đổi.
-    fn scan_drives(&mut self) {
-        self.cached_count = 0;
-        let _ = named(&self.devices, |drive| {
-            if self.cached_count < self.cached_drives.len() {
-                self.cached_drives[self.cached_count] = Some(drive);
+    /// Nạp kết quả quét toàn cục hiện có vào cửa sổ (không chạy bước quét mới):
+    /// dùng khi mở cửa sổ giữa/nếu quét đã xong — danh sách hiện ngay.
+    pub fn sync_now(&mut self) {
+        self.seen_gen = scan_generation();
+        self.sync_from_scan();
+    }
+    /// Chép kết quả của phiên quét hiện hành vào bộ đệm của cửa sổ và dựng lại
+    /// trang hiển thị (kèm nhãn ổ) — không chạm đĩa ngoài phần nhãn mới.
+    fn sync_from_scan(&mut self) {
+        self.devices = scan_devices_snapshot();
+        self.cached_count = scan_drives_snapshot(&mut self.cached_drives);
+        if let Err(e) = self.refresh() {
+            self.status = e;
+        }
+    }
+    /// Một bước quét nền mỗi lần gọi (quét thêm MỘT đĩa vật lý hoặc hoàn tất
+    /// phiên) rồi đồng bộ kết quả vào cửa sổ; trả true khi cần vẽ lại.
+    pub fn poll_scan(&mut self) -> bool {
+        if !scan_started() {
+            // Cửa sổ đầu tiên yêu cầu danh sách ổ: khởi động phiên quét (chỉ
+            // liệt kê bus, nhanh) và chờ khung sau mới đọc đĩa để lớp phủ
+            // "Đang quét ổ 1/x" kịp vẽ lên màn hình trước.
+            ensure_scan();
+            self.sync_now();
+            return true;
+        }
+        let stepped = scan_step();
+        let gen = scan_generation();
+        if gen != self.seen_gen {
+            self.seen_gen = gen;
+            self.sync_from_scan();
+            if let Some((disk_index, start)) = self.pending_select.take() {
+                let limit = self.cached_drives.len().min(self.cached_count);
+                let mut found = None;
+                for (index, drive) in self.cached_drives[..limit].iter().enumerate() {
+                    if let Some(drive) = drive {
+                        if drive.disk.index() == disk_index && drive.partition.start == start {
+                            found = Some(index);
+                        }
+                    }
+                }
+                if let Some(found) = found {
+                    self.selected = found;
+                    if found < self.page_start || found >= self.page_start + self.rows {
+                        self.page_start = found.saturating_sub(self.rows.saturating_sub(1));
+                    }
+                    let _ = self.refresh();
+                }
             }
-            self.cached_count += 1;
-            Ok(())
-        });
+            return true;
+        }
+        stepped
+    }
+    /// Hộp thoại tổng kết quét đang chờ cửa sổ này xác nhận: chỉ khi cửa sổ
+    /// TỪNG chứng kiến một phiên quét chạy dở rồi hoàn tất (luồng "mở app →
+    /// quét → báo kết quả"), và chỉ một lần — các phiên quét lại về sau chỉ
+    /// làm mới danh sách.
+    fn scan_summary_open(&self) -> bool {
+        !self.summary_seen
+            && matches!(scan_state(), ScanState::Done { .. })
+            && scan_generation() != self.ack_gen
+    }
+    /// Đang quét hoặc chờ xác nhận tổng kết — chặn tương tác danh sách ổ.
+    pub fn scan_busy(&self) -> bool {
+        matches!(scan_state(), ScanState::Scanning { .. }) || self.scan_summary_open()
+    }
+    fn ack_scan_summary(&mut self) {
+        self.ack_gen = scan_generation();
+        self.summary_seen = true;
     }
     /// Dựng trang hiển thị từ cache RAM — không đọc đĩa (nhãn có cache riêng).
     fn refresh(&mut self) -> Result<()> {
@@ -600,7 +930,7 @@ impl DriveManager {
         let mut base = 0u64;
         loop {
             let mut taken = [false; 256];
-            for drive in self.cached_drives[..self.cached_count].iter().flatten() {
+            for drive in self.cached_drives[..self.cached_drives.len().min(self.cached_count)].iter().flatten() {
                 if let Some(n) = drive.code.automatic_ordinal() {
                     if n >= base && n - base < 256 {
                         taken[(n - base) as usize] = true;
@@ -664,7 +994,7 @@ impl DriveManager {
                     .map_err(|_| "Mã không hợp lệ.")?,
             )?
         };
-        let mut duplicate = self.cached_drives[..self.cached_count]
+        let mut duplicate = self.cached_drives[..self.cached_drives.len().min(self.cached_count)]
             .iter()
             .flatten()
             .any(|drive| drive.code == code);
@@ -673,7 +1003,6 @@ impl DriveManager {
         }
         let mut disk = self.devices[dialog.device].unwrap();
         let p = partitions::create(&mut disk, size, code)?;
-        self.epoch = partitions::drive_epoch();
         crate::crash_log::init();
         crate::display::flush_pending_mode();
         crate::serial_println!(
@@ -685,20 +1014,10 @@ impl DriveManager {
         );
         self.dialog = None;
         self.status = "Đã tạo phân vùng FAT32 và lưu mã ổ đĩa.";
-        // Quét lại có chủ đích: bảng phân vùng vừa ghi, danh sách ổ đã đổi.
-        self.scan_drives();
-        let mut found = 0;
-        for (index, drive) in self.cached_drives[..self.cached_count].iter().enumerate() {
-            if let Some(drive) = drive {
-                if drive.disk.index() == disk.index() && drive.partition.start == p.start {
-                    found = index;
-                }
-            }
-        }
-        self.selected = found;
-        if found < self.page_start || found >= self.page_start + self.rows {
-            self.page_start = found.saturating_sub(self.rows.saturating_sub(1));
-        }
+        // Quét lại có chủ đích qua nền (lớp phủ tiến độ): bảng phân vùng vừa
+        // ghi, danh sách ổ đã đổi; ổ mới được chọn khi phiên quét hoàn tất.
+        self.pending_select = Some((disk.index(), p.start));
+        begin_rescan();
         self.refresh()
     }
     fn dialog_event(&mut self, event: InputEvent, x: usize, y: usize, w: usize, h: usize) {
@@ -776,6 +1095,29 @@ impl DriveManager {
         }
     }
     pub fn handle(&mut self, event: InputEvent, x: usize, y: usize, w: usize, h: usize) -> Action {
+        // Đang quét nền: danh sách ổ chưa đủ — chờ đợi (Esc vẫn đóng cửa sổ).
+        if matches!(scan_state(), ScanState::Scanning { .. }) {
+            if matches!(event, InputEvent::Key(KeyEvent::Esc)) {
+                return Action::Close;
+            }
+            return Action::None;
+        }
+        // Hộp thoại tổng kết quét: chỉ nhận Xác nhận (nút / Enter / Esc).
+        if self.scan_summary_open() {
+            match event {
+                InputEvent::Key(KeyEvent::Enter | KeyEvent::Esc) => self.ack_scan_summary(),
+                InputEvent::MouseLeftClick(mx, my) => {
+                    let (dx, dy, dw) = Self::summary_rect(x, y, w, h);
+                    if (dy + 126..dy + 150).contains(&my)
+                        && (dx + dw.saturating_sub(150)..dx + dw.saturating_sub(20)).contains(&mx)
+                    {
+                        self.ack_scan_summary();
+                    }
+                }
+                _ => {}
+            }
+            return Action::None;
+        }
         if self.modal() {
             self.dialog_event(event, x, y, w, h);
             return Action::None;
@@ -798,16 +1140,8 @@ impl DriveManager {
             }
             InputEvent::Key(KeyEvent::Char('n' | 'N')) => self.show_dialog(),
             InputEvent::Key(KeyEvent::Char('s' | 'S')) => {
-                self.devices = crate::ahci::scan_disks();
-                for dev in self.devices.iter_mut().flatten() {
-                    let _ = partitions::recover_tail(dev);
-                }
-                partitions::bump_drive_epoch();
-                self.epoch = partitions::drive_epoch();
-                self.scan_drives();
-                if let Err(e) = self.refresh() {
-                    self.status = e;
-                }
+                // Quét lại có chủ đích qua nền: lớp phủ tiến độ hiện giữa cửa sổ.
+                begin_rescan();
             }
             InputEvent::Key(KeyEvent::Up) => self.select(self.selected.saturating_sub(1)),
             InputEvent::Key(KeyEvent::Down) => self.select(self.selected.saturating_add(1)),
@@ -850,16 +1184,8 @@ impl DriveManager {
                     if (x + 14..x + 132).contains(&mx) {
                         self.show_dialog();
                     } else if (x + 136..x + 234).contains(&mx) {
-                        self.devices = crate::ahci::scan_disks();
-                        for dev in self.devices.iter_mut().flatten() {
-                            let _ = partitions::recover_tail(dev);
-                        }
-                        partitions::bump_drive_epoch();
-                        self.epoch = partitions::drive_epoch();
-                        self.scan_drives();
-                        if let Err(e) = self.refresh() {
-                            self.status = e;
-                        }
+                        // Quét lại có chủ đích qua nền: lớp phủ tiến độ hiện giữa cửa sổ.
+                        begin_rescan();
                     } else if (x + 238..x + 356).contains(&mx) {
                         return Action::Properties(self.selected_drive().map_or(0, |d| d.disk.index()));
                     } else if (x + 360..x + 466).contains(&mx) {
@@ -1096,5 +1422,65 @@ impl DriveManager {
     fn dialog_rect(x: usize, y: usize, w: usize, h: usize) -> (usize, usize, usize) {
         let width = 560.min(w.saturating_sub(12));
         (x + (w - width) / 2, y + h.saturating_sub(286) / 2, width)
+    }
+
+    /// Hộp thoại tổng kết quét: giữa cửa sổ (cửa sổ vốn nằm giữa màn hình).
+    fn summary_rect(x: usize, y: usize, w: usize, h: usize) -> (usize, usize, usize) {
+        const SUMMARY_H: usize = 170;
+        let width = 460.min(w.saturating_sub(12));
+        (x + (w - width) / 2, y + h.saturating_sub(SUMMARY_H) / 2, width)
+    }
+
+    /// Lớp phủ tiến độ quét / hộp thoại tổng kết vẽ giữa cửa sổ, trên mọi chế
+    /// độ xem của Explorer (gọi cuối `render_window` để đè lên menu/hộp khác).
+    pub fn render_scan_status(&self, canvas: &mut GuiCanvas, x: usize, y: usize, w: usize, h: usize) {
+        let white = crate::theme::WHITE;
+        let panel = crate::theme::FLYOUT_BG;
+        match scan_state() {
+            ScanState::Scanning { disk, total } => {
+                let bw = 420.min(w.saturating_sub(40));
+                let bh = 110;
+                let bx = x + (w.saturating_sub(bw)) / 2;
+                let by = y + (h.saturating_sub(bh)) / 2;
+                // Lớp phủ KHÔNG tiêu đề: chỉ một dòng tiến độ giữa thẻ.
+                canvas.draw_flat_card(bx, by, bw, bh, panel, crate::theme::NEUTRAL_600);
+                let mut line = Text::new();
+                let _ = crate::tr_write!(
+                    line,
+                    "Đang quét ổ {}/{}... Vui lòng đợi!",
+                    disk,
+                    total
+                );
+                let tw = GuiCanvas::text_width(line.text());
+                let ty = by + bh.saturating_sub(crate::text::FONT_HEIGHT) / 2;
+                canvas.draw_text(bx + (bw.saturating_sub(tw)) / 2, ty, line.text(), white, panel);
+            }
+            ScanState::Done { disks, partitions, .. } if self.scan_summary_open() => {
+                let (dx, dy, dw) = Self::summary_rect(x, y, w, h);
+                let dh = 170;
+                canvas.draw_dialog_card(
+                    dx,
+                    dy,
+                    dw,
+                    dh,
+                    crate::theme::FLYOUT_DEEP,
+                    white,
+                    panel,
+                    crate::theme::NEUTRAL_600,
+                    crate::i18n::tr("Quét ổ đĩa hoàn tất"),
+                    false,
+                );
+                let mut line = Text::new();
+                let _ = crate::tr_write!(
+                    line,
+                    "Máy bạn có {} ổ và {} phân vùng",
+                    disks,
+                    partitions
+                );
+                canvas.draw_text(dx + 20, dy + 62, line.text(), white, panel);
+                draw_button(canvas, dx + dw.saturating_sub(150), dy + 126, 130, crate::i18n::tr("Xác nhận"));
+            }
+            _ => {}
+        }
     }
 }

@@ -843,3 +843,93 @@ pub fn set_mode(canvas: &mut GuiCanvas, width: usize, height: usize) -> Result<(
         Ok(())
     })
 }
+
+// ---- Thông báo khẩn lên màn hình (panic / exception trên máy thật) --------
+//
+// Cổng serial thường không nối khi chạy ISO trên máy thật: mọi đường chết
+// (panic, #DF, #GP, #PF...) in thêm vài dòng thẳng vào framebuffer để chụp
+// lại được. Chỉ dùng font 8x14 của UI, vẽ đè lên khung hình cuối cùng.
+
+use spin::Mutex as EmergencyMutex;
+
+struct EmergencyFb {
+    base: u64,
+    stride: usize,
+    width: usize,
+    height: usize,
+    bpp: usize,
+    bgr: bool,
+}
+
+static EMERGENCY_FB: EmergencyMutex<Option<EmergencyFb>> = EmergencyMutex::new(None);
+
+/// Ghi chú framebuffer cho đường khẩn — gọi một lần sau khi canvas dựng xong.
+pub fn arm_emergency_screen(base: *const u8, info: FrameBufferInfo) {
+    *EMERGENCY_FB.lock() = Some(EmergencyFb {
+        base: base as u64,
+        stride: info.stride,
+        width: info.width,
+        height: info.height,
+        bpp: info.bytes_per_pixel,
+        bgr: matches!(info.pixel_format, bootloader_api::info::PixelFormat::Bgr),
+    });
+}
+
+fn emergency_pixel(fb: &EmergencyFb, x: usize, y: usize, r: u8, g: u8, b: u8) {
+    if x >= fb.width || y >= fb.height || fb.bpp < 3 {
+        return;
+    }
+    let offset = (y * fb.stride + x) * fb.bpp;
+    let ptr = (fb.base + offset as u64) as *mut u8;
+    unsafe {
+        if fb.bgr {
+            ptr.write_volatile(b);
+            ptr.add(1).write_volatile(g);
+            ptr.add(2).write_volatile(r);
+        } else {
+            ptr.write_volatile(r);
+            ptr.add(1).write_volatile(g);
+            ptr.add(2).write_volatile(b);
+        }
+        if fb.bpp >= 4 {
+            ptr.add(3).write_volatile(255);
+        }
+    }
+}
+
+/// Vẽ tối đa 4 dòng thông báo khẩn (font 8x14) trong khung tối góc trái trên.
+pub fn emergency_screen(lines: [&str; 4]) {
+    let Some(fb) = EMERGENCY_FB.try_lock() else { return };
+    let Some(fb) = fb.as_ref() else { return };
+    // Khung nền tối phủ vùng chữ + viền.
+    let band_h = 14 * lines.len() + 24;
+    for y in 0..band_h.min(fb.height) {
+        for x in 0..(fb.width.min(96 * 8)) {
+            let border = y < 2 || y + 3 >= band_h || x < 2 || x + 3 >= fb.width.min(96 * 8);
+            let (r, g, b) = if border { (0xE8, 0x8A, 0x3A) } else { (0x14, 0x12, 0x18) };
+            emergency_pixel(fb, x, y, r, g, b);
+        }
+    }
+    for (row, line) in lines.iter().enumerate() {
+        let chars = line.as_bytes();
+        let max_cols = (fb.width.saturating_sub(48)) / 8;
+        for (col, byte) in chars.iter().take(max_cols).enumerate() {
+            let glyph = crate::text::glyph_or_fallback(*byte as char);
+            // 112 byte = 14 hàng x 8 cột cường độ (đậm nhạt), giống canvas.draw_text.
+            for (glyph_row, pixels) in glyph.chunks_exact(8).enumerate() {
+                for (bit, &intensity) in pixels.iter().enumerate() {
+                    if intensity > 0 {
+                        emergency_pixel(
+                            fb,
+                            24 + col * 8 + bit,
+                            12 + row * 14 + glyph_row,
+                            0xF2,
+                            0xF2,
+                            0xF2,
+                        );
+                    }
+                }
+            }
+        }
+    }
+}

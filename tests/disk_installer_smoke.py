@@ -86,6 +86,9 @@ def open_setup_from_menu(s: GuiSession):
         s.key("down")
     s.key("ret")
     s.wait_log("[SETUP] opened disks=")
+    # Đang quét: bảng chọn ngôn ngữ TẮT (chỉ có lớp phủ "Đang quét ổ k/x");
+    # quét xong bảng mới xuất hiện → Enter chọn Tiếng Việt.
+    s.confirm_language_after_scan()
 
 
 def main():
@@ -129,7 +132,9 @@ def main():
         open_setup_from_menu(s)
         assert "[SETUP] opened disks=2" in s.log()
         s.shot("01_setup_initial")
-        # Create draft partition (80 MiB), delete it, create again, open Confirm, reject wrong word, Esc out
+        # Draft-only edits: tạo/xóa/tạo lại phân vùng 80 MiB — mọi thay đổi chỉ
+        # trong RAM. LƯU Ý: Enter trên phân vùng TRINH (chưa có dữ liệu) cài
+        # luôn không qua hộp XOA BO (từ 8aceb88), nên ở đây chỉ tạo/xóa rồi Esc.
         s.key("n")
         type_text(s, "80")
         s.key("ret")
@@ -139,14 +144,10 @@ def main():
         s.key("n")
         type_text(s, "80")
         s.key("ret")
-        s.key("ret")  # Open ERASE confirmation
-        s.wait_log(f"[SETUP] confirm target_disk={target} target_part=0")
-        type_text(s, "wrong")
-        s.key("ret")  # Must NOT start install
+        s.wait_log("[SETUP] created part=0")
+        assert s.log().count("[SETUP] created part=0") >= 2
         assert "[SETUP] install started" not in s.log()
-        s.key("esc")  # Cancel ConfirmErase
-        s.wait_log("[SETUP] canceled")
-        s.key("esc")  # Close Setup window
+        s.key("esc")  # Close Setup window — draft chưa ghi gì xuống đĩa
 
     assert sha256(disk0) == disk0_initial, "Draft/canceled Setup modified disk0!"
     assert sha256(disk1) == disk1_initial, "Draft/canceled Setup modified disk1!"
@@ -181,14 +182,13 @@ def main():
         type_text(s, "50")
         s.key("ret")
 
-        # Select Partition 1 (row 1, right below BootReserved row 0) and install
+        # Select Partition 1 (row 1, right below BootReserved row 0) and install.
+        # Phân vùng vừa tạo là TRINH → Enter cài luôn, không qua hộp XOA BO.
         s.key("home")
         s.key("down")
         s.key("ret")
-        s.wait_log(f"[SETUP] confirm target_disk={target} target_part=0")
-        s.shot("04_confirm_erase_modal")
-        type_text(s, "xoa bo")
-        s.key("ret")
+        s.wait_log(f"[SETUP] install started disk={target} target_part=0 parts=3")
+        s.shot("04_install_started")
         s.wait_log(f"[SETUP] install complete disk={target} target_part=0 parts=3")
         s.shot("05_install_complete")
         # Pressing Esc on Done closes Setup AND removes Easy Setup from Desktop/Menu
@@ -274,13 +274,21 @@ def main():
     with GuiSession(label + "/reinstall_preserve", cdrom=True, extra_args=ide_args) as s:
         open_setup_from_menu(s)
         s.wait_log("parts=3 boot_installed=true")
-        # Row 1 is Partition 1; mark Format [F] and reinstall
+        # Row 1 is Partition 1; mark Format [F] and reinstall. Partition 1 ĐÃ
+        # có dữ liệu (existing_fat32) → Enter mở hộp XOA BO; gõ sai phải bị
+        # chặn, gõ đúng mới ghi.
         s.key("home")
         s.key("down")
         s.key("f")
         s.wait_log("[SETUP] format_marked part=0")
         s.key("ret")
         s.wait_log(f"[SETUP] confirm target_disk={target} target_part=0")
+        type_text(s, "wrong")
+        s.key("ret")  # Must NOT start install
+        assert "[SETUP] install started" not in s.log()
+        s.key("esc")  # Cancel ConfirmErase
+        s.wait_log("[SETUP] canceled")
+        s.key("ret")
         type_text(s, "xoa bo")
         s.key("ret")
         s.wait_log(f"[SETUP] install complete disk={target} target_part=0 parts=3")

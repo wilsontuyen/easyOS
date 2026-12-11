@@ -4,8 +4,49 @@
 //! không bao giờ đọc gần đúng.
 
 use crate::block::BlockDevice;
+#[cfg(not(test))]
+use spin::Mutex;
+#[cfg(test)]
+use host_sync::Mutex;
+
+#[cfg(test)]
+mod host_sync {
+    use core::{cell::UnsafeCell, ops::{Deref, DerefMut}};
+    pub struct Mutex<T>(UnsafeCell<T>);
+    unsafe impl<T> Sync for Mutex<T> {}
+    impl<T> Mutex<T> {
+        pub const fn new(v: T) -> Self {
+            Self(UnsafeCell::new(v))
+        }
+        pub fn lock(&self) -> Guard<'_, T> {
+            Guard(self)
+        }
+    }
+    pub struct Guard<'a, T>(&'a Mutex<T>);
+    impl<T> Deref for Guard<'_, T> {
+        type Target = T;
+        fn deref(&self) -> &T {
+            unsafe { &*self.0.0.get() }
+        }
+    }
+    impl<T> DerefMut for Guard<'_, T> {
+        fn deref_mut(&mut self) -> &mut T {
+            unsafe { &mut *self.0.0.get() }
+        }
+    }
+}
 
 const MDA_ID: [u8; 16] = *b" LVM2 x[5A%r0N*>";
+
+/// Trần metadata văn bản LVM được phân tích: DSM với nhiều LV/thin-pool
+/// vượt 4 KiB dễ dàng — 16 KiB là đủ cho cấu hình DSM thông thường.
+const MAX_LVM_META_BYTES: usize = 16384;
+
+/// Buffer nạp metadata văn bản — TĨNH, không trên stack: 512 (mồi sector) +
+/// 16384 (metadata) = 16896 byte, lớn gấp đôi stack kernel 16 KiB của luồng
+/// GUI nên tuyệt đối không được đặt cục bộ.
+static META_BUF: Mutex<[u8; 512 + MAX_LVM_META_BYTES]> =
+    Mutex::new([0; 512 + MAX_LVM_META_BYTES]);
 
 struct LogBuf([u8; 160], usize);
 impl core::fmt::Write for LogBuf {
@@ -128,7 +169,18 @@ pub fn find_lv(
         at += 16;
     }
     if count < 2 {
-        return Err("LVM: pv_header thiếu khu siêu dữ liệu/dữ liệu.");
+        // Phân vùng RAID hệ thống/metadata của Synology có thể mang nhãn
+        // LVM2 nhưng không đủ cặp (mda_off, data_off) — không phải PV chuẩn.
+        // Không phải lỗi: trả None (mức Tin) để tầng trên quét vùng dữ liệu
+        // md, tránh spam cảnh báo lặp lại ở mỗi lần liệt kê ổ.
+        log_line(
+            false,
+            format_args!(
+                "[LVM] pv_header thiếu khu siêu dữ liệu/dữ liệu tại {} — bỏ qua, quét vùng dữ liệu md.",
+                base
+            ),
+        );
+        return Ok(None);
     }
     let (mda_off, _) = areas[0];
     let (data_off, data_size) = areas[1];
@@ -157,25 +209,27 @@ pub fn find_lv(
     if text_len == 0 {
         return Err("LVM: siêu dữ liệu rỗng.");
     }
-    // Metadata > 4 KiB (DSM nhiều LV/thin-pool) không phải lỗi: phân tích
-    // phần đầu 4 KiB (bỏ kiểm tra CRC vì CRC tính trên trọn văn bản); thiếu
-    // thông tin phân đoạn thì tầng trên quét vùng dữ liệu md dự phòng.
-    let truncated = text_len > 4096;
+    // Metadata > 16 KiB không phải lỗi: phân tích phần đầu (bỏ kiểm tra CRC
+    // vì CRC tính trên trọn văn bản); thiếu thông tin phân đoạn thì tầng trên
+    // quét vùng dữ liệu md dự phòng.
+    let truncated = text_len as usize > MAX_LVM_META_BYTES;
     if truncated {
         log_line(true, format_args!(
-            "[LVM] metadata dài {} byte — phân tích 4096 byte đầu, bỏ CRC.",
-            text_len
+            "[LVM] metadata dài {} byte — phân tích {} byte đầu, bỏ CRC.",
+            text_len, MAX_LVM_META_BYTES
         ));
     }
-    let text_len = text_len.min(4096);
+    let text_len = (text_len as usize).min(MAX_LVM_META_BYTES) as u64;
     // Nạp văn bản siêu dữ liệu (điện thoại đúng ranh giới sector).
-    let text_start = mda_off + text_rel;
+    let text_start = mda_off.checked_add(text_rel).ok_or("LVM: vị trí siêu dữ liệu tràn số.")?;
     let first_lba = text_start / 512;
     let blocks = ((text_start % 512) as usize + text_len as usize).div_ceil(512);
     if first_lba + blocks as u64 > max_sectors {
         return Err("LVM: siêu dữ liệu nằm ngoài md.");
     }
-    let mut buf = [0u8; 512 + 4096];
+    // Buffer TĨNH (16896 byte) — không đặt trên stack kernel 16 KiB.
+    let mut buf = META_BUF.lock();
+    let buf: &mut [u8] = &mut *buf;
     let mut s = [0u8; 512];
     for i in 0..blocks {
         d.read(base + first_lba + i as u64, &mut s)?;
@@ -268,13 +322,23 @@ fn parse_lv(
     let lv_sectors = total
         .checked_mul(extent_size)
         .ok_or("LVM: LV tràn kích thước.")?;
+    // Biên KHU DỮ LIỆU PV (pv_header.data_size): phân đoạn LV phải nằm trọn
+    // trong khu dữ liệu — ngoài biên max_sectors của md.
+    let seg_off = seg_base
+        .checked_mul(extent_size)
+        .ok_or("LVM: LV tràn vị trí.")?;
+    if seg_off
+        .checked_add(lv_sectors)
+        .map_or(true, |e| e > data_sectors)
+    {
+        return Err("LVM: LV vượt khu dữ liệu PV.");
+    }
     let start = data_off_lba
-        .checked_add(seg_base.checked_mul(extent_size).ok_or("LVM: LV tràn vị trí.")?)
+        .checked_add(seg_off)
         .ok_or("LVM: LV tràn vị trí.")?;
     if start >= max_sectors || lv_sectors > max_sectors.saturating_sub(start) {
         return Err("LVM: LV vượt vùng dữ liệu md.");
     }
-    let _ = data_sectors;
     // start = pe_start/khu dữ liệu PV (data_off_lba) + start_extent ×
     // extent_size (đều theo sector 512B) — trỏ thẳng tới đầu LV dữ liệu.
     log_line(

@@ -156,8 +156,9 @@ def main():
             s.key("down")
         s.key("ret")
         s.wait_log("[SETUP] opened")
-        # Language picker opens first: press Enter to confirm Vietnamese
-        s.key("ret")
+        # Đang quét: bảng chọn ngôn ngữ TẮT; quét xong bảng mới hiện → Enter
+        # xác nhận Tiếng Việt.
+        s.confirm_language_after_scan()
         s.wait_log("[NTFS-LBL] start=2048 nhan=System Reserved")
         s.wait_log("[NTFS-LBL] start=165888 nhan=Windows 11 Pro")
         s.wait_log("[NTFS-LBL] start=780288 nhan=Dữ liệu")
@@ -171,6 +172,9 @@ def main():
         for _ in range(3):
             s.key("down")
         s.key("ret")
+        # Lần mở thứ hai: quét đã xong từ trước → bảng chọn ngôn ngữ hiện NGAY
+        # khi mở (không đợi); Right + Enter chọn English.
+        s.wait_log("[DRIVES] scan done")
         s.key("right")
         s.key("ret")
         s.shot("setup_en_ntfs_labels")

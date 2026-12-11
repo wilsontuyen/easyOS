@@ -642,5 +642,12 @@
   "Ổ đĩa đã gặp lỗi I/O. Hãy khởi động lại trước khi ghi.": "The disk encountered an I/O error. Restart before writing.",
   "Ổ đĩa đã ngắt kết nối.": "The disk was disconnected.",
   "Ổ đĩa đã được ngắt gắn kết hoặc thay thế.": "The drive was unmounted or replaced.",
-  "Ổ đĩa: <{}>   |   Hệ thống tệp: FAT32": "Drive: <{}>   |   Filesystem: FAT32"
+  "Ổ đĩa: <{}>   |   Hệ thống tệp: FAT32": "Drive: <{}>   |   Filesystem: FAT32",
+  "Đang quét ổ {}/{}... Vui lòng đợi!": "Scanning drive {}/{}... Please wait!",
+  "Máy bạn có {} ổ và {} phân vùng": "Your machine has {} drives and {} partitions",
+  "Quét ổ đĩa": "Drive scan",
+  "Quét ổ đĩa hoàn tất": "Drive scan complete",
+  "Xác nhận": "Confirm",
+  "Chưa có ổ đĩa. Nhấn N để tạo ổ mới từ dung lượng trống.": "No drives yet. Press N to create a drive from unallocated space.",
+  "Chỉ đọc (đĩa cứu hộ)": "Read-only (rescue disk)"
 }

@@ -14,6 +14,18 @@ mod ntfs {
         None
     }
 }
+/// Bắt chước cổng đầu của kernel/src/btrfs.rs: superblock tại +64 KiB
+/// (sector base+128), magic `_BHRfS_M` tại byte 64.
+mod btrfs {
+    use crate::block::BlockDevice;
+    pub fn probe(d: &mut impl BlockDevice, base: u64) -> bool {
+        let mut s = [0u8; 512];
+        d.read(base + 128, &mut s).is_ok() && &s[64..72] == b"_BHRfS_M"
+    }
+    pub fn volume_label(_: &mut impl crate::block::BlockDevice, _: u64, _: &mut [u8]) -> Option<usize> {
+        None
+    }
+}
 /// Bắt chước đúng hành vi trên đĩa của kernel/src/ext.rs: superblock tại byte
 /// 1024 của phân vùng (sector base+2), magic 0xEF53 tại offset 56.
 mod ext {

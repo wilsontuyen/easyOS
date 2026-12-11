@@ -104,6 +104,11 @@ fn clamp_name(raw: &[u8]) -> &str {
 struct Core {
     disk: Option<Disk>,
     part_lba: u64,
+    /// Số sector 512B của volume (mount truyền vào): biên cứng khi kiểm tra
+    /// block trước khi đọc — descriptor/extent hỏng phải trả lỗi rõ ràng thay
+    /// vì đẩy LBA ra ngoài ổ đĩa. 0 = chưa biết (giới hạn theo số block mà
+    /// superblock tuyên bố).
+    part_sectors: u64,
     block_size: u64,
     sectors_per_block: u64,
     first_data_block: u64,
@@ -193,7 +198,8 @@ pub fn space_usage(d: &mut impl BlockDevice, base: u64) -> Option<(u64, u64)> {
     let bs = 1024u64 << log;
     let incompat = sb_u32(&sb, 96);
     let total = super64(sb_u32(&sb, 4), sb_u32(&sb, 336), incompat) * bs;
-    let free = super64(sb_u32(&sb, 12), sb_u32(&sb, 340), incompat) * bs;
+    // s_free_blocks_count_hi @344 (0x158); 340 là s_r_blocks_count_hi.
+    let free = super64(sb_u32(&sb, 12), sb_u32(&sb, 344), incompat) * bs;
     Some((total, free))
 }
 
@@ -203,6 +209,7 @@ impl ExtFs {
             core: Mutex::new(Core {
                 disk: None,
                 part_lba: 0,
+                part_sectors: 0,
                 block_size: 0,
                 sectors_per_block: 0,
                 first_data_block: 0,
@@ -226,8 +233,9 @@ impl ExtFs {
         }
     }
 
-    /// Gắn một phân vùng ext2/3/4 (base = LBA đầu phân vùng).
-    pub fn mount(&mut self, disk: Disk, base: u64, _sectors: u64) -> Result<()> {
+    /// Gắn một phân vùng ext2/3/4 (base = LBA đầu phân vùng, sectors = số
+    /// sector 512B của volume).
+    pub fn mount(&mut self, disk: Disk, base: u64, sectors: u64) -> Result<()> {
         let mut disk = disk;
         let mut sb = [0u8; 1024];
         read_sb(&mut disk, base, &mut sb).ok_or("Không phải phân vùng EXT hợp lệ.")?;
@@ -237,7 +245,9 @@ impl ExtFs {
             return Err("EXT: block lớn hơn 4 KiB chưa hỗ trợ.");
         }
         let incompat = sb_u32(&sb, 96);
-        let ro_compat = sb_u32(&sb, 62);
+        // s_feature_ro_compat @100 (0x64). Trước đây đọc ở 62 — đó là
+        // s_minor_rev_level, nên BIGALLOC không bao giờ bị phát hiện.
+        let ro_compat = sb_u32(&sb, 100);
         if incompat
             & (INCOMPAT_COMPRESSION
                 | INCOMPAT_JOURNAL_DEV
@@ -296,7 +306,8 @@ impl ExtFs {
             crate::serial_println!("[EXT] journal chưa phát lại (fs chưa unmount sạch?).");
         }
         let free_blocks = if incompat & (1 << 7) != 0 {
-            sb_u32(&sb, 12) as u64 | ((sb_u32(&sb, 340) as u64) << 32)
+            // s_free_blocks_count_hi @344 (0x158); 340 là s_r_blocks_count_hi.
+            sb_u32(&sb, 12) as u64 | ((sb_u32(&sb, 344) as u64) << 32)
         } else {
             sb_u32(&sb, 12) as u64
         };
@@ -309,6 +320,7 @@ impl ExtFs {
         let mut g = self.core.lock();
         g.disk = Some(disk);
         g.part_lba = base;
+        g.part_sectors = sectors;
         g.block_size = block_size;
         g.sectors_per_block = block_size / 512;
         g.first_data_block = first_data_block;
@@ -318,8 +330,11 @@ impl ExtFs {
         g.group_count = group_count;
         g.desc_size = desc_size;
         g.gdt_block = first_data_block + 1;
-        g.total_bytes = blocks_count * block_size;
-        g.free_bytes = free_blocks * block_size;
+        // Saturating: superblock hỏng (blocks_count ~ 2^64) không được phép
+        // tràn số rồi panic (fatal_screen) — các lần đọc sau bị chặn bởi biên
+        // volume_end_lba().
+        g.total_bytes = blocks_count.saturating_mul(block_size);
+        g.free_bytes = free_blocks.saturating_mul(block_size);
         g.label = label;
         g.cached_group = u32::MAX;
         g.cached_desc = [0; 64];
@@ -370,6 +385,11 @@ impl Core {
         let bs = self.block_size as usize;
         let lba = self.part_lba + block * self.sectors_per_block;
         let spb = self.sectors_per_block;
+        // Biên trước khi đọc: descriptor/extent hỏng phải trả lỗi rõ ràng thay
+        // vì đẩy LBA ra ngoài ổ (AHCI sẽ chặn nhưng với thông báo chung chung).
+        if lba + spb > self.volume_end_lba() {
+            return Err("EXT: block ngoài phạm vi phân vùng (descriptor/extent hỏng).");
+        }
         let disk = self.disk.as_mut().ok_or("EXT chưa gắn kết.")?;
         let target: &mut [u8] = match sel {
             false => &mut self.blk_buf[..bs],
@@ -402,6 +422,9 @@ impl Core {
         let byte_off = self.gdt_block * self.block_size + group as u64 * self.desc_size as u64;
         let at = self.part_lba + byte_off / 512;
         let off = (byte_off % 512) as usize;
+        if at >= self.volume_end_lba() {
+            return Err("EXT: bảng descriptor ngoài phạm vi phân vùng (superblock hỏng?).");
+        }
         let disk = self.disk.as_mut().ok_or("EXT chưa gắn kết.")?;
         let mut s = [0u8; 512];
         disk.read(at, &mut s)?;
@@ -419,13 +442,31 @@ impl Core {
     /// 32 byte (bg_block_bitmap_hi @32, bg_inode_table_hi @40...). Trước đây
     /// đọc hi ở +20 — đó là bg_exclude_bitmap/itable_unused+checksum, có thể
     /// khác 0 trên fs hiện đại (metadata_csum) → LBA inode table sai.
-    fn desc_block(desc: &[u8], at: usize) -> u64 {
-        u32_at(desc, at) as u64 | ((u32_at(desc, at + 32) as u64) << 32)
+    fn desc_block(&self, desc: &[u8], at: usize) -> u64 {
+        // Trường cao CHỈ tồn tại trên descriptor 64 byte (cờ INCOMPAT_64BIT
+        // → desc_size ≥ 64). Descriptor 32 byte: 4 byte tại at+32 nằm NGOÀI
+        // descriptor — ghép chúng vào bit cao LBA tạo LBA rác (lỗi "LBA vượt
+        // giới hạn ổ đĩa" khi mở ổ).
+        if self.desc_size >= 64 {
+            u32_at(desc, at) as u64 | ((u32_at(desc, at + 32) as u64) << 32)
+        } else {
+            u32_at(desc, at) as u64
+        }
     }
 
     fn inode_table_block(&mut self, group: u32) -> Result<u64> {
         let desc = self.group_desc(group)?;
-        Ok(Self::desc_block(&desc, 8))
+        Ok(self.desc_block(&desc, 8))
+    }
+
+    /// LBA cuối (loại trừ) của vùng đọc được: từ sectors mount truyền vào;
+    /// chưa biết (0) thì suy từ số block superblock tuyên bố.
+    fn volume_end_lba(&self) -> u64 {
+        if self.part_sectors > 0 {
+            self.part_lba + self.part_sectors
+        } else {
+            self.part_lba + self.total_bytes / 512
+        }
     }
 
     /// Đọc inode (đủ 152 byte đầu: mode/size/times/i_block/flags/size_high/extra).
@@ -439,9 +480,14 @@ impl Core {
         let byte = index * self.inode_size as u64;
         let lba = self.block_lba(table) + byte / 512;
         let off = (byte % 512) as usize;
+        let take = self.inode_size.min(512 - off).min(152);
+        // inode vắt qua sector kế khi inode_size + off > 512 → cần 2 sector.
+        let need = if take < 152 { 2 } else { 1 };
+        if lba + need > self.volume_end_lba() {
+            return Err("EXT: bảng inode ngoài phạm vi phân vùng (descriptor hỏng).");
+        }
         let disk = self.disk.as_mut().ok_or("EXT chưa gắn kết.")?;
         let mut s = [0u8; 512];
-        let take = self.inode_size.min(512 - off).min(152);
         disk.read(lba, &mut s)?;
         out[..take].copy_from_slice(&s[off..off + take]);
         if take < 152 {
@@ -1262,6 +1308,9 @@ impl FileSystem for ExtFs {
                     let b = hit.block + (w / bs) as u64;
                     let in_blk = w % bs; // byte trong block
                     let lba = guard.block_lba(b) + (in_blk / 512) as u64;
+                    if lba >= guard.volume_end_lba() {
+                        return Err("EXT: dữ liệu ngoài phạm vi phân vùng (extent hỏng).");
+                    }
                     let in_off = in_blk % 512;
                     let mut s = [0u8; 512];
                     {

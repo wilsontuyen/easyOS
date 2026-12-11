@@ -38,6 +38,7 @@ def main():
     with GuiSession('utf8_gui_smoke/local', cdrom=True, extra_args=args) as s:
         s.key('f10'); s.key('down'); s.shot('menu_phu_tro'); s.key('esc')
         s.key('f10'); s.key('right'); s.key('ret'); s.wait_log('kind=My System')
+        s.ack_scan_summary()  # Chờ quét ổ nền xong + Xác nhận tổng kết
         s.key('ret'); s.wait_log('[FAT32] mounted disk=0'); s.shot('unicode_folder')
         s.key('ret'); s.shot('unicode_filename'); s.key('ret')
         s.shot('unicode_content'); s.key('end', 'ctrl'); s.key('left'); s.key('right'); s.key('s', 'ctrl')

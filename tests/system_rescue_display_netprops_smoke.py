@@ -95,12 +95,14 @@ def test_rescue_display_persistence_and_alt_f4():
         s.key("right")
         s.key("ret")
         s.wait_log("[WM] opened id=1")
+        s.ack_scan_summary()  # Chờ quét ổ nền xong + Xác nhận tổng kết
         s.key("n")
         for _ in range(10):
             s.key("backspace")
         type_text(s, "36")
         s.key("ret")
         s.wait_log("[DRIVE] created code=A1")
+        s.wait_log_count("[DRIVES] scan done", 2)  # Quét lại nền sau tạo xong
         s.wait_log("[DISPLAY] saved mode 1024x768 seq=1")
 
         # Close open My System window via Alt+F4

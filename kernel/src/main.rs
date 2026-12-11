@@ -440,6 +440,26 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
 fn panic(info: &PanicInfo) -> ! {
     crash_log::capture(format_args!("PANIC: {}", info));
     emergency_println!("\n[KERNEL PANIC]: {}", info);
+    // Máy thật không nối serial: in luôn thông báo lên màn hình.
+    struct PanicBuf([u8; 88], usize);
+    impl core::fmt::Write for PanicBuf {
+        fn write_str(&mut self, s: &str) -> core::fmt::Result {
+            let b = s.as_bytes();
+            let n = b.len().min(self.0.len() - self.1);
+            self.0[self.1..self.1 + n].copy_from_slice(&b[..n]);
+            self.1 += n;
+            Ok(())
+        }
+    }
+    let mut buf = PanicBuf([0; 88], 0);
+    let _ = core::fmt::Write::write_fmt(&mut buf, format_args!("{}", info));
+    let message = core::str::from_utf8(&buf.0[..buf.1]).unwrap_or("(thong bao loi)");
+    display::emergency_screen([
+        "KERNEL PANIC (He thong dung lai)",
+        message,
+        "",
+        "HLT - Can khoi dong lai",
+    ]);
     loop {
         x86_64::instructions::hlt();
     }
@@ -474,9 +494,12 @@ pub fn run_gui(boot_info: &'static mut BootInfo) -> ! {
     let fb_len = fb.buffer().len();
     let fb_ptr = fb.buffer_mut().as_mut_ptr();
     let vram = display::canvas_vram(fb_ptr, fb_len);
+    let vram_ptr = vram.as_ptr();
 
     let back_buf = unsafe { &mut *core::ptr::addr_of_mut!(BACK_BUFFER) };
     let mut canvas = GuiCanvas::new(vram, back_buf, info);
+    // Đường khẩn (panic/exception) in trực tiếp lên framebuffer từ giờ.
+    display::arm_emergency_screen(vram_ptr, info);
     let fs = vfs();
 
     if let Some((saved_w, saved_h)) = display::load_saved_mode() {

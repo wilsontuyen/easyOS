@@ -32,6 +32,7 @@ def main():
         s.click(68, 60)
         s.click(68, 60)
         s.wait_log('kind=My System')
+        s.ack_scan_summary()  # Chờ quét ổ nền xong + Xác nhận tổng kết
         s.key('ret')
         s.wait_log('[FAT32] mounted disk=0')
         s.point(180, 16)
@@ -86,6 +87,7 @@ def test_english_default_export():
         s.click(68, 60)
         s.click(68, 60)
         s.wait_log('kind=My System')
+        s.ack_scan_summary()  # Chờ quét ổ nền xong + Xác nhận tổng kết
         s.shot('english_computer')
         s.key('f10')
         s.key('right')

@@ -28,6 +28,8 @@ def main():
         assert 'skipped non-ATA signature=0xeb140101' in s.log(), s.log()
         s.key('f10'); s.key('right'); s.key('down'); s.key('down'); s.key('down'); s.key('ret')
         s.wait_log('[SETUP] opened disks=1')
+        # Đang quét: bảng ngôn ngữ tắt; quét xong bảng mới hiện → Enter (VI)
+        s.confirm_language_after_scan()
         s.wait_log('[SETUP] disk=8')
         s.healthy()
     args = ['-machine', 'pc', '-device', 'ich9-ahci,id=sata',
@@ -38,6 +40,8 @@ def main():
         s.wait_log('[AHCI] disk=8 port=4')
         s.key('f10'); s.key('right'); s.key('down'); s.key('down'); s.key('down'); s.key('ret')
         s.wait_log('[SETUP] opened disks=2')
+        # Đang quét: bảng ngôn ngữ tắt; quét xong bảng mới hiện → Enter (VI)
+        s.confirm_language_after_scan()
         s.wait_log('[SETUP] disk=0')
         s.key('right')
         s.wait_log('[SETUP] disk=8')

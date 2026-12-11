@@ -25,6 +25,7 @@ def main():
         s.click(68, 60)
         s.click(68, 60)
         s.wait_log('opened id=1')
+        s.ack_scan_summary()  # Chờ quét ổ nền xong + Xác nhận tổng kết
         s.key('backspace')  # Drive list -> RAM files.
         root = s.content(s.shot('root_before_minimize'), explorer, address=True)
         for key in ('f10', 'down', 'right', 'ret'):

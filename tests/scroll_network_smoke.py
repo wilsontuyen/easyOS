@@ -33,6 +33,7 @@ def main(authenticated=False, ioctl_error=False):
         with GuiSession('scroll_smoke',cdrom=True) as s:
             assert not s.windows(), f'ISO boot must not auto-open Explorer: {s.windows()}'
             s.click(68,60);s.click(68,60);s.wait_log('opened id=1')
+            s.ack_scan_summary()  # Chờ quét ổ nền xong + Xác nhận tổng kết
             s.key('backspace')  # RAM files.
             for i in range(18):
                 s.key('f');type_text(s,'file%02d.txt'%i);s.key('ret')
@@ -132,6 +133,7 @@ def main(authenticated=False, ioctl_error=False):
                 # Verify network tray icon to the right of clock and open Explorer from desktop.
                 assert not s.windows(), f'Desktop must start clean: {s.windows()}'
                 s.click(68,60);s.click(68,60);s.wait_log('opened id=1')
+                s.ack_scan_summary()  # Chờ quét ổ nền xong + Xác nhận tổng kết
                 w=s.windows()[1];x,y=w['x'],w['y']
                 tree_shot=s.shot('tree_auto_refreshed')
                 # Verify network tray icon exists right of clock (x >= width - 38).

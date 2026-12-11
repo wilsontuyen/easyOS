@@ -552,6 +552,18 @@ impl GuiCanvas {
         self.stroke_round_rect(x, y, w, h, CORNER_R, stroke);
     }
 
+    /// Flat rounded card with soft drop shadow and hairline border — same look
+    /// as `draw_dialog_card` but without the header bar/title (progress
+    /// overlays that show only a centered line of text).
+    pub fn draw_flat_card(&mut self, x: usize, y: usize, w: usize, h: usize, body_bg: Rgb, stroke: Rgb) {
+        self.drop_shadow(x, y, w, h);
+        let mut saved = [(0u8, 0u8, 0u8); CORNER_PIXELS];
+        self.save_corners(x, y, w, h, &mut saved);
+        self.fill_rect(x, y, w, h, body_bg);
+        self.round_corners(x, y, w, h, &saved);
+        self.stroke_round_rect(x, y, w, h, CORNER_R, stroke);
+    }
+
     /// Anti-aliased 10x10 diagonal cross centered inside a `size x size` button box.
     pub fn draw_close_glyph(&mut self, bx: usize, by: usize, size: usize, fg: Rgb) {
         let cx = (bx + size / 2) as isize;

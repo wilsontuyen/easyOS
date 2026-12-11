@@ -251,10 +251,17 @@ fn probe_volume_kind(d: &mut impl BlockDevice, start: u64) -> Option<u8> {
 fn scan_volume(d: &mut impl BlockDevice, area: DataArea) -> Option<Volume> {
     // 2048 MiB = 32768 bước 64 KiB.
     let steps = (area.sectors / 128).min(32768);
+    // Biên cuối vùng dữ liệu md: mọi lần đọc mồi phải nằm trọn trong vùng —
+    // superblock Btrfs 8 sector tại +128 (cần start+136 ≤ end), superblock
+    // EXT 8 sector tại +2 (cần start+10 ≤ end). Thiếu biên, bước cuối của
+    // vùng nhỏ có thể đọc vượt cuối phân vùng (lỗi AHCI "LBA vượt giới hạn").
+    let end_lba = area.start_lba.checked_add(area.sectors)?;
     let mut s = [0u8; 512];
     for k in 0..steps {
         let start = area.start_lba + k * 128;
-        let sectors = area.sectors - k * 128;
+        if start.checked_add(136).map_or(true, |e| e > end_lba) {
+            break; // hết chỗ cho một superblock Btrfs — không quét tiếp.
+        }
         // Mồi Btrfs: magic `_BHRfS_M` tại byte 64 của sector +128 (đầu superblock).
         let btrfs_magic = d.read(start + 128, &mut s).is_ok() && s[64..72] == crate::btrfs::MAGIC;
         if btrfs_magic && crate::btrfs::probe(d, start) {
@@ -267,19 +274,22 @@ fn scan_volume(d: &mut impl BlockDevice, area: DataArea) -> Option<Volume> {
             );
             return Some(Volume {
                 start_lba: start,
-                sectors,
+                sectors: end_lba - start,
                 kind: 0xfd,
             });
         }
         // Mồi EXT theo nhịp 1 MiB (16 bước): magic 0xEF53 tại byte 56 của
         // sector +2 (byte 1024 của vùng).
         if k % 16 == 0 {
-            let ext_magic = d.read(start + 2, &mut s).is_ok()
+            let ext_magic = start
+                .checked_add(10)
+                .map_or(false, |e| e <= end_lba)
+                && d.read(start + 2, &mut s).is_ok()
                 && u16::from_le_bytes([s[56], s[57]]) == 0xEF53;
             if ext_magic && crate::ext::probe(d, start) {
                 return Some(Volume {
                     start_lba: start,
-                    sectors,
+                    sectors: end_lba - start,
                     kind: 0x83,
                 });
             }

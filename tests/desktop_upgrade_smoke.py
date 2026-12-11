@@ -11,6 +11,7 @@ def main():
         box=(s.width-138,s.height-32,s.width-38,s.height)
         assert before.crop(box).tobytes()!=after.crop(box).tobytes(), 'Clock stopped while idle'
         s.click(68,60);s.click(68,60);s.wait_log('opened id=1')
+        s.ack_scan_summary()  # Chờ quét ổ nền xong + Xác nhận tổng kết
         win=s.windows()[1];x,y=win['x'],win['y']
         # Tree rows: My System, Root, System, Documents, Projects, Games, Drive List.
         # "Documents" is row index 3 (y + 116 + 3*24 + 10).

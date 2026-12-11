@@ -21,6 +21,8 @@ def main():
         s.click(68, 60)
         s.click(68, 60)
         assert 1 in s.windows(), "My System window did not open"
+        # Quét ổ nền chạy ngay khi mở cửa sổ: chờ xong + Xác nhận hộp thoại tổng kết
+        s.ack_scan_summary()
 
         # Create a 36 MiB FAT32 drive <THICH1>
         s.key("n")
@@ -31,6 +33,8 @@ def main():
         type_text(s, "thich1")
         s.key("ret")
         s.wait_log("[DRIVE] created code=THICH1")
+        # Tạo phân vùng tự chạy quét lại nền: chờ phiên quét sau tạo xong
+        s.wait_log_count("[DRIVES] scan done", 2)
 
         # Write a file on <THICH1> so used space increases cleanly
         s.key("ret")

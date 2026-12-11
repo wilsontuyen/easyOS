@@ -2,7 +2,9 @@ use core::arch::global_asm;
 use spin::Once;
 use x86_64::instructions::port::Port;
 use x86_64::registers::control::Cr2;
-use x86_64::structures::idt::{InterruptDescriptorTable, InterruptStackFrame, PageFaultErrorCode};
+use x86_64::structures::idt::{
+    InterruptDescriptorTable, InterruptStackFrame, PageFaultErrorCode,
+};
 use x86_64::{PrivilegeLevel, VirtAddr};
 
 use crate::serial_println;
@@ -11,6 +13,26 @@ use crate::timer::{IDT_TIMER_IRQ, timer_irq_entry_addr};
 extern "C" {
     #[link_name = "compat_int80_entry"]
     fn compat_int80_entry();
+}
+
+/// In gọn thông tin chết chóc lên MÀN HÌNH (máy thật thường không nối serial):
+/// 4 dòng trong khung tối góc trái trên, chụp ảnh được như khi báo lỗi GUI.
+/// `detail` được cắt còn 88 ký tự, không cấp phát bộ nhớ.
+fn fatal_screen(tag: &str, detail: core::fmt::Arguments<'_>) {
+    struct Buf([u8; 88], usize);
+    impl core::fmt::Write for Buf {
+        fn write_str(&mut self, s: &str) -> core::fmt::Result {
+            let b = s.as_bytes();
+            let n = b.len().min(self.0.len() - self.1);
+            self.0[self.1..self.1 + n].copy_from_slice(&b[..n]);
+            self.1 += n;
+            Ok(())
+        }
+    }
+    let mut buf = Buf([0; 88], 0);
+    let _ = core::fmt::Write::write_fmt(&mut buf, format_args!("{}", detail));
+    let text = core::str::from_utf8(&buf.0[..buf.1]).unwrap_or("");
+    crate::display::emergency_screen([tag, text, "", "HLT - Can khoi dong lai"]);
 }
 
 /// IDT bang bang cong o che do pub de cac module khac (vd: timer) co the
@@ -40,6 +62,26 @@ fn configure_idt() {
 
     // 4. Page Fault (#PF, Exception 14)
     idt.page_fault.set_handler_fn(page_fault_handler);
+
+    // 4b. Các exception còn lại — vector để trống trên máy thật = triple fault
+    // (khởi động lại im lặng). Bắt hết để dừng có kiểm soát, có thông báo.
+    idt.divide_error.set_handler_fn(divide_error_handler);
+    idt.invalid_opcode.set_handler_fn(invalid_opcode_handler);
+    unsafe {
+        idt.stack_segment_fault
+            .set_handler_fn(stack_segment_fault_handler);
+        idt.segment_not_present
+            .set_handler_fn(segment_not_present_handler);
+        idt.alignment_check
+            .set_handler_fn(alignment_check_handler);
+        idt.simd_floating_point
+            .set_handler_fn(simd_floating_point_handler);
+        idt.security_exception
+            .set_handler_fn(security_exception_handler);
+    }
+    idt.non_maskable_interrupt
+        .set_handler_fn(non_maskable_interrupt_handler);
+    idt.machine_check.set_handler_fn(machine_check_handler);
 
     // 5. Cong ngat chan doan phan mem (int 0x80) cho phep goi tu Ring 3 (DPL = 3)
     unsafe {
@@ -124,6 +166,16 @@ extern "x86-interrupt" fn double_fault_handler(
     use crate::emergency_println as serial_println;
     crate::crash_log::capture(format_args!("DOUBLE FAULT code={:#x} RIP={:#x} RSP={:#x}",
         error_code, stack_frame.instruction_pointer.as_u64(), stack_frame.stack_pointer.as_u64()));
+    fatal_screen(
+        "#DF DOUBLE FAULT (He thong dung lai)",
+
+        format_args!(
+            "RIP={:#x} RSP={:#x} code={:#x}",
+            stack_frame.instruction_pointer.as_u64(),
+            stack_frame.stack_pointer.as_u64(),
+            error_code
+        ),
+    );
     serial_println!("!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!");
     serial_println!("!!!!!!!!!! [FATAL EXCEPTION #DF: DOUBLE FAULT] !!!!!!!!!!!!!!");
     serial_println!("!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!");
@@ -158,6 +210,15 @@ extern "x86-interrupt" fn general_protection_fault_handler(
     use crate::emergency_println as serial_println;
     crate::crash_log::capture(format_args!("GENERAL PROTECTION code={:#x} RIP={:#x} RSP={:#x}",
         error_code, stack_frame.instruction_pointer.as_u64(), stack_frame.stack_pointer.as_u64()));
+    fatal_screen(
+        "#GP GENERAL PROTECTION FAULT",
+
+        format_args!(
+            "RIP={:#x} code={:#x}",
+            stack_frame.instruction_pointer.as_u64(),
+            error_code
+        ),
+    );
     serial_println!("-------------------------------------------------------------");
     serial_println!("-------- [EXCEPTION #GP: GENERAL PROTECTION FAULT] ----------");
     serial_println!("-------------------------------------------------------------");
@@ -183,6 +244,81 @@ extern "x86-interrupt" fn general_protection_fault_handler(
     }
 }
 
+// ---- Các exception còn lại -------------------------------------------------
+//
+// Vector không có handler trên máy thật dẫn tới triple fault (khởi động lại
+// im lặng, mất hết dấu vết). Bắt hết để luôn dừng có kiểm soát với thông báo
+// trên màn hình và chẩn đoán trong Nhật ký hệ thống.
+
+fn freeze_common(tag: &str, frame: &InterruptStackFrame, code: Option<u64>, capture: bool) -> ! {
+    let rip = frame.instruction_pointer.as_u64();
+    let rsp = frame.stack_pointer.as_u64();
+    if capture {
+        match code {
+            Some(code) => crate::crash_log::capture(format_args!(
+                "{} RIP={:#x} RSP={:#x} code={:#x}",
+                tag, rip, rsp, code
+            )),
+            None => crate::crash_log::capture(format_args!(
+                "{} RIP={:#x} RSP={:#x}",
+                tag, rip, rsp
+            )),
+        }
+    }
+    fatal_screen(tag, format_args!("RIP={:#x} RSP={:#x}", rip, rsp));
+    match code {
+        Some(code) => serial_println!(
+            "[EXCEPTION] {} RIP={:#x} RSP={:#x} code={:#x}",
+            tag,
+            rip,
+            rsp,
+            code
+        ),
+        None => serial_println!("[EXCEPTION] {} RIP={:#x} RSP={:#x}", tag, rip, rsp),
+    }
+    loop {
+        x86_64::instructions::hlt();
+    }
+}
+
+extern "x86-interrupt" fn divide_error_handler(f: InterruptStackFrame) {
+    freeze_common("#DE DIVIDE ERROR (Chia cho 0)", &f, None, true)
+}
+
+extern "x86-interrupt" fn invalid_opcode_handler(f: InterruptStackFrame) {
+    freeze_common("#UD INVALID OPCODE (Lenh khong hop le)", &f, None, true)
+}
+
+extern "x86-interrupt" fn stack_segment_fault_handler(f: InterruptStackFrame, code: u64) {
+    freeze_common("#SS STACK SEGMENT FAULT", &f, Some(code), true)
+}
+
+extern "x86-interrupt" fn segment_not_present_handler(f: InterruptStackFrame, code: u64) {
+    freeze_common("#NP SEGMENT NOT PRESENT", &f, Some(code), true)
+}
+
+extern "x86-interrupt" fn alignment_check_handler(f: InterruptStackFrame, code: u64) {
+    freeze_common("#AC ALIGNMENT CHECK", &f, Some(code), true)
+}
+
+extern "x86-interrupt" fn simd_floating_point_handler(f: InterruptStackFrame) {
+    freeze_common("#XM SIMD FLOATING POINT", &f, None, true)
+}
+
+extern "x86-interrupt" fn security_exception_handler(f: InterruptStackFrame, code: u64) {
+    freeze_common("#SECURITY EXCEPTION", &f, Some(code), true)
+}
+
+extern "x86-interrupt" fn non_maskable_interrupt_handler(f: InterruptStackFrame) {
+    // NMI: không làm phiền đường capture (đĩa) — chỉ báo trên màn hình.
+    freeze_common("#NMI NON-MASKABLE INTERRUPT", &f, None, false)
+}
+
+extern "x86-interrupt" fn machine_check_handler(f: InterruptStackFrame) -> ! {
+    // #MC: lỗi phần cứng CPU/bộ nhớ — không đụng đĩa.
+    freeze_common("#MC MACHINE CHECK (Loi phan cung)", &f, None, false)
+}
+
 /// Handler xử lý Page Fault (#PF)
 /// Đọc địa chỉ tuyến tính gây lỗi từ thanh ghi CR2 và phân tích mã cờ PageFaultErrorCode.
 extern "x86-interrupt" fn page_fault_handler(
@@ -193,6 +329,16 @@ extern "x86-interrupt" fn page_fault_handler(
     use crate::emergency_println as serial_println;
     crate::crash_log::capture(format_args!("PAGE FAULT code={:#x} CR2={:#x} RIP={:#x} RSP={:#x}",
         error_code.bits(), fault_addr_raw, stack_frame.instruction_pointer.as_u64(), stack_frame.stack_pointer.as_u64()));
+    fatal_screen(
+        "#PF PAGE FAULT (He thong dung lai)",
+
+        format_args!(
+            "CR2={:#x} RIP={:#x} code={:#x}",
+            fault_addr_raw,
+            stack_frame.instruction_pointer.as_u64(),
+            error_code.bits()
+        ),
+    );
 
     serial_println!("-------------------------------------------------------------");
     serial_println!("--------------- [EXCEPTION #PF: PAGE FAULT] -----------------");

@@ -26,6 +26,18 @@ mod ext {
         None
     }
 }
+/// Bắt chước cổng đầu của kernel/src/btrfs.rs: superblock tại +64 KiB
+/// (sector base+128), magic `_BHRfS_M` tại byte 64.
+mod btrfs {
+    use crate::block::BlockDevice;
+    pub fn probe(d: &mut impl BlockDevice, base: u64) -> bool {
+        let mut s = [0u8; 512];
+        d.read(base + 128, &mut s).is_ok() && &s[64..72] == b"_BHRfS_M"
+    }
+    pub fn volume_label(_: &mut impl crate::block::BlockDevice, _: u64, _: &mut [u8]) -> Option<usize> {
+        None
+    }
+}
 use block::{BlockDevice, Sector};
 use fat32::{Entry, Volume};
 

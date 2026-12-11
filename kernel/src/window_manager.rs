@@ -196,7 +196,11 @@ impl WindowManager {
         let id = self.next_id;
         let mut app = EasyExplorer::new(self.screen_w, self.screen_h);
         match kind {
-            Kind::Explorer => {}
+            Kind::Explorer => {
+                // Mở cửa sổ trước, quét ổ nền sau: danh sách hiện lớp phủ
+                // "Đang quét ổ k/x... Vui lòng đợi!" thay vì đứng hình.
+                app.begin_drive_scan();
+            }
             Kind::Log => app.system_log = Some(SystemLog::new()),
             Kind::Setup => {
                 installer_gui::open_singleton();
@@ -1288,6 +1292,16 @@ impl WindowManager {
                     if window.app.notepad.is_some() {
                         pending_note_from = Some(slot);
                     }
+                }
+                // Quét ổ nền DÙNG CHUNG (lõi trong drive_manager): mỗi khung
+                // quét thêm một đĩa vật lý; Setup cũng bước cùng lõi này qua
+                // installer poll nên kết quả quét chia sẻ cho cả hai chương
+                // trình, ai mở trước cũng được.
+                if !window.app.is_setup
+                    && window.app.notepad.is_none()
+                    && window.app.system_log.is_none()
+                {
+                    win_dirty |= window.app.poll_drive_scan();
                 }
                 if Some(slot) == top_hover {
                     win_dirty |= window.app.poll_hover_scroll(fs);

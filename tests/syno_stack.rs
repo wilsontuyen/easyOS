@@ -278,7 +278,9 @@ fn put_lvm(d: &mut Disk, base: u64, with_btrfs: bool) {
     s[32 + 40..32 + 48].copy_from_slice(&LVM_MDA_OFF.to_le_bytes());
     s[32 + 48..32 + 56].copy_from_slice(&(1u64 << 20).to_le_bytes());
     s[32 + 56..32 + 64].copy_from_slice(&LVM_DATA_OFF.to_le_bytes());
-    s[32 + 64..32 + 72].copy_from_slice(&(1u64 << 20).to_le_bytes());
+    // Khu dữ liệu phải ĐỦ chứa LV của metadata (200 extent × 4096 sector):
+    // parse_lv kiểm biên LV nằm trọn trong khu dữ liệu pv_header.
+    s[32 + 64..32 + 72].copy_from_slice(&(200u64 * 4096 * 512).to_le_bytes());
     d.put(base + 1, &s);
 
     // mda_header tại đầu khu metadata.
@@ -453,7 +455,16 @@ pub mod ahci {
     }
     impl BlockDevice for DiskSource {
         fn sectors(&self) -> u64 {
-            IMAGES.lock().unwrap().get(&self.id).map_or(0, |m| m.len() as u64)
+            // Ảnh thưa: "kích thước đĩa" = LBA lớn nhất đã ghi + 1 (đúng nghĩa
+            // sectors() của đĩa thật — vùng chưa ghi đọc như sector 0). Trước
+            // đây trả SỐ MỤC đã ghi, sai lệch với LBA thật → mọi kiểm tra biên
+            // theo sectors() đều sai.
+            IMAGES
+                .lock()
+                .unwrap()
+                .get(&self.id)
+                .and_then(|m| m.keys().next_back().copied())
+                .map_or(0, |max| max + 1)
         }
         fn read(&mut self, lba: u64, b: &mut Sector) -> Result<(), &'static str> {
             *b = IMAGES
@@ -540,6 +551,7 @@ fn put_btrfs_full(d: &mut Disk, base_lba: u64, label: &str) {
     sb[64..72].copy_from_slice(b"_BHRfS_M");
     sb[32..48].copy_from_slice(&FSID);
     sb[48..56].copy_from_slice(&(0x10000u64).to_le_bytes()); // bytenr
+    sb[72..80].copy_from_slice(&1u64.to_le_bytes()); // generation
     sb[80..88].copy_from_slice(&ROOT_TREE_BT.to_le_bytes());
     sb[88..96].copy_from_slice(&CHUNK_ROOT_BT.to_le_bytes());
     sb[112..120].copy_from_slice(&CHUNK_LOGICAL_LEN.to_le_bytes()); // total_bytes
@@ -547,13 +559,14 @@ fn put_btrfs_full(d: &mut Disk, base_lba: u64, label: &str) {
     sb[136..144].copy_from_slice(&1u64.to_le_bytes()); // num_devices
     sb[144..148].copy_from_slice(&4096u32.to_le_bytes()); // sectorsize
     sb[148..152].copy_from_slice(&(NODE as u32).to_le_bytes()); // nodesize
-    // sys_chunk_array: KEY(256, 228, 0) + chunk item.
-    let mut array_at = 2048;
+    // sys_chunk_array bắt đầu tại offset 811 (ngay sau dev_item + label +
+    // metadata_uuid + nr_global_roots + reserved[27]): KEY(256, 228, 0) + item.
+    let mut array_at = 811;
     key_bytes(&mut sb, array_at, 256, 228, 0);
     array_at += 17;
     sb[array_at..array_at + chunk.len()].copy_from_slice(&chunk);
     array_at += chunk.len();
-    sb[160..164].copy_from_slice(&((array_at - 2048) as u32).to_le_bytes());
+    sb[160..164].copy_from_slice(&((array_at - 811) as u32).to_le_bytes());
     let bytes = label.as_bytes();
     sb[299..299 + bytes.len()].copy_from_slice(bytes);
     let csum = crc32c(&sb[32..4096]);
@@ -563,20 +576,23 @@ fn put_btrfs_full(d: &mut Disk, base_lba: u64, label: &str) {
     }
     // Chunk tree: 1 lá với 1 CHUNK_ITEM.
     put_leaf(d, base_lba, CHUNK_ROOT_BT, &[(256, 228, 0, &chunk)]);
-    // Root tree: ROOT_ITEM cho FS_TREE → bytenr + level.
-    let mut root_item = vec![0u8; 215];
-    root_item[152..160].copy_from_slice(&FS_TREE_BT.to_le_bytes());
-    root_item[214] = 0;
+    // Root tree: ROOT_ITEM cho FS_TREE — bố cục btrfs_root_item thật:
+    // inode_item 160B, generation @160, root_dirid @168, bytenr @176.
+    let mut root_item = vec![0u8; 188];
+    root_item[160..168].copy_from_slice(&1u64.to_le_bytes()); // generation
+    root_item[176..184].copy_from_slice(&FS_TREE_BT.to_le_bytes()); // bytenr
     put_leaf(d, base_lba, ROOT_TREE_BT, &[(5, 132, 0, &root_item)]);
 }
 
+/// INODE_ITEM bố cục chuẩn 160 byte: size @16, mode @52, atime @112,
+/// ctime @124, mtime @136 (mỗi timespec 12B: sec u64 + nsec u32).
 fn inode_item(size: u64, mode: u32) -> Vec<u8> {
-    let mut it = vec![0u8; 136];
-    it[0..8].copy_from_slice(&size.to_le_bytes());
-    it[28..32].copy_from_slice(&mode.to_le_bytes());
-    it[88..96].copy_from_slice(&1_700_000_000u64.to_le_bytes()); // atime
-    it[100..108].copy_from_slice(&1_700_000_100u64.to_le_bytes()); // mtime
-    it[112..120].copy_from_slice(&1_700_000_200u64.to_le_bytes()); // ctime
+    let mut it = vec![0u8; 160];
+    it[16..24].copy_from_slice(&size.to_le_bytes());
+    it[52..56].copy_from_slice(&mode.to_le_bytes());
+    it[112..120].copy_from_slice(&1_700_000_000u64.to_le_bytes()); // atime
+    it[124..132].copy_from_slice(&1_700_000_200u64.to_le_bytes()); // ctime
+    it[136..144].copy_from_slice(&1_700_000_100u64.to_le_bytes()); // mtime
     it
 }
 /// INODE_REF bố cục thật: index u64 tại 0..8, name_len u16 tại 8..10, tên từ
@@ -611,13 +627,24 @@ fn file_extent_inline(data: &[u8]) -> Vec<u8> {
     e
 }
 fn file_extent_regular(disk_bytenr: u64, num_bytes: u64) -> Vec<u8> {
+    file_extent_regular_offset(disk_bytenr, 0, num_bytes)
+}
+/// extent_offset ≠ 0: tệp dùng một PHẦN của vùng đĩa đã cấp phát — địa chỉ
+/// đọc = disk_bytenr + extent_offset + skip (trước đây bỏ qua → đọc lệch).
+fn file_extent_regular_offset(disk_bytenr: u64, extent_offset: u64, num_bytes: u64) -> Vec<u8> {
     let mut e = vec![0u8; 53];
     e[8..16].copy_from_slice(&num_bytes.to_le_bytes()); // ram_bytes
     e[20] = 1; // type regular
     e[21..29].copy_from_slice(&disk_bytenr.to_le_bytes());
     e[29..37].copy_from_slice(&num_bytes.to_le_bytes()); // disk_num_bytes
-    e[37..45].copy_from_slice(&0u64.to_le_bytes()); // offset trong extent
+    e[37..45].copy_from_slice(&extent_offset.to_le_bytes()); // extent_offset
     e[45..53].copy_from_slice(&num_bytes.to_le_bytes()); // num_bytes
+    e
+}
+/// Prealloc (type 2) chưa ghi: disk_bytenr = 0 → đọc phải trả zero.
+fn file_extent_prealloc(num_bytes: u64) -> Vec<u8> {
+    let mut e = file_extent_regular_offset(0, 0, num_bytes);
+    e[20] = 2;
     e
 }
 
@@ -701,17 +728,24 @@ fn btrfs_mount_readdir_lookup_read() {
         ]
     );
 
-    // lookup (mặc định theo readdir) — so tên không phân biệt hoa thường.
+    // lookup: Btrfs phân biệt HOA/thường — khớp chính xác mới tìm thấy.
     let id = fs
-        .lookup(Inode::ROOT, "INLINE.TXT")
-        .expect("lookup");
+        .lookup(Inode::ROOT, "inline.txt")
+        .expect("lookup đúng tên");
     let (tree, objid) = (id.index >> 44, id.index & ((1usize << 44) - 1));
     assert_eq!((tree as u64, objid as u64), (5, 258));
+    assert!(
+        fs.lookup(Inode::ROOT, "INLINE.TXT").is_err(),
+        "Btrfs phân biệt hoa/thường — không được khớp trượt hoa/thường"
+    );
 
-    // stat: cha theo INODE_REF.offset, tên từ payload INODE_REF, thời gian từ inode.
+    // stat: cha theo INODE_REF.offset, tên từ payload INODE_REF, thời gian từ
+    // inode theo offset chuẩn (atime 112, ctime 124, mtime 136).
     let st = fs.stat(id).expect("stat");
     assert_eq!(st.size, 11);
+    assert_eq!(st.accessed, 1_700_000_000);
     assert_eq!(st.modified, 1_700_000_100);
+    assert_eq!(st.created, 1_700_000_200);
     assert_eq!(st.name.text(), "inline.txt", "tên từ INODE_REF");
     let parent = st.parent;
     assert_eq!(parent.index & ((1usize << 44) - 1), 256);
@@ -1414,6 +1448,527 @@ fn ext_mount_readdir_read_lookup() {
     // Ghi bị chặn.
     assert!(fs.write_at(id, 0, b"x").is_err());
     assert!(fs.create(Inode::ROOT, "moi", false).is_err());
+}
+
+// ============================================================================
+// REGRESSION đĩa NAS thật (<A3> EXT lỗi LBA, <A4> BTRFS sập máy)
+// ============================================================================
+
+/// ext4 với cờ INCOMPAT_64BIT + desc_size 64: bảng inode nằm trên block
+/// 2^32+5 (phần cao descriptor = 1). Nếu desc_block bỏ qua phần cao, inode
+/// đọc từ block 5 sai hoàn toàn; ghép phần cao ĐÚNG chỗ thì mount + readdir
+/// hoạt động. Mount truyền sectors thật để kiểm tra biên volume hoạt động.
+#[test]
+fn ext_64bit_group_descriptor_hi_bits() {
+    let mut d = Disk::new(16);
+    let base = 2048u64;
+    // Superblock 64BIT: incompat thêm 0x80, desc_size @254 = 64.
+    build_ext_image(&mut d, base);
+    let mut sb = [0u8; 1024];
+    for (i, s) in sb.chunks_mut(512).enumerate() {
+        s.copy_from_slice(&d.data.get(&(base + 2 + i as u64)).copied().unwrap());
+    }
+    let incompat = u32::from_le_bytes(sb[96..100].try_into().unwrap()) | 0x80;
+    sb[96..100].copy_from_slice(&incompat.to_le_bytes());
+    sb[254..256].copy_from_slice(&64u16.to_le_bytes());
+    for (i, s) in sb.chunks(512).enumerate() {
+        d.put(base + 2 + i as u64, s);
+    }
+    // GDT 64 byte: inode table lo @8 = 5, hi @40 = 1 → block 2^32+5.
+    const TABLE64: u64 = (1u64 << 32) + 5;
+    let mut gdt = [0u8; 512];
+    gdt[0..4].copy_from_slice(&(BITMAP_BLOCK as u32).to_le_bytes());
+    gdt[4..8].copy_from_slice(&(IBITMAP_BLOCK as u32).to_le_bytes());
+    gdt[8..12].copy_from_slice(&(ITABLE_BLOCK as u32).to_le_bytes());
+    gdt[40..44].copy_from_slice(&1u32.to_le_bytes()); // bg_inode_table_hi
+    d.put(base + GDT_BLOCK * 2, &gdt);
+    // Toàn bộ inode dời sang bảng 64-bit (các block dữ liệu giữ nguyên).
+    for ino in 2..=16u32 {
+        let byte = base * 512 + ITABLE_BLOCK * 1024 + (ino as u64 - 1) * 256;
+        // Sector chưa ghi (inode trống) = 0 — inode không dùng, sao chép vô hại.
+        let it = d.data.get(&(byte / 512)).copied().unwrap_or([0u8; 512]);
+        let off = (byte % 512) as usize;
+        let mut raw = [0u8; 256];
+        raw.copy_from_slice(&it[off..off + 256]);
+        d.put_at_byte(base * 512 + TABLE64 * 1024 + (ino as u64 - 1) * 256, &raw);
+    }
+    let ds = ahci::DiskSource::install_map(21, &d.data);
+    let mut fs = ExtFs::empty();
+    // Volume 16 GiB sector — phủ bảng inode ở block 2^32 (4 GiB vào volume).
+    fs.mount(ds, base, 1 << 34).expect("mount EXT 64BIT");
+    let id = fs.lookup(Inode::ROOT, "FILE.TXT").expect("lookup qua bảng 64-bit");
+    assert_eq!(id.index, 11);
+}
+
+/// Descriptor nhóm hỏng (inode table = 0xFFFFFFFF) phải trả lỗi biên RÕ RÀNG
+/// từ ext thay vì đẩy LBA ra ngoài ổ ("AHCI: LBA vượt giới hạn ổ đĩa" chung
+/// chung trên máy thật).
+#[test]
+fn ext_corrupt_descriptor_returns_bounds_error() {
+    let mut d = Disk::new(16);
+    let base = 2048u64;
+    build_ext_image(&mut d, base);
+    d.put_at_byte(base * 512 + GDT_BLOCK * 1024 + 8, &[0xff; 4]);
+    let ds = ahci::DiskSource::install_map(22, &d.data);
+    let mut fs = ExtFs::empty();
+    let err = fs.mount(ds, base, 0).err().expect("phải từ chối");
+    assert!(
+        err.contains("ngoài phạm vi"),
+        "lỗi biên rõ ràng, nhận: {}",
+        err
+    );
+}
+
+/// BIGALLOC nằm trong s_feature_ro_compat @100 (0x64) — trước đây đọc ở 62
+/// (s_minor_rev_level) nên BIGALLOC không bao giờ bị phát hiện.
+#[test]
+fn ext_bigalloc_at_ro_compat_offset_100_rejected() {
+    let mut d = Disk::new(16);
+    let base = 2048u64;
+    build_ext_image(&mut d, base);
+    d.put_at_byte(base * 512 + 1024 + 100, &(0x200u32).to_le_bytes());
+    let ds = ahci::DiskSource::install_map(23, &d.data);
+    let mut fs = ExtFs::empty();
+    let err = fs.mount(ds, base, 0).err().expect("BIGALLOC phải bị từ chối");
+    assert!(err.contains("BIGALLOC"), "nhận: {}", err);
+}
+
+/// Chunk bootstrap trỏ physical ra ngoài ổ: read_node phải chặn bằng lỗi biên
+/// ("node ngoài ổ đĩa") thay vì đọc LBA rác (trên máy thật = "LBA vượt giới
+/// hạn ổ đĩa" từ AHCI, hoặc tệ hơn).
+#[test]
+fn btrfs_node_outside_disk_rejected() {
+    let (mut d, part) = build_gpt();
+    put_md_sb(&mut d, &part, 1, 2, 2048);
+    let area = match mdadm::data_area(&mut d, part).unwrap() {
+        mdadm::MdCheck::Ok(a) => a,
+        _ => panic!(),
+    };
+    put_lvm(&mut d, area.start_lba, false);
+    let lv = lvm::find_lv(&mut d, area.start_lba, area.sectors)
+        .unwrap()
+        .expect("LV");
+    put_btrfs_tree(&mut d, lv.start_lba);
+    // Sửa physical của chunk bootstrap trong superblock thành giá trị ngoài
+    // ổ (căn 512B) rồi tính lại CRC superblock.
+    let mut sb = [0u8; 4096];
+    for (i, s) in sb.chunks_mut(512).enumerate() {
+        s.copy_from_slice(&d.data.get(&(lv.start_lba + 128 + i as u64)).copied().unwrap());
+    }
+    let physical_at = 811 + 17 + 56; // sys_chunk_array: KEY + chunk.stripe[0].offset
+    sb[physical_at..physical_at + 8].copy_from_slice(&0xFFFF_FFFF_FFFF_F000u64.to_le_bytes());
+    let csum = crc32c(&sb[32..4096]);
+    sb[0..4].copy_from_slice(&csum.to_le_bytes());
+    for (i, s) in sb.chunks(512).enumerate() {
+        let mut sec = [0u8; 512];
+        sec[..s.len()].copy_from_slice(s);
+        d.put(lv.start_lba + 128 + i as u64, &sec);
+    }
+    let ds = ahci::DiskSource::install_map(24, &d.data);
+    let mut fs = btrfs::BtrfsFs::empty();
+    let err = fs.mount(ds, lv.start_lba, 0).err().expect("phải từ chối");
+    assert!(err.contains("ngoài ổ đĩa"), "lỗi biên rõ ràng, nhận: {}", err);
+}
+
+// ============================================================================
+// BTRFS-001..009: unit tests theo danh mục nhiệm vụ
+// ============================================================================
+
+/// Dựng chuỗi Synology (GPT → md → LVM) TRẦN — chưa ghi volume Btrfs.
+fn build_btrfs_base() -> (Disk, u64) {
+    let (mut d, part) = build_gpt();
+    put_md_sb(&mut d, &part, 1, 2, 2048);
+    let area = match mdadm::data_area(&mut d, part).unwrap() {
+        mdadm::MdCheck::Ok(a) => a,
+        _ => unreachable!(),
+    };
+    put_lvm(&mut d, area.start_lba, false);
+    let lv = lvm::find_lv(&mut d, area.start_lba, area.sectors)
+        .unwrap()
+        .expect("LV");
+    (d, lv.start_lba)
+}
+
+/// build_btrfs_base + volume Btrfs hoàn chỉnh (2 tệp + 1 thư mục).
+fn build_btrfs_volume() -> (Disk, u64) {
+    let (mut d, base) = build_btrfs_base();
+    put_btrfs_tree(&mut d, base);
+    (d, base)
+}
+
+/// Đọc superblock 8 sector, sửa theo `fix`, tính lại CRC, ghi xuống đĩa.
+fn rewrite_sb(d: &mut Disk, base: u64, fix: impl FnOnce(&mut [u8; 4096])) {
+    let mut sb = [0u8; 4096];
+    for (i, s) in sb.chunks_mut(512).enumerate() {
+        s.copy_from_slice(&d.data.get(&(base + 128 + i as u64)).copied().unwrap_or([0; 512]));
+    }
+    fix(&mut sb);
+    let csum = crc32c(&sb[32..4096]);
+    sb[0..4].copy_from_slice(&csum.to_le_bytes());
+    for (i, s) in sb.chunks(512).enumerate() {
+        let mut sec = [0u8; 512];
+        sec[..s.len()].copy_from_slice(s);
+        d.put(base + 128 + i as u64, &sec);
+    }
+}
+
+/// BTRFS-001: superblock — magic sai (probe + mount từ chối), CRC sai,
+/// nodesize không lũy thừa 2, sys_chunk_array_size > 2048 → lỗi rõ ràng.
+#[test]
+fn btrfs_001_superblock_validation() {
+    // (a) magic sai → probe false, mount "Không phải phân vùng Btrfs".
+    let (mut d, base) = build_btrfs_volume();
+    {
+        let mut sec = d.data.get(&(base + 128)).copied().unwrap();
+        sec[64..72].copy_from_slice(b"XXXXXXXX");
+        d.put(base + 128, &sec);
+    }
+    assert!(!btrfs::probe(&mut d, base), "magic sai phải bị từ chối");
+    let ds = ahci::DiskSource::install_map(31, &d.data);
+    let mut fs = btrfs::BtrfsFs::empty();
+    let err = fs.mount(ds, base, 0).err().expect("magic sai phải lỗi");
+    assert!(err.contains("Không phải phân vùng Btrfs"), "nhận: {}", err);
+
+    // (b) CRC sai (sửa superblock không tính lại checksum) → từ chối.
+    let (mut d, base) = build_btrfs_volume();
+    {
+        let mut sec = d.data.get(&(base + 128)).copied().unwrap();
+        sec[300] ^= 0xff; // byte trong vùng tính CRC — checksum lệch
+        d.put(base + 128, &sec);
+    }
+    let ds = ahci::DiskSource::install_map(32, &d.data);
+    let mut fs = btrfs::BtrfsFs::empty();
+    let err = fs.mount(ds, base, 0).err().expect("CRC sai phải lỗi");
+    assert!(err.contains("CRC"), "nhận: {}", err);
+
+    // (c) nodesize không lũy thừa 2 → từ chối.
+    let (mut d, base) = build_btrfs_volume();
+    rewrite_sb(&mut d, base, |sb| {
+        sb[148..152].copy_from_slice(&3000u32.to_le_bytes());
+    });
+    let ds = ahci::DiskSource::install_map(33, &d.data);
+    let mut fs = btrfs::BtrfsFs::empty();
+    let err = fs.mount(ds, base, 0).err().expect("nodesize sai phải lỗi");
+    assert!(err.contains("nodesize"), "nhận: {}", err);
+
+    // (d) sys_chunk_array_size > 2048 → ngoài giới hạn superblock.
+    let (mut d, base) = build_btrfs_volume();
+    rewrite_sb(&mut d, base, |sb| {
+        sb[160..164].copy_from_slice(&3000u32.to_le_bytes());
+    });
+    let ds = ahci::DiskSource::install_map(34, &d.data);
+    let mut fs = btrfs::BtrfsFs::empty();
+    let err = fs.mount(ds, base, 0).err().expect("array_size sai phải lỗi");
+    assert!(err.contains("sys_chunk_array_size"), "nhận: {}", err);
+}
+
+/// BTRFS-002: sys_chunk_array — cắt giữa header/stripe, num_stripes=0 đều bị
+/// từ chối; DEV_ITEM sau CHUNK_ITEM được parse và bỏ qua êm (mount Ok).
+#[test]
+fn btrfs_002_sys_chunk_array_parsing() {
+    // (a) array_size cắt giữa chunk header (17 + 30) → "thiếu header chunk".
+    let (mut d, base) = build_btrfs_volume();
+    rewrite_sb(&mut d, base, |sb| {
+        sb[160..164].copy_from_slice(&((17 + 30) as u32).to_le_bytes());
+    });
+    let ds = ahci::DiskSource::install_map(35, &d.data);
+    let mut fs = btrfs::BtrfsFs::empty();
+    let err = fs.mount(ds, base, 0).err().expect("array cắt ngang phải lỗi");
+    assert!(err.contains("thiếu header chunk"), "nhận: {}", err);
+
+    // (b) array_size cắt giữa stripe (17 + 48 + 16) → "thiếu stripe".
+    let (mut d, base) = build_btrfs_volume();
+    rewrite_sb(&mut d, base, |sb| {
+        sb[160..164].copy_from_slice(&((17 + 48 + 16) as u32).to_le_bytes());
+    });
+    let ds = ahci::DiskSource::install_map(36, &d.data);
+    let mut fs = btrfs::BtrfsFs::empty();
+    let err = fs.mount(ds, base, 0).err().expect("thiếu stripe phải lỗi");
+    assert!(err.contains("thiếu stripe"), "nhận: {}", err);
+
+    // (c) num_stripes = 0 → array hỏng.
+    let (mut d, base) = build_btrfs_volume();
+    rewrite_sb(&mut d, base, |sb| {
+        sb[811 + 17 + 44..811 + 17 + 46].copy_from_slice(&0u16.to_le_bytes());
+    });
+    let ds = ahci::DiskSource::install_map(37, &d.data);
+    let mut fs = btrfs::BtrfsFs::empty();
+    let err = fs.mount(ds, base, 0).err().expect("num_stripes=0 phải lỗi");
+    assert!(err.contains("sys_chunk_array hỏng"), "nhận: {}", err);
+
+    // (d) DEV_ITEM (98B) ngay sau chunk item → parse, bỏ qua êm, mount Ok.
+    let (mut d, base) = build_btrfs_volume();
+    rewrite_sb(&mut d, base, |sb| {
+        key_bytes(sb, 811 + 17 + 80, 1, 216, 1);
+        sb[160..164].copy_from_slice(&((17 + 80 + 17 + 98) as u32).to_le_bytes());
+    });
+    let ds = ahci::DiskSource::install_map(38, &d.data);
+    let mut fs = btrfs::BtrfsFs::empty();
+    fs.mount(ds, base, 0).expect("DEV_ITEM phải được bỏ qua êm");
+}
+
+/// BTRFS-003: ánh xạ logic — bootstrap thiếu chunk chứa chunk tree phải trả
+/// lỗi "tự quy chiếu" (trước đây đệ quy vô hạn → tràn stack sập máy); stripe
+/// devid ≠ 1 (multi-device) bị từ chối rõ ràng.
+#[test]
+fn btrfs_003_logical_mapping_bootstrap_and_multi_device() {
+    // (a) Chunk bootstrap khai báo logical ở 512 MiB — không phủ chunk tree
+    // (2 MiB) → tra chunk tree cần đọc node cần tra → phải chặn ở trần depth.
+    let (mut d, base) = build_btrfs_volume();
+    rewrite_sb(&mut d, base, |sb| {
+        sb[811 + 9..811 + 17].copy_from_slice(&(512u64 << 20).to_le_bytes()); // key.offset
+    });
+    let ds = ahci::DiskSource::install_map(39, &d.data);
+    let mut fs = btrfs::BtrfsFs::empty();
+    let err = fs.mount(ds, base, 0).err().expect("phải lỗi thay vì treo");
+    assert!(err.contains("tự quy chiếu"), "nhận: {}", err);
+
+    // (b) stripe[0].devid = 2 → hệ tệp nhiều thiết bị, từ chối.
+    let (mut d, base) = build_btrfs_volume();
+    rewrite_sb(&mut d, base, |sb| {
+        sb[811 + 17 + 48..811 + 17 + 56].copy_from_slice(&2u64.to_le_bytes());
+    });
+    let ds = ahci::DiskSource::install_map(50, &d.data);
+    let mut fs = btrfs::BtrfsFs::empty();
+    let err = fs.mount(ds, base, 0).err().expect("devid ≠ 1 phải từ chối");
+    assert!(err.contains("nhiều thiết bị"), "nhận: {}", err);
+}
+
+/// BTRFS-004: ROOT_ITEM — bytenr đọc @176 (bố cục chuẩn); mục bytenr rác và
+/// mục payload < 184 byte bị bỏ qua; phải chọn được FS_TREE và đọc được cây.
+#[test]
+fn btrfs_004_root_item_layout_and_selection() {
+    let (mut d, base) = build_btrfs_volume();
+    // 3 ROOT_ITEM cho FS_TREE: hợp lệ (offset 0), bytenr rác (offset 999),
+    // payload quá ngắn 100B (offset 555) — mục rác/ngắn phải bị bỏ qua.
+    let ok = {
+        let mut it = vec![0u8; 188];
+        it[160..168].copy_from_slice(&1u64.to_le_bytes());
+        it[176..184].copy_from_slice(&FS_TREE_BT.to_le_bytes());
+        it
+    };
+    let mut junk = vec![0u8; 188];
+    junk[160..168].copy_from_slice(&1u64.to_le_bytes());
+    junk[176..184].copy_from_slice(&0x0900_0000u64.to_le_bytes()); // ngoài đĩa
+    let short = vec![0u8; 100];
+    put_leaf(
+        &mut d,
+        base,
+        ROOT_TREE_BT,
+        &[(5, 132, 0, &ok), (5, 132, 555, &short), (5, 132, 999, &junk)],
+    );
+    let ds = ahci::DiskSource::install_map(51, &d.data);
+    let mut fs = btrfs::BtrfsFs::empty();
+    fs.mount(ds, base, 0).expect("ROOT_ITEM hợp lệ phải được chọn");
+    let mut names = 0usize;
+    fs.readdir(Inode::ROOT, &mut |_id, _stat| {
+        names += 1;
+        Ok(())
+    })
+    .expect("readdir qua FS_TREE đúng");
+    assert_eq!(names, 3, "FS_TREE bytenr @176 phải đọc đúng");
+}
+
+/// BTRFS-005: INODE_ITEM — payload < 160 byte bị từ chối rõ ràng (không panic).
+#[test]
+fn btrfs_005_inode_item_min_length() {
+    let (mut d, base) = build_btrfs_base();
+    put_btrfs_full(&mut d, base, "SYNOLOGY");
+    let mut it = inode_item(5, 0o100644);
+    it.truncate(159);
+    put_leaf(
+        &mut d,
+        base,
+        FS_TREE_BT,
+        &[
+            (256, 1, 0, &inode_item(0, 0o040755)),
+            (256, 12, 256, &inode_ref(0)),
+            (256, 96, 0, &dir_item(257, b"short.bin", 1)),
+            (257, 1, 0, &it),
+        ],
+    );
+    let ds = ahci::DiskSource::install_map(52, &d.data);
+    let mut fs = btrfs::BtrfsFs::empty();
+    fs.mount(ds, base, 0).expect("mount vẫn Ok (root inode đầy đủ)");
+    let id = fs.lookup(Inode::ROOT, "short.bin").expect("lookup");
+    let err = fs.stat(id).err().expect("payload < 160 phải lỗi");
+    assert!(err.contains("inode"), "nhận: {}", err);
+    // readdir cũng báo lỗi (stat con hỏng) nhưng không panic.
+    assert!(fs.readdir(Inode::ROOT, &mut |_id, _s| Ok(())).is_err());
+}
+
+/// BTRFS-006: EXTENT_DATA — inline, regular, regular có extent_offset ≠ 0,
+/// prealloc chưa ghi = zero, nén bị từ chối khi đọc tệp cụ thể.
+#[test]
+fn btrfs_006_extent_data_variants() {
+    let (mut d, base) = build_btrfs_base();
+    put_btrfs_full(&mut d, base, "SYNOLOGY");
+    const OFF_EXTENT: u64 = 4096; // dữ liệu lệch 1 block trong vùng extent
+    let inline: &[u8] = b"AB";
+    let p1: Vec<u8> = (0..256usize).map(|i| (i * 5 % 241) as u8).collect();
+    let p2: Vec<u8> = (0..256usize).map(|i| (i * 9 % 239) as u8).collect();
+    put_leaf(
+        &mut d,
+        base,
+        FS_TREE_BT,
+        &[
+            (256, 1, 0, &inode_item(0, 0o040755)),
+            (256, 12, 256, &inode_ref(0)),
+            (256, 96, 0, &dir_item(257, b"inline.bin", 1)),
+            (256, 96, 1, &dir_item(258, b"regular.bin", 1)),
+            (256, 96, 2, &dir_item(259, b"offset.bin", 1)),
+            (256, 96, 3, &dir_item(260, b"prealloc.bin", 1)),
+            (256, 96, 4, &dir_item(261, b"zlib.bin", 1)),
+            (257, 1, 0, &inode_item(2, 0o100644)),
+            (257, 108, 0, &file_extent_inline(inline)),
+            (258, 1, 0, &inode_item(256, 0o100644)),
+            (258, 108, 0, &file_extent_regular(DATA_LOGICAL, 256)),
+            (259, 1, 0, &inode_item(256, 0o100644)),
+            (
+                259,
+                108,
+                0,
+                &file_extent_regular_offset(DATA_LOGICAL, OFF_EXTENT, 256),
+            ),
+            (260, 1, 0, &inode_item(256, 0o100644)),
+            (260, 108, 0, &file_extent_prealloc(256)),
+            (261, 1, 0, &inode_item(256, 0o100644)),
+            (261, 108, 0, &compressed_extent(256)),
+        ],
+    );
+    let mut put = |d: &mut Disk, logical: u64, data: &[u8]| {
+        let lba = base + logical / 512;
+        for (i, s) in data.chunks(512).enumerate() {
+            let mut sec = [0u8; 512];
+            sec[..s.len()].copy_from_slice(s);
+            d.put(lba + i as u64, &sec);
+        }
+    };
+    put(&mut d, DATA_LOGICAL, &p1);
+    // Chỉ ghi dữ liệu tại disk_bytenr + extent_offset: nếu kernel bỏ qua
+    // extent_offset sẽ đọc HỐ (zero) thay vì p2.
+    put(&mut d, DATA_LOGICAL + OFF_EXTENT, &p2);
+    let ds = ahci::DiskSource::install_map(53, &d.data);
+    let mut fs = btrfs::BtrfsFs::empty();
+    fs.mount(ds, base, 0).expect("mount");
+
+    let id_in = fs.lookup(Inode::ROOT, "inline.bin").expect("lookup inline");
+    let mut buf = [0u8; 8];
+    assert_eq!(fs.read_at(id_in, 0, &mut buf).expect("inline"), 2);
+    assert_eq!(&buf[..2], &inline[..]);
+
+    let id_reg = fs.lookup(Inode::ROOT, "regular.bin").expect("lookup regular");
+    let mut buf = [0u8; 256];
+    fs.read_at(id_reg, 0, &mut buf).expect("regular");
+    assert_eq!(buf[..256], p1[..], "regular đọc tại disk_bytenr");
+
+    let id_off = fs.lookup(Inode::ROOT, "offset.bin").expect("lookup offset");
+    let mut buf = [0u8; 256];
+    fs.read_at(id_off, 0, &mut buf).expect("regular + extent_offset");
+    assert_eq!(buf[..256], p2[..], "phải đọc disk_bytenr + extent_offset");
+
+    let id_pre = fs.lookup(Inode::ROOT, "prealloc.bin").expect("lookup prealloc");
+    let mut buf = [0u8; 256];
+    fs.read_at(id_pre, 0, &mut buf).expect("prealloc");
+    assert!(buf.iter().all(|&b| b == 0), "prealloc chưa ghi đọc zero");
+
+    let id_z = fs.lookup(Inode::ROOT, "zlib.bin").expect("lookup zlib");
+    let mut buf = [0u8; 8];
+    let err = fs
+        .read_at(id_z, 0, &mut buf)
+        .err()
+        .expect("nén phải bị từ chối khi đọc");
+    assert!(err.contains("nén"), "nhận: {}", err);
+}
+
+fn compressed_extent(num_bytes: u64) -> Vec<u8> {
+    let mut e = vec![0u8; 53];
+    e[8..16].copy_from_slice(&num_bytes.to_le_bytes()); // ram_bytes
+    e[16] = 1; // compression = zlib
+    e[20] = 1; // type regular
+    e[21..29].copy_from_slice(&DATA_LOGICAL.to_le_bytes());
+    e[45..53].copy_from_slice(&num_bytes.to_le_bytes());
+    e
+}
+
+/// BTRFS-007: giới hạn phân vùng — mount với sectors nhỏ hơn volume phải từ
+/// chối node ngoài phạm vi; sectors đủ thì mount + đọc Ok.
+#[test]
+fn btrfs_007_partition_bounds() {
+    let (d, base) = build_btrfs_volume();
+    // Chunk tree node tại logical 0x210000 → rel_lba 4224, +32 sector node
+    // = 4256 > 4250 → lỗi biên phân vùng.
+    let ds = ahci::DiskSource::install_map(54, &d.data);
+    let mut fs = btrfs::BtrfsFs::empty();
+    let err = fs.mount(ds, base, 4250).err().expect("sectors nhỏ phải lỗi");
+    assert!(err.contains("ngoài phạm vi phân vùng"), "nhận: {}", err);
+
+    let ds = ahci::DiskSource::install_map(55, &d.data);
+    let mut fs = btrfs::BtrfsFs::empty();
+    fs.mount(ds, base, 1 << 30).expect("sectors đủ phải Ok");
+    let id = fs.lookup(Inode::ROOT, "inline.txt").expect("lookup");
+    let mut buf = [0u8; 16];
+    assert_eq!(fs.read_at(id, 0, &mut buf).expect("đọc trong phạm vi"), 11);
+}
+
+/// BTRFS-008: chỉ đọc — mọi API ghi/rename/xoá từ chối với thông báo rõ ràng.
+#[test]
+fn btrfs_008_read_only() {
+    let (d, base) = build_btrfs_volume();
+    let ds = ahci::DiskSource::install_map(56, &d.data);
+    let mut fs = btrfs::BtrfsFs::empty();
+    fs.mount(ds, base, 0).expect("mount");
+    let id = fs.lookup(Inode::ROOT, "inline.txt").expect("lookup");
+    let mut buf = [0u8; 16];
+    fs.read_at(id, 0, &mut buf).expect("read");
+    fs.readdir(Inode::ROOT, &mut |_i, _s| Ok(())).expect("readdir");
+    let err = fs.write_at(id, 0, b"x").err().expect("write phải từ chối");
+    assert!(err.contains("chỉ hỗ trợ đọc"), "nhận: {}", err);
+    assert!(fs.create(Inode::ROOT, "moi", false).is_err());
+    assert!(fs.remove(id).is_err());
+    assert!(fs.rename(id, "khac").is_err());
+    assert!(fs.truncate(id, 0).is_err());
+    assert!(fs.replace(id, b"x").is_err());
+}
+
+/// BTRFS-009: thư mục & tên — tên > 32 byte bị cắt tại biên an toàn (readdir
+/// vẫn Ok), lookup theo tên cắt khớp chính xác, tên đầy đủ không còn trên VFS.
+#[test]
+fn btrfs_009_directory_name_limits() {
+    let (mut d, base) = build_btrfs_base();
+    put_btrfs_full(&mut d, base, "SYNOLOGY");
+    let long40 = [b'a'; 40];
+    put_leaf(
+        &mut d,
+        base,
+        FS_TREE_BT,
+        &[
+            (256, 1, 0, &inode_item(0, 0o040755)),
+            (256, 12, 256, &inode_ref(0)),
+            (256, 96, 0, &dir_item(257, &long40[..], 1)),
+            (257, 1, 0, &inode_item(2, 0o100644)),
+            (257, 12, 256, &inode_ref(0)),
+            (257, 108, 0, &file_extent_inline(b"ok")),
+        ],
+    );
+    let ds = ahci::DiskSource::install_map(57, &d.data);
+    let mut fs = btrfs::BtrfsFs::empty();
+    fs.mount(ds, base, 0).expect("mount");
+    let mut names: Vec<String> = Vec::new();
+    fs.readdir(Inode::ROOT, &mut |_i, s| {
+        names.push(s.name.text().to_string());
+        Ok(())
+    })
+    .expect("readdir với tên dài phải Ok");
+    assert_eq!(names, vec!["a".repeat(32)], "tên 40 byte bị cắt còn 32");
+    assert!(
+        fs.lookup(Inode::ROOT, &"a".repeat(40)).is_err(),
+        "tên đầy đủ 40 byte không còn trên VFS"
+    );
+    let id = fs
+        .lookup(Inode::ROOT, &"a".repeat(32))
+        .expect("tên cắt 32 byte tra được");
+    assert_eq!(id.index & ((1usize << 44) - 1), 257);
 }
 
 // ============================================================================

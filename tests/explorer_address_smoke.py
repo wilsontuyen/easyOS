@@ -30,6 +30,9 @@ def main():
         metadata=bytearray(512);metadata[:8]=b'EASYVOL1';metadata[8]=4;metadata[9:13]=b'K000';struct.pack_into('<I',metadata,508,zlib.crc32(metadata[:508]));f.seek((2048+2)*512);f.write(metadata)
     args=['-drive',f'file={disk},if=ide,index=0,media=disk,format=raw','-drive',f'file={custom},if=ide,index=1,media=disk,format=raw']
     with GuiSession('explorer_address_smoke',cdrom=True,extra_args=args) as s:
+        if not s.windows():
+            s.click(68,60);s.click(68,60);s.wait_log('opened id=1')
+        s.ack_scan_summary()  # Chờ quét ổ nền xong + Xác nhận tổng kết
         x,y,w=s.windows()[1]['x'],s.windows()[1]['y'],s.windows()[1]['w']
         s.key('ret');folder(s,'Projects');folder(s,'RustOS')
         s.point(s.width-12,s.height-44);s.shot('breadcrumbs')

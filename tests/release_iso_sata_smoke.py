@@ -53,6 +53,7 @@ def main():
         s.wait_log('[CRASH] journal ready disk 4')
         s.key('f10'); s.key('right'); s.key('ret')
         s.wait_log('kind=My System')
+        s.ack_scan_summary()  # Chờ quét ổ nền xong + Xác nhận tổng kết
         s.key('ret'); s.wait_log('[FAT32] mounted disk=4')
         s.shot('booted_release_from_sata')
         s.healthy()

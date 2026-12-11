@@ -92,6 +92,29 @@ class GuiSession:
             if time.monotonic() > deadline: raise AssertionError("Missing " + marker)
             time.sleep(0.1)
 
+    def wait_log_count(self, marker, count):
+        """Chờ marker xuất hiện đủ `count` lần (mỗi phiên quét ổ nền xong log một lần)."""
+        deadline = time.monotonic() + 60
+        while self.log().count(marker) < count:
+            self.healthy()
+            if time.monotonic() > deadline:
+                raise AssertionError("Missing %s x%d" % (marker, count))
+            time.sleep(0.1)
+
+    def ack_scan_summary(self):
+        """Chờ quét ổ nền hoàn tất rồi bấm Enter xác nhận hộp thoại tổng kết
+        "Máy bạn có x ổ và y phân vùng" (Explorer) — cửa sổ chỉ nhận phím sau
+        khi xác nhận."""
+        self.wait_log("[DRIVES] scan done")
+        self.key("ret")
+
+    def confirm_language_after_scan(self):
+        """Installer: trong lúc quét bảng chọn ngôn ngữ bị TẮT (chỉ có lớp phủ
+        "Đang quét ổ k/x"); quét xong bảng mới xuất hiện — chờ rồi Enter chọn
+        Tiếng Việt."""
+        self.wait_log("[DRIVES] scan done")
+        self.key("ret")
+
     def qmp(self, command, **arguments):
         self.stream.write((json.dumps({"execute": command, "arguments": arguments}) + "\n").encode())
         self.stream.flush()

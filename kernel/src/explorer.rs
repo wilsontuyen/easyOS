@@ -1732,6 +1732,8 @@ pub struct EasyExplorer {
     pub selected_partition: usize,
     pub current_part_page: Option<DiskPartitionPage>,
     last_disk_click: Option<usize>,
+    /// Thế hệ quét toàn cục mà danh sách DiskInfo của cửa sổ đã nạp.
+    disks_gen: u64,
     // Bộ đệm listing `current_dir` đã chuyển ra static DIR_CACHE dùng chung:
     // trước đây render gọi readdir + stat từng mục MỖI KHUNG HÌNH, MouseMove
     // gọi readdir MỖI SỰ KIỆN — với backend đọc đĩa (EXT/NTFS/Btrfs/HFS) là
@@ -1883,7 +1885,9 @@ impl EasyExplorer {
 
         let mut disks = [None; 4];
         let mut disk_count = 0;
-        let devices = crate::ahci::scan_disks();
+        // Mở cửa sổ NGAY: không liệt kê/quét đĩa ở đây. Danh sách DiskInfo được
+        // nạp từ lõi quét dùng chung qua begin_drive_scan/poll_drive_scan.
+        let devices = crate::drive_manager::scan_devices_snapshot();
         for d in devices.iter().flatten() {
             if disk_count < 4 {
                 disks[disk_count] = Some(DiskInfo {
@@ -1969,6 +1973,61 @@ impl EasyExplorer {
             selected_partition: 0,
             current_part_page: None,
             last_disk_click: None,
+            disks_gen: 0,
+        }
+    }
+
+    /// Bắt đầu quét ổ nền cho cửa sổ Explorer (gọi lúc mở cửa sổ — chỉ liệt kê
+    /// bus, nhanh): cửa sổ hiện lên NGAY, quét từng đĩa chạy qua `poll_drive_scan`
+    /// với lớp phủ tiến độ "Đang quét ổ k/x" giữa màn hình.
+    pub fn begin_drive_scan(&mut self) {
+        crate::drive_manager::ensure_scan();
+        self.fill_disk_infos();
+        self.disks_gen = crate::drive_manager::scan_generation();
+        self.drives.sync_now();
+    }
+
+    /// Một bước quét nền mỗi khung hình + đồng bộ kết quả vào cửa sổ; trả true
+    /// khi cần vẽ lại (tiến độ đổi, phiên quét hoàn tất / bắt đầu lại).
+    pub fn poll_drive_scan(&mut self) -> bool {
+        let mut dirty = self.drives.poll_scan();
+        let gen = crate::drive_manager::scan_generation();
+        if gen != self.disks_gen {
+            self.disks_gen = gen;
+            self.fill_disk_infos();
+            dirty = true;
+        }
+        dirty
+    }
+
+    /// Nạp danh sách DiskInfo từ lõi quét dùng chung (không đọc đĩa — chỉ liệt
+    /// kê bus đã làm ở ensure_scan) cho cửa sổ phân vùng / thuộc tính ổ.
+    fn fill_disk_infos(&mut self) {
+        let devices = crate::drive_manager::scan_devices_snapshot();
+        let mut disk_count = 0;
+        self.disks = [None; 4];
+        for d in devices.iter().flatten() {
+            if disk_count < 4 {
+                self.disks[disk_count] = Some(DiskInfo {
+                    index: d.index(),
+                    present: true,
+                    sectors: d.sectors(),
+                    size_mib: d.sectors() / SECTORS_PER_MIB as u64,
+                    model: match d {
+                        DiskSource::Ata(a) => a.model,
+                        DiskSource::Ahci(a) => a.model,
+                    },
+                    serial: match d {
+                        DiskSource::Ata(a) => a.serial,
+                        DiskSource::Ahci(a) => a.serial,
+                    },
+                });
+                disk_count += 1;
+            }
+        }
+        self.disk_count = disk_count;
+        if self.selected_disk >= disk_count && disk_count > 0 {
+            self.selected_disk = disk_count - 1;
         }
     }
 
@@ -2316,6 +2375,28 @@ impl EasyExplorer {
                     "CP open_drive mount failed: {}",
                     err
                 ));
+                // Máy thật không nối serial: lỗi gắn kết phải vào được Nhật ký
+                // hệ thống ngay trong lần chạy này để chụp lại được.
+                struct MountLogBuf([u8; 96], usize);
+                impl core::fmt::Write for MountLogBuf {
+                    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+                        let b = s.as_bytes();
+                        let n = b.len().min(self.0.len() - self.1);
+                        self.0[self.1..self.1 + n].copy_from_slice(&b[..n]);
+                        self.1 += n;
+                        Ok(())
+                    }
+                }
+                let mut buf = MountLogBuf([0; 96], 0);
+                let _ = core::fmt::Write::write_fmt(
+                    &mut buf,
+                    format_args!(
+                        "[MOUNT] lỗi: {} (start={} sectors={})",
+                        err, drive.partition.start, drive.partition.sectors
+                    ),
+                );
+                let text = core::str::from_utf8(&buf.0[..buf.1]).unwrap_or("[MOUNT] lỗi gắn kết");
+                crate::log::log_warn(text);
                 self.status_msg = err;
                 self.drives.status = err;
             }
@@ -2331,9 +2412,9 @@ impl EasyExplorer {
         }
     }
 
-    /// Mở phân vùng NTFS ở chế độ chỉ-đọc (đĩa cứu hộ): chọn phân vùng trong
+    /// Mở phân vùng chỉ-đọc (đĩa cứu hộ NTFS/BTRFS/EXT): chọn phân vùng trong
     /// danh sách ổ đĩa rồi nhấn Enter.
-    fn open_ntfs_partition(&mut self, disk_idx: usize, fs: &mut Vfs) {
+    fn open_readonly_partition(&mut self, disk_idx: usize, fs: &mut Vfs) {
         let Some(page) = self.current_part_page.as_ref() else {
             return;
         };
@@ -2342,10 +2423,6 @@ impl EasyExplorer {
             return;
         }
         let part = page.items[offset];
-        if part.fs_name != "NTFS" {
-            self.status_msg = "Chỉ phân vùng NTFS mới mở được ở chế độ chỉ đọc.";
-            return;
-        }
         let Some(disk_info) = self.disks[disk_idx] else {
             return;
         };
@@ -2353,13 +2430,28 @@ impl EasyExplorer {
             self.status_msg = "Không truy cập được ổ đĩa.";
             return;
         };
-        let prefix = "NT";
-        match fs.mount_ntfs(disk, part.start, part.sectors, prefix) {
-            Ok(root) => {
+        let opened = match part.fs_name {
+            "NTFS" => fs
+                .mount_ntfs(disk, part.start, part.sectors, "NT")
+                .map(|root| (root, "NTFS chỉ đọc: Enter mở, Esc về trước. Không ghi/xoá được.")),
+            "BTRFS" => fs
+                .mount_btrfs(disk, part.start, part.sectors, "BT")
+                .map(|root| (root, "Btrfs chỉ đọc: Enter mở, Esc về trước. Không ghi/xoá được.")),
+            "EXT" => fs
+                .mount_ext(disk, part.start, part.sectors, "EX")
+                .map(|root| (root, "EXT chỉ đọc: Enter mở, Esc về trước. Không ghi/xoá được.")),
+            _ => {
+                self.status_msg =
+                    "Chỉ phân vùng NTFS/BTRFS/EXT mở được ở chế độ chỉ đọc.";
+                return;
+            }
+        };
+        match opened {
+            Ok((root, msg)) => {
                 self.enter_directory(root, fs);
                 if self.current_dir == root {
                     self.view_type = ExplorerView::Files;
-                    self.status_msg = "NTFS chỉ đọc: Enter mở, Esc về trước. Không ghi/xoá được.";
+                    self.status_msg = msg;
                 }
                 // current_dir != root: load_directory đã báo lỗi (vd quá 64 mục).
             }
@@ -2667,7 +2759,7 @@ impl EasyExplorer {
 
         if (self.view_type == ExplorerView::Files && self.mode == AppMode::Normal
             && !self.address.editing && self.item_menu.is_none() && self.drive_menu.is_none() && self.net_menu.is_none())
-            || (self.view_type == ExplorerView::Disks && !self.drives.modal() && !self.net_login_open && self.drive_menu.is_none() && self.net_menu.is_none()) {
+            || (self.view_type == ExplorerView::Disks && !self.drives.modal() && !self.drives.scan_busy() && !self.net_login_open && self.drive_menu.is_none() && self.net_menu.is_none()) {
             if let InputEvent::MouseMove(mx, my) = event {
                 *need_window_redraw |= self.tree.pointer_move(
                     mx, my, self.win_x, self.win_y, self.win_w, self.win_h,
@@ -3359,6 +3451,11 @@ impl EasyExplorer {
         if self.drive_properties.is_some() { self.render_drive_properties_dialog(canvas); }
         if self.net_properties.is_some() { self.render_net_properties_dialog(canvas); }
         if self.disk_details_open { self.render_disk_details(canvas); }
+        // Lớp phủ tiến độ quét / hộp thoại tổng kết — vẽ sau cùng để đè lên
+        // mọi nội dung; chỉ cho cửa sổ Explorer thật (không phải Setup/Log/Notepad).
+        if !self.is_setup && self.notepad.is_none() && self.system_log.is_none() {
+            self.drives.render_scan_status(canvas, self.win_x, self.win_y, self.win_w, self.win_h);
+        }
     }
 
     /// Ve cua so theo view_type hien tai (Danh sach o dia hoac Danh sach phan vung).
@@ -3573,10 +3670,13 @@ impl EasyExplorer {
                         if let Some(page) = self.current_part_page.as_ref() {
                             if self.selected_partition < page.total {
                                 let offset = self.selected_partition.saturating_sub(page.page_start);
-                                let is_ntfs = offset < page.len
-                                    && page.items[offset].fs_name == "NTFS";
-                                if is_ntfs {
-                                    self.open_ntfs_partition(disk_idx, fs);
+                                let opens = offset < page.len
+                                    && matches!(
+                                        page.items[offset].fs_name,
+                                        "NTFS" | "BTRFS" | "EXT"
+                                    );
+                                if opens {
+                                    self.open_readonly_partition(disk_idx, fs);
                                     *need_window_redraw = true;
                                 } else {
                                     self.status_msg = "Đã chọn phân vùng - Nhấn R để tải lại.";

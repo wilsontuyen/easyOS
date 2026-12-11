@@ -18,6 +18,7 @@ def main():
     with GuiSession('display_properties_smoke', cdrom=True, extra_args=args) as s:
         assert (s.width,s.height)==(1280,720)
         s.click(68,60);s.click(68,60);s.wait_log('opened id=1')
+        s.ack_scan_summary()  # Chờ quét ổ nền xong + Xác nhận tổng kết
         s.key('r');s.wait_log('[EXPLORER] properties disk 0');s.shot('disk_properties')
         s.key('esc');s.key('backspace')
         s.key('backspace')

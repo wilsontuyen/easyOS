@@ -642,5 +642,12 @@
   "Ổ đĩa đã gặp lỗi I/O. Hãy khởi động lại trước khi ghi.": "Ổ đĩa đã gặp lỗi I/O. Hãy khởi động lại trước khi ghi.",
   "Ổ đĩa đã ngắt kết nối.": "Ổ đĩa đã ngắt kết nối.",
   "Ổ đĩa đã được ngắt gắn kết hoặc thay thế.": "Ổ đĩa đã được ngắt gắn kết hoặc thay thế.",
-  "Ổ đĩa: <{}>   |   Hệ thống tệp: FAT32": "Ổ đĩa: <{}>   |   Hệ thống tệp: FAT32"
+  "Ổ đĩa: <{}>   |   Hệ thống tệp: FAT32": "Ổ đĩa: <{}>   |   Hệ thống tệp: FAT32",
+  "Đang quét ổ {}/{}... Vui lòng đợi!": "Đang quét ổ {}/{}... Vui lòng đợi!",
+  "Máy bạn có {} ổ và {} phân vùng": "Máy bạn có {} ổ và {} phân vùng",
+  "Quét ổ đĩa": "Quét ổ đĩa",
+  "Quét ổ đĩa hoàn tất": "Quét ổ đĩa hoàn tất",
+  "Xác nhận": "Xác nhận",
+  "Chưa có ổ đĩa. Nhấn N để tạo ổ mới từ dung lượng trống.": "Chưa có ổ đĩa. Nhấn N để tạo ổ mới từ dung lượng trống.",
+  "Chỉ đọc (đĩa cứu hộ)": "Chỉ đọc (đĩa cứu hộ)"
 }

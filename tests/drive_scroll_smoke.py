@@ -9,6 +9,9 @@ def main():
     assert disk.exists(),'Run tests/explorer_drives_smoke.py first to prepare nine test volumes'
     args=['-drive',f'file={disk},if=ide,index=0,format=raw,snapshot=on']
     with GuiSession('drive_scroll_smoke',cdrom=True,extra_args=args) as s:
+        if not s.windows():
+            s.click(68,60);s.click(68,60);s.wait_log('opened id=1')
+        s.ack_scan_summary()  # Chờ quét ổ nền xong + Xác nhận tổng kết
         w=s.windows()[1];x,y=w['x'],w['y'];s.point(x+420,y+190)
         area=(x+205,y+112,x+380,y+w['h']-50)
         top=s.shot('top').crop(area).tobytes()

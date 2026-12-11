@@ -542,6 +542,16 @@ impl PartitionPlan {
                 utf8_label_len = n as u8;
             }
         }
+        if !existing_fat32 && fs_name.is_empty() && crate::btrfs::probe(disk, start) {
+            // Btrfs (phân vùng trần hoặc superblock Btrfs tại +64 KiB của
+            // volume Synology): chỉ đọc — hiển thị đúng loại thay vì
+            // "RAW PART" để Installer không gợi ý format đè lên dữ liệu.
+            fs_name = "BTRFS";
+            label = *b"           ";
+            if let Some(n) = crate::btrfs::volume_label(disk, start, &mut utf8_label) {
+                utf8_label_len = n as u8;
+            }
+        }
         let pos = self.partitions[..self.count]
             .iter()
             .position(|p| p.start > start)
