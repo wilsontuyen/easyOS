@@ -368,6 +368,7 @@ impl Core {
             NodeSel::Work => &self.node_buf,
             NodeSel::Seek => &self.seek_buf,
             NodeSel::Aux => &self.aux_buf,
+            NodeSel::Dfs => &self.dfs_buf,
         }
     }
     /// Số mục của node trong buffer `sel` (nritems @96).
