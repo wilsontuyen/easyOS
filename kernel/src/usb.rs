@@ -32,6 +32,14 @@ pub const USB_REQ_GET_INTERFACE: u8 = 0x0A;
 pub const USB_REQ_SET_INTERFACE: u8 = 0x0B;
 pub const USB_REQ_SYNCH_FRAME: u8 = 0x0C;
 
+/// HID Class-Specific Requests.
+pub const USB_HID_REQ_GET_REPORT: u8 = 0x01;
+pub const USB_HID_REQ_GET_IDLE: u8 = 0x02;
+pub const USB_HID_REQ_GET_PROTOCOL: u8 = 0x03;
+pub const USB_HID_REQ_SET_REPORT: u8 = 0x09;
+pub const USB_HID_REQ_SET_IDLE: u8 = 0x0A;
+pub const USB_HID_REQ_SET_PROTOCOL: u8 = 0x0B;
+
 pub const USB_DIR_OUT: u8 = 0x00;
 pub const USB_DIR_IN: u8 = 0x80;
 pub const USB_TYPE_STANDARD: u8 = 0x00 << 5;
@@ -58,7 +66,7 @@ pub const USB_PROTOCOL_KEYBOARD: u8 = 0x01;
 pub const USB_PROTOCOL_MOUSE: u8 = 0x02;
 
 /// So luong thiet bi toi da duoc theo doi cung luc.
-pub const MAX_DEVICES: usize = 8;
+pub const MAX_DEVICES: usize = 16;
 /// So luong interface toi da tren mot thiet bi.
 pub const MAX_INTERFACES: usize = 4;
 /// So luong endpoint toi da tren mot interface.
@@ -69,13 +77,14 @@ pub const MAX_ENDPOINTS: usize = 4;
 pub struct UsbEndpoint {
     pub addr: u8,         // dia chi endpoint (bit 7 = IN)
     pub attr: u8,         // loai chuyen tien
-    pub max_packet: u16,  // kich thước toi da
-    pub interval: u8,     // khoang lay lay (ms) cho interrupt/isoc
+    pub max_packet: u16,  // kich thuoc toi da
+    pub interval: u8,     // khoang lay mau (ms) cho interrupt/isoc
 }
 
 /// Interface USB.
 #[derive(Clone, Copy, Debug)]
 pub struct UsbInterface {
+    pub number: u8,       // bInterfaceNumber
     pub class: u8,
     pub subclass: u8,
     pub protocol: u8,
@@ -120,7 +129,7 @@ impl UsbDevice {
     pub fn hid_interface(&self) -> Option<usize> {
         for i in 0..self.interface_count {
             let itf = self.interfaces[i];
-            if itf.class == USB_CLASS_HID && itf.subclass == USB_SUBCLASS_BOOT_INTERFACE {
+            if itf.class == USB_CLASS_HID {
                 return Some(i);
             }
         }
@@ -148,6 +157,7 @@ impl UsbDevice {
 impl UsbInterface {
     pub fn empty() -> Self {
         Self {
+            number: 0,
             class: 0,
             subclass: 0,
             protocol: 0,
@@ -227,7 +237,7 @@ pub trait UsbController: Sized {
     fn poll_port(&mut self, port: u8) -> Result<Option<UsbSpeed>, &'static str>;
     /// Reset cong (port reset), tra ve toc do sau reset.
     fn reset_port(&mut self, port: u8) -> Result<UsbSpeed, &'static str>;
-    /// Gui yeu cau dieu khiren (control transfer) qua endpoint 0.
+    /// Gui yeu cau dieu khien (control transfer) qua endpoint 0.
     fn control_transfer(
         &mut self,
         dev: &mut UsbDevice,
@@ -238,11 +248,13 @@ pub trait UsbController: Sized {
         w_length: u16,
         data: &mut [u8],
     ) -> Result<usize, &'static str>;
-    /// Doc du lieu tu endpoint interrupt IN (polling, khong block dau dau).
+    /// Doc du lieu tu endpoint interrupt IN (polling, khong block).
     fn poll_interrupt_in(
         &mut self,
         dev: &mut UsbDevice,
         ep: &UsbEndpoint,
         data: &mut [u8],
     ) -> Result<usize, &'static str>;
+    /// Quet cong USB len cham / cam nong (non-blocking, dinh ky).
+    fn poll_hotplug(&mut self) {}
 }

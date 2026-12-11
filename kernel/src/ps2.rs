@@ -36,6 +36,7 @@ pub enum InputEvent {
 }
 
 pub struct Ps2Controller {
+    has_i8042: bool,
     shift_pressed: bool,
     left_shift_pressed: bool,
     right_shift_pressed: bool,
@@ -83,8 +84,10 @@ impl Ps2Controller {
         self.mouse_x = self.mouse_x.min(width.saturating_sub(1));
         self.mouse_y = self.mouse_y.min(height.saturating_sub(1));
     }
+
     pub fn new(screen_w: usize, screen_h: usize) -> Self {
         let mut ctrl = Self {
+            has_i8042: true,
             shift_pressed: false,
             left_shift_pressed: false,
             right_shift_pressed: false,
@@ -142,11 +145,31 @@ impl Ps2Controller {
             let mut cmd_port = Port::<u8>::new(0x64);
             let mut data_port = Port::<u8>::new(0x60);
 
+            // Clear any stale data from ports (UEFI firmware may leave garbage)
+            for _ in 0..128 {
+                let st = cmd_port.read();
+                if st == 0xFF || (st & 0x01) == 0 {
+                    break;
+                }
+                let _ = data_port.read();
+            }
+
+            // Phát hiện nhanh máy UEFI không có chip i8042 (port 0x64 luôn trả về 0xFF)
+            if cmd_port.read() == 0xFF {
+                self.has_i8042 = false;
+                crate::serial_println!("[KBD] no i8042 controller (status=0xFF), using USB HID only");
+                return;
+            }
+
             self.wait_write();
             cmd_port.write(0xAD); // Disable keyboard while configuring the controller.
             self.wait_write();
             cmd_port.write(0xA7); // Disable mouse so replies cannot be mixed.
-            while (cmd_port.read() & 0x01) != 0 {
+            for _ in 0..128 {
+                let st = cmd_port.read();
+                if st == 0xFF || (st & 0x01) == 0 {
+                    break;
+                }
                 let _ = data_port.read();
             }
             PS2_QUEUE_HEAD = 0;
@@ -155,7 +178,13 @@ impl Ps2Controller {
 
             self.wait_write();
             cmd_port.write(0x20); // Read controller configuration.
-            let config = self.try_read_data().unwrap_or(0x47);
+            let raw_cfg = self.try_read_data();
+            if cmd_port.read() == 0xFF && matches!(raw_cfg, None | Some(0xFF)) {
+                self.has_i8042 = false;
+                crate::serial_println!("[KBD] no i8042 controller detected, skipping PS/2");
+                return;
+            }
+            let config = raw_cfg.unwrap_or(0x47);
             let desired = (config | 0x43) & !0x30; // IRQ1 + IRQ12 + Set2->Set1 translation ON, clocks ON
             self.wait_write();
             cmd_port.write(0x60);
@@ -171,10 +200,11 @@ impl Ps2Controller {
             cmd_port.write(0xAE); // Enable keyboard clock.
 
             // Select standard Scan Code Set 2 (translated to Set 1 by 0x40), set LEDs, and enable scanning.
-            // Only send the parameter byte (0x02) if the command byte (0xF0 / 0xED) returned ACK (0xFA),
-            // so BIOS USB SMM emulators that NAK 0xF0/0xED never receive a stray 0x02 command!
             for (cmd, arg) in [(0xF0u8, Some(0x02u8)), (0xED, Some(0x02)), (0xF4, None)] {
-                while (cmd_port.read() & 0x01) != 0 {
+                for _ in 0..32 {
+                    if (cmd_port.read() & 0x01) == 0 {
+                        break;
+                    }
                     let _ = data_port.read();
                 }
                 self.wait_write();
@@ -207,7 +237,10 @@ impl Ps2Controller {
                     }
                 }
             }
-            while (cmd_port.read() & 0x01) != 0 {
+            for _ in 0..32 {
+                if (cmd_port.read() & 0x01) == 0 {
+                    break;
+                }
                 let _ = data_port.read();
             }
             PS2_QUEUE_HEAD = 0;
@@ -230,7 +263,6 @@ impl Ps2Controller {
                     PS2_QUEUE_HEAD = (PS2_QUEUE_HEAD + 1) % PS2_QUEUE_SIZE;
                     PS2_QUEUE_COUNT += 1;
                 }
-                // Neu hang doi day, bo byte (co the nang cap sau neu can).
             });
         }
     }
@@ -253,19 +285,25 @@ impl Ps2Controller {
     fn wait_write(&self) {
         unsafe {
             let mut port = Port::<u8>::new(0x64);
-            for _ in 0..500_000 {
-                if (port.read() & 0x02) == 0 {
+            for _ in 0..50_000 {
+                let st = port.read();
+                if st == 0xFF || (st & 0x02) == 0 {
                     return;
                 }
             }
+            crate::serial_println!("[KBD] timeout waiting for write buffer empty");
         }
     }
 
     fn wait_read(&self) -> bool {
         unsafe {
             let mut port = Port::<u8>::new(0x64);
-            for _ in 0..500_000 {
-                if (port.read() & 0x01) != 0 {
+            for _ in 0..50_000 {
+                let st = port.read();
+                if st == 0xFF {
+                    return false;
+                }
+                if (st & 0x01) != 0 {
                     return true;
                 }
             }
@@ -276,7 +314,8 @@ impl Ps2Controller {
     fn try_read_data(&self) -> Option<u8> {
         unsafe {
             if self.wait_read() {
-                Some(Port::<u8>::new(0x60).read())
+                let data = Port::<u8>::new(0x60).read();
+                Some(data)
             } else {
                 None
             }
@@ -297,15 +336,43 @@ impl Ps2Controller {
     }
 
     pub fn init_mouse(&mut self) {
+        if !self.has_i8042 {
+            return;
+        }
         unsafe {
             let mut cmd_port = Port::<u8>::new(0x64);
             let mut data_port = Port::<u8>::new(0x60);
 
+            // Clear any stale data
+            for _ in 0..128 {
+                let st = cmd_port.read();
+                if st == 0xFF || (st & 0x01) == 0 {
+                    break;
+                }
+                let _ = data_port.read();
+            }
+
+            // Bật cổng chuột phụ (Aux port) và đảm bảo cả Aux Clock + IRQ12 đều mở trong config byte
             self.wait_write();
             cmd_port.write(0xA8);
+            self.wait_write();
+            cmd_port.write(0x20);
+            let cfg = self.try_read_data().unwrap_or(0x47);
+            let desired = (cfg | 0x43) & !0x30;
+            self.wait_write();
+            cmd_port.write(0x60);
+            self.wait_write();
+            data_port.write(desired);
+
+            // Reset chuột/touchpad PS/2 (0xFF -> 0xFA, 0xAA, 0x00)
+            self.write_mouse(0xFF);
+            let _ = self.try_read_data(); // 0xFA (ACK)
+            let _ = self.try_read_data(); // 0xAA (Self-test passed)
+            let _ = self.try_read_data(); // 0x00 (Device ID)
 
             self.write_mouse(0xF6);
-            let _ = self.read_data();
+            let reset_reply = self.read_data();
+            crate::serial_println!("[MOUSE] defaults reply=0x{:02X}", reset_reply);
 
             // Thiết lập độ phân giải chuột tối đa: 8 counts/mm
             self.write_mouse(0xE8);
@@ -337,12 +404,21 @@ impl Ps2Controller {
             let mouse_id = self.read_data();
             self.mouse_has_wheel = matches!(mouse_id, 3 | 4);
             self.mouse_explorer = mouse_id == 4;
-            crate::serial_println!("[MOUSE] device={} wheel={}", mouse_id, self.mouse_has_wheel);
+            crate::serial_println!(
+                "[MOUSE] device={} wheel={} explorer={}",
+                mouse_id,
+                self.mouse_has_wheel,
+                self.mouse_explorer
+            );
 
             self.write_mouse(0xF4);
-            let _ = self.read_data();
+            let enable_reply = self.read_data();
+            crate::serial_println!("[MOUSE] enable reply=0x{:02X}", enable_reply);
 
-            while (cmd_port.read() & 0x01) != 0 {
+            for _ in 0..64 {
+                if (cmd_port.read() & 0x01) == 0 {
+                    break;
+                }
                 let _ = data_port.read();
             }
             PS2_QUEUE_HEAD = 0;
@@ -446,6 +522,9 @@ impl Ps2Controller {
     }
 
     pub fn poll(&mut self) -> Option<InputEvent> {
+        if !self.has_i8042 {
+            return None;
+        }
         if self.pending_wheel != 0 {
             let delta = self.pending_wheel;
             self.pending_wheel = 0;
@@ -472,9 +551,29 @@ impl Ps2Controller {
             self.led_wait += 1;
             if self.led_wait > 100 { self.led_stage = 0; self.led_applied = desired; }
         }
-        // Only IRQ handlers read port 0x60 after initialization. A concurrent
-        // polling read could steal a byte from an IRQ and reorder the stream.
+
         while let Some((data, is_mouse)) = Self::pop_irq_byte() {
+            if let Some(event) = self.process_byte(data, is_mouse) {
+                return Some(event);
+            }
+        }
+
+        // Fallback an toàn trong vùng tắt ngắt: nếu firmware UEFI trên laptop định tuyến IRQ12
+        // qua IOAPIC khiến ngắt chuột PS/2 không bắn về PIC, đọc trực tiếp byte đang chờ ở 0x60.
+        for _ in 0..8 {
+            let polled = x86_interrupts::without_interrupts(|| unsafe {
+                let status = Port::<u8>::new(0x64).read();
+                if status != 0xFF && (status & 0x01) != 0 {
+                    let is_mouse = (status & 0x20) != 0;
+                    let data = Port::<u8>::new(0x60).read();
+                    Some((data, is_mouse))
+                } else {
+                    None
+                }
+            });
+            let Some((data, is_mouse)) = polled else {
+                break;
+            };
             if let Some(event) = self.process_byte(data, is_mouse) {
                 return Some(event);
             }
@@ -507,7 +606,6 @@ impl Ps2Controller {
     }
 
     fn decode_key(&mut self, mut scancode: u8) -> Option<KeyEvent> {
-        crate::serial_println!("[KBD] scancode=0x{:02X}", scancode);
         // NOTE: Do NOT filter 0xAA here! In Scan Code Set 1, 0xAA == (0x2A | 0x80) is Left Shift release!
         if matches!(scancode, 0x00 | 0xFA | 0xFE | 0xEE | 0xFF) {
             self.keyboard_extended = false;
@@ -711,6 +809,7 @@ mod tests {
 
     fn dummy_ctrl() -> Ps2Controller {
         Ps2Controller {
+            has_i8042: true,
             shift_pressed: false,
             left_shift_pressed: false,
             right_shift_pressed: false,
@@ -746,15 +845,13 @@ mod tests {
     #[test]
     fn set1_left_shift_release_0xaa_unlatches_shift() {
         let mut c = dummy_ctrl();
-        // Press Ctrl + Alt + LeftShift -> SystemMenuRescue, then release all three (0xAA, 0xB8, 0x9D)
         assert_eq!(c.decode_key(0x1D), None);
         assert_eq!(c.decode_key(0x38), None);
         assert_eq!(c.decode_key(0x2A), Some(KeyEvent::SystemMenuRescue));
-        assert_eq!(c.decode_key(0xAA), None); // 0xAA MUST unlatch Left Shift!
+        assert_eq!(c.decode_key(0xAA), None);
         assert_eq!(c.decode_key(0xB8), None);
         assert_eq!(c.decode_key(0x9D), None);
         assert!(!c.shift_pressed && !c.left_shift_pressed);
-        // Subsequent digits must NOT become '#' / '^'
         assert_eq!(c.decode_key(0x04), Some(KeyEvent::Char('3')));
         assert_eq!(c.decode_key(0x84), None);
         assert_eq!(c.decode_key(0x07), Some(KeyEvent::Char('6')));
@@ -780,14 +877,12 @@ mod tests {
     fn software_set2_fallback_maps_letters_shifts_and_digits() {
         let mut c = dummy_ctrl();
         c.set2_mode = true;
-        // Set-2: Left Shift (0x12) + 'a' (0x1C) -> 'A', then release both (0xF0 0x1C, 0xF0 0x12)
         assert_eq!(c.decode_key(0x12), None);
         assert_eq!(c.decode_key(0x1C), Some(KeyEvent::Char('A')));
         assert_eq!(c.decode_key(0xF0), None);
         assert_eq!(c.decode_key(0x1C), None);
         assert_eq!(c.decode_key(0xF0), None);
         assert_eq!(c.decode_key(0x12), None);
-        // '3' in Set-2 is 0x26, Enter in Set-2 is 0x5A
         assert_eq!(c.decode_key(0x26), Some(KeyEvent::Char('3')));
         assert_eq!(c.decode_key(0xF0), None);
         assert_eq!(c.decode_key(0x26), None);

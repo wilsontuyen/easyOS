@@ -46,6 +46,7 @@ fn main() {
     let ramdisk_path = out_dir.join("installer.ramdisk");
     std::fs::write(&ramdisk_path, &ramdisk).expect("Could not write installer ramdisk");
 
+    // Ảnh đĩa BIOS kèm installer ramdisk cho ISO
     let iso_bios_path = out_dir.join("iso_bios.img");
     let mut iso_boot = bootloader::BiosBoot::new(&kernel);
     iso_boot.set_ramdisk(&ramdisk_path);
@@ -53,11 +54,26 @@ fn main() {
         .create_disk_image(&iso_bios_path)
         .expect("Could not create ISO BIOS image with installer ramdisk");
 
+    // Ảnh đĩa UEFI (GPT + FAT ESP chứa \EFI\BOOT\BOOTX64.EFI, kernel và ramdisk) cho ISO
+    let iso_uefi_path = out_dir.join("iso_uefi.img");
+    let mut uefi_boot = bootloader::UefiBoot::new(&kernel);
+    uefi_boot.set_ramdisk(&ramdisk_path);
+    uefi_boot
+        .create_disk_image(&iso_uefi_path)
+        .expect("Could not create ISO UEFI image with installer ramdisk");
+
     // Truyền đường dẫn file ảnh đĩa sang cho src/main.rs
     println!("cargo:rustc-env=BIOS_IMAGE={}", bios_path.display());
+    println!("cargo:rustc-env=UEFI_IMAGE={}", iso_uefi_path.display());
+
     let iso_path = out_dir.join("easyos.iso");
-    iso::create(&iso_bios_path, &PathBuf::from("tools/iso_boot"), &iso_path)
-        .expect("Could not create bootable ISO");
+    iso::create_dual_boot(
+        &iso_bios_path,
+        &iso_uefi_path,
+        &PathBuf::from("tools/iso_boot"),
+        &iso_path,
+    )
+    .expect("Could not create bootable ISO");
     println!("cargo:rustc-env=ISO_IMAGE={}", iso_path.display());
     if std::env::var("EASYOS_EXPORT_ISO").as_deref() != Ok("0") {
         let directory = std::env::var_os("EASYOS_EXPORT_DIR")

@@ -202,7 +202,10 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     //     khoi tao truoc khi bat ngat CPU (STI).
     unsafe {
         match crate::xhci::start(&mut mapper, phys_offset_virt) {
-            Ok(xhci) => {
+            Ok(mut xhci) => {
+                // Enumerate USB devices (keyboard, mouse) and register HID
+                let count = crate::xhci::enumerate_usb_devices(&mut xhci);
+                serial_println!("[xHCI] enumerated {} USB device(s)", count);
                 XHCI = Some(xhci);
                 serial_println!("[xHCI] USB stack da khoi tao.");
             }
