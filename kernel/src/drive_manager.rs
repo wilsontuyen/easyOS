@@ -1439,10 +1439,11 @@ impl DriveManager {
         match scan_state() {
             ScanState::Scanning { disk, total } => {
                 let bw = 420.min(w.saturating_sub(40));
-                let bh = 110;
+                // Lớp phủ gọn đúng MỘT dòng chữ (cao 36px = font 16 + viền 10):
+                // chỉ dòng tiến độ giữa thẻ, không tiêu đề, không dòng phụ.
+                let bh = crate::text::FONT_HEIGHT + 20;
                 let bx = x + (w.saturating_sub(bw)) / 2;
                 let by = y + (h.saturating_sub(bh)) / 2;
-                // Lớp phủ KHÔNG tiêu đề: chỉ một dòng tiến độ giữa thẻ.
                 canvas.draw_flat_card(bx, by, bw, bh, panel, crate::theme::NEUTRAL_600);
                 let mut line = Text::new();
                 let _ = crate::tr_write!(

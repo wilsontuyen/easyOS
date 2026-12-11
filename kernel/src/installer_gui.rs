@@ -96,11 +96,26 @@ pub fn open_singleton() {
         // trên màn hình chính; quét XONG poll_scan mới chuyển sang
         // SelectLanguage. Nếu quét đã xong từ trước (Explorer mở trước) thì
         // bảng ngôn ngữ hiện ngay.
-        crate::drive_manager::ensure_scan();
+        // Mở lại Setup (lần 2 trở đi): DÙNG LUÔN cache kết quả quét sẵn có —
+        // tuyệt đối KHÔNG bắt đầu phiên quét mới ở đây (quét lại làm giao
+        // diện khựng; chỉ bấm [S] Quét lại mới quét lại). Chỉ lần ĐẦU TIÊN
+        // sau boot (lõi chưa từng chạy) mới khởi động quét.
+        if !crate::drive_manager::scan_started() {
+            crate::drive_manager::ensure_scan();
+        }
         setup.disks = crate::drive_manager::scan_devices_snapshot();
-        setup.plans = [const { None }; 4];
-        setup.plans_built = 0;
+        // GIỮ cache bảng phân vùng đã dựng từ các lần mở trước: mở lại cửa
+        // sổ phải hiện NGAY từ cache, không đọc lại đĩa (dựng lại bảng đĩa
+        // Synology md/LVM/Btrfs rất nặng — đây chính là chỗ khựng). Cache chỉ
+        // bị xóa khi nó thuộc phiên quét KHÁC generation hiện tại (có phiên
+        // quét mới chạy trong lúc cửa sổ đóng) — so `plans_gen` dưới đây.
         setup.scan_gen = crate::drive_manager::scan_generation();
+        let gen = setup.scan_gen;
+        if setup.plans_gen != gen {
+            setup.plans = [const { None }; 4];
+            setup.plans_built = 0;
+            setup.plans_gen = gen;
+        }
         let already_done = matches!(
             crate::drive_manager::scan_state(),
             crate::drive_manager::ScanState::Done { .. }
@@ -382,6 +397,10 @@ pub struct DiskSetup {
     scanning: bool,
     /// Số slot đĩa của lõi quét dùng chung đã dựng xong bảng phân vùng.
     plans_built: usize,
+    /// Generation của lõi quét mà cache `plans` được dựng cho: khác generation
+    /// hiện tại nghĩa là cache lỗi thời (có phiên quét mới trong lúc cửa sổ
+    /// đóng) → mở lại phải xóa cache để dựng lại từ kết quả quét mới.
+    plans_gen: u64,
     /// Bộ đếm phiên quét của lõi dùng chung lúc lần đồng bộ cuối — đổi giá
     /// trị nghĩa là có phiên quét mới (bắt đầu hoặc vừa kết thúc).
     scan_gen: u64,
@@ -412,6 +431,7 @@ impl DiskSetup {
             plans: [const { None }; 4],
             scanning: false,
             plans_built: 0,
+            plans_gen: 0,
             scan_gen: 0,
         }
     }
@@ -460,6 +480,7 @@ impl DiskSetup {
         }
         self.plans = [const { None }; 4];
         self.plans_built = 0;
+        self.plans_gen = crate::drive_manager::scan_generation();
         self.scan_gen = crate::drive_manager::scan_generation();
         self.scanning = true;
     }
@@ -469,7 +490,12 @@ impl DiskSetup {
     /// đĩa lõi vừa quét xong (đọc bảng GPT/MBR + dò volume md/LVM — nhẹ).
     /// Xong hết các đĩa thì hiện bảng chọn ngôn ngữ (nếu chưa chọn).
     fn poll_scan(&mut self) -> bool {
-        crate::drive_manager::ensure_scan();
+        // KHÔNG tự bắt đầu phiên quét mới khi epoch phân vùng đổi (tạo/xóa ở
+        // Explorer...): Setup chỉ quét lần đầu sau boot hoặc khi bấm [S] —
+        // mở lại cửa sổ phải dùng ngay cache, không quét lại.
+        if !crate::drive_manager::scan_started() {
+            crate::drive_manager::ensure_scan();
+        }
         let mut dirty = crate::drive_manager::scan_step();
         // Dựng cache bảng phân vùng cho đúng một đĩa lõi quét đã xong (kèm dò
         // volume md/LVM trên GPT) — một đĩa mỗi khung, không chặn vẽ.
@@ -517,6 +543,7 @@ impl DiskSetup {
                     disks, partitions, ..
                 } => {
                     self.scanning = false;
+                    self.plans_gen = gen;
                     // Quét xong: người dùng chưa chọn ngôn ngữ → hiện bảng chọn
                     // NGAY (trong lúc quét chỉ có lớp phủ); đã chọn rồi (quét
                     // lại sau thao tác) thì ở lại Browse với bảng mới.
@@ -532,6 +559,7 @@ impl DiskSetup {
                     self.disks = crate::drive_manager::scan_devices_snapshot();
                     self.plans = [const { None }; 4];
                     self.plans_built = 0;
+                    self.plans_gen = gen;
                     self.scanning = true;
                 }
             }
@@ -2452,10 +2480,11 @@ impl DiskSetup {
                 crate::drive_manager::scan_state()
             {
                 let bw = 420.min(w.saturating_sub(40));
-                let bh = 110;
+                // Lớp phủ gọn đúng MỘT dòng chữ (cao 36px = font 16 + viền 10):
+                // chỉ dòng tiến độ giữa thẻ, không tiêu đề, không dòng phụ.
+                let bh = crate::text::FONT_HEIGHT + 20;
                 let bx = x + (w.saturating_sub(bw)) / 2;
                 let by = y + (h.saturating_sub(bh)) / 2;
-                // Lớp phủ KHÔNG tiêu đề: chỉ một dòng tiến độ giữa thẻ.
                 canvas.draw_flat_card(bx, by, bw, bh, white, crate::theme::ACCENT);
                 let mut line = Line::new();
                 // Dòng có số động dùng tr_write (bảng ngôn ngữ hệ thống —
