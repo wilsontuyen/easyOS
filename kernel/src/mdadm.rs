@@ -245,9 +245,10 @@ fn probe_volume_kind(d: &mut impl BlockDevice, start: u64) -> Option<u8> {
 /// superblock Btrfs luôn căn 64 KiB, pe_start của LVM cũng căn 64 KiB) trong
 /// 2048 MiB đầu (PE của LVM Synology có thể nằm sau mốc 256 MiB trên ổ 8 TB).
 /// Mỗi ứng viên chỉ đọc MỘT sector mồi (magic của superblock) rồi probe đầy
-/// đủ (CRC32C trọn superblock) khi magic khớp; EXT chỉ kiểm tra theo nhịp
-/// 1 MiB để giữ chi phí ~1 lần đọc/ứng viên. Quét chạy một lần rồi được
-/// cache ở tầng DriveManager — lần liệt kê sau không quét lại.
+/// đủ (CRC32C trọn superblock) khi magic khớp; EXT kiểm tra ở MỌI bước 64 KiB
+/// (trước đây chỉ mỗi 1 MiB → có thể bỏ lỡ EXT nằm ở offset không chia 1 MiB).
+/// Quét chạy một lần rồi được cache ở tầng DriveManager — lần liệt kê sau
+/// không quét lại.
 fn scan_volume(d: &mut impl BlockDevice, area: DataArea) -> Option<Volume> {
     // 2048 MiB = 32768 bước 64 KiB.
     let steps = (area.sectors / 128).min(32768);
@@ -278,28 +279,27 @@ fn scan_volume(d: &mut impl BlockDevice, area: DataArea) -> Option<Volume> {
                 kind: 0xfd,
             });
         }
-        // Mồi EXT theo nhịp 1 MiB (16 bước): magic 0xEF53 tại byte 56 của
-        // sector +2 (byte 1024 của vùng).
-        if k % 16 == 0 {
-            let ext_magic = start
-                .checked_add(10)
-                .map_or(false, |e| e <= end_lba)
-                && d.read(start + 2, &mut s).is_ok()
-                && u16::from_le_bytes([s[56], s[57]]) == 0xEF53;
-            if ext_magic && crate::ext::probe(d, start) {
-                return Some(Volume {
-                    start_lba: start,
-                    sectors: end_lba - start,
-                    kind: 0x83,
-                });
-            }
+        // Mồi EXT: magic 0xEF53 tại byte 56 của sector +2 (byte 1024 của vùng).
+        // Kiểm tra ở MỌI bước 64 KiB (không chỉ mỗi 1 MiB) để không bỏ lỡ EXT
+        // nằm ở offset không chia 1 MiB trong vùng dữ liệu md.
+        let ext_magic = start
+            .checked_add(10)
+            .map_or(false, |e| e <= end_lba)
+            && d.read(start + 2, &mut s).is_ok()
+            && u16::from_le_bytes([s[56], s[57]]) == 0xEF53;
+        if ext_magic && crate::ext::probe(d, start) {
+            return Some(Volume {
+                start_lba: start,
+                sectors: end_lba - start,
+                kind: 0x83,
+            });
         }
     }
     log_line(
         true,
         format_args!(
-            "[SYNO] không tìm thấy Btrfs/EXT trong 2048 MiB đầu vùng dữ liệu md tại {}.",
-            area.start_lba
+            "[SYNO] không tìm thấy Btrfs/EXT trong 2048 MiB đầu vùng dữ liệu md tại {} (dài {} sector).",
+            area.start_lba, area.sectors
         ),
     );
     None

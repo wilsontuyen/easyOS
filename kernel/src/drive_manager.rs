@@ -239,6 +239,18 @@ fn ntfs_signature(d: &mut DiskSource, start: u64) -> bool {
 static VOLUME_CACHE: Mutex<[(u8, u64, Option<(u64, u64, u8)>); 32]> =
     Mutex::new([(0, 0, None); 32]);
 
+/// Kiểm tra xem phân vùng `p` có siêu khối mdadm (bất kỳ mức RAID) hay không.
+/// Dùng để phân biệt EXT trần (ngoài md) vs EXT nằm bên trong phân vùng thành
+/// viên md của Synology — khi md đã được phát hiện nhưng không tìm volume
+/// (LVM thiếu/lỗi, quét mù 2048 MiB thất bại), ta KHÔNG nhận nhầm siêu khối
+/// mdadm làm superblock EXT4.
+fn md_superblock_detected(d: &mut DiskSource, p: Partition) -> bool {
+    matches!(
+        crate::mdadm::data_area(d, p),
+        Ok(crate::mdadm::MdCheck::Ok(_)) | Ok(crate::mdadm::MdCheck::Unsupported { .. })
+    )
+}
+
 /// Dò chuỗi đĩa NAS (Synology/Linux): md superblock → LVM tuyến tính →
 /// volume Btrfs/EXT (không có LVM thì quét bước 1 MiB — xem `mdadm::
 /// resolve_volume`). Trả về phân vùng mô tả vùng dữ liệu volume — `start`
@@ -526,8 +538,14 @@ fn scan_one_disk(disk: &mut DiskSource, scan: &mut ScanCore) {
                 // sai đầu volume. Trượt md (phân vùng EXT trần) thì kết quả None,
                 // rơi xuống nhánh EXT bên dưới; lần dò đầu được cache nên không quét lại.
                 push_pending(scan, src, lv);
-            } else if p.kind == 0x83 && ext_signature(d, p.start) {
-                // Ổ EXT (Linux): không mang mã Easy OS, chỉ đọc.
+            } else if p.kind == 0x83
+                && !md_superblock_detected(d, p)
+                && ext_signature(d, p.start)
+            {
+                // Ổ EXT (Linux) KHÔNG bọc md: không mang mã Easy OS, chỉ đọc.
+                // Phân vùng thành viên md của Synology (md_superblock_detected =
+                // true) bị loại ở trên — tránh đọc nhầm siêu khối mdadm làm
+                // superblock EXT4 trên đầu phân vùng md.
                 push_pending(scan, src, p);
             } else if p.kind == 0xaf && hfs_signature(d, p.start) {
                 // Ổ HFS+ (Mac): không mang mã Easy OS, chỉ đọc.

@@ -142,20 +142,16 @@ fn u64_at(b: &[u8], o: usize) -> u64 {
     u64::from_le_bytes(b[o..o + 8].try_into().unwrap())
 }
 /// Physical của stripe `s` trong mục CHUNK_ITEM tại `off`: đọc TỪ HAI vị trí
-/// có thể (+48+s*32+8 và +48+s*32+24 — thứ tự devid/physical/dev_uuid trong
-/// btrfs_stripe) và chọn giá trị CĂN 512B. Physical luôn căn sector; giá trị
-/// lệch căn chắc chắn là dev_uuid (UUID ngẫu nhiên). Cả hai cùng căn → ưu
-/// tiên +8 (vị trí đĩa thật đã đọc thành công). Không có căn nào → None.
+/// có thể (+48+s*32+8 — vị trí trường physical offset trong btrfs_stripe) và
+/// chọn giá trị CĂN 512B. Physical luôn căn sector; giá trị lệch căn là dev_uuid
+/// (UUID ngẫu nhiên), KHÔNG được dùng làm physical.
 fn stripe_physical(buf: &[u8], off: usize, s: usize) -> Option<u64> {
     let base = off + 48 + s * 32;
-    let a = u64_at(buf, base + 8);
-    let b = u64_at(buf, base + 24);
-    let a_ok = a % 512 == 0;
-    let b_ok = b % 512 == 0;
-    if a_ok {
-        Some(a)
-    } else if b_ok {
-        Some(b)
+    // physical offset nằm tại +8..16 trong stripe (32 byte/stripe):
+    // devid(+0..8), physical(+8..16), dev_uuid(+16..32).
+    let physical = u64_at(buf, base + 8);
+    if physical % 512 == 0 {
+        Some(physical)
     } else {
         None
     }
@@ -227,9 +223,13 @@ struct Core {
     /// readdir/read_at — payload được chép/scalar hoá ra local trước bất kỳ
     /// lần đi cây nào đè lên nó); `seek_buf`: node từng cấp khi seek đi từ
     /// gốc xuống lá; `aux_buf`: node cấp trong khi advance/prev_item leo cây.
+    /// `dfs_buf`: buffer RIÊNG cho `scan_chunk_tree_dfs`, KHÔNG chia sẻ với
+    /// `seek_buf` — nếu không, `read_node`→`map_logical` gọi lại DFS khi
+    /// `seek()` đang giữ `seek_buf` sẽ ghi đè con trỏ cây của tầng gọi.
     node_buf: [u8; MAX_NODES],
     seek_buf: [u8; MAX_NODES],
     aux_buf: [u8; MAX_NODES],
+    dfs_buf: [u8; MAX_NODES],
 }
 
 /// Chọn buffer node dùng chung cho `read_node` (bám mẫu `sel` của ext.rs).
@@ -241,6 +241,9 @@ enum NodeSel {
     Seek,
     /// `aux_buf` — leo ngang cây trong advance/prev_item.
     Aux,
+    /// `dfs_buf` — quét DFS toàn cây trong `scan_chunk_tree_dfs`, KHÔNG chia
+    /// sẻ với `seek_buf`.
+    Dfs,
 }
 
 pub struct BtrfsFs {
@@ -277,6 +280,7 @@ impl BtrfsFs {
                 node_buf: [0; MAX_NODES],
                 seek_buf: [0; MAX_NODES],
                 aux_buf: [0; MAX_NODES],
+                dfs_buf: [0; MAX_NODES],
             }),
             total_bytes: 0,
             bytes_used: 0,
@@ -585,8 +589,8 @@ impl Core {
     /// Quét TOÀN BỘ chunk tree bằng DFS từ gốc — KHÔNG dùng seek/advance/prev
     /// nên không phụ thuộc đường định vị trên cây nhiều lá (volume 8 TB có
     /// hàng trăm chunk = nhiều lá; đường seek/lùi từng trượt ở đây). Gốc vào
-    /// aux_buf, con vào node_buf, cháu vào seek_buf: đủ cho gốc cấp ≤ 2 —
-    /// volume thật chỉ cần cấp ≤ 1 (vài trăm mục). Thấy chunk phủ → dừng.
+    /// aux_buf, con vào node_buf, cháu vào dfs_buf: đủ cho gốc cấp ≤ 2 —
+    /// volume thật chỉ cần cấp ≤ 2 (vài trăm mục). Thấy chunk phủ → dừng.
     fn scan_chunk_tree_dfs(&mut self, logical: u64) -> Result<Option<Chunk>> {
         self.read_node(self.chunk_root_bytenr, NodeSel::Aux)?;
         let root_level = self.node(NodeSel::Aux)[100];
@@ -604,12 +608,13 @@ impl Core {
                 if self.node(NodeSel::Work)[100] == 0 {
                     self.leaf_scan(NodeSel::Work, logical, &mut found)?;
                 } else {
-                    // Gốc cấp 2: con là node trong, cháu là lá.
+                    // Gốc cấp 2: con là node trong, cháu là lá — dùng dfs_buf
+                    // thay vì seek_buf để không làm hỏng con trỏ của seek().
                     let n_child = self.n_items(NodeSel::Work);
                     for j in 0..n_child {
                         let (_, grand) = self.child_at(NodeSel::Work, j);
-                        self.read_node(grand, NodeSel::Seek)?;
-                        self.leaf_scan(NodeSel::Seek, logical, &mut found)?;
+                        self.read_node(grand, NodeSel::Dfs)?;
+                        self.leaf_scan(NodeSel::Dfs, logical, &mut found)?;
                     }
                 }
                 if found.is_some() {
@@ -651,6 +656,7 @@ impl Core {
             NodeSel::Work => &mut self.node_buf,
             NodeSel::Seek => &mut self.seek_buf,
             NodeSel::Aux => &mut self.aux_buf,
+            NodeSel::Dfs => &mut self.dfs_buf,
         };
         let mut s = [0u8; 512];
         for i in 0..count {

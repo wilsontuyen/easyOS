@@ -39,8 +39,10 @@ mod host_sync {
 const MDA_ID: [u8; 16] = *b" LVM2 x[5A%r0N*>";
 
 /// Trần metadata văn bản LVM được phân tích: DSM với nhiều LV/thin-pool
-/// vượt 4 KiB dễ dàng — 16 KiB là đủ cho cấu hình DSM thông thường.
-const MAX_LVM_META_BYTES: usize = 16384;
+/// vượt 4 KiB dễ dàng — 64 KiB là đủ cho cấu hình DSM thật (metadata Synology
+/// thường lớn hơn 16 KiB, trước đây bị cắt dẫn find_lv trả Ok(None) rồi rơi
+/// xuống quét mù 2048 MiB).
+const MAX_LVM_META_BYTES: usize = 65536;
 
 /// Buffer nạp metadata văn bản — TĨNH, không trên stack: 512 (mồi sector) +
 /// 16384 (metadata) = 16896 byte, lớn gấp đôi stack kernel 16 KiB của luồng
