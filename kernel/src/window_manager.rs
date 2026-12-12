@@ -11,6 +11,8 @@ use crate::power::Action;
 use crate::ps2::{InputEvent, KeyEvent};
 use crate::system_log::SystemLog;
 use crate::installer_gui;
+use crate::ui::app::AppContext;
+use crate::ui::dialogs::{InputDialog, InputDialogResult, Toast, ProgressDialog};
 use core::fmt::{self, Write};
 
 pub const MAX_WINDOWS: usize = 64;
@@ -125,6 +127,12 @@ pub struct WindowManager {
     power_dialog_open: bool,
     power_dialog_selected: usize,
     dialogs: DialogQueue,
+    toast: Toast,
+    progress: Option<ProgressDialog>,
+    input_dialog: Option<(DialogOwner, u32, InputDialog)>,
+    input_result: Option<(DialogOwner, u32, InputDialogResult)>,
+    input_result_text: [u8; 256],
+    input_result_text_len: usize,
     pending_power: Option<Action>,
 }
 
@@ -166,6 +174,12 @@ impl WindowManager {
             power_dialog_open: false,
             power_dialog_selected: 1,
             dialogs: DialogQueue::new(),
+            toast: Toast::new(),
+            progress: None,
+            input_dialog: None,
+            input_result: None,
+            input_result_text: [0; 256],
+            input_result_text_len: 0,
             pending_power: None,
         }
     }
@@ -985,6 +999,48 @@ impl WindowManager {
             self.handle_power_dialog_event(event, full, cursor);
             return;
         }
+        // Thanh tiến trình là modal: chặn sự kiện của cửa sổ / menu khác.
+        if let Some(mut progress) = self.progress.take() {
+            let redraw = progress.handle(event, self.screen_w, self.screen_h);
+            if redraw {
+                self.repaint_all = true;
+                *full = true;
+            }
+            if progress.open {
+                self.progress = Some(progress);
+            } else {
+                self.progress = None;
+            }
+            return;
+        }
+        // Hộp thoại nhập 1 dòng là modal: chặn sự kiện khác khi đang mở.
+        if let Some((owner, tag, mut dlg)) = self.input_dialog.take() {
+            let redraw = dlg.handle(event, self.screen_w, self.screen_h);
+            if redraw {
+                self.repaint_all = true;
+                *full = true;
+            }
+            if !dlg.open {
+                let result = if dlg.confirmed {
+                    InputDialogResult::Ok
+                } else {
+                    InputDialogResult::Cancel
+                };
+                let len = dlg.copy_text(&mut self.input_result_text);
+                // Sao chep sang buffer stack de text khong vay mượn self
+                // khi goi dispatch_input_result(&mut self, ...).
+                let mut text_buf = [0u8; 256];
+                let n = len.min(text_buf.len());
+                text_buf[..n].copy_from_slice(&self.input_result_text[..n]);
+                self.input_result = Some((owner, tag, result));
+                self.input_result_text_len = len;
+                let text = core::str::from_utf8(&text_buf[..n]).unwrap_or("");
+                self.dispatch_input_result(owner, tag, result, text, fs);
+            } else {
+                self.input_dialog = Some((owner, tag, dlg));
+            }
+            return;
+        }
         for window in self.windows.iter().flatten() {
             if window.kind==Kind::Explorer && window.app.view_type==crate::explorer::ExplorerView::Files {fs.pin_node(window.app.current_dir);}
             if let Some(note)=&window.app.notepad {fs.pin_node(note.file_idx);}
@@ -995,8 +1051,10 @@ impl WindowManager {
             let window=self.windows[slot].as_mut().unwrap();
             if leave {window.app.address.close();}
             if !self.menu.visible() && (window.app.modal() || (window.app.address.editing && matches!(event,InputEvent::Key(key) if !matches!(key,KeyEvent::AltTab|KeyEvent::AltF4|KeyEvent::SystemMenu|KeyEvent::SystemMenuRescue)))) {
-                window.app.handle_event(event,fs,full,input,cursor);
-                *full=true;
+                let mut ctx = AppContext::new();
+                window.app.handle_event(event, fs, &mut ctx, full, input, cursor);
+                Self::apply_app_requests(self, ctx, full);
+                *full = true;
                 return;
             }
         }
@@ -1038,9 +1096,11 @@ impl WindowManager {
                     };
                     let app = &mut self.windows[slot].as_mut().unwrap().app;
                     app.view_type = crate::explorer::ExplorerView::Files;
-                    app.begin_rename_computer_pub();
+                    let mut ctx = AppContext::new();
+                    app.begin_rename_computer_pub(&mut ctx);
                     self.repaint_all = true;
                     *full = true;
+                    Self::apply_app_requests(self, ctx, full);
                     return;
                 }
                 ContextAction::DisplaySettings => self.open_display_settings(false),
@@ -1099,7 +1159,9 @@ impl WindowManager {
         match event {
             InputEvent::MouseWheel(mx, my, _) => {
                 if let Some(slot) = self.hit_window(mx, my) {
-                    self.windows[slot].as_mut().unwrap().app.handle_event(event, fs, full, input, cursor);
+                    let mut ctx = AppContext::new();
+                    self.windows[slot].as_mut().unwrap().app.handle_event(event, fs, &mut ctx, full, input, cursor);
+                    Self::apply_app_requests(self, ctx, full);
                     self.repaint_all = true;
                     *full = true;
                 }
@@ -1134,7 +1196,9 @@ impl WindowManager {
                     for slot in 0..MAX_WINDOWS {
                         if let Some(window) = self.windows[slot].as_mut() {
                             if Some(slot) == hovered || window.app.is_dragging_scrollbar() {
-                                window.app.handle_event(event, fs, full, input, cursor);
+                                let mut ctx = AppContext::new();
+                                window.app.handle_event(event, fs, &mut ctx, full, input, cursor);
+                                Self::apply_app_requests(self, ctx, full);
                             } else if (Some(slot) == previous_hover || Some(slot) == self.focused)
                                 && window.app.clear_all_hovers()
                             {
@@ -1161,7 +1225,9 @@ impl WindowManager {
                 }
                 self.dragging = None;
                 if let Some(slot) = self.focused {
-                    self.windows[slot].as_mut().unwrap().app.handle_event(event, fs, full, input, cursor);
+                    let mut ctx = AppContext::new();
+                    self.windows[slot].as_mut().unwrap().app.handle_event(event, fs, &mut ctx, full, input, cursor);
+                    Self::apply_app_requests(self, ctx, full);
                 }
                 return;
             }
@@ -1313,7 +1379,8 @@ impl WindowManager {
             return;
         };
         let window = self.windows[slot].as_mut().unwrap();
-        window.app.handle_event(event, fs, full, input, cursor);
+        let mut ctx = AppContext::new();
+        window.app.handle_event(event, fs, &mut ctx, full, input, cursor);
         if let Some(action) = window.app.setup_power.take() {
             self.power_request = Some(action);
         }
@@ -1337,10 +1404,17 @@ impl WindowManager {
         if self.repaint_all {
             *full = true;
         }
+        // Xu ly yeu cau overlay cua App sau khi tat ca viec su dung window da xong.
+        Self::apply_app_requests(self, ctx, full);
     }
 
     pub fn poll_background(&mut self, mouse_x: usize, mouse_y: usize, fs: &mut Vfs) -> bool {
         let mut dirty = false;
+        // Toast tự ẩn sau hết thời gian → cần vẽ lại để mất đi.
+        if self.toast.tick() {
+            dirty = true;
+            self.repaint_all = true;
+        }
         let mut pending_note_from = None;
         let menus_open = self.menu.visible() || self.ctx_menu.visible();
         let top_hover = if menus_open || self.dragging.is_some() {
@@ -1408,6 +1482,66 @@ impl WindowManager {
         self.repaint_all = true;
     }
 
+    /// Hien thi thong bao thoang qua (toast) o goc duoi ben phai, tu tat sau `seconds` giay.
+    pub fn show_toast(&mut self, message: &str, seconds: u64) {
+        self.toast.show(message, seconds);
+        self.repaint_all = true;
+    }
+
+    /// Hien thi hop thoai thanh tien trinh (modal). `value` la 0..=100.
+    pub fn show_progress(&mut self, title: &str, message: &str) {
+        let mut p = ProgressDialog::new();
+        p.start(title, message);
+        self.progress = Some(p);
+        self.repaint_all = true;
+    }
+
+    /// Cap nhat gia tri tien trinh cua hop thoai dang hien thi.
+    pub fn set_progress(&mut self, value: u32) {
+        if let Some(p) = self.progress.as_mut() {
+            p.set_progress(value);
+            self.repaint_all = true;
+        }
+    }
+
+    /// Dong hop thoai tien trinh neu dang hien thi.
+    pub fn close_progress(&mut self) {
+        if self.progress.is_some() {
+            self.progress = None;
+            self.repaint_all = true;
+        }
+    }
+
+    /// Mo hop thoai nhap 1 dong (modal). Ket qua lay qua `input_result` / `clear_input_result`.
+    pub fn open_input_dialog(
+        &mut self,
+        owner: DialogOwner,
+        tag: u32,
+        title: &str,
+        prompt: &str,
+        initial: &str,
+    ) {
+        let mut dlg = InputDialog::new();
+        dlg.open(title, prompt, initial);
+        self.input_dialog = Some((owner, tag, dlg));
+        self.repaint_all = true;
+    }
+
+    /// Lay ket hop thoai nhap dang cho (neu co). Chuoi tra ve muon cua `self` (goi xong `clear_input_result`).
+    pub fn input_result(&self) -> Option<(DialogOwner, u32, InputDialogResult, &str)> {
+        self.input_result.as_ref().map(|(owner, tag, result)| {
+            let text = core::str::from_utf8(&self.input_result_text[..self.input_result_text_len])
+                .unwrap_or("");
+            (*owner, *tag, *result, text)
+        })
+    }
+
+    /// Xoa ket qua hop thoai nhap da lay.
+    pub fn clear_input_result(&mut self) {
+        self.input_result = None;
+        self.input_result_text_len = 0;
+    }
+
     /// Dinh tuyen ket qua dialog ve dung app chu (owner + tag).
     fn dispatch_dialog_result(&mut self, owner: DialogOwner, tag: u32, res: DialogResult) {
         match owner {
@@ -1424,6 +1558,69 @@ impl WindowManager {
                     }
                 }
             }
+        }
+    }
+
+    /// Dinh tuyen ket qua InputDialog ve dung app chu (owner + tag).
+    fn dispatch_input_result(
+        &mut self,
+        owner: DialogOwner,
+        tag: u32,
+        result: InputDialogResult,
+        text: &str,
+        fs: &mut Vfs,
+    ) {
+        match owner {
+            DialogOwner::Explorer | DialogOwner::SystemLog => {
+                for slot in 0..MAX_WINDOWS {
+                    if let Some(window) = self.windows[slot].as_mut() {
+                        if window.kind == Kind::Explorer || window.kind == Kind::Log {
+                            let mut ctx = AppContext::new();
+                            let mut full = false;
+                            window.app.on_input_result(tag, result, text, fs, &mut ctx);
+                            Self::apply_app_requests(self, ctx, &mut full);
+                            if full {
+                                self.repaint_all = true;
+                            }
+                            return;
+                        }
+                    }
+                }
+            }
+            DialogOwner::System => {}
+        }
+    }
+
+    /// Thuc thi cac yeu cầu overlay mà app da ghi vao AppContext trong handle_event.
+    fn apply_app_requests(&mut self, mut ctx: AppContext, full: &mut bool) {
+        if let Some(toast) = ctx.toast.take() {
+            let text = core::str::from_utf8(&toast.msg[..toast.msg_len]).unwrap_or("");
+            self.show_toast(text, toast.seconds);
+        }
+        if let Some(progress) = ctx.progress_show.take() {
+            self.show_progress(
+                core::str::from_utf8(&progress.title[..progress.title_len]).unwrap_or(""),
+                core::str::from_utf8(&progress.message[..progress.message_len]).unwrap_or(""),
+            );
+        }
+        if let Some(value) = ctx.progress_set.take() {
+            self.set_progress(value);
+        }
+        if ctx.progress_close {
+            self.close_progress();
+        }
+        if let Some(req) = ctx.input_open.take() {
+            self.open_input_dialog(
+                DialogOwner::Explorer,
+                req.tag,
+                core::str::from_utf8(&req.title[..req.title_len]).unwrap_or(""),
+                core::str::from_utf8(&req.prompt[..req.prompt_len]).unwrap_or(""),
+                core::str::from_utf8(&req.initial[..req.initial_len]).unwrap_or(""),
+            );
+        }
+        if let Some((buf, len)) = ctx.clipboard_set.take() {
+            let text = core::str::from_utf8(&buf[..len]).unwrap_or("");
+            let _ = crate::clipboard::set(text);
         }
     }
 
@@ -1746,6 +1943,9 @@ impl WindowManager {
             || self.network_settings.is_some()
             || self.power_dialog_open
             || self.dialogs.len() > 0
+            || self.progress.is_some()
+            || self.input_dialog.is_some()
+            || self.toast.visible
         {
             // Luôn xóa sạch toàn bộ framebuffer vật lý (canvas.info), chứ không chỉ
             // vùng màn hình logic (self.screen_w/self.screen_h). Nếu không, khi đổi
@@ -1801,6 +2001,14 @@ impl WindowManager {
             if let Some(active) = self.dialogs.current() {
                 active.dialog.render(canvas, canvas.info.width, canvas.info.height);
             }
+            // Lop noi bat duoc quan ly boi WindowManager.
+            if let Some(progress) = self.progress.as_mut() {
+                progress.render(canvas, canvas.info.width, canvas.info.height);
+            }
+            if let Some((_, _, dlg)) = self.input_dialog.as_mut() {
+                dlg.render(canvas, canvas.info.width, canvas.info.height);
+            }
+            self.toast.render(canvas, canvas.info.width, canvas.info.height);
             self.repaint_all = false;
             (0, 0, canvas.info.width, canvas.info.height)
         } else {

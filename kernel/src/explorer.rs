@@ -11,6 +11,10 @@ use crate::ps2::{InputEvent, KeyEvent};
 use crate::serial_println;
 use crate::system_log::SystemLog;
 use crate::text_navigation;
+use crate::ui::app::{App, AppContext};
+use crate::ui::dialogs::InputDialogResult;
+use crate::ui::geom::Rect;
+use crate::ui::widgets::{Button, ButtonKind, ButtonState, ListView, ListViewEvent, NavDir};
 use crate::vfs::{
     File, Metadata, NodeId, Vfs, MAX_DIRECTORY_ENTRIES as MAX_NODES, NAME_CAPACITY as MAX_NAME_LEN,
     PATH_CAPACITY,
@@ -42,6 +46,11 @@ pub enum AppMode {
     Renaming,
     RenamingComputer,
 }
+
+const TAG_NEW_FOLDER: u32 = 1;
+const TAG_NEW_FILE: u32 = 2;
+const TAG_RENAME: u32 = 3;
+const TAG_RENAME_COMPUTER: u32 = 4;
 
 // ============================================================================
 // THONG TIN O DIA & PHAN VUNG (Easy Explorer - Quan ly o dia)
@@ -943,11 +952,9 @@ pub fn render_easy_explorer(
     children: &[NodeId],
     metas: &[Option<Metadata>; MAX_NODES],
     children_count: usize,
-    selected_idx: usize,
     hovered_idx: Option<usize>,
     pane_hovered: bool,
-    list_start: usize,
-    scroll_hover: crate::scrollbar::ArrowHover,
+    list_view: &ListView,
     mode: &AppMode,
     input_buf: &[u8; MAX_NAME_LEN],
     input_len: usize,
@@ -982,16 +989,28 @@ pub fn render_easy_explorer(
     // Thanh công cụ gồm 6 nút (có + File [F])
     canvas.fill_rect(win_x + 2, win_y + 34, win_w - 4, 34, crate::theme::TOOLBAR_BG);
     let btn_y = win_y + 39;
-    draw_button(canvas, win_x + 14, btn_y, 110, crate::i18n::tr("+ Thư mục [N]"));
-    draw_button(canvas, win_x + 128, btn_y, 100, crate::i18n::tr("+ Tệp [F]"));
-    draw_button(canvas, win_x + 232, btn_y, 105, crate::i18n::tr("Đổi tên [R]"));
-    draw_button(canvas, win_x + 341, btn_y, 85, crate::i18n::tr("Xóa [D]"));
-    draw_button(canvas, win_x + 430, btn_y, 95, crate::i18n::tr("Mở [Enter]"));
-    draw_button(canvas, win_x + 529, btn_y, 125, crate::i18n::tr("< Lùi [Bksp]"));
+    Button::new(1, crate::i18n::tr("+ Thư mục [N]"), ButtonKind::Secondary)
+        .with_state(ButtonState::Normal)
+        .render(canvas, Rect::new(win_x + 14, btn_y, 110, 24));
+    Button::new(2, crate::i18n::tr("+ Tệp [F]"), ButtonKind::Secondary)
+        .with_state(ButtonState::Normal)
+        .render(canvas, Rect::new(win_x + 128, btn_y, 100, 24));
+    Button::new(3, crate::i18n::tr("Đổi tên [R]"), ButtonKind::Secondary)
+        .with_state(ButtonState::Normal)
+        .render(canvas, Rect::new(win_x + 232, btn_y, 105, 24));
+    Button::new(4, crate::i18n::tr("Xóa [D]"), ButtonKind::Secondary)
+        .with_state(ButtonState::Normal)
+        .render(canvas, Rect::new(win_x + 341, btn_y, 85, 24));
+    Button::new(5, crate::i18n::tr("Mở [Enter]"), ButtonKind::Secondary)
+        .with_state(ButtonState::Normal)
+        .render(canvas, Rect::new(win_x + 430, btn_y, 95, 24));
+    Button::new(6, crate::i18n::tr("< Lùi [Bksp]"), ButtonKind::Secondary)
+        .with_state(ButtonState::Normal)
+        .render(canvas, Rect::new(win_x + 529, btn_y, 125, 24));
 
     address.render(canvas,fs,current_dir,win_x,win_y,win_w);
 
-    // Danh sách tập tin & thư mục
+    // Danh sách tập tin & thư mục (dùng ListView widget dùng chung).
     let sidebar = crate::directory_tree::width(win_w);
     let list_x = win_x + 14 + sidebar;
     let list_y = win_y + 112;
@@ -1014,19 +1033,19 @@ pub fn render_easy_explorer(
             crate::theme::WHITE,
         );
     } else {
-        let mut sz_buf = [0u8; 16];
-        let start = list_start;
-        for i in start..children_count.min(start + explorer_page_rows(win_h)) {
-            // Metadata lấy từ bộ đệm listing (stat từng dòng mỗi khung hình
-            // với backend đọc đĩa làm GUI chậm như treo).
-            let metadata = match metas.get(i).copied().flatten() {
+        let list_rect = crate::ui::geom::Rect::new(
+            list_x + 2,
+            list_y + 2,
+            list_w.saturating_sub(4),
+            list_h.saturating_sub(4),
+        );
+        list_view.render(canvas, list_rect, |canvas, index, row_rect, is_selected| {
+            let metadata = match metas.get(index).copied().flatten() {
                 Some(m) => m,
-                None => continue,
+                None => return,
             };
             let is_dir = metadata.is_dir;
-            let row_y = list_y + 8 + (i - start) * 28;
-            let is_selected = i == selected_idx;
-            let is_hovered = hovered_idx == Some(i);
+            let is_hovered = hovered_idx == Some(index);
 
             let (row_bg, text_fg) = if is_selected {
                 (crate::theme::ACCENT, crate::theme::WHITE)
@@ -1036,23 +1055,30 @@ pub fn render_easy_explorer(
                 (crate::theme::WHITE, crate::theme::NEUTRAL_800)
             };
 
-            canvas.fill_round_rect(list_x + 4, row_y, list_w.saturating_sub(20), 26, crate::theme::RADIUS_CONTROL, row_bg);
+            canvas.fill_round_rect(
+                row_rect.x,
+                row_rect.y,
+                row_rect.w.saturating_sub(4),
+                26,
+                crate::theme::RADIUS_CONTROL,
+                row_bg,
+            );
 
             if is_dir {
                 let icon_bg = crate::theme::CAUTION;
-                canvas.fill_rect(list_x + 14, row_y + 5, 18, 14, icon_bg);
-                canvas.fill_rect(list_x + 14, row_y + 3, 8, 3, icon_bg);
+                canvas.fill_rect(row_rect.x + 12, row_rect.y + 5, 18, 14, icon_bg);
+                canvas.fill_rect(row_rect.x + 12, row_rect.y + 3, 8, 3, icon_bg);
             } else {
                 let icon_bg = crate::theme::ACCENT_LIGHT;
-                canvas.fill_rect(list_x + 15, row_y + 3, 15, 17, icon_bg);
-                canvas.fill_rect(list_x + 18, row_y + 6, 9, 2, crate::theme::WHITE);
-                canvas.fill_rect(list_x + 18, row_y + 10, 9, 2, crate::theme::WHITE);
-                canvas.fill_rect(list_x + 18, row_y + 14, 6, 2, crate::theme::WHITE);
+                canvas.fill_rect(row_rect.x + 13, row_rect.y + 3, 15, 17, icon_bg);
+                canvas.fill_rect(row_rect.x + 16, row_rect.y + 6, 9, 2, crate::theme::WHITE);
+                canvas.fill_rect(row_rect.x + 16, row_rect.y + 10, 9, 2, crate::theme::WHITE);
+                canvas.fill_rect(row_rect.x + 16, row_rect.y + 14, 6, 2, crate::theme::WHITE);
             }
 
             canvas.draw_text(
-                list_x + 42,
-                row_y + 5,
+                row_rect.x + 40,
+                row_rect.y + 5,
                 metadata.name.text(),
                 text_fg,
                 row_bg,
@@ -1060,26 +1086,22 @@ pub fn render_easy_explorer(
 
             if !is_dir {
                 let size = metadata.size as usize;
+                let mut sz_buf = [0u8; 16];
                 let sz_str = format_file_size(size, &mut sz_buf);
                 let tag_fg = if is_selected { crate::theme::SKY_200 } else { crate::theme::NEUTRAL_500 };
-                canvas.draw_text(list_x + list_w - 100, row_y + 5, sz_str, tag_fg, row_bg);
+                canvas.draw_text(row_rect.x + row_rect.w.saturating_sub(100), row_rect.y + 5, sz_str, tag_fg, row_bg);
             } else {
                 let tag_fg = if is_selected { crate::theme::YELLOW_200 } else { crate::theme::NEUTRAL_400 };
-                canvas.draw_text(list_x + list_w - 100, row_y + 5, crate::i18n::tr("<Thư mục>"), tag_fg, row_bg);
+                canvas.draw_text(
+                    row_rect.x + row_rect.w.saturating_sub(100),
+                    row_rect.y + 5,
+                    crate::i18n::tr("<Thư mục>"),
+                    tag_fg,
+                    row_bg,
+                );
             }
-        }
+        });
     }
-
-    crate::scrollbar::draw_with_state(
-        canvas,
-        list_x + list_w.saturating_sub(15),
-        list_y + 2,
-        list_h - 4,
-        list_start,
-        children_count,
-        explorer_page_rows(win_h),
-        scroll_hover,
-    );
 
     tree.render(canvas, fs, Some(current_dir), win_x, win_y, win_w, win_h);
 
@@ -1677,6 +1699,9 @@ pub struct EasyExplorer {
     file_pane_hovered: bool,
     list_start: usize,
     file_scroll: crate::scrollbar::ScrollState,
+    /// Danh sách tệp dùng widget ListView dùng chung (src/ui/widgets/list_view.rs):
+    /// quản lý chọn dòng, cuộn và thanh cuộn thay cho `list_start`/`file_scroll` thủ công.
+    file_list: ListView,
     part_scroll: crate::scrollbar::ScrollState,
     network_view: bool,
     net_level: NetLevel,
@@ -1713,6 +1738,8 @@ pub struct EasyExplorer {
     pub mode: AppMode,
     pub input_buf: [u8; MAX_NAME_LEN],
     pub input_len: usize,
+    /// Mục tiêu đang đổi tên (dùng khi on_input_result được gọi cho TAG_RENAME).
+    pub pending_rename_target: NodeId,
     pub status_msg: &'static str,
     pub win_x: usize,
     pub win_y: usize,
@@ -1740,6 +1767,8 @@ pub struct EasyExplorer {
     last_disk_click: Option<usize>,
     /// Thế hệ quét toàn cục mà danh sách DiskInfo của cửa sổ đã nạp.
     disks_gen: u64,
+    /// ProgressDialog quét ổ đã được hiển thị chưa (tránh gọi show_progress lặp).
+    scan_progress_shown: bool,
     // Bộ đệm listing `current_dir` đã chuyển ra static DIR_CACHE dùng chung:
     // trước đây render gọi readdir + stat từng mục MỖI KHUNG HÌNH, MouseMove
     // gọi readdir MỖI SỰ KIỆN — với backend đọc đĩa (EXT/NTFS/Btrfs/HFS) là
@@ -1954,9 +1983,11 @@ impl EasyExplorer {
             net_hovered: None,
             net_pane_hovered: false,
             net_scroll: crate::scrollbar::ScrollState::new(),
+            file_list: ListView::new(),
             mode: AppMode::Normal,
             input_buf: [0u8; MAX_NAME_LEN],
             input_len: 0,
+            pending_rename_target: NodeId::ROOT,
             status_msg: "Nhấp đúp / Enter: Mở ổ đĩa   |   R: Phân vùng   |   Backspace: RAM",
             win_x,
             win_y,
@@ -1982,6 +2013,7 @@ impl EasyExplorer {
             current_part_page: None,
             last_disk_click: None,
             disks_gen: 0,
+            scan_progress_shown: false,
         }
     }
 
@@ -2019,6 +2051,64 @@ impl EasyExplorer {
         // App luu tag de biet muc dich (VD: TAG_CONFIRM_DELETE) va thuc hien hanh dong khi res == Yes.
     }
 
+    /// Kết quả từ InputDialog (được WindowManager gọi sau khi hộp thoại đóng).
+    pub fn on_input_result(
+        &mut self,
+        tag: u32,
+        result: InputDialogResult,
+        text: &str,
+        fs: &mut Vfs,
+        ctx: &mut AppContext,
+    ) {
+        match tag {
+            TAG_NEW_FOLDER => {
+                if result == InputDialogResult::Ok && !text.is_empty() {
+                    if fs.create_folder(self.current_dir, text).is_none() {
+                        self.status_msg = fs.last_error.unwrap_or("Không tạo được thư mục.");
+                    } else {
+                        self.status_msg = "Đã tạo thư mục mới thành công!";
+                        ctx.show_toast("Đã tạo thư mục mới", 2);
+                    }
+                }
+            }
+            TAG_NEW_FILE => {
+                if result == InputDialogResult::Ok && !text.is_empty() {
+                    if fs.create_file(self.current_dir, text, b"").is_none() {
+                        self.status_msg = fs.last_error.unwrap_or("Không tạo được tệp.");
+                    } else {
+                        self.status_msg = "Đã tạo tệp văn bản mới thành công!";
+                        ctx.show_toast("Đã tạo tệp văn bản mới", 2);
+                    }
+                }
+            }
+            TAG_RENAME => {
+                if result == InputDialogResult::Ok && !text.is_empty() {
+                    if let Err(err) = fs.rename_node(self.pending_rename_target, text) {
+                        self.status_msg = err;
+                    } else {
+                        self.status_msg = "Đã cập nhật tên!";
+                        ctx.show_toast("Đã đổi tên thành công", 2);
+                    }
+                }
+            }
+            TAG_RENAME_COMPUTER => {
+                if result == InputDialogResult::Ok && !text.is_empty() {
+                    match crate::netwire::set_computer_name(text) {
+                        Ok(()) => {
+                            crate::network::bump_generation();
+                            self.status_msg = "Đã đổi tên máy tính thành công!";
+                            ctx.show_toast("Đã đổi tên máy tính", 2);
+                        }
+                        Err(err) => {
+                            self.status_msg = err;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
 
     /// Nạp danh sách DiskInfo từ lõi quét dùng chung (không đọc đĩa — chỉ liệt
     /// kê bus đã làm ở ensure_scan) cho cửa sổ phân vùng / thuộc tính ổ.
@@ -2052,7 +2142,7 @@ impl EasyExplorer {
     }
 
     // Quet lai danh sach o dia ATA va SATA/AHCI (nhan nut "Quet lai [S]" o giao dien o dia).
-    pub fn rescan_disks(&mut self) {
+    pub fn rescan_disks(&mut self, ctx: &mut AppContext) {
         self.last_disk_click = None;
         let mut disk_count = 0;
         self.disks = [None; 4];
@@ -2084,6 +2174,7 @@ impl EasyExplorer {
             self.status_msg = "Không phát hiện ổ cứng IDE/SATA nào.";
         } else {
             self.status_msg = "Đã quét lại các ổ đĩa.";
+            ctx.show_toast("Đã quét lại ổ đĩa", 2);
         }
     }
 
@@ -2270,24 +2361,37 @@ impl EasyExplorer {
         }
     }
 
-    fn begin_rename(&mut self,target:NodeId,fs:&Vfs){
-        match fs.stat(target){
-            Ok(meta)=>{self.mode=AppMode::Renaming;self.input_buf.fill(0);let name=meta.name.text();self.input_buf[..name.len()].copy_from_slice(name.as_bytes());self.input_len=name.len();self.status_msg="Đang đổi tên...";},
-            Err(err)=>self.status_msg=err,
+    fn begin_rename(&mut self, target: NodeId, fs: &mut Vfs, ctx: &mut AppContext) {
+        match fs.stat(target) {
+            Ok(meta) => {
+                let name = meta.name.text();
+                self.pending_rename_target = target;
+                ctx.open_input_dialog(
+                    TAG_RENAME,
+                    crate::i18n::tr("Đổi tên"),
+                    crate::i18n::tr("Tên mới:"),
+                    name,
+                );
+                self.status_msg = "Đang đổi tên...";
+            }
+            Err(err) => self.status_msg = err,
         }
     }
 
-    fn begin_rename_computer(&mut self) {
-        self.mode = AppMode::RenamingComputer;
-        self.input_buf = [0; MAX_NAME_LEN];
+    fn begin_rename_computer(&mut self, ctx: &mut AppContext) {
         let mut tmp = [0u8; 40];
         let n = crate::netwire::copy_computer_name(&mut tmp).min(MAX_NAME_LEN - 1);
-        self.input_buf[..n].copy_from_slice(&tmp[..n]);
-        self.input_len = n;
+        let name = core::str::from_utf8(&tmp[..n]).unwrap_or("");
+        ctx.open_input_dialog(
+            TAG_RENAME_COMPUTER,
+            crate::i18n::tr("Đổi tên máy tính"),
+            crate::i18n::tr("Tên máy tính mới:"),
+            name,
+        );
         self.status_msg = "Nhập tên máy tính mới (Enter = Lưu, Esc = Hủy)...";
     }
-    pub(crate) fn begin_rename_computer_pub(&mut self) {
-        self.begin_rename_computer();
+    pub(crate) fn begin_rename_computer_pub(&mut self, ctx: &mut AppContext) {
+        self.begin_rename_computer(ctx);
     }
 
     fn go_parent(&mut self, fs: &mut Vfs) {
@@ -2498,10 +2602,31 @@ impl EasyExplorer {
         &mut self,
         event: InputEvent,
         fs: &mut Vfs,
+        ctx: &mut AppContext,
         need_window_redraw: &mut bool,
         need_input_only_redraw: &mut bool,
         _need_cursor_redraw: &mut bool,
     ) {
+        // Quản lý ProgressDialog cho quét ổ nền: hiển thị khi đang quét,
+        // cập nhật % mỗi sự kiện, đóng khi quét xong / chưa bắt đầu.
+        let scan = crate::drive_manager::scan_state();
+        match scan {
+            crate::drive_manager::ScanState::Scanning { part_done, part_total, .. } => {
+                let pct = if part_total > 0 { (part_done * 100) / part_total } else { 0 };
+                if !self.scan_progress_shown {
+                    ctx.show_progress("Đang quét ổ đĩa", "Đang quét phân vùng…");
+                    self.scan_progress_shown = true;
+                }
+                ctx.set_progress(pct as u32);
+            }
+            _ => {
+                if self.scan_progress_shown {
+                    ctx.close_progress();
+                    self.scan_progress_shown = false;
+                }
+            }
+        }
+
         if self.properties.is_some()
             || self.disk_details_open
             || self.drive_properties.is_some()
@@ -2885,7 +3010,7 @@ impl EasyExplorer {
 
         // 3. Nếu đang xem o dia / phan vung / mang LAN: chuyen xu ly sang handle_disk_event
         if self.view_type != ExplorerView::Files {
-            self.handle_disk_event(event, fs, need_window_redraw, need_input_only_redraw);
+            self.handle_disk_event(event, fs, ctx, need_window_redraw, need_input_only_redraw);
             return;
         }
         if let InputEvent::MouseMove(mx, my) = event {
@@ -2977,14 +3102,14 @@ impl EasyExplorer {
                     *need_window_redraw = true;
                     if (menu_x..menu_x + EW).contains(&mx) && (menu_y + 8..menu_y + EH - 8).contains(&my) {
                         let choice = (my - (menu_y + 8)) / 33;
-                        self.exec_item_menu_choice(choice, has_item, &children, children_count, fs);
+                        self.exec_item_menu_choice(choice, has_item, &children, children_count, fs, ctx);
                     }
                     return;
                 }
                 InputEvent::Key(KeyEvent::Enter) => {
                     self.item_menu = None;
                     *need_window_redraw = true;
-                    self.exec_item_menu_choice(selected_row, has_item, &children, children_count, fs);
+                    self.exec_item_menu_choice(selected_row, has_item, &children, children_count, fs, ctx);
                     return;
                 }
                 InputEvent::MouseRightClick(_, _) => {
@@ -3044,70 +3169,78 @@ impl EasyExplorer {
             InputEvent::MouseLeftClick(mx, my) => {
                 // A. Nếu cửa sổ Explorer đang mở: kiểm tra tương tác cửa sổ
                 if self.is_visible {
-                    // Tương tác thanh công cụ Explorer
+                    // Tương tác thanh công cụ Explorer qua widget Button.
                     if self.mode == AppMode::Normal {
                         let btn_y = self.win_y + 39;
-                        if my >= btn_y && my <= btn_y + 24 {
-                            // + Thu muc [N]
-                            if mx >= self.win_x + 14 && mx <= self.win_x + 124 {
-                                self.mode = AppMode::CreatingFolder;
-                                self.input_buf = [0; MAX_NAME_LEN];
-                                self.input_len = 0;
-                                self.status_msg = "Đang nhập tên thư mục mới...";
-                                *need_window_redraw = true;
-                                return;
+                        let btn_h = 24;
+                        let btns = [
+                            (1u32, Rect::new(self.win_x + 14, btn_y, 110, btn_h)),
+                            (2u32, Rect::new(self.win_x + 128, btn_y, 100, btn_h)),
+                            (3u32, Rect::new(self.win_x + 232, btn_y, 105, btn_h)),
+                            (4u32, Rect::new(self.win_x + 341, btn_y, 85, btn_h)),
+                            (5u32, Rect::new(self.win_x + 430, btn_y, 95, btn_h)),
+                            (6u32, Rect::new(self.win_x + 529, btn_y, 125, btn_h)),
+                        ];
+                        let mut clicked = None;
+                        for (id, rect) in btns.iter() {
+                            let mut b = Button::new(*id, "", ButtonKind::Secondary);
+                            if b.on_event(event, *rect).is_some() {
+                                clicked = Some(*id);
+                                break;
                             }
-                            // + File [F]
-                            else if mx >= self.win_x + 128 && mx <= self.win_x + 228 {
-                                self.mode = AppMode::CreatingFile;
-                                self.input_buf = [0; MAX_NAME_LEN];
-                                let def_name = b"note.txt";
-                                self.input_buf[..def_name.len()].copy_from_slice(def_name);
-                                self.input_len = def_name.len();
-                                self.status_msg = "Đang nhập tên tệp văn bản (.txt)...";
-                                *need_window_redraw = true;
-                                return;
-                            }
-                            // Doi ten [R]
-                            else if mx >= self.win_x + 232 && mx <= self.win_x + 337 {
-                                if children_count > 0 {
-                                    let target = children[self.selected_idx];
-                                    self.begin_rename(target,fs);
-                                    *need_window_redraw = true;
+                        }
+                        if let Some(id) = clicked {
+                            match id {
+                                1 => {
+                                    ctx.open_input_dialog(
+                                        TAG_NEW_FOLDER,
+                                        crate::i18n::tr("Tạo thư mục mới"),
+                                        crate::i18n::tr("Tên thư mục:"),
+                                        "",
+                                    );
+                                    self.status_msg = "Đang nhập tên thư mục mới...";
                                 }
-                                return;
-                            }
-                            // Xoa [D]
-                            else if mx >= self.win_x + 341 && mx <= self.win_x + 426 {
-                                if children_count > 0 {
-                                    let target = children[self.selected_idx];
-                                    self.status_msg = match fs.delete_node(target) {
-                                        Ok(()) => "Đã xóa thành công!",
-                                        Err(err) => err,
-                                    };
-                                    *need_window_redraw = true;
+                                2 => {
+                                    ctx.open_input_dialog(
+                                        TAG_NEW_FILE,
+                                        crate::i18n::tr("Tạo tệp văn bản mới"),
+                                        crate::i18n::tr("Tên tệp:"),
+                                        "note.txt",
+                                    );
+                                    self.status_msg = "Đang nhập tên tệp văn bản (.txt)...";
                                 }
-                                return;
-                            }
-                            // Mo [Enter]
-                            else if mx >= self.win_x + 430 && mx <= self.win_x + 525 {
-                                if children_count > 0 {
-                                    let target = children[self.selected_idx];
-                                    if fs.stat(target).is_ok_and(|m|m.is_dir) {
-                                        self.enter_directory(target, fs);
-                                    } else {
-                                        self.open_file(target, fs);
+                                3 => {
+                                    if children_count > 0 {
+                                        let target = children[self.selected_idx];
+                                        self.begin_rename(target, fs, ctx);
                                     }
-                                    *need_window_redraw = true;
                                 }
-                                return;
+                                4 => {
+                                    if children_count > 0 {
+                                        let target = children[self.selected_idx];
+                                        self.status_msg = match fs.delete_node(target) {
+                                            Ok(()) => "Đã xóa thành công!",
+                                            Err(err) => err,
+                                        };
+                                    }
+                                }
+                                5 => {
+                                    if children_count > 0 {
+                                        let target = children[self.selected_idx];
+                                        if fs.stat(target).is_ok_and(|m|m.is_dir) {
+                                            self.enter_directory(target, fs);
+                                        } else {
+                                            self.open_file(target, fs);
+                                        }
+                                    }
+                                }
+                                6 => {
+                                    self.go_parent(fs);
+                                }
+                                _ => {}
                             }
-                            // < Lui [Bksp]
-                            else if mx >= self.win_x + 529 && mx <= self.win_x + 654 {
-                                self.go_parent(fs);
-                                *need_window_redraw = true;
-                                return;
-                            }
+                            *need_window_redraw = true;
+                            return;
                         }
 
                         // Danh sách file/thư mục trong cửa sổ
@@ -3156,33 +3289,20 @@ impl EasyExplorer {
             InputEvent::Key(key) => {
                 match self.mode {
                     AppMode::Normal => match key {
-                        KeyEvent::Home | KeyEvent::CtrlHome => {
-                            self.selected_idx = 0;
-                            self.list_start = 0;
-                            *need_window_redraw = true;
-                        }
-                        KeyEvent::End | KeyEvent::CtrlEnd => {
-                            self.selected_idx = children_count.saturating_sub(1);
-                            *need_window_redraw = true;
-                        }
-                        KeyEvent::PageUp => {
-                            self.selected_idx = self.selected_idx.saturating_sub(explorer_page_rows(self.win_h));
-                            *need_window_redraw = true;
-                        }
-                        KeyEvent::PageDown => {
-                            self.selected_idx = self.selected_idx.saturating_add(explorer_page_rows(self.win_h))
-                                .min(children_count.saturating_sub(1));
-                            *need_window_redraw = true;
-                        }
-                        KeyEvent::Up => {
-                            if self.selected_idx > 0 {
-                                self.selected_idx -= 1;
-                                *need_window_redraw = true;
-                            }
-                        }
-                        KeyEvent::Down => {
-                            if self.selected_idx + 1 < children_count {
-                                self.selected_idx += 1;
+                        KeyEvent::Up | KeyEvent::Down | KeyEvent::Home | KeyEvent::CtrlHome | KeyEvent::End | KeyEvent::CtrlEnd | KeyEvent::PageUp | KeyEvent::PageDown => {
+                            // Điều hướng danh sách tệp qua ListView widget dùng chung.
+                            let sidebar = crate::directory_tree::width(self.win_w);
+                            let list_w = self.win_w.saturating_sub(28).saturating_sub(sidebar);
+                            let list_h = self.win_h.saturating_sub(164);
+                            let list_rect = Rect::new(
+                                self.win_x.saturating_add(14).saturating_add(sidebar),
+                                self.win_y.saturating_add(112),
+                                list_w,
+                                list_h,
+                            );
+                            if self.file_list.on_event(event, list_rect, list_h).is_some() {
+                                self.selected_idx = self.file_list.selected;
+                                self.list_start = self.file_list.scroll_start;
                                 *need_window_redraw = true;
                             }
                         }
@@ -3202,25 +3322,29 @@ impl EasyExplorer {
                             *need_window_redraw = true;
                         }
                         KeyEvent::Char('n') | KeyEvent::Char('N') => {
-                            self.mode = AppMode::CreatingFolder;
-                            self.input_buf = [0; MAX_NAME_LEN];
-                            self.input_len = 0;
+                            ctx.open_input_dialog(
+                                TAG_NEW_FOLDER,
+                                crate::i18n::tr("Tạo thư mục mới"),
+                                crate::i18n::tr("Tên thư mục:"),
+                                "",
+                            );
                             self.status_msg = "Đang nhập tên thư mục mới...";
                             *need_window_redraw = true;
                         }
                         KeyEvent::Char('f') | KeyEvent::Char('F') => {
-                            self.mode = AppMode::CreatingFile;
-                            self.input_buf = [0; MAX_NAME_LEN];
-                            let def_name = b"note.txt";
-                            self.input_buf[..def_name.len()].copy_from_slice(def_name);
-                            self.input_len = def_name.len();
+                            ctx.open_input_dialog(
+                                TAG_NEW_FILE,
+                                crate::i18n::tr("Tạo tệp văn bản mới"),
+                                crate::i18n::tr("Tên tệp:"),
+                                "note.txt",
+                            );
                             self.status_msg = "Đang nhập tên tệp văn bản (.txt)...";
                             *need_window_redraw = true;
                         }
                         KeyEvent::Char('r') | KeyEvent::Char('R') => {
                             if children_count > 0 {
                                 let target = children[self.selected_idx];
-                                    self.begin_rename(target,fs);
+                                self.begin_rename(target, fs, ctx);
                                 *need_window_redraw = true;
                             }
                         }
@@ -3236,81 +3360,7 @@ impl EasyExplorer {
                         }
                         _ => {}
                     },
-                    AppMode::CreatingFolder | AppMode::CreatingFile | AppMode::Renaming
-                        | AppMode::RenamingComputer => match key {
-                        KeyEvent::Esc => {
-                            self.mode = AppMode::Normal;
-                            self.status_msg = "Đã hủy thao tác.";
-                            *need_window_redraw = true;
-                        }
-                        KeyEvent::Backspace => {
-                            if self.input_len > 0 {
-                                self.input_len = crate::text::previous(&self.input_buf[..self.input_len], self.input_len);
-                                *need_input_only_redraw = true;
-                            }
-                        }
-                        KeyEvent::Enter => {
-                            if self.input_len > 0 {
-                                let name_str = core::str::from_utf8(&self.input_buf[..self.input_len])
-                                    .unwrap_or("Untitled");
-                                match self.mode {
-                                    AppMode::CreatingFolder => {
-                                        if fs.create_folder(self.current_dir, name_str).is_none() {
-                                            self.status_msg = fs.last_error.unwrap_or("Không tạo được thư mục.");
-                                            *need_window_redraw = true;
-                                            return;
-                                        }
-                                        self.status_msg = "Đã tạo thư mục mới thành công!";
-                                    }
-                                    AppMode::CreatingFile => {
-                                        if fs.create_file(self.current_dir, name_str, b"").is_none() {
-                                            self.status_msg = fs.last_error.unwrap_or("Không tạo được tệp.");
-                                            *need_window_redraw = true;
-                                            return;
-                                        }
-                                        self.status_msg = "Đã tạo tệp văn bản mới thành công!";
-                                    }
-                                    AppMode::Renaming => {
-                                        if children_count > 0 {
-                                            let target = children[self.selected_idx];
-                                            if let Err(err) = fs.rename_node(target, name_str) {
-                                                self.status_msg = err;
-                                                *need_window_redraw = true;
-                                                return;
-                                            }
-                                            self.status_msg = "Đã cập nhật tên!";
-                                        }
-                                    }
-                                    AppMode::RenamingComputer => {
-                                        match crate::netwire::set_computer_name(name_str) {
-                                            Ok(()) => {
-                                                crate::network::bump_generation();
-                                                self.status_msg = "Đã đổi tên máy tính thành công!";
-                                            }
-                                            Err(err) => {
-                                                self.status_msg = err;
-                                                *need_window_redraw = true;
-                                                return;
-                                            }
-                                        }
-                                    }
-                                    AppMode::Normal => {}
-                                }
-                            }
-                            self.mode = AppMode::Normal;
-                            *need_window_redraw = true;
-                        }
-                        KeyEvent::Char(c) => {
-                            let mut encoded = [0u8; 4];
-                            let bytes = c.encode_utf8(&mut encoded).as_bytes();
-                            if self.input_len + bytes.len() < MAX_NAME_LEN {
-                                self.input_buf[self.input_len..self.input_len + bytes.len()].copy_from_slice(bytes);
-                                self.input_len += bytes.len();
-                                *need_input_only_redraw = true;
-                            }
-                        }
-                        _ => {}
-                    },
+                    _ => {}
                 }
             }
             _ => {}
@@ -3360,12 +3410,12 @@ impl EasyExplorer {
             let mut children = [NodeId::ROOT; MAX_NODES];
             let mut metas = [const { None }; MAX_NODES];
             let children_count = self.listing(fs, &mut children, &mut metas);
-            let selected = if self.selected_idx >= children_count && children_count > 0 {
-                children_count - 1
-            } else {
-                self.selected_idx
-            };
             self.list_start = self.list_start.min(children_count.saturating_sub(explorer_page_rows(self.win_h)));
+            // Đồng bộ ListView với trạng thái hiện tại của Explorer.
+            self.file_list.set_total(children_count);
+            self.file_list.row_h = 28;
+            self.file_list.selected = self.selected_idx;
+            self.file_list.scroll_start = self.list_start;
 
             self.tree.set_active_network(false);
             self.tree.refresh(fs, &mut self.drives, Some(self.current_dir), self.win_h);
@@ -3379,11 +3429,9 @@ impl EasyExplorer {
                 &children,
                 &metas,
                 children_count,
-                selected,
                 hovered,
                 self.file_pane_hovered || self.file_scroll.active(),
-                self.list_start,
-                self.file_scroll.hover,
+                &self.file_list,
                 &self.mode,
                 &self.input_buf,
                 self.input_len,
@@ -3400,9 +3448,9 @@ impl EasyExplorer {
                 canvas.fill_round_rect(mx, my, EW, EH, crate::theme::RADIUS_WINDOW, crate::theme::WHITE);
                 canvas.stroke_round_rect(mx, my, EW, EH, crate::theme::RADIUS_WINDOW, crate::theme::NEUTRAL_300);
                 let labels = if has_item {
-                    [crate::i18n::tr("Mở [Enter]"), crate::i18n::tr("Đổi tên [R]"), crate::i18n::tr("Xóa [D]"), crate::i18n::tr("Thuộc tính"), crate::i18n::tr("+ Tạo tệp [F]")]
+                    [crate::i18n::tr("Mở [Enter]"), crate::i18n::tr("Đổi tên [R]"), crate::i18n::tr("Xóa [D]"), crate::i18n::tr("Sao chép [C]"), crate::i18n::tr("Thuộc tính"), crate::i18n::tr("+ Tạo tệp [F]")]
                 } else {
-                    [crate::i18n::tr("+ Thư mục [N]"), crate::i18n::tr("+ Tệp mới [F]"), crate::i18n::tr("< Thư mục cha"), crate::i18n::tr("Thuộc tính"), crate::i18n::tr("Làm mới")]
+                    [crate::i18n::tr("+ Thư mục [N]"), crate::i18n::tr("+ Tệp mới [F]"), crate::i18n::tr("< Thư mục cha"), crate::i18n::tr("Dán [V]"), crate::i18n::tr("Thuộc tính"), crate::i18n::tr("Làm mới")]
                 };
                 for (r, text) in labels.iter().enumerate() {
                     let ry = my + 8 + r * 33;
@@ -3522,12 +3570,13 @@ impl EasyExplorer {
         &mut self,
         event: InputEvent,
         fs: &mut Vfs,
+        ctx: &mut AppContext,
         need_window_redraw: &mut bool,
         _need_input_only_redraw: &mut bool,
     ) {
         if self.view_type==ExplorerView::Disks {
             if self.network_view {
-                self.handle_network_event(event, fs, need_window_redraw);
+                self.handle_network_event(event, fs, ctx, need_window_redraw);
                 return;
             }
             if let InputEvent::MouseMove(mx,my) = event {
@@ -3710,7 +3759,7 @@ impl EasyExplorer {
             }
             InputEvent::Key(KeyEvent::Char('s') | KeyEvent::Char('S')) => {
                 if self.view_type == ExplorerView::Disks {
-                    self.rescan_disks();
+                    self.rescan_disks(ctx);
                     *need_window_redraw = true;
                 }
             }
@@ -3763,7 +3812,7 @@ impl EasyExplorer {
                             }
                             // Nut [Quet lai]
                             if (self.win_x + 136..self.win_x + 234).contains(&mx) {
-                                self.rescan_disks();
+                                self.rescan_disks(ctx);
                                 *need_window_redraw = true;
                                 return;
                             }
@@ -3901,6 +3950,7 @@ impl EasyExplorer {
         children: &[NodeId; MAX_NODES],
         children_count: usize,
         fs: &mut Vfs,
+        ctx: &mut AppContext,
     ) {
         if has_item {
             match choice {
@@ -3914,7 +3964,7 @@ impl EasyExplorer {
                 }
                 1 if children_count > 0 => {
                     let target = children[self.selected_idx];
-                                    self.begin_rename(target,fs);
+                    self.begin_rename(target, fs, ctx);
                 }
                 2 if children_count > 0 => {
                     let target = children[self.selected_idx];
@@ -3924,15 +3974,26 @@ impl EasyExplorer {
                     };
                 }
                 3 if children_count > 0 && self.selected_idx < children_count => {
+                    // Sao chép: lưu tên mục đang chọn vào clipboard.
+                    let target = children[self.selected_idx];
+                    if let Ok(meta) = fs.stat(target) {
+                        let name = meta.name.text();
+                        let _ = crate::clipboard::set(name);
+                        self.status_msg = "Đã sao chép vào clipboard!";
+                        ctx.show_toast("Đã sao chép", 2);
+                    }
+                }
+                4 if children_count > 0 && self.selected_idx < children_count => {
                     let target = children[self.selected_idx];
                     self.open_properties(target, fs);
                 }
-                4 => {
-                    self.mode = AppMode::CreatingFile;
-                    self.input_buf = [0; MAX_NAME_LEN];
-                    let def_name = b"note.txt";
-                    self.input_buf[..def_name.len()].copy_from_slice(def_name);
-                    self.input_len = def_name.len();
+                5 => {
+                    ctx.open_input_dialog(
+                        TAG_NEW_FILE,
+                        crate::i18n::tr("Tạo tệp văn bản mới"),
+                        crate::i18n::tr("Tên tệp:"),
+                        "note.txt",
+                    );
                     self.status_msg = "Đang nhập tên tệp văn bản (.txt)...";
                 }
                 _ => {}
@@ -3940,21 +4001,41 @@ impl EasyExplorer {
         } else {
             match choice {
                 0 => {
-                    self.mode = AppMode::CreatingFolder;
-                    self.input_buf = [0; MAX_NAME_LEN];
-                    self.input_len = 0;
+                    ctx.open_input_dialog(
+                        TAG_NEW_FOLDER,
+                        crate::i18n::tr("Tạo thư mục mới"),
+                        crate::i18n::tr("Tên thư mục:"),
+                        "",
+                    );
                     self.status_msg = "Đang nhập tên thư mục mới...";
                 }
                 1 => {
-                    self.mode = AppMode::CreatingFile;
-                    self.input_buf = [0; MAX_NAME_LEN];
-                    let def_name = b"note.txt";
-                    self.input_buf[..def_name.len()].copy_from_slice(def_name);
-                    self.input_len = def_name.len();
+                    ctx.open_input_dialog(
+                        TAG_NEW_FILE,
+                        crate::i18n::tr("Tạo tệp văn bản mới"),
+                        crate::i18n::tr("Tên tệp:"),
+                        "note.txt",
+                    );
                     self.status_msg = "Đang nhập tên tệp văn bản (.txt)...";
                 }
                 2 => self.go_parent(fs),
                 3 => {
+                    // Dán: tạo tệp/thư mục từ nội dung clipboard.
+                    let mut buf = [0u8; PATH_CAPACITY];
+                    let n = ctx.clipboard_get(&mut buf);
+                    if n > 0 {
+                        let name = core::str::from_utf8(&buf[..n]).unwrap_or("");
+                        if !name.is_empty() {
+                            if fs.create_file(self.current_dir, name, b"").is_none() {
+                                self.status_msg = fs.last_error.unwrap_or("Không dán được.");
+                            } else {
+                                self.status_msg = "Đã dán từ clipboard!";
+                                ctx.show_toast("Đã dán từ clipboard", 2);
+                            }
+                        }
+                    }
+                }
+                4 => {
                     if self.current_dir != NodeId::ROOT && fs.is_root(self.current_dir) {
                         if let Some((disk, start)) = fs.mount_key(self.current_dir) {
                             if let Some(drive) = self.drives.find_by_key(disk.index(), start) {
@@ -6323,6 +6404,7 @@ impl EasyExplorer {
         &mut self,
         event: InputEvent,
         fs: &mut Vfs,
+        ctx: &mut AppContext,
         need_window_redraw: &mut bool,
     ) {
         // sync_smb_state() handles a pending Connect attempt exactly once.
@@ -6401,7 +6483,7 @@ impl EasyExplorer {
                         } else if (x + 138..x + 263).contains(&mx) {
                             self.network_view = false;
                             self.view_type = ExplorerView::Files;
-                            self.begin_rename_computer();
+                            self.begin_rename_computer(ctx);
                         } else if (x + 267..x + 372).contains(&mx) {
                             self.navigate_network_back();
                         } else if (x + 376..x + 471).contains(&mx) {
@@ -6500,7 +6582,7 @@ impl EasyExplorer {
             InputEvent::Key(KeyEvent::Char('n' | 'N')) if self.net_level == NetLevel::Computers => {
                 self.network_view = false;
                 self.view_type = ExplorerView::Files;
-                self.begin_rename_computer();
+                self.begin_rename_computer(ctx);
                 *need_window_redraw = true;
             }
             InputEvent::Key(KeyEvent::Backspace) => {
@@ -6569,5 +6651,38 @@ impl EasyExplorer {
             }
             _ => {}
         }
+    }
+}
+
+impl App for EasyExplorer {
+    fn handle_event(
+        &mut self,
+        event: InputEvent,
+        fs: &mut Vfs,
+        ctx: &mut AppContext,
+        full: &mut bool,
+        input: &mut bool,
+        cursor: &mut bool,
+    ) {
+        EasyExplorer::handle_event(self, event, fs, ctx, full, input, cursor);
+    }
+
+    fn render_window(&mut self, canvas: &mut GuiCanvas, fs: &mut Vfs) {
+        EasyExplorer::render_window(self, canvas, fs);
+    }
+
+    fn modal(&self) -> bool {
+        EasyExplorer::modal(self)
+    }
+
+    fn on_input_result(
+        &mut self,
+        tag: u32,
+        result: InputDialogResult,
+        text: &str,
+        fs: &mut Vfs,
+        ctx: &mut AppContext,
+    ) {
+        EasyExplorer::on_input_result(self, tag, result, text, fs, ctx);
     }
 }

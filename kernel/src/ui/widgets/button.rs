@@ -1,0 +1,158 @@
+//! Nút bấm Fluent (Primary / Secondary / Danger) — dùng chung cho thanh công
+//! cụ của Explorer, System Log và các app sau ini.
+//!
+//! Nút không chứa hành động: caller ánh xạ `id` của `ButtonEvent` mà nó muốn.
+
+#![allow(dead_code)]
+
+use crate::canvas::GuiCanvas;
+use crate::i18n;
+use crate::text;
+use crate::theme;
+use crate::ui::geom::Rect;
+use crate::ui::input::InputEvent;
+
+/// Biến thể màu của nút.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum ButtonKind {
+    /// Nút nhấn chính (xanh dương).
+    #[default]
+    Primary,
+    /// Nút thường (xám).
+    Secondary,
+    /// Nút nguy hiểm (xóa / định dạng — đỏ).
+    Danger,
+}
+
+/// Trạng thái trực quan của nút.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum ButtonState {
+    #[default]
+    Normal,
+    Hover,
+    Pressed,
+    Disabled,
+}
+
+/// Kết quả khi người dùng kích hoạt nút.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ButtonEvent {
+    pub id: u32,
+}
+
+/// Một nút bấm Fluent Dark. Caller tự quy positioning (`rect`) và ánh xạ
+/// `id` của sự kiện trả về.
+pub struct Button<'a> {
+    pub id: u32,
+    pub label: &'a str,
+    pub kind: ButtonKind,
+    pub state: ButtonState,
+    pressed: bool,
+}
+
+impl<'a> Button<'a> {
+    pub fn new(id: u32, label: &'a str, kind: ButtonKind) -> Self {
+        Self {
+            id,
+            label,
+            kind,
+            state: ButtonState::Normal,
+            pressed: false,
+        }
+    }
+
+    pub fn with_state(mut self, state: ButtonState) -> Self {
+        self.state = state;
+        self
+    }
+
+    pub fn set_state(&mut self, state: ButtonState) {
+        self.state = state;
+    }
+
+    /// Xử lý sự kiện chuột. Trả về Some(ButtonEvent) khi nút được kích hoạt
+    /// (nhấn trong vùng nút). Trạng thái `Pressed` bật ngay sau đó và tắt khi
+    /// nhận `MouseLeftUp`.
+    pub fn on_event(&mut self, event: InputEvent, rect: Rect) -> Option<ButtonEvent> {
+        if matches!(self.state, ButtonState::Disabled) {
+            return None;
+        }
+        match event {
+            InputEvent::MouseLeftClick(mx, my) => {
+                if rect.contains(mx, my) {
+                    self.pressed = true;
+                    return Some(ButtonEvent { id: self.id });
+                }
+                None
+            }
+            InputEvent::MouseLeftUp(_, _) => {
+                self.pressed = false;
+                None
+            }
+            _ => None,
+        }
+    }
+
+    /// Vẽ nút lên `canvas` trong vùng `rect`.
+    pub fn render(&self, canvas: &mut GuiCanvas, rect: Rect) {
+        let (base, top_hl, text) = match (self.kind, self.state) {
+            (_, ButtonState::Disabled) => (
+                theme::NEUTRAL_400,
+                theme::NEUTRAL_500,
+                theme::NEUTRAL_700,
+            ),
+            (ButtonKind::Primary, ButtonState::Pressed) => {
+                (theme::ACCENT_DEEP, theme::ACCENT_MID, theme::WHITE)
+            }
+            (ButtonKind::Primary, ButtonState::Hover) => {
+                (theme::ACCENT_MID, theme::ACCENT_LIGHT, theme::WHITE)
+            }
+            (ButtonKind::Primary, _) => {
+                (theme::BTN_PRIMARY, theme::BTN_PRIMARY_TOP, theme::WHITE)
+            }
+            (ButtonKind::Secondary, ButtonState::Pressed) => {
+                (theme::NEUTRAL_700, theme::NEUTRAL_800, theme::WHITE)
+            }
+            (ButtonKind::Secondary, ButtonState::Hover) => {
+                (theme::NEUTRAL_500, theme::NEUTRAL_600, theme::WHITE)
+            }
+            (ButtonKind::Secondary, _) => {
+                (theme::BTN_SECONDARY, theme::BTN_SECONDARY_TOP, theme::DLG_TEXT)
+            }
+            (ButtonKind::Danger, ButtonState::Pressed) => {
+                (theme::CRITICAL_DARK, theme::CRITICAL, theme::WHITE)
+            }
+            (ButtonKind::Danger, ButtonState::Hover) => {
+                (theme::CRITICAL_LIGHT, theme::ROSE_400, theme::WHITE)
+            }
+            (ButtonKind::Danger, _) => (theme::BTN_DANGER, theme::BTN_DANGER_TOP, theme::WHITE),
+        };
+
+        let r = theme::RADIUS_CONTROL;
+        canvas.fill_round_rect(rect.x, rect.y, rect.w, rect.h, r, base);
+        canvas.stroke_round_rect(rect.x, rect.y, rect.w, rect.h, r, theme::NEUTRAL_600);
+        // Viền sáng kính 1px ở cạnh trên (hiệu ứng nổi Fluent).
+        if self.state != ButtonState::Disabled {
+            canvas.fill_rect(
+                rect.x.saturating_add(r),
+                rect.y.saturating_add(1),
+                rect.w.saturating_sub(2 * r),
+                1,
+                top_hl,
+            );
+        }
+        if self.state == ButtonState::Pressed {
+            canvas.fill_rect_alpha(rect.x, rect.y, rect.w, rect.h, theme::BLACK, 30);
+        }
+
+        let txt = i18n::tr(self.label);
+        let tw = GuiCanvas::text_width(txt);
+        let pad = if tw + 10 <= rect.w { (rect.w - tw) / 2 } else { 6 };
+        let text_x = rect.x.saturating_add(pad);
+        let text_y = rect
+            .y
+            .saturating_add(rect.h.saturating_sub(text::FONT_HEIGHT) / 2);
+        let avail = rect.w.saturating_sub(pad.saturating_mul(2)).saturating_sub(4);
+        canvas.draw_text_clipped(text_x, text_y, txt, text, base, avail);
+    }
+}

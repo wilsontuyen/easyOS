@@ -3,6 +3,8 @@ use core::fmt::{self, Write};
 use crate::canvas::GuiCanvas;
 use crate::log::{self, LogLevel, LOG_CAPACITY, LOG_MSG_MAX};
 use crate::ps2::KeyEvent;
+use crate::ui::geom::Rect;
+use crate::ui::widgets::{Button, ButtonKind, ButtonState};
 
 struct Label { bytes: [u8; 160], len: usize }
 impl Label {
@@ -215,13 +217,19 @@ impl SystemLog {
         canvas.draw_text(x + 14, y + 9, crate::i18n::tr("Nhật ký hệ thống - Easy OS"), white, crate::theme::NEUTRAL_700);
         canvas.fill_rect(x + w - 28, y + 5, 22, 22, crate::theme::CRITICAL);
         canvas.draw_text(x + w - 22, y + 8, "X", white, crate::theme::CRITICAL);
+        let btn_h = 26;
         for (i, (offset, width, label, filter)) in [
             (14, 82, crate::i18n::tr("Tất cả [A]"), None), (104, 82, "Tin [I]", Some(LogLevel::Info)),
             (194, 82, crate::i18n::tr("Báo [W]"), Some(LogLevel::Warn)), (284, 92, crate::i18n::tr("Lỗi [E]"), Some(LogLevel::Error)),
         ].into_iter().enumerate() {
-            Self::button(canvas, x + offset, y + 42, width, label, self.filter == filter || self.focused == Some(i));
+            let active = self.filter == filter || self.focused == Some(i);
+            Button::new(i as u32, label, if active { ButtonKind::Primary } else { ButtonKind::Secondary })
+                .with_state(if active { ButtonState::Hover } else { ButtonState::Normal })
+                .render(canvas, Rect::new(x + offset, y + 42, width, btn_h));
         }
-        Self::button(canvas, x + w - 116, y + 42, 100, crate::i18n::tr("Làm mới[R]"), self.focused == Some(4));
+        Button::new(4, crate::i18n::tr("Làm mới[R]"), ButtonKind::Secondary)
+            .with_state(if self.focused == Some(4) { ButtonState::Hover } else { ButtonState::Normal })
+            .render(canvas, Rect::new(x + w - 116, y + 42, 100, btn_h));
         let mut summary = Label::new();
         let first = if page.count == 0 { 0 } else { page.start + 1 };
         let _ = crate::tr_write!(summary, "Tin {}  Báo {}  Lỗi {}   Xem {}-{} / {}   Lưu {}/{}",
@@ -281,11 +289,25 @@ impl SystemLog {
             rows,
             self.scroll.hover,
         );
-        Self::button(canvas, x + 14, y + h - 74, 120, crate::i18n::tr("Trước [PgUp]"), self.focused == Some(5));
-        Self::button(canvas, x + 144, y + h - 74, 120, "Sau [PgDn]", self.focused == Some(6));
-        Self::button(canvas, x + w - 174, y + h - 74, 158,
-            if self.follow { crate::i18n::tr("Theo dõi [F]: Bật") } else { crate::i18n::tr("Theo dõi [F]: Tắt") },
-            self.follow || self.focused == Some(7));
+        let btn_y = y + h - 74;
+        let btn_h = 26;
+        let btn_state = |focused: Option<usize>, idx: usize| {
+            if focused == Some(idx) { ButtonState::Hover } else { ButtonState::Normal }
+        };
+        Button::new(1, crate::i18n::tr("Trước [PgUp]"), ButtonKind::Secondary)
+            .with_state(btn_state(self.focused, 5))
+            .render(canvas, Rect::new(x + 14, btn_y, 120, btn_h));
+        Button::new(2, "Sau [PgDn]", ButtonKind::Secondary)
+            .with_state(btn_state(self.focused, 6))
+            .render(canvas, Rect::new(x + 144, btn_y, 120, btn_h));
+        let follow_label = if self.follow {
+            crate::i18n::tr("Theo dõi [F]: Bật")
+        } else {
+            crate::i18n::tr("Theo dõi [F]: Tắt")
+        };
+        Button::new(3, follow_label, if self.follow { ButtonKind::Primary } else { ButtonKind::Secondary })
+            .with_state(btn_state(self.focused, 7))
+            .render(canvas, Rect::new(x + w - 174, btn_y, 158, btn_h));
         let retention = if crate::crash_log::available() {
             crate::i18n::tr("256 sự kiện RAM; có bộ lưu lỗi trên đĩa. Home/End: đầu/cuối. Esc: đóng.")
         } else {
@@ -295,18 +317,4 @@ impl SystemLog {
             crate::theme::NEUTRAL_500, crate::theme::NEUTRAL_100);
     }
 
-    fn button(canvas: &mut GuiCanvas, x: usize, y: usize, w: usize, label: &str, active: bool) {
-        let bg = if active { crate::theme::ACCENT } else { crate::theme::CONTROL_BG };
-        let stroke = if active { crate::theme::ACCENT_STRONG } else { crate::theme::CONTROL_STROKE };
-        canvas.fill_round_rect(x, y, w, 26, crate::theme::RADIUS_CONTROL, bg);
-        canvas.stroke_round_rect(x, y, w, 26, crate::theme::RADIUS_CONTROL, stroke);
-        if !active && w > 8 {
-            canvas.fill_rect(x + 3, y + 25, w - 6, 1, crate::theme::CONTROL_STROKE_BOTTOM);
-        }
-        let txt = crate::i18n::tr(label);
-        let tw = GuiCanvas::text_width(txt);
-        let pad = if tw + 10 <= w { (w - tw) / 2 } else { 5 };
-        canvas.draw_text_clipped(x + pad, y + 5, txt,
-            if active { crate::theme::WHITE } else { crate::theme::NEUTRAL_800 }, bg, w.saturating_sub(pad + 4));
-    }
 }
