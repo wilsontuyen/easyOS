@@ -1,5 +1,6 @@
 use crate::ahci::DiskSource;
 use crate::block::BlockDevice;
+use crate::log::LogLevel;
 use core::fmt::Write;
 use crate::canvas::GuiCanvas;
 use crate::drive_manager::{Drive, DriveFs};
@@ -1690,6 +1691,11 @@ pub struct EasyExplorer {
     net_file_name_len: usize,
     net_awaiting_file: bool,
     net_login_open: bool,
+    net_login_error_open: bool,
+    // True only after Connect is pressed, until SMB returns the result of that
+    // attempt. This prevents a stale Error/AuthRequired from a previous attempt
+    // from reopening the error dialog while the user is typing.
+    net_login_attempt_pending: bool,
     net_login_field: usize,
     net_login_user: [u8; crate::smb::MAX_CRED_LEN],
     net_login_user_len: usize,
@@ -1932,6 +1938,8 @@ impl EasyExplorer {
             net_file_name_len: 0,
             net_awaiting_file: false,
             net_login_open: false,
+            net_login_error_open: false,
+            net_login_attempt_pending: false,
             net_login_field: 0,
             net_login_user: [0; crate::smb::MAX_CRED_LEN],
             net_login_user_len: 0,
@@ -2070,7 +2078,7 @@ impl EasyExplorer {
     // Doc bang phan vung MBR/EBR theo trang streaming (khong gioi han so phan vung).
     fn load_partitions_for_disk(&mut self, disk_idx: usize) {
         self.selected_partition = 0;
-        crate::log::log_info("Explorer: opening disk properties");
+        crate::log_info!("Explorer: đang mở thuộc tính ổ đĩa");
         if let Some(disk_info) = self.disks[disk_idx] {
             serial_println!("[EXPLORER] properties disk {}", disk_info.index);
         }
@@ -2107,7 +2115,7 @@ impl EasyExplorer {
                 self.current_part_page = None;
                 self.status_msg = err;
                 self.drives.status = err;
-                crate::log::log_error(err);
+                crate::log::log_raw(LogLevel::Error, err);
             }
         }
     }
@@ -2396,7 +2404,7 @@ impl EasyExplorer {
                     ),
                 );
                 let text = core::str::from_utf8(&buf.0[..buf.1]).unwrap_or("[MOUNT] lỗi gắn kết");
-                crate::log::log_warn(text);
+                crate::log::log_raw(LogLevel::Warn, text);
                 self.status_msg = err;
                 self.drives.status = err;
             }
@@ -2759,7 +2767,7 @@ impl EasyExplorer {
 
         if (self.view_type == ExplorerView::Files && self.mode == AppMode::Normal
             && !self.address.editing && self.item_menu.is_none() && self.drive_menu.is_none() && self.net_menu.is_none())
-            || (self.view_type == ExplorerView::Disks && !self.drives.modal() && !self.drives.scan_busy() && !self.net_login_open && self.drive_menu.is_none() && self.net_menu.is_none()) {
+            || (self.view_type == ExplorerView::Disks && !self.drives.modal() && !self.drives.scan_busy() && !self.net_login_open && !self.net_login_error_open && self.drive_menu.is_none() && self.net_menu.is_none()) {
             if let InputEvent::MouseMove(mx, my) = event {
                 *need_window_redraw |= self.tree.pointer_move(
                     mx, my, self.win_x, self.win_y, self.win_w, self.win_h,
@@ -4144,9 +4152,7 @@ impl EasyExplorer {
                     self.activate_network_selection();
                 }
                 1 => {
-                    self.net_login_open = true;
-                    self.net_login_field = 0;
-                    self.net_login_err = "";
+                    self.open_net_login_dialog();
                 }
                 2 => {
                     let Some(share) = crate::network::smb_share_at(idx) else {
@@ -4995,6 +5001,7 @@ impl EasyExplorer {
     pub fn modal(&self) -> bool {
         self.drives.modal()
             || self.net_login_open
+            || self.net_login_error_open
             || self.properties.is_some()
             || self.drive_properties.is_some()
             || self.net_properties.is_some()
@@ -5066,6 +5073,7 @@ impl EasyExplorer {
             || self.disk_details_open
             || self.drives.modal()
             || self.net_login_open
+            || self.net_login_error_open
         {
             return false;
         }
@@ -5179,6 +5187,8 @@ impl EasyExplorer {
         self.last_net_click = None;
         self.net_awaiting_file = false;
         self.net_login_open = false;
+        self.net_login_error_open = false;
+        self.net_login_attempt_pending = false;
         self.status_msg = "Đang kết nối máy tính LAN (SMB2 cổng 445) để tải thư mục chia sẻ...";
         serial_println!(
             "[NET] opening computer {} ({}.{}.{}.{})",
@@ -5286,6 +5296,7 @@ impl EasyExplorer {
     fn navigate_network_back(&mut self) {
         self.last_net_click = None;
         self.net_awaiting_file = false;
+        self.net_login_attempt_pending = false;
         match self.net_level {
             NetLevel::Computers => {
                 self.network_view = false;
@@ -5330,6 +5341,29 @@ impl EasyExplorer {
         }
     }
 
+    fn open_net_login_dialog(&mut self) {
+        self.net_login_open = true;
+        self.net_login_error_open = false;
+        self.net_login_attempt_pending = false;
+        self.net_login_field = 0;
+        self.net_login_err = "";
+        self.net_login_err_detail_len = 0;
+    }
+
+    fn set_net_login_error_detail(&mut self, detail: &str) {
+        let detail = detail.as_bytes();
+        let n = detail.len().min(self.net_login_err_detail.len());
+        self.net_login_err_detail[..n].copy_from_slice(&detail[..n]);
+        self.net_login_err_detail_len = n;
+    }
+
+    fn show_net_login_error_dialog(&mut self) {
+        self.net_login_attempt_pending = false;
+        self.net_login_open = false;
+        self.net_login_error_open = true;
+        self.net_login_err = "";
+    }
+
     pub fn sync_smb_state(&mut self, fs: &mut Vfs) -> bool {
         if let Some(NetItemProperties::Share { fs_state, .. }) = self.net_properties.as_mut() {
             let live = crate::network::smb_share_fs_state();
@@ -5344,16 +5378,61 @@ impl EasyExplorer {
         {
             return false;
         }
+
+        // Only a result belonging to the attempt started by Connect may open
+        // the error popup. While the login form is merely open for typing,
+        // net_login_attempt_pending is false, so a stale status left by an
+        // earlier attempt cannot react to keystrokes or mouse movement.
+        if self.net_login_attempt_pending {
+            match crate::network::smb_status() {
+                crate::smb::SmbStatus::Error(err) => {
+                    let mut err_line = PropertiesLine::new();
+                    let _ = write!(err_line, "{}", crate::i18n::tr(err));
+                    if let Some(reply) = crate::network::smb_failure_details() {
+                        let _ = crate::tr_write!(
+                            err_line,
+                            " (NTSTATUS=0x{:08X} ở bước {})",
+                            reply.status, reply.stage
+                        );
+                    }
+                    self.set_net_login_error_detail(err_line.as_str());
+                    self.show_net_login_error_dialog();
+                    return true;
+                }
+                crate::smb::SmbStatus::AuthRequired => {
+                    let mut err_line = PropertiesLine::new();
+                    let _ = write!(
+                        err_line,
+                        "{}",
+                        crate::i18n::tr("Máy tính yêu cầu tài khoản Windows để xem chia sẻ.")
+                    );
+                    if let Some(reply) = crate::network::smb_failure_details() {
+                        let _ = crate::tr_write!(
+                            err_line,
+                            " (NTSTATUS=0x{:08X} ở bước {})",
+                            reply.status, reply.stage
+                        );
+                    }
+                    self.set_net_login_error_detail(err_line.as_str());
+                    self.show_net_login_error_dialog();
+                    return true;
+                }
+                crate::smb::SmbStatus::ReadyShares
+                | crate::smb::SmbStatus::ReadyDir
+                | crate::smb::SmbStatus::ReadyFile
+                | crate::smb::SmbStatus::Idle => {
+                    self.net_login_attempt_pending = false;
+                }
+                crate::smb::SmbStatus::Connecting => {}
+            }
+        }
+
         match crate::network::smb_status() {
             crate::smb::SmbStatus::AuthRequired => {
-                if !self.net_login_open {
-                    self.net_login_open = true;
-                    self.net_login_field = 0;
+                if !self.net_login_open && !self.net_login_error_open {
+                    self.open_net_login_dialog();
                     let mut err_line = PropertiesLine::new();
-                    let _ = crate::tr_write!(
-                        err_line,
-                        "Máy tính yêu cầu tài khoản Windows để xem chia sẻ."
-                    );
+                    let _ = write!(err_line, "{}", crate::i18n::tr("Máy tính yêu cầu tài khoản Windows để xem chia sẻ."));
                     if let Some(reply) = crate::network::smb_failure_details() {
                         let _ = crate::tr_write!(
                             err_line,
@@ -5425,7 +5504,7 @@ impl EasyExplorer {
                         let mut line = PropertiesLine::new();
                         let _ = write!(line, "SMB2 {} cmd=0x{:04X} NTSTATUS=0x{:08X}", reply.stage, reply.command, reply.status);
                         crate::serial_println!("[SMB] {}",line.as_str());
-                        crate::log::log_error(line.as_str());
+                        crate::log::log_raw(LogLevel::Error, line.as_str());
                     }
                     self.status_msg = err;
                     return true;
@@ -5457,7 +5536,7 @@ impl EasyExplorer {
     }
 
     fn render_net_login_dialog(&self, canvas: &mut GuiCanvas) {
-        if !self.net_login_open {
+        if !self.net_login_open && !self.net_login_error_open {
             return;
         }
         use core::fmt::Write;
@@ -5476,6 +5555,79 @@ impl EasyExplorer {
         let (dx, dy, dw, dh) = self.net_login_rect();
         let panel = crate::theme::FLYOUT_BG;
         let white = crate::theme::WHITE;
+
+        if self.net_login_error_open {
+            // Dialog loi dang nhap SMB (nut Xac nhan)
+            let mut hdr = Line { buf: [0; 96], len: 0 };
+            let _ = write!(hdr, "{}", crate::i18n::tr("Lỗi đăng nhập"));
+            let hdr_str = core::str::from_utf8(&hdr.buf[..hdr.len]).unwrap_or("Lỗi đăng nhập");
+            canvas.draw_dialog_card(
+                dx, dy, dw, dh,
+                crate::theme::FLYOUT_DEEP, white, panel,
+                crate::theme::NEUTRAL_600, hdr_str, false,
+            );
+            let detail = core::str::from_utf8(&self.net_login_err_detail[..self.net_login_err_detail_len]).unwrap_or("");
+            let detail_width = dw.saturating_sub(40);
+            let max_cells = (detail_width / crate::text::FONT_WIDTH).max(1);
+            let mut remaining = detail;
+            let mut detail_lines = 0usize;
+            while !remaining.is_empty() && detail_lines < 3 {
+                if detail_lines == 2 {
+                    canvas.draw_text_clipped(
+                        dx + 20,
+                        dy + 90 + detail_lines * 18,
+                        remaining,
+                        crate::theme::WHITE,
+                        panel,
+                        detail_width,
+                    );
+                    detail_lines += 1;
+                    break;
+                }
+                let hard_end = crate::text::cell_end(remaining, max_cells);
+                if hard_end >= remaining.len() {
+                    canvas.draw_text_clipped(
+                        dx + 20,
+                        dy + 90 + detail_lines * 18,
+                        remaining,
+                        crate::theme::WHITE,
+                        panel,
+                        detail_width,
+                    );
+                    detail_lines += 1;
+                    break;
+                }
+                let line_end = remaining[..hard_end]
+                    .rfind(' ')
+                    .filter(|&index| index > 0)
+                    .unwrap_or(hard_end);
+                let next_start = if remaining.as_bytes().get(line_end) == Some(&b' ') {
+                    line_end + 1
+                } else {
+                    line_end
+                };
+                canvas.draw_text_clipped(
+                    dx + 20,
+                    dy + 90 + detail_lines * 18,
+                    &remaining[..line_end],
+                    crate::theme::WHITE,
+                    panel,
+                    detail_width,
+                );
+                detail_lines += 1;
+                remaining = &remaining[next_start..];
+            }
+            canvas.draw_text(
+                dx + 20,
+                dy + 90 + detail_lines * 18 + 6,
+                crate::i18n::tr("Nhập lại tài khoản và mật khẩu để thử lại."),
+                crate::theme::NEUTRAL_500, panel,
+            );
+            draw_button(canvas, dx + dw / 2 - 70, dy + 170, 140, crate::i18n::tr("Xác nhận [Enter]"));
+            return;
+        }
+
+        // Dialog dang nhap SMB (khong hien thi loi o day, loi duoc hien thi trong dialog rieng)
         let mut hdr = Line { buf: [0; 96], len: 0 };
         let _ = crate::tr_write!(hdr, "Đăng nhập máy tính \\\\{}", self.net_peer_name_str());
         let hdr_str = core::str::from_utf8(&hdr.buf[..hdr.len]).unwrap_or(crate::i18n::tr("Đăng nhập mạng LAN"));
@@ -5522,7 +5674,7 @@ impl EasyExplorer {
             dx + 20,
             dy + 134,
             crate::i18n::tr("Gợi ý: Administrator  |  .\\Administrator  |  TENMAY\\Administrator"),
-            crate::theme::NEUTRAL_400,
+            crate::theme::WHITE,
             panel,
         );
         canvas.draw_text(
@@ -5532,13 +5684,6 @@ impl EasyExplorer {
             crate::theme::NEUTRAL_400,
             panel,
         );
-        if !self.net_login_err.is_empty() {
-            canvas.draw_text(dx + 20, dy + 168, crate::i18n::tr(self.net_login_err), crate::theme::AMBER_400, panel);
-        }
-        if self.net_login_err_detail_len > 0 {
-            let detail = core::str::from_utf8(&self.net_login_err_detail[..self.net_login_err_detail_len]).unwrap_or("");
-            canvas.draw_text(dx + 20, dy + 183, detail, crate::theme::AMBER_400, panel);
-        }
         draw_button(canvas, dx + 20, dy + 194, 140, crate::i18n::tr("Kết nối [Enter]"));
         draw_button(canvas, dx + dw - 140, dy + 194, 120, crate::i18n::tr("Hủy [Esc]"));
     }
@@ -6000,10 +6145,38 @@ impl EasyExplorer {
     }
 
     fn handle_net_login_event(&mut self, event: InputEvent, need_window_redraw: &mut bool) {
+        // Dialog loi dang nhap SMB (nut Xac nhan)
+        if self.net_login_error_open {
+            let (dx, dy, dw, _dh) = self.net_login_rect();
+            match event {
+                InputEvent::Key(KeyEvent::Esc) | InputEvent::Key(KeyEvent::Enter) => {
+                    self.net_login_error_open = false;
+                    self.net_login_attempt_pending = false;
+                    self.net_login_err_detail_len = 0;
+                    self.net_login_open = true; // Quay lai dialog dang nhap de nhap lai
+                    *need_window_redraw = true;
+                }
+                InputEvent::MouseLeftClick(mx, my) => {
+                    let bx = dx + dw / 2 - 70;
+                    if (dy + 170..dy + 196).contains(&my) && (bx..bx + 140).contains(&mx) {
+                        self.net_login_error_open = false;
+                        self.net_login_attempt_pending = false;
+                        self.net_login_err_detail_len = 0;
+                        self.net_login_open = true;
+                        *need_window_redraw = true;
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+
         let (dx, dy, dw, _dh) = self.net_login_rect();
         match event {
             InputEvent::Key(KeyEvent::Esc) => {
                 self.net_login_open = false;
+                self.net_login_error_open = false;
+                self.net_login_attempt_pending = false;
                 crate::network::smb_cancel();
                 if self.net_level == NetLevel::Shares && crate::network::smb_share_count() == 0 {
                     self.net_level = NetLevel::Computers;
@@ -6060,6 +6233,8 @@ impl EasyExplorer {
                         *need_window_redraw = true;
                     } else if (dx + dw - 140..dx + dw - 20).contains(&mx) {
                         self.net_login_open = false;
+                        self.net_login_error_open = false;
+                        self.net_login_attempt_pending = false;
                         crate::network::smb_cancel();
                         if self.net_level == NetLevel::Shares && crate::network::smb_share_count() == 0 {
                             self.net_level = NetLevel::Computers;
@@ -6077,11 +6252,19 @@ impl EasyExplorer {
         let pass = core::str::from_utf8(&self.net_login_pass[..self.net_login_pass_len]).unwrap_or("");
         if user.trim().is_empty() {
             self.net_login_err = "Vui lòng nhập tên tài khoản Windows.";
+            self.set_net_login_error_detail(crate::i18n::tr(self.net_login_err));
+            self.show_net_login_error_dialog();
             return;
         }
         crate::network::smb_save_credentials(self.net_peer_ip, user.trim(), pass);
+
+        // From this point only the terminal result of this Connect attempt may
+        // open the error popup. sync_smb_state consumes/clears this flag.
+        self.net_login_attempt_pending = true;
         self.net_login_open = false;
+        self.net_login_error_open = false;
         self.net_login_err = "";
+        self.net_login_err_detail_len = 0;
         self.status_msg = "Đang xác thực NTLMv2 với máy tính LAN...";
         match self.net_level {
             NetLevel::Shares | NetLevel::Computers => {
@@ -6130,8 +6313,12 @@ impl EasyExplorer {
         fs: &mut Vfs,
         need_window_redraw: &mut bool,
     ) {
+        // sync_smb_state() handles a pending Connect attempt exactly once.
+        // Do not inspect SmbStatus here: while the login form is open for
+        // typing, a stale terminal status must not react to keys/mouse moves.
         self.sync_smb_state(fs);
-        if self.net_login_open {
+
+        if self.net_login_open || self.net_login_error_open {
             self.handle_net_login_event(event, need_window_redraw);
             return;
         }
@@ -6217,9 +6404,7 @@ impl EasyExplorer {
                         if (x + 14..x + 119).contains(&mx) {
                             self.refresh_current_network_level();
                         } else if (x + 123..x + 248).contains(&mx) {
-                            self.net_login_open = true;
-                            self.net_login_field = 0;
-                            self.net_login_err = "";
+                            self.open_net_login_dialog();
                         } else if (x + 252..x + 372).contains(&mx) {
                             self.navigate_network_back();
                         } else if (x + 376..x + 471).contains(&mx) {
@@ -6297,9 +6482,7 @@ impl EasyExplorer {
                 *need_window_redraw = true;
             }
             InputEvent::Key(KeyEvent::Char('l' | 'L')) if self.net_level != NetLevel::Computers => {
-                self.net_login_open = true;
-                self.net_login_field = 0;
-                self.net_login_err = "";
+                self.open_net_login_dialog();
                 *need_window_redraw = true;
             }
             InputEvent::Key(KeyEvent::Char('n' | 'N')) if self.net_level == NetLevel::Computers => {

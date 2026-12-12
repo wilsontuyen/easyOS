@@ -30,21 +30,75 @@ pub struct LogEntry {
     pub seq: u64,               // Thu tu su kien (tang dan)
     pub timestamp: DateTime,    // Ngay gio ghi nhan su kien (CMOS RTC)
     pub level: LogLevel,
-    pub msg: [u8; LOG_MSG_MAX], // Noi dung diep dien (khong can alloc)
-    pub msg_len: usize,         // Do dang su dung trong msg
+    pub template: &'static str, // Chuoi format khong dich (khoa tieng Viet)
+    pub args_buf: [u8; LOG_MSG_MAX], // Cac tham da dang thanh text, cach nhau boi \0
+    pub args_len: usize,        // So byte dang su dung trong args_buf
 }
 
 impl LogEntry {
-    pub fn message(&self) -> &str {
-        core::str::from_utf8(&self.msg[..self.msg_len]).unwrap_or("<invalid utf8>")
+    /// Dang chuoi da dich vao out theo ngon ngu hien chon. Thay the tung placeholder {}
+    /// bang gia tri tu args_buf (cach nhau boi \0).
+    pub fn render_into(&self, out: &mut impl core::fmt::Write) -> core::fmt::Result {
+        // Che do raw: template trong, xuat thong tiep tu args_buf truc tiep.
+        if self.template.is_empty() {
+            let s = core::str::from_utf8(&self.args_buf[..self.args_len]).unwrap_or("<invalid utf8>");
+            return out.write_str(s);
+        }
+
+        let translated = crate::i18n::tr(self.template);
+
+        // Tach args_buf bang ky tu \0 thanh mang cac &str (toi da 8 tham so)
+        let mut args: [&str; 8] = [""; 8];
+        let mut arg_count = 0usize;
+        let mut start = 0usize;
+        for i in 0..self.args_len {
+            if self.args_buf[i] == b'\0' {
+                if arg_count < 8 {
+                    args[arg_count] = core::str::from_utf8(&self.args_buf[start..i]).unwrap_or("");
+                    arg_count += 1;
+                }
+                start = i + 1;
+            }
+        }
+        if arg_count < 8 && start <= self.args_len {
+            args[arg_count] = core::str::from_utf8(&self.args_buf[start..self.args_len]).unwrap_or("");
+            arg_count += 1;
+        }
+
+        let mut arg_idx = 0usize;
+        let mut chars = translated.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if ch == '{' {
+                if chars.peek() == Some(&'{') {
+                    chars.next();
+                    out.write_char('{')?;
+                } else {
+                    // Bo qua den ky tu '}' dong, sau do viet tham so tiep theo
+                    while let Some(c) = chars.next() {
+                        if c == '}' {
+                            break;
+                        }
+                    }
+                    if arg_idx < arg_count {
+                        out.write_str(args[arg_idx])?;
+                        arg_idx += 1;
+                    }
+                }
+            } else {
+                out.write_char(ch)?;
+            }
+        }
+        Ok(())
     }
+
     pub const fn empty() -> Self {
         LogEntry {
             seq: 0,
             timestamp: DateTime::empty(),
             level: LogLevel::Info,
-            msg: [0; LOG_MSG_MAX],
-            msg_len: 0,
+            template: "",
+            args_buf: [0; LOG_MSG_MAX],
+            args_len: 0,
         }
     }
 }
@@ -85,23 +139,18 @@ impl Logger {
         }
     }
 
-    /// Ghi mot su kien vao nhat ky (luu vao RAM va in ra serial ngay lap tuc)
-    pub fn log(&mut self, level: LogLevel, msg: &str) {
+    /// Ghi mot su kien vao nhat ky (luu template + args, dich o render time)
+    fn push_entry(&mut self, level: LogLevel, template: &'static str, args_buf: &[u8], args_len: usize) {
         let seq = self.seq;
         self.seq += 1;
-
-        let msg_bytes = msg.as_bytes();
-        let mut copy_len = core::cmp::min(msg_bytes.len(), LOG_MSG_MAX - 1);
-        while !msg.is_char_boundary(copy_len) {
-            copy_len -= 1;
-        }
 
         let mut entry = LogEntry::empty();
         entry.seq = seq;
         entry.timestamp = rtc::now();
         entry.level = level;
-        entry.msg_len = copy_len;
-        entry.msg[..copy_len].copy_from_slice(&msg_bytes[..copy_len]);
+        entry.template = template;
+        entry.args_len = args_len.min(LOG_MSG_MAX);
+        entry.args_buf[..entry.args_len].copy_from_slice(&args_buf[..entry.args_len]);
 
         let idx = (self.head + self.count) % LOG_CAPACITY;
         self.entries[idx] = entry;
@@ -113,7 +162,7 @@ impl Logger {
         }
 
         // In ra serial ngay lap tuc de de theo doi theo thoi gian thuc
-        serial_println!("[LOG {}] {}", entry.level.as_str(), msg);
+        serial_println!("[LOG {}] {}", entry.level.as_str(), template);
     }
 
     /// In tat ca nhat ky hien co ra serial (dung de xem lich su loi/su kien)
@@ -123,7 +172,9 @@ impl Logger {
         for i in 0..self.count {
             let idx = (self.head + i) % LOG_CAPACITY;
             let e = self.entries[idx];
-            let msg = core::str::from_utf8(&e.msg[..e.msg_len]).unwrap_or("<invalid utf8>");
+            let mut msg_buf = LogBuf([0; 256], 0);
+            let _ = e.render_into(&mut msg_buf);
+            let msg = msg_buf.text();
             let t = e.timestamp;
             serial_println!(
                 "  [{:04}-{:02}-{:02} {:02}:{:02}:{:02}] [#{}] {}: {}",
@@ -194,19 +245,103 @@ pub fn revision() -> u64 {
     x86_64::instructions::interrupts::without_interrupts(|| LOGGER.lock().seq)
 }
 
-/// Ghi su kien thong thuong
-pub fn log_info(msg: &str) {
-    LOGGER.lock().log(LogLevel::Info, msg);
+/// Ghi su kien thong thuong (luu template + args, dich o render time)
+#[macro_export]
+macro_rules! log_info {
+    ($fmt:literal) => {{
+        crate::log::log_template(crate::log::LogLevel::Info, $fmt, &[], 0);
+    }};
+    ($fmt:literal $(, $args:expr)+ $(,)?) => {{
+        use core::fmt::Write;
+        let mut args_buf = [0u8; crate::log::LOG_MSG_MAX];
+        let mut args_len = 0usize;
+        $({
+            if args_len > 0 {
+                args_buf[args_len] = b'\0';
+                args_len += 1;
+            }
+            let mut arg_buf = crate::log::LogBuf::new();
+            let _ = write!(arg_buf, "{}", $args);
+            let s = arg_buf.text();
+            let s_bytes = s.as_bytes();
+            let copy_len = s_bytes.len().min(args_buf.len() - args_len);
+            args_buf[args_len..args_len + copy_len].copy_from_slice(&s_bytes[..copy_len]);
+            args_len += copy_len;
+        })+
+        crate::log::log_template(crate::log::LogLevel::Info, $fmt, &args_buf, args_len);
+    }};
 }
 
-/// Ghi su canh bao
-pub fn log_warn(msg: &str) {
-    LOGGER.lock().log(LogLevel::Warn, msg);
+/// Ghi su canh bao (luu template + args, dich o render time)
+#[macro_export]
+macro_rules! log_warn {
+    ($fmt:literal) => {{
+        crate::log::log_template(crate::log::LogLevel::Warn, $fmt, &[], 0);
+    }};
+    ($fmt:literal $(, $args:expr)+ $(,)?) => {{
+        use core::fmt::Write;
+        let mut args_buf = [0u8; crate::log::LOG_MSG_MAX];
+        let mut args_len = 0usize;
+        $({
+            if args_len > 0 {
+                args_buf[args_len] = b'\0';
+                args_len += 1;
+            }
+            let mut arg_buf = crate::log::LogBuf::new();
+            let _ = write!(arg_buf, "{}", $args);
+            let s = arg_buf.text();
+            let s_bytes = s.as_bytes();
+            let copy_len = s_bytes.len().min(args_buf.len() - args_len);
+            args_buf[args_len..args_len + copy_len].copy_from_slice(&s_bytes[..copy_len]);
+            args_len += copy_len;
+        })+
+        crate::log::log_template(crate::log::LogLevel::Warn, $fmt, &args_buf, args_len);
+    }};
 }
 
-/// Ghi loi
-pub fn log_error(msg: &str) {
-    LOGGER.lock().log(LogLevel::Error, msg);
+/// Ghi loi (luu template + args, dich o render time)
+#[macro_export]
+macro_rules! log_error {
+    ($fmt:literal) => {{
+        crate::log::log_template(crate::log::LogLevel::Error, $fmt, &[], 0);
+    }};
+    ($fmt:literal $(, $args:expr)+ $(,)?) => {{
+        use core::fmt::Write;
+        let mut args_buf = [0u8; crate::log::LOG_MSG_MAX];
+        let mut args_len = 0usize;
+        $({
+            if args_len > 0 {
+                args_buf[args_len] = b'\0';
+                args_len += 1;
+            }
+            let mut arg_buf = crate::log::LogBuf::new();
+            let _ = write!(arg_buf, "{}", $args);
+            let s = arg_buf.text();
+            let s_bytes = s.as_bytes();
+            let copy_len = s_bytes.len().min(args_buf.len() - args_len);
+            args_buf[args_len..args_len + copy_len].copy_from_slice(&s_bytes[..copy_len]);
+            args_len += copy_len;
+        })+
+        crate::log::log_template(crate::log::LogLevel::Error, $fmt, &args_buf, args_len);
+    }};
+}
+
+/// Luu mot chuoi vao bo dem nhat ky (dung cho goi bien - chuoi da co san, khong can dich lai).
+/// Chuoi duoc sao chep vao args_buf, template de trong de biet che do raw.
+pub fn log_raw(level: LogLevel, msg: &str) {
+    let mut args_buf = [0u8; LOG_MSG_MAX];
+    let msg_bytes = msg.as_bytes();
+    let mut copy_len = msg_bytes.len().min(LOG_MSG_MAX - 1);
+    while copy_len > 0 && !msg.is_char_boundary(copy_len) {
+        copy_len -= 1;
+    }
+    args_buf[..copy_len].copy_from_slice(&msg_bytes[..copy_len]);
+    LOGGER.lock().push_entry(level, "", &args_buf, copy_len);
+}
+
+/// Ghi template + args vao nhat ky (duoc macro log_* goi, dich o render time).
+pub fn log_template(level: LogLevel, template: &'static str, args_buf: &[u8], args_len: usize) {
+    LOGGER.lock().push_entry(level, template, args_buf, args_len);
 }
 
 /// Xuat tat ca nhat ky ra serial
@@ -218,17 +353,18 @@ pub fn log_flush() {
 pub fn seed_viewer_test() {
     // Check a UTF-8 message that is longer than the byte limit before wrapping
     // it out of the ring. All fixtures exist only in the test image.
-    log_info(concat!("éééééééééééééééééééééééééééééé", "éééééééééééééééééééééééééééééé"));
+    log_raw(LogLevel::Info, concat!("éééééééééééééééééééééééééééééé", "éééééééééééééééééééééééééééééé"));
     let mut page = const { LogPage::empty() };
     read_page(None, 0, 1, true, &mut page);
-    assert_eq!(page.entries[0].msg_len, 94);
-    assert!(core::str::from_utf8(&page.entries[0].msg[..94]).is_ok());
+    assert_eq!(page.entries[0].template, "");
+    assert_eq!(page.entries[0].args_len, 94);
+    assert!(core::str::from_utf8(&page.entries[0].args_buf[..94]).is_ok());
     let initial = revision();
     for i in 0..300 {
         match i % 3 {
-            0 => log_info("[TEST] Info event for System Log"),
-            1 => log_warn("[TEST] Warning event for System Log"),
-            _ => log_error("[TEST] Error event with a long message that must wrap onto another line inside the log window."),
+            0 => log_info!("[TEST] Sự kiện Info cho Nhật ký hệ thống"),
+            1 => log_warn!("[TEST] Sự kiện Cảnh báo cho Nhật ký hệ thống"),
+            _ => log_error!("[TEST] Sự kiện Lỗi với tin nhắn dài phải tràn sang dòng khác bên trong khung Nhật ký."),
         }
     }
     read_page(None, 0, 6, false, &mut page);
@@ -251,13 +387,17 @@ pub fn test_live_update() {
     use core::sync::atomic::{AtomicUsize, Ordering};
     static POLLS: AtomicUsize = AtomicUsize::new(0);
     if POLLS.fetch_add(1, Ordering::Relaxed) == 200 {
-        log_warn("[TEST] Live warning arrived while System Log was open");
+        log_warn!("[TEST] Cảnh báo trực tiếp đến khi Nhật ký hệ thống đang mở");
         serial_println!("[LOG TEST] Live event appended");
     }
 }
 
 /// Helper struct để format string không dùng format! macro (no_std).
-struct LogBuf([u8; 256], usize);
+pub struct LogBuf([u8; 256], usize);
+impl LogBuf {
+    pub fn new() -> Self { Self([0; 256], 0) }
+    pub fn text(&self) -> &str { core::str::from_utf8(&self.0[..self.1]).unwrap_or("") }
+}
 impl core::fmt::Write for LogBuf {
     fn write_str(&mut self, s: &str) -> core::fmt::Result {
         let b = s.as_bytes();
@@ -302,7 +442,9 @@ pub fn export_log_to_file(disk: &mut crate::ahci::DiskSource, part_start: u64) -
     for i in 0..logger.count {
         let idx = (logger.head + i) % crate::log::LOG_CAPACITY;
         let e = logger.entries[idx];
-        let msg = core::str::from_utf8(&e.msg[..e.msg_len]).unwrap_or("<invalid utf8>");
+        let mut msg_buf = LogBuf([0; 256], 0);
+        let _ = e.render_into(&mut msg_buf);
+        let msg = msg_buf.text();
         let t = e.timestamp;
         let mut line_buf = LogBuf([0; 256], 0);
         let _ = core::fmt::Write::write_fmt(&mut line_buf, format_args!(
@@ -368,7 +510,9 @@ pub fn export_log_to_any_fat32() -> Result<(), &'static str> {
                 for i in 0..logger.count {
                     let idx = (logger.head + i) % crate::log::LOG_CAPACITY;
                     let e = logger.entries[idx];
-                    let msg = core::str::from_utf8(&e.msg[..e.msg_len]).unwrap_or("<invalid utf8>");
+                    let mut msg_buf = LogBuf([0; 256], 0);
+        let _ = e.render_into(&mut msg_buf);
+        let msg = msg_buf.text();
                     let t = e.timestamp;
                     let mut line_buf = crate::log::LogBuf([0; 256], 0);
                     let _ = core::fmt::Write::write_fmt(&mut line_buf, format_args!(

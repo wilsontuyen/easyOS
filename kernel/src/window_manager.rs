@@ -1,6 +1,7 @@
 //! Multiple native GUI instances in one kernel GUI event loop. These windows
 //! are not user processes or a replacement for the Ring 3 scheduler.
 use crate::canvas::GuiCanvas;
+use crate::log::LogLevel;
 use crate::context_menu::{ContextAction, ContextTarget, DesktopContextMenu};
 use crate::desktop_menu::{Command, DesktopMenu, STATUS_WIDTH, TASK_START};
 use crate::explorer::{draw_desktop, DesktopIcon, EasyExplorer, EasyNotepad};
@@ -190,7 +191,7 @@ impl WindowManager {
             }
             self.notice = "Tối đa 64 cửa sổ. Hãy đóng bớt.";
             self.repaint_all = true;
-            crate::log::log_warn("WM: window limit reached (64)");
+            crate::log_warn!("WM: đạt giới hạn cửa sổ (64)");
             return;
         };
         let id = self.next_id;
@@ -1468,7 +1469,7 @@ impl WindowManager {
     }
 
     pub fn power_failed(&mut self, message: &'static str) {
-        crate::log::log_error(message);
+        crate::log::log_raw(LogLevel::Error, message);
         crate::crash_log::checkpoint(format_args!("{}", message));
         self.menu.power_failed(message);
         self.repaint_all = true;

@@ -5,6 +5,7 @@
 use crate::{
     ahci::DiskSource as Disk,
     block::{BlockDevice, Sector},
+    log::LogLevel,
     vfs::{FileSystem, Inode, Name, Result, Stat},
 };
 use core::fmt::Write as _;
@@ -46,7 +47,7 @@ use host_sync::Mutex;
 #[inline]
 fn log_ntfs(msg: &str) {
     #[cfg(not(test))]
-    crate::log::log_info(msg);
+    crate::log::log_raw(LogLevel::Info, msg);
     #[cfg(test)]
     let _ = msg;
 }

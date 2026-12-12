@@ -3,6 +3,7 @@ use crate::{
     ahci::{self, DiskSource},
     block::Sector,
     crash_record::{self, Journal},
+    log::LogLevel,
     partitions,
 };
 use core::fmt;
@@ -38,11 +39,11 @@ pub fn init() {
                             // "CP " là checkpoint chẩn đoán (Explorer mở ổ...) —
                             // dấu vết vị trí treo, không phải lỗi nghiêm trọng.
                             if text.contains("POWER") {
-                                crate::log::log_warn("Previous power diagnostic recovered from disk:");
+                                crate::log_warn!("Chẩn đoán nguồn trước đó đã khôi phục từ ổ đĩa:");
                             } else if text.contains("CP ") {
-                                crate::log::log_info("Checkpoint recovered from disk:");
+                                crate::log_info!("Điểm kiểm tra đã khôi phục từ ổ đĩa:");
                             } else {
-                                crate::log::log_error("Previous fatal error recovered from disk:");
+                                crate::log_error!("Lỗi nghiêm trọng trước đó đã khôi phục từ ổ đĩa:");
                             }
                             crate::serial_println!("[CRASH] recovered: {}", text);
                             while !text.is_empty() {
@@ -51,11 +52,11 @@ pub fn init() {
                                     n -= 1;
                                 }
                                 if text.contains("POWER") {
-                                    crate::log::log_warn(&text[..n]);
+                                    crate::log::log_raw(LogLevel::Warn, &text[..n]);
                                 } else if text.contains("CP ") {
-                                    crate::log::log_info(&text[..n]);
+                                    crate::log::log_raw(LogLevel::Info, &text[..n]);
                                 } else {
-                                    crate::log::log_error(&text[..n]);
+                                    crate::log::log_raw(LogLevel::Error, &text[..n]);
                                 }
                                 text = &text[n..];
                             }
@@ -65,14 +66,14 @@ pub fn init() {
                 Ok(())
             });
             if let Err(err) = result {
-                crate::log::log_warn(err);
+                crate::log::log_raw(LogLevel::Warn, err);
             }
             if state.target.is_some() {
                 break;
             }
         }
         if state.target.is_none() {
-            crate::log::log_warn("Crash history unavailable: no eligible Easy OS FAT32 volume");
+            crate::log_warn!("Lịch sử sập máy không có sẵn: không có phân vùng FAT32 Easy OS hợp lệ");
         }
     });
 }

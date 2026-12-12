@@ -3,6 +3,7 @@
 //! liệu, đọc được lẻ từng đĩa. Chỉ đọc, không bao giờ ghi.
 
 use crate::block::BlockDevice;
+use crate::log::LogLevel;
 use crate::partitions::Partition;
 use spin::Mutex;
 
@@ -125,9 +126,9 @@ fn log_line(warn: bool, args: core::fmt::Arguments<'_>) {
     let _ = core::fmt::Write::write_fmt(&mut buf, args);
     let text = core::str::from_utf8(&buf.0[..buf.1]).unwrap_or("[SYNO]");
     if warn {
-        crate::log::log_warn(text);
+        crate::log::log_raw(LogLevel::Warn, text);
     } else {
-        crate::log::log_info(text);
+        crate::log::log_raw(LogLevel::Info, text);
     }
 }
 

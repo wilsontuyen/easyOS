@@ -1,5 +1,4 @@
 use crate::context::CpuContext;
-use crate::log::log_info;
 use crate::serial_println;
 use crate::thread::{Thread, ThreadId, ThreadState};
 use spin::Mutex;
@@ -47,7 +46,7 @@ impl Scheduler {
         self.threads[slot] = Some(thread);
         self.ready_push(id);
         serial_println!("[SCHED] Tao thread #{} '{}'", id, self.threads[slot].as_ref().unwrap().name);
-        log_info("SCHED: tạo thread mới");
+        crate::log_info!("SCHED: tạo thread mới");
         id
     }
 
@@ -160,7 +159,7 @@ impl Scheduler {
                     self.thread_by_id(next_id).map_or("<unknown>", |t| t.name),
                     new_cr3
                 );
-                log_info("SCHED: chuyen den thread tiep theo");
+                crate::log_info!("SCHED: chuyển đến thread tiếp theo");
                 return Some((ctx_ptr, new_cr3));
             }
             // Neu thread khong phai Ready (da terminated), bo qua va chon tiep
@@ -180,7 +179,7 @@ impl Scheduler {
             if let Some(t) = self.thread_by_id_mut(cur_id) {
                 t.state = ThreadState::Terminated;
                 serial_println!("[SCHED] Thread #{} kết thúc (Terminated)", cur_id);
-                log_info("SCHED: thread hiện tại kết thúc");
+                crate::log_info!("SCHED: thread hiện tại kết thúc");
             }
         }
     }

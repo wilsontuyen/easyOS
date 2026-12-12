@@ -9,6 +9,7 @@
 use crate::{
     ahci::DiskSource as Disk,
     block::BlockDevice,
+    log::LogLevel,
     vfs::{FileSystem, Inode, Name, Result, Stat},
 };
 #[cfg(not(test))]
@@ -141,9 +142,9 @@ fn log_line(warn: bool, args: core::fmt::Arguments<'_>) {
     let _ = core::fmt::Write::write_fmt(&mut buf, args);
     let text = core::str::from_utf8(&buf.0[..buf.1]).unwrap_or("[BTRFS]");
     if warn {
-        crate::log::log_error(text);
+        crate::log::log_raw(LogLevel::Error, text);
     } else {
-        crate::log::log_info(text);
+        crate::log::log_raw(LogLevel::Info, text);
     }
 }
 

@@ -7,6 +7,7 @@
 //!   đồng thời tự động xin/nâng cấp IP thật qua DHCP khi cắm vào router LAN và hỗ trợ SMB2/WSD/NetBIOS.
 
 use crate::{
+    log::LogLevel,
     net::{
         device::{
             pci_scan_network, wait_link_up_ms, NetDevice, NetError, PciNetInfo,
@@ -227,22 +228,54 @@ impl Write for Text {
     }
 }
 
-fn info(args: fmt::Arguments<'_>) {
-    let mut text = Text {
-        bytes: [0; 96],
-        len: 0,
-    };
-    let _ = text.write_fmt(args);
-    crate::log::log_info(core::str::from_utf8(&text.bytes[..text.len]).unwrap_or("Network event"));
+macro_rules! info {
+    ($fmt:literal) => {{
+        crate::log::log_template(crate::log::LogLevel::Info, $fmt, &[], 0);
+    }};
+    ($fmt:literal $(, $args:expr)+ $(,)?) => {{
+        use core::fmt::Write;
+        let mut args_buf = [0u8; crate::log::LOG_MSG_MAX];
+        let mut args_len = 0usize;
+        $({
+            if args_len > 0 {
+                args_buf[args_len] = b'\0';
+                args_len += 1;
+            }
+            let mut arg_buf = crate::log::LogBuf::new();
+            let _ = write!(arg_buf, "{}", $args);
+            let s = arg_buf.text();
+            let s_bytes = s.as_bytes();
+            let copy_len = s_bytes.len().min(args_buf.len() - args_len);
+            args_buf[args_len..args_len + copy_len].copy_from_slice(&s_bytes[..copy_len]);
+            args_len += copy_len;
+        })+
+        crate::log::log_template(crate::log::LogLevel::Info, $fmt, &args_buf, args_len);
+    }};
 }
 
-fn warn(args: fmt::Arguments<'_>) {
-    let mut text = Text {
-        bytes: [0; 96],
-        len: 0,
-    };
-    let _ = text.write_fmt(args);
-    crate::log::log_warn(core::str::from_utf8(&text.bytes[..text.len]).unwrap_or("Network warning"));
+macro_rules! warn {
+    ($fmt:literal) => {{
+        crate::log::log_template(crate::log::LogLevel::Warn, $fmt, &[], 0);
+    }};
+    ($fmt:literal $(, $args:expr)+ $(,)?) => {{
+        use core::fmt::Write;
+        let mut args_buf = [0u8; crate::log::LOG_MSG_MAX];
+        let mut args_len = 0usize;
+        $({
+            if args_len > 0 {
+                args_buf[args_len] = b'\0';
+                args_len += 1;
+            }
+            let mut arg_buf = crate::log::LogBuf::new();
+            let _ = write!(arg_buf, "{}", $args);
+            let s = arg_buf.text();
+            let s_bytes = s.as_bytes();
+            let copy_len = s_bytes.len().min(args_buf.len() - args_len);
+            args_buf[args_len..args_len + copy_len].copy_from_slice(&s_bytes[..copy_len]);
+            args_len += copy_len;
+        })+
+        crate::log::log_template(crate::log::LogLevel::Warn, $fmt, &args_buf, args_len);
+    }};
 }
 
 /// Bước 3: Phát gói tin Broadcast ARP Request mẫu để kiểm tra phát tín hiệu thô trên dây mạng.
@@ -321,7 +354,7 @@ fn activate_backend(item: &PciNetInfo, mut backend: NicBackend, link_up: bool, i
         m[0], m[1], m[2], m[3], m[4], m[5],
         if link_up { "UP" } else { "DOWN" }
     );
-    info(format_args!(
+    info!(
         "{} {:02x}:{:02x}.{} {} {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} link={}",
         tag,
         item.dev.bus,
@@ -330,14 +363,14 @@ fn activate_backend(item: &PciNetInfo, mut backend: NicBackend, link_up: bool, i
         drv,
         m[0], m[1], m[2], m[3], m[4], m[5],
         if link_up { "UP" } else { "DOWN" }
-    ));
+    );
 }
 
 pub fn init(mapper: &mut OffsetPageTable<'_>) {
     let mut found = [PciNetInfo::empty(); MAX_PCI_NET_DEVICES];
     let count = pci_scan_network(&mut found);
     if count == 0 {
-        crate::log::log_info("Network: no PCI Class 0x02 controller present");
+        crate::log_info!("Mạng: không có bộ điều khiển PCI lớp 0x02");
         return;
     }
 
@@ -362,7 +395,7 @@ pub fn init(mapper: &mut OffsetPageTable<'_>) {
             item.io_base,
             item.irq
         );
-        info(format_args!(
+        info!(
             "PCI Net {:02x}:{:02x}.{} {:02x}:{:02x} {:04x}:{:04x} irq={}",
             item.dev.bus,
             item.dev.slot,
@@ -372,7 +405,7 @@ pub fn init(mapper: &mut OffsetPageTable<'_>) {
             item.vendor_id,
             item.device_id,
             item.irq
-        ));
+        );
     }
 
     let mut fallback_idx: Option<usize> = None;
@@ -405,7 +438,7 @@ pub fn init(mapper: &mut OffsetPageTable<'_>) {
                         hw,
                         if link_up { "UP" } else { "DOWN" }
                     );
-                    info(format_args!(
+                    info!(
                         "Probe {:02x}:{:02x}.{} {:04x}:{:04x} hw={:08x} link={}",
                         item.dev.bus,
                         item.dev.slot,
@@ -414,7 +447,7 @@ pub fn init(mapper: &mut OffsetPageTable<'_>) {
                         item.device_id,
                         hw,
                         if link_up { "UP" } else { "DOWN" }
-                    ));
+                    );
                 } else {
                     crate::serial_println!(
                         "[NET PROBE] {:02x}:{:02x}.{} {} ({:04x}:{:04x}) link={}",
@@ -426,7 +459,7 @@ pub fn init(mapper: &mut OffsetPageTable<'_>) {
                         item.device_id,
                         if link_up { "UP" } else { "DOWN" }
                     );
-                    info(format_args!(
+                    info!(
                         "Probe {:02x}:{:02x}.{} {} {:04x}:{:04x} link={}",
                         item.dev.bus,
                         item.dev.slot,
@@ -435,7 +468,7 @@ pub fn init(mapper: &mut OffsetPageTable<'_>) {
                         item.vendor_id,
                         item.device_id,
                         if link_up { "UP" } else { "DOWN" }
-                    ));
+                    );
                 }
 
                 if link_up {
@@ -450,16 +483,16 @@ pub fn init(mapper: &mut OffsetPageTable<'_>) {
                 }
             }
             Ok(None) => {
-                warn(format_args!(
+                warn!(
                     "Unsupported Ethernet {:04x}:{:04x} at {:02x}:{:02x}.{}",
                     item.vendor_id,
                     item.device_id,
                     item.dev.bus,
                     item.dev.slot,
                     item.dev.function
-                ));
+                );
             }
-            Err(error) => crate::log::log_error(error),
+            Err(error) => crate::log::log_raw(LogLevel::Error, error),
         }
     }
 
@@ -682,7 +715,7 @@ pub fn renew_dhcp() -> Result<(), &'static str> {
         }
     }
     crate::serial_println!("[NET] DHCP renew requested");
-    crate::log::log_info("Network: DHCP renew requested");
+    crate::log_info!("Mạng: yêu cầu gia hạn DHCP");
     bump_generation();
     Ok(())
 }
@@ -716,7 +749,7 @@ pub fn request_lan_scan() -> Result<(), &'static str> {
         }
     }
     crate::serial_println!("[NET] LAN scan requested");
-    crate::log::log_info("Network: LAN scan requested");
+    crate::log_info!("Mạng: yêu cầu quét LAN");
     bump_generation();
     Ok(())
 }
@@ -751,11 +784,11 @@ fn poll_network(
     if link_up != *last_link_up {
         *last_link_up = link_up;
         changed = true;
-        info(format_args!(
+        info!(
             "{} link {}",
             dev.driver_name(),
             if link_up { "UP" } else { "DOWN" }
-        ));
+        );
         if link_up {
             *ticks = 4; // Gửi ngay DHCP DISCOVER khi vừa cắm dây mạng
         }
@@ -789,10 +822,10 @@ fn poll_network(
                 n
             );
             if *raw_rx_logged == 1 {
-                info(format_args!(
+                info!(
                     "RX #1 len={} type=0x{:04x} from {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
                     n, ethertype, rx[6], rx[7], rx[8], rx[9], rx[10], rx[11]
-                ));
+                );
             }
         }
 
@@ -834,10 +867,10 @@ fn poll_network(
                 *scan_cursor = 0;
                 *discovery_ticks = 30;
                 changed = true;
-                info(format_args!(
+                info!(
                     "Network DHCP bound {}.{}.{}.{}",
                     reply.ip[0], reply.ip[1], reply.ip[2], reply.ip[3]
-                ));
+                );
                 crate::serial_println!(
                     "[NET] DHCP ACK rx={} tx={} lease={}",
                     dev.rx_packets(),
@@ -852,7 +885,7 @@ fn poll_network(
                 IS_BOUND.store(false, Ordering::Relaxed);
                 *offered = None;
                 *ticks = 0;
-                crate::log::log_warn("Network DHCP NAK; restarting discovery");
+                crate::log_warn!("Mạng DHCP NAK; đang quét lại");
             }
         } else if let Some(ip) = active_ip {
             let active_mask = if bound.is_some() { *mask } else { STATIC_FALLBACK_MASK };
@@ -901,14 +934,14 @@ fn poll_network(
                     peers[*peer_count] = (name, peer_ip);
                     *peer_count += 1;
                     changed = true;
-                    info(format_args!(
-                        "LAN computer {} at {}.{}.{}.{}",
+                    info!(
+                        "Máy tính LAN {} tại {}.{}.{}.{}",
                         core::str::from_utf8(&name).unwrap_or("?").trim_end_matches('\0'),
                         peer_ip[0],
                         peer_ip[1],
                         peer_ip[2],
                         peer_ip[3]
-                    ));
+                    );
                 }
                 if wsd {
                     let len = crate::discovery::nbstat_query(
@@ -974,7 +1007,7 @@ fn poll_network(
                 }
                 if *scan_cursor == 254 {
                     changed = true;
-                    info(format_args!("LAN scan complete: {} computers found", *peer_count));
+                    info!("Quét LAN hoàn tất: {} máy tìm được", *peer_count);
                 }
             }
         }
@@ -1058,7 +1091,7 @@ pub fn poll(now: Option<crate::rtc::DateTime>) -> bool {
                 *peer_count = 0;
                 *discovery_ticks = 30;
                 expired_change = true;
-                crate::log::log_warn("Network DHCP lease expired; reacquiring");
+                crate::log_warn!("Mạng DHCP đã hết hạn; đang cấp lại");
             }
         }
     }

@@ -3,6 +3,7 @@
 //! bounded window after the S5 write, so a slow S5 transition on real hardware
 //! is not disturbed; if the firmware refuses, the GUI dialog reports E00x.
 use crate::acpi_power::{self, Controls};
+use crate::log::LogLevel;
 use bootloader_api::BootInfo;
 use spin::Mutex;
 use x86_64::instructions::port::Port;
@@ -145,7 +146,7 @@ pub fn init(boot: &BootInfo) {
             c.reset_port
         );
     } else {
-        crate::log::log_warn("POWER E001: ACPI tables unavailable; shutdown disabled");
+        crate::log_warn!("POWER E001: Bảng ACPI không có sẵn; tắt máy bị tắt");
     }
     *CONTROLS.lock() = config;
 }
@@ -167,9 +168,9 @@ fn wait_ms(millis: usize) {
 
 pub fn execute(action: Action) -> Result<(), &'static str> {
     crate::serial_println!("[POWER] {:?} requested", action);
-    crate::log::log_info(match action {
-        Action::Shutdown => "System shutdown requested",
-        Action::Restart => "System restart requested",
+    crate::log::log_raw(LogLevel::Info, match action {
+        Action::Shutdown => "Yêu cầu tắt hệ thống",
+        Action::Restart => "Yêu cầu khởi động lại hệ thống",
     });
     crate::crash_log::checkpoint(format_args!("POWER {:?}: firmware operation pending", action));
     crate::serial_println!("[POWER] diagnostic saved; reading controls");

@@ -1,7 +1,6 @@
 use core::arch::global_asm;
 use crate::context::{CpuContext, SAVED_USER_RIP, SAVED_USER_RFLAGS, YIELD_REQUESTED, YIELD_TARGET_CTX, write_cr3};
 use crate::gdt::GDT;
-use crate::log::{log_error, log_info};
 use crate::serial_println;
 use crate::scheduler::{add_thread, SCHEDULER};
 use crate::thread::Thread;
@@ -197,7 +196,7 @@ pub extern "C" fn syscall_dispatcher(id: u64, arg1: u64, arg2: u64, arg3: u64) -
         }
         SYS_YIELD => {
             serial_println!("[SYSCALL SYS_YIELD] Thread yêu cầu nhượng CPU.");
-            log_info("SYSCALL: SYS_YIELD");
+            crate::log_info!("GỌI HỆ THỐNG: SYS_YIELD");
 
             // Toan bo luoc trinh trong mot lock de tranh deadlock (schedule_next cung lock SCHEDULER)
             let result = {
@@ -250,7 +249,7 @@ pub extern "C" fn syscall_dispatcher(id: u64, arg1: u64, arg2: u64, arg3: u64) -
             crate::context_self_test::on_exit(arg1);
             serial_println!("[SYSCALL SYS_EXIT] Thread Ring 3 kết thúc với mã thoát: {}", arg1);
             trace::trace_syscall_exit(arg1);
-            log_info("SYSCALL: SYS_EXIT");
+            crate::log_info!("GỌI HỆ THỐNG: SYS_EXIT");
 
             let result = {
                 let mut sched = SCHEDULER.lock();
@@ -298,12 +297,12 @@ pub extern "C" fn syscall_dispatcher(id: u64, arg1: u64, arg2: u64, arg3: u64) -
             let thread = Thread::new(0, "user_thread", entry_point, stack_top, user_cs, user_ss);
             let tid = add_thread(thread);
             serial_println!("[SYSCALL SYS_THREAD_CREATE] Tao thread #{}", tid);
-            log_info("SYSCALL: SYS_THREAD_CREATE");
+            crate::log_info!("GỌI HỆ THỐNG: SYS_THREAD_CREATE");
             tid as u64
         }
         SYS_THREAD_EXIT => {
             serial_println!("[SYSCALL SYS_THREAD_EXIT] Thread hiện tại kết thúc.");
-            log_info("SYSCALL: SYS_THREAD_EXIT");
+            crate::log_info!("GỌI HỆ THỐNG: SYS_THREAD_EXIT");
 
             let result = {
                 let mut sched = SCHEDULER.lock();
@@ -341,7 +340,7 @@ pub extern "C" fn syscall_dispatcher(id: u64, arg1: u64, arg2: u64, arg3: u64) -
         }
         _ => {
             serial_println!("[SYSCALL] Yeu cau System Call khong xac dinh: ID={}", id);
-            log_error("SYSCALL: yeu cau khong xac dinh");
+            crate::log_error!("SYSCALL: yêu cầu không xác định");
             u64::MAX
         }
     };

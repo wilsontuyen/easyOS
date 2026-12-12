@@ -11,7 +11,7 @@ use crate::install_disk::{
     DISPLAY_LABEL_CAP, MAX_ROWS, MIN_FAT32_MIB, SECTORS_PER_MIB, wipe_mbr, wipe_whole_disk,
 };
 use crate::installer_lang::{self, confirm_phrase, ilt, ConfirmKind, InstallLang};
-use crate::log::{log_error, log_info};
+use crate::log::LogLevel;
 use crate::power::Action;
 use crate::ps2::KeyEvent;
 use crate::serial_println;
@@ -132,7 +132,7 @@ pub fn open_singleton() {
         }
         let disk_count = setup.disks.iter().flatten().count();
         serial_println!("[SETUP] opened disks={} language_picked={}", disk_count, LANGUAGE_PICKED.load(Ordering::Relaxed));
-        log_info("Easy OS Setup opened");
+        crate::log_info!("Trình cài đặt Easy OS đã mở");
     }
 }
 
@@ -150,7 +150,7 @@ pub fn set_installer_image(image: Option<&'static [u8]>) {
     match image {
         Some(bytes) => {
             serial_println!("[SETUP] payload ready bytes={}", bytes.len());
-            log_info("Setup payload ESSETUP1 đã sẵn sàng trong ramdisk");
+            crate::log_info!("Setup payload ESSETUP1 đã sẵn sàng trong ramdisk");
         }
         None => {
             serial_println!("[SETUP] no payload (disk boot) - setup hidden");
@@ -952,7 +952,7 @@ impl DiskSetup {
                     target_part,
                     self.plan.count
                 );
-                log_info("Bắt đầu cài Easy OS xuống ổ đĩa");
+                crate::log_info!("Bắt đầu cài Easy OS xuống ổ đĩa");
                 self.backup_plan = None;
                 self.job = Some(job);
                 self.mode = Mode::Installing;
@@ -1109,7 +1109,7 @@ impl DiskSetup {
             self.job = None;
             self.mode = Mode::Browse;
             self.status = ilt("Lỗi: Không truy cập được ổ đĩa đích.");
-            log_error("Setup I/O lost target disk");
+            crate::log_error!("Cài đặt mất I/O ổ đích");
             return true;
         };
         let Some(ref mut job) = self.job else {
@@ -1133,13 +1133,13 @@ impl DiskSetup {
                         target_part,
                         self.plan.count
                     );
-                    log_info("Cài Easy OS và FAT32 hoàn tất");
+                    crate::log_info!("Cài Easy OS và FAT32 hoàn tất");
                 }
                 true
             }
             Err(err) => {
                 serial_println!("[SETUP] install error: {}", err);
-                log_error(err);
+                crate::log::log_raw(LogLevel::Error, err);
                 self.job = None;
                 self.mode = Mode::Browse;
                 self.status = err;
@@ -1163,7 +1163,7 @@ impl DiskSetup {
         let Some(mut disk) = self.current_disk() else {
             self.mode = Mode::Browse;
             self.status = ilt("Lỗi: Không truy cập được ổ đĩa đích.");
-            log_error("Wipe I/O lost target disk");
+            crate::log_error!("Xóa mất I/O ổ đích");
             return true;
         };
         let mut buf = [0u8; 512];

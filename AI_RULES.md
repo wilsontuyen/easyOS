@@ -200,10 +200,16 @@ Easy OS aims to run real 32-bit Windows applications, including applications suc
   1. Thêm vào `languages/vi.json` với khóa = giá trị (tiếng Việt có dấu là khóa ổn định).
   2. Thêm bản dịch tiếng Anh vào `languages/en.json` cùng khóa, giữ đúng chỗ trống định dạng (`{}`, `{:08X}`...) và phím tắt.
   3. Chạy `rtk proxy python tools/generate_languages.py` để sinh lại `kernel/src/language_data.rs`, rồi `--check` để xác nhận.
-- Không được viết message tiếng Việt cứng (hardcoded) bên ngoài `i18n::tr()` / `tr_write!` (gói chính) và `installer_lang::ilt()` / `ilt_write!` (trình cài đặt), nếu không giao diện sẽ "lộ xộn" (hiện tiếng Việt ngay cả khi chọn Anh).
-- Log chẩn đoán kỹ thuật (`serial_println`, `log_info`, `log_error`, crash screen) giữ nguyên tiếng Việt có dấu, không bắt buộc nhét vào gói ngôn ngữ.
 
-### 9.3. Kiểm tra
+### 9.3. Quy tắc CHUNG cho log hệ thống (System Log) — áp dụng toàn diện
+
+- Mọi thông báo ghi vào `log_info`/`log_warn`/`log_error` mà có thể hiển thị trên System Log **phải viết bằng tiếng Việt có dấu** (là key trong gói ngôn ngữ) và **phải được dịch bằng `crate::i18n::tr()` khi hiển thị** trên System Log viewer.
+- Không được hardcode tiếng Việt hoặc tiếng Anh trực tiếp vào `log_info`/`log_warn`/`log_error` mà không đi qua gói ngôn ngữ, nếu không System Log sẽ "lộ xộn" (hiện tiếng Việt khi chọn Anh, hoặc tiếng Anh khi chọn Việt).
+- **Nội dung log được dịch lúc HIỂN THỊ (render), không phải lúc ghi.** Do ring buffer lưu bytes nguyên bản, dòng log đã ghi trước khi đổi ngôn ngữ giữ nguyên ngôn ngữ lúc phát sinh; chỉ dòng log mới sau khi đổi mới hiển thị ngôn ngữ mới. Đây là hành vi thiết kế (log là lịch sử ghi chép), không phải lỗi, không thể "sửa" dòng log cũ trong RAM.
+- Log chẩn đoán kỹ thuật chỉ xuất ra serial (`serial_println`, crash screen) và không hiển thị trên GUI có thể giữ nguyên tiếng Việt, không bắt buộc nhét vào gói ngôn ngữ.
+- Các log động chứa tham số runtime (ví dụ địa chỉ IP, tên máy từ gói mạng) không thể dịch trước được, hiển thị nguyên bản, không bắt buộc vào gói ngôn ngữ.
+
+### 9.4. Kiểm tra
 
 - `python tools/generate_languages.py --check` phải pass trước khi commit.
 - Test đơn vị `tests/i18n.rs` phải pass.

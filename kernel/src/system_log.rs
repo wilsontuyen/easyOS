@@ -23,17 +23,21 @@ pub struct SystemLog {
     offset: usize,
     follow: bool,
     seen_revision: u64,
+    focused: Option<usize>,   // Chi so nut dang focus bang Tab (None = chua focus)
     scroll: crate::scrollbar::ScrollState,
 }
 
+const BTN_COUNT: usize = 4; // Chi trong 4 nut loc: Tat ca / Tin / Bao / Loi
+
 impl SystemLog {
     pub fn new() -> Self {
-        log::log_info("System Log viewer opened");
+        crate::log_info!("Trình xem Nhật ký hệ thống đã mở");
         Self {
             filter: None,
             offset: 0,
             follow: true,
             seen_revision: u64::MAX,
+            focused: None,
             scroll: crate::scrollbar::ScrollState::new(),
         }
     }
@@ -81,6 +85,14 @@ impl SystemLog {
             }
             KeyEvent::Char('f') | KeyEvent::Char('F') => self.follow = !self.follow,
             KeyEvent::Char('r') | KeyEvent::Char('R') => {} // Force a fresh snapshot at render time.
+            KeyEvent::Char('\t') => {
+                let i = match self.focused {
+                    None => 0,
+                    Some(i) => (i + 1) % BTN_COUNT,
+                };
+                self.focused = Some(i);
+                Self::activate_button(self, i, width, height);
+            }
             _ => {}
         }
         false
@@ -89,6 +101,31 @@ impl SystemLog {
     fn set_filter(&mut self, filter: Option<LogLevel>) {
         self.filter = filter;
         self.offset = 0;
+    }
+
+    /// Kich hoat nut dang focus (giong nhan nut bo phim tuong ung).
+    fn activate_button(&mut self, index: usize, width: usize, height: usize) {
+        match index {
+            0 => self.set_filter(None),           // Tất cả [A]
+            1 => self.set_filter(Some(LogLevel::Info)),   // Tin [I]
+            2 => self.set_filter(Some(LogLevel::Warn)),   // Báo [W]
+            3 => self.set_filter(Some(LogLevel::Error)),  // Lỗi [E]
+            4 => {}                                // Làm mới [R] — doc lai trang
+            5 => {                                 // Trước [PgUp]
+                let rows = Self::rows(width, height);
+                self.follow = false;
+                self.offset = self.offset.saturating_sub(rows);
+            }
+            6 => {                                 // Sau [PgDn]
+                let rows = Self::rows(width, height);
+                let mut page = const { log::LogPage::empty() };
+                log::read_page(self.filter, self.offset, rows, self.follow, &mut page);
+                self.follow = false;
+                self.offset = self.offset.saturating_add(rows).min(page.matching.saturating_sub(rows));
+            }
+            7 => self.follow = !self.follow,       // Theo dõi [F]
+            _ => {}
+        }
     }
 
     pub fn handle_up(&mut self) {
@@ -178,13 +215,13 @@ impl SystemLog {
         canvas.draw_text(x + 14, y + 9, crate::i18n::tr("Nhật ký hệ thống - Easy OS"), white, crate::theme::NEUTRAL_700);
         canvas.fill_rect(x + w - 28, y + 5, 22, 22, crate::theme::CRITICAL);
         canvas.draw_text(x + w - 22, y + 8, "X", white, crate::theme::CRITICAL);
-        for (offset, width, label, filter) in [
+        for (i, (offset, width, label, filter)) in [
             (14, 82, crate::i18n::tr("Tất cả [A]"), None), (104, 82, "Tin [I]", Some(LogLevel::Info)),
             (194, 82, crate::i18n::tr("Báo [W]"), Some(LogLevel::Warn)), (284, 92, crate::i18n::tr("Lỗi [E]"), Some(LogLevel::Error)),
-        ] {
-            Self::button(canvas, x + offset, y + 42, width, label, self.filter == filter);
+        ].into_iter().enumerate() {
+            Self::button(canvas, x + offset, y + 42, width, label, self.filter == filter || self.focused == Some(i));
         }
-        Self::button(canvas, x + w - 116, y + 42, 100, crate::i18n::tr("Làm mới[R]"), false);
+        Self::button(canvas, x + w - 116, y + 42, 100, crate::i18n::tr("Làm mới[R]"), self.focused == Some(4));
         let mut summary = Label::new();
         let first = if page.count == 0 { 0 } else { page.start + 1 };
         let _ = crate::tr_write!(summary, "Tin {}  Báo {}  Lỗi {}   Xem {}-{} / {}   Lưu {}/{}",
@@ -223,7 +260,8 @@ impl SystemLog {
             };
             canvas.draw_text(x + 262, row_y, level, color, background);
             let mut message = Label::new();
-            for ch in entry.message().chars() { let _ = write!(message, "{}", if ch.is_control() { ' ' } else { ch }); }
+            // Dich o render time: tr(template) + thay the tham so tu args_buf.
+            let _ = entry.render_into(&mut message);
             let mut remaining = message.text();
             let mut line = 0;
             while !remaining.is_empty() {
@@ -243,10 +281,11 @@ impl SystemLog {
             rows,
             self.scroll.hover,
         );
-        Self::button(canvas, x + 14, y + h - 74, 120, crate::i18n::tr("Trước [PgUp]"), false);
-        Self::button(canvas, x + 144, y + h - 74, 120, "Sau [PgDn]", false);
+        Self::button(canvas, x + 14, y + h - 74, 120, crate::i18n::tr("Trước [PgUp]"), self.focused == Some(5));
+        Self::button(canvas, x + 144, y + h - 74, 120, "Sau [PgDn]", self.focused == Some(6));
         Self::button(canvas, x + w - 174, y + h - 74, 158,
-            if self.follow { crate::i18n::tr("Theo dõi [F]: Bật") } else { crate::i18n::tr("Theo dõi [F]: Tắt") }, self.follow);
+            if self.follow { crate::i18n::tr("Theo dõi [F]: Bật") } else { crate::i18n::tr("Theo dõi [F]: Tắt") },
+            self.follow || self.focused == Some(7));
         let retention = if crate::crash_log::available() {
             crate::i18n::tr("256 sự kiện RAM; có bộ lưu lỗi trên đĩa. Home/End: đầu/cuối. Esc: đóng.")
         } else {

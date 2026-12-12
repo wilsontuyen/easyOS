@@ -11,6 +11,7 @@
 use crate::{
     ahci::DiskSource as Disk,
     block::BlockDevice,
+    log::LogLevel,
     vfs::{FileSystem, Inode, Name, Result, Stat},
 };
 #[cfg(not(test))]
@@ -426,7 +427,7 @@ impl Core {
                 group, self.gdt_block, byte_off, at, vol_end, self.part_lba, self.part_sectors, self.block_size, self.desc_size, self.group_count
             ));
             let msg = core::str::from_utf8(&buf.0[..buf.1]).unwrap_or("[EXT]");
-            crate::log::log_warn(msg);
+            crate::log::log_raw(LogLevel::Warn, msg);
             crate::serial_println!(
                 "[EXT] group_desc: group={} gdt_block={} byte_off={} at={} vol_end={} part_lba={} part_sectors={} bs={} desc_sz={} groups={}",
                 group, self.gdt_block, byte_off, at, vol_end, self.part_lba, self.part_sectors, self.block_size, self.desc_size, self.group_count
@@ -505,7 +506,7 @@ impl Core {
                 ino, group, table, lba, vol_end, self.part_lba, self.part_sectors, self.block_size, self.desc_size, self.group_count
             ));
             let msg = core::str::from_utf8(&buf.0[..buf.1]).unwrap_or("[EXT]");
-            crate::log::log_warn(msg);
+            crate::log::log_raw(LogLevel::Warn, msg);
             crate::serial_println!(
                 "[EXT] inode={} group={} table_block={} lba={} vol_end={} part_lba={} part_sectors={} bs={} desc_sz={} groups={}",
                 ino, group, table, lba, vol_end, self.part_lba, self.part_sectors, self.block_size, self.desc_size, self.group_count

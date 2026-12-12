@@ -78,7 +78,6 @@ use bootloader_api::{entry_point, BootInfo, BootloaderConfig};
 use x86_64::structures::paging::{FrameAllocator, Mapper, OffsetPageTable};
 use x86_64::{VirtAddr};
 use crate::context::CpuContext;
-use crate::log::{log_error, log_info};
 
 use crate::canvas::{GuiCanvas, BACK_BUFFER, CURSOR_H, CURSOR_W};
 use crate::vfs::{Vfs, NodeId};
@@ -150,17 +149,17 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
 
     serial::init();
     serial_println!("[OK] Khởi động Kernel x86_64 MyRustOS...");
-    log_info("Kernel x86_64 MyRustOS bắt đầu khởi động");
+    crate::log_info!("Kernel x86_64 MyRustOS bắt đầu khởi động");
 
     // 1. Khởi tạo GDT & TSS (Ring 0 & Ring 3 segments, Double Fault IST)
     gdt::init();
     serial_println!("[DEBUG] GDT init xong");
-    log_info("GDT & TSS đã khởi tạo");
+    crate::log_info!("GDT & TSS đã khởi tạo");
 
     // 1b. Khởi tạo PIC + PIT timer (trước khi load IDT)
     timer::init();
     serial_println!("[DEBUG] Timer init xong");
-    log_info("PIC + PIT timer đã khởi tạo (100 Hz)");
+    crate::log_info!("PIC + PIT timer đã khởi tạo (100 Hz)");
 
     // 2. Khởi tạo IDT và đăng ký Exception Handlers (#BP, #DF, #GP, #PF) + int 0x80
     interrupts::init();
@@ -171,18 +170,18 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     // Timer IRQ handler (IDT 0x20) da duoc dang ky trong interrupts::configure_idt()
     // truoc khi IDT duoc load bo CPU, nen khong can goi them set_handler() o day.
     serial_println!("[DEBUG] IDT init xong (bộ ngoại lệ + int 0x80 + timer IRQ 0x20)");
-    log_info("IDT đã khởi tạo (exception + int 0x80 + timer IRQ 0x20)");
+    crate::log_info!("IDT đã khởi tạo (exception + int 0x80 + timer IRQ 0x20)");
 
     // 3. Thiết lập MSR cho cơ chế System Call (IA32_LSTAR, STAR, FMASK, EFER)
     syscall::init();
     serial_println!("[DEBUG] Syscall init xong");
-    log_info("MSR System Call (IA32_EFER/STAR/LSTAR/FMASK) đã thiết lập");
+    crate::log_info!("MSR System Call (IA32_EFER/STAR/LSTAR/FMASK) đã thiết lập");
 
     // 4. Khởi tạo hệ thống bộ nhớ ảo, bảng phân trang 4 cấp, ánh xạ Higher-Half và Frame Allocator
     let phys_mem_offset = boot_info.physical_memory_offset.into_option();
     let mut mapper = memory::init(&boot_info.memory_regions, phys_mem_offset);
     serial_println!("[DEBUG] Memory init xong");
-    log_info("Hệ thống bộ nhớ ảo + Frame Allocator đã khởi tạo");
+    crate::log_info!("Hệ thống bộ nhớ ảo + Frame Allocator đã khởi tạo");
     display::init(boot_info, &mut mapper);
 
     // Hiển thị logo Easy OS khi boot
@@ -294,7 +293,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
             code_len,
             crate::process::USER_CODE_VIRT_ADDR
         );
-        log_info("Đã copy mã user_sample_code vào bộ nhớ user");
+        crate::log_info!("Đã copy mã user_sample_code vào bộ nhớ user");
 
         let user_cs = (gdt::GDT.1.user_code.0 | 3) as u64;
         let user_ss = (gdt::GDT.1.user_data.0 | 3) as u64;
@@ -311,7 +310,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
             user_ss,
         ).with_runs_left(2);
         scheduler::add_thread(thread0);
-        log_info("Tạo thread 0 'user_sample_thread' vào scheduler");
+        crate::log_info!("Tạo thread 0 'user_sample_thread' vào scheduler");
 
         // --- Tao thread 1 de kiem tra round-robin preemptive scheduling ---
         let code_frame_1 = {
@@ -359,7 +358,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
             user_ss,
         ).with_runs_left(2);
         scheduler::add_thread(thread1);
-        log_info("Tạo thread 1 'user_sample_thread_1' vào scheduler");
+        crate::log_info!("Tạo thread 1 'user_sample_thread_1' vào scheduler");
 
         display::advance_boot_loading_step();
 
@@ -411,7 +410,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
                     pe_pml4.start_address().as_u64(),
                 ).with_runs_left(1);
                 scheduler::add_thread(thread2);
-                log_info("Tạo thread 2 'pe_test_thread' (PE EntryPoint, CR3 riêng) vào scheduler");
+                crate::log_info!("Tạo thread 2 'pe_test_thread' (PE EntryPoint, CR3 riêng) vào scheduler");
                 serial_println!("[PE TEST] Thread 2 sẵn sàng chạy PE .EXE qua scheduler");
             }
             Err(e) => {
@@ -445,17 +444,17 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
             // va lay luong ngay khoi dau -> he thong khoi dong khong dinh du.
             unsafe { x86_64::instructions::interrupts::enable(); }
             serial_println!("[DEBUG] CPU interrupts enabled (STI)");
-            log_info("CPU ngắt được bật (STI), timer có thể ngắt tiến trình");
+            crate::log_info!("CPU ngắt được bật (STI), timer có thể ngắt tiến trình");
 
             serial_println!("[THREAD] Bắt đầu chạy thread 0 qua switch_to_user...");
-            log_info("Bắt đầu chuyển ngang đến thread 0 (switch_to_user)");
+            crate::log_info!("Bắt đầu chuyển ngang đến thread 0 (switch_to_user)");
             // switch_to_user la noreturn, se khong quay lai day neu thanh cong
             unsafe {
                 context::switch_to_user(ctx_ptr);
             }
         } else {
             serial_println!("[THREAD LỖI] Không thể lấy context thread 0");
-            log_error("Không thể lấy context thread 0 để switch_to_user");
+            crate::log_error!("Không thể lấy context thread 0 để switch_to_user");
         }
 
         // Có thể kích hoạt khi cần kiểm thử Page Fault chẩn đoán từ Ring 3:
