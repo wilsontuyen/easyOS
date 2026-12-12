@@ -47,7 +47,6 @@ pub struct Button<'a> {
     pub label: &'a str,
     pub kind: ButtonKind,
     pub state: ButtonState,
-    pressed: bool,
 }
 
 impl<'a> Button<'a> {
@@ -57,7 +56,6 @@ impl<'a> Button<'a> {
             label,
             kind,
             state: ButtonState::Normal,
-            pressed: false,
         }
     }
 
@@ -71,22 +69,32 @@ impl<'a> Button<'a> {
     }
 
     /// Xử lý sự kiện chuột. Trả về Some(ButtonEvent) khi nút được kích hoạt
-    /// (nhấn trong vùng nút). Trạng thái `Pressed` bật ngay sau đó và tắt khi
-    /// nhận `MouseLeftUp`.
+    /// (nhấn trong vùng nút). Cập nhật `state` sang Hover/Pressed để render
+    /// hiển thị hiệu ứng tương ứng.
     pub fn on_event(&mut self, event: InputEvent, rect: Rect) -> Option<ButtonEvent> {
         if matches!(self.state, ButtonState::Disabled) {
             return None;
         }
         match event {
+            InputEvent::MouseMove(mx, my) => {
+                if rect.contains(mx, my) {
+                    self.state = ButtonState::Hover;
+                } else {
+                    self.state = ButtonState::Normal;
+                }
+                None
+            }
             InputEvent::MouseLeftClick(mx, my) => {
                 if rect.contains(mx, my) {
-                    self.pressed = true;
+                    self.state = ButtonState::Pressed;
                     return Some(ButtonEvent { id: self.id });
                 }
                 None
             }
             InputEvent::MouseLeftUp(_, _) => {
-                self.pressed = false;
+                if self.state == ButtonState::Pressed {
+                    self.state = ButtonState::Normal;
+                }
                 None
             }
             _ => None,

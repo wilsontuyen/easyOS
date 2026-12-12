@@ -1,5 +1,9 @@
-//! Ô chọn (Checkbox) và công tрук (ToggleSwitch) dùng chung cho các app.
+//! Ô chọn (Checkbox) và công tắc (ToggleSwitch) dùng chung cho các app.
 //! Không cấp phát heap.
+//!
+//! Mỗi điều khiển có cờ `focused`: phím Enter/Space chỉ tác dụng khi
+//! `focused == true` (đặt bằng `set_focus` từ app khi click vào rect),
+//! tránh việc nhiều checkbox cùng màn hình bật/tắt đồng loạt.
 
 #![allow(dead_code)]
 
@@ -21,11 +25,13 @@ pub struct Checkbox {
     pub id: u32,
     pub label: &'static str,
     pub checked: bool,
+    /// Chỉ phím Enter/Space khi `focused` mới bật/tắt.
+    pub focused: bool,
 }
 
 impl Checkbox {
     pub const fn new(id: u32, label: &'static str) -> Self {
-        Self { id, label, checked: false }
+        Self { id, label, checked: false, focused: false }
     }
 
     pub const fn with_state(mut self, checked: bool) -> Self {
@@ -33,16 +39,23 @@ impl Checkbox {
         self
     }
 
+    /// Bật/tắt focus bằng phím (app gọi khi điều hướng bàn phím).
+    pub fn set_focus(&mut self, focused: bool) {
+        self.focused = focused;
+    }
+
     pub fn on_event(&mut self, event: InputEvent, rect: Rect) -> Option<ToggleEvent> {
         match event {
             InputEvent::MouseLeftClick(mx, my) => {
                 if rect.contains(mx, my) {
+                    self.focused = true;
                     self.checked = !self.checked;
                     return Some(ToggleEvent { id: self.id, checked: self.checked });
                 }
+                self.focused = false;
                 None
             }
-            InputEvent::Key(KeyEvent::Enter | KeyEvent::Char(' ')) => {
+            InputEvent::Key(KeyEvent::Enter | KeyEvent::Char(' ')) if self.focused => {
                 self.checked = !self.checked;
                 return Some(ToggleEvent { id: self.id, checked: self.checked });
             }
@@ -57,35 +70,42 @@ impl Checkbox {
         let checked = self.checked;
 
         canvas.fill_rect(box_x, box_y, size, size, theme::NEUTRAL_100);
-        canvas.draw_border(box_x, box_y, size, size, theme::CONTROL_STROKE);
+        let stroke = if self.focused { theme::ACCENT } else { theme::CONTROL_STROKE };
+        canvas.draw_border(box_x, box_y, size, size, stroke);
         if checked {
             canvas.fill_rect(box_x + 4, box_y + 4, size.saturating_sub(8), size.saturating_sub(8), theme::ACCENT);
             canvas.fill_rect(box_x + 7, box_y + 7, size.saturating_sub(14), size.saturating_sub(14), theme::WHITE);
         }
 
+        // Nhãn được clip theo chiều rộng còn lại của rect (không tràn viền).
         let label = crate::i18n::tr(self.label);
-        let tw = GuiCanvas::text_width(label);
-        canvas.draw_text(
-            box_x.saturating_add(size).saturating_add(8),
-            rect.y.saturating_add(rect.h.saturating_sub(text::FONT_HEIGHT) / 2),
-            label,
-            theme::NEUTRAL_900,
-            theme::NEUTRAL_100,
-        );
-        let _ = tw;
+        let label_x = box_x.saturating_add(size).saturating_add(8);
+        let avail_w = rect.w.saturating_sub(size.saturating_add(8));
+        if avail_w > 0 {
+            canvas.draw_text_clipped(
+                label_x,
+                rect.y.saturating_add(rect.h.saturating_sub(text::FONT_HEIGHT) / 2),
+                label,
+                theme::NEUTRAL_900,
+                theme::NEUTRAL_100,
+                avail_w,
+            );
+        }
     }
 }
 
-/// Công tрук (toggle switch) trượt.
+/// Công tắc (toggle switch) trượt.
 pub struct ToggleSwitch {
     pub id: u32,
     pub label: &'static str,
     pub checked: bool,
+    /// Chỉ phím Enter/Space khi `focused` mới bật/tắt.
+    pub focused: bool,
 }
 
 impl ToggleSwitch {
     pub const fn new(id: u32, label: &'static str) -> Self {
-        Self { id, label, checked: false }
+        Self { id, label, checked: false, focused: false }
     }
 
     pub const fn with_state(mut self, checked: bool) -> Self {
@@ -93,16 +113,23 @@ impl ToggleSwitch {
         self
     }
 
+    /// Bật/tắt focus bằng phím (app gọi khi điều hướng bàn phím).
+    pub fn set_focus(&mut self, focused: bool) {
+        self.focused = focused;
+    }
+
     pub fn on_event(&mut self, event: InputEvent, rect: Rect) -> Option<ToggleEvent> {
         match event {
             InputEvent::MouseLeftClick(mx, my) => {
                 if rect.contains(mx, my) {
+                    self.focused = true;
                     self.checked = !self.checked;
                     return Some(ToggleEvent { id: self.id, checked: self.checked });
                 }
+                self.focused = false;
                 None
             }
-            InputEvent::Key(KeyEvent::Enter | KeyEvent::Char(' ')) => {
+            InputEvent::Key(KeyEvent::Enter | KeyEvent::Char(' ')) if self.focused => {
                 self.checked = !self.checked;
                 return Some(ToggleEvent { id: self.id, checked: self.checked });
             }
@@ -119,7 +146,8 @@ impl ToggleSwitch {
 
         let track_bg = if checked { theme::ACCENT } else { theme::NEUTRAL_300 };
         canvas.fill_rect(track_x, track_y, track_w, track_h, track_bg);
-        canvas.draw_border(track_x, track_y, track_w, track_h, theme::NEUTRAL_600);
+        let stroke = if self.focused { theme::ACCENT } else { theme::NEUTRAL_600 };
+        canvas.draw_border(track_x, track_y, track_w, track_h, stroke);
 
         let knob_size = 16;
         let knob_x = if checked {
@@ -131,13 +159,19 @@ impl ToggleSwitch {
         canvas.fill_rect(knob_x, knob_y, knob_size, knob_size, theme::WHITE);
         canvas.draw_border(knob_x, knob_y, knob_size, knob_size, theme::NEUTRAL_600);
 
+        // Nhãn được clip theo chiều rộng còn lại của rect.
         let label = crate::i18n::tr(self.label);
-        canvas.draw_text(
-            track_x.saturating_add(track_w).saturating_add(10),
-            rect.y.saturating_add(rect.h.saturating_sub(text::FONT_HEIGHT) / 2),
-            label,
-            theme::NEUTRAL_900,
-            theme::NEUTRAL_100,
-        );
+        let label_x = track_x.saturating_add(track_w).saturating_add(10);
+        let avail_w = rect.w.saturating_sub(track_w.saturating_add(10));
+        if avail_w > 0 {
+            canvas.draw_text_clipped(
+                label_x,
+                rect.y.saturating_add(rect.h.saturating_sub(text::FONT_HEIGHT) / 2),
+                label,
+                theme::NEUTRAL_900,
+                theme::NEUTRAL_100,
+                avail_w,
+            );
+        }
     }
 }

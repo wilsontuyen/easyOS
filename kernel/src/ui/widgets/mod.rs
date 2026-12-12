@@ -12,6 +12,6 @@ pub mod dropdown;
 
 pub use button::{Button, ButtonEvent, ButtonKind, ButtonState};
 pub use list_view::{ListView, ListViewEvent, NavDir};
-pub use text_input::TextInput;
+pub use text_input::{TextInput, TextInputEvent};
 pub use checkbox::{Checkbox, ToggleSwitch, ToggleEvent};
 pub use dropdown::{Dropdown, DropdownEvent};

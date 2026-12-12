@@ -13,7 +13,7 @@ use crate::ui::geom::Rect;
 
 const CAP: usize = 160;
 const W: usize = 420;
-const H: usize = 160;
+const H: usize = 200;
 const PAD: usize = 24;
 const BTN_H: usize = 32;
 const RADIUS: usize = theme::RADIUS_CONTROL;
@@ -180,7 +180,7 @@ impl ProgressDialog {
             rect.x + rect.w.saturating_sub(PAD).saturating_sub(tw),
             bar_y.saturating_sub(24),
             pct,
-            theme::NEUTRAL_700,
+            theme::DLG_TEXT,
             theme::DLG_SURFACE,
         );
 

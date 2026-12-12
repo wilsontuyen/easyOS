@@ -488,17 +488,10 @@ impl Dialog {
                 lines.push("");
             }
 
-            // Đo rộng cần thiết cho nội dung, tiêu đề, dòng gợi ý và dòng trợ
-            // giúp (tránh chữ dài vẽ đè lên nút bấm / gợi ý khi màn hình hẹp).
+            // Đo rộng cần thiết cho nội dung và tiêu đề (tránh chữ dài vẽ đè
+            // lên nút bấm khi màn hình hẹp). Gợi ý footer đã được render tự
+            // guard (không vẽ khi đè nút), nên không cần đo vào chiều rộng.
             let mut text_needed = GuiCanvas::text_width(self.title_text());
-            text_needed = text_needed.max(GuiCanvas::text_width(
-                i18n::tr("Trái/Phải hoặc Tab: chọn   Enter: xác nhận   Esc: hủy"),
-            ));
-            if self.help_shown {
-                text_needed = text_needed.max(GuiCanvas::text_width(
-                    i18n::tr("?: Trợ giúp   •   Enter: xác nhận   •   Esc hoặc X: hủy"),
-                ));
-            }
             for i in 0..lines.count {
                 text_needed = text_needed.max(GuiCanvas::text_width(lines.items[i]));
             }

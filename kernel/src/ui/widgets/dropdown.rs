@@ -37,23 +37,27 @@ pub struct Dropdown<'a> {
     pub hover: Option<usize>,
     /// Cuộn trong danh sách (chỉ số mục đầu tiên hiển thị).
     pub scroll_start: usize,
+    /// Giá trị `selected` trước khi bắt đầu chỉnh sửa (để Esc hoàn tác).
+    pre_edit: usize,
 }
 
 impl<'a> Dropdown<'a> {
     pub fn new(id: u32, label: &'a str, items: [&'a str; MAX_ITEMS], item_count: usize, selected: usize) -> Self {
+        let item_count = item_count.min(MAX_ITEMS);
         Self {
             id,
             label,
             items,
-            item_count: item_count.min(MAX_ITEMS),
-            selected: selected.min(if item_count > 0 { item_count - 1 } else { 0 }),
+            item_count,
+            selected: if item_count > 0 { selected.min(item_count - 1) } else { 0 },
             open: false,
             hover: None,
             scroll_start: 0,
+            pre_edit: 0,
         }
     }
 
-    /// Nhãn của mục đang chọn.
+    /// Nhãn của mục đang chọn (đã dịch i18n khi đóng).
     pub fn selected_text(&self) -> &'a str {
         if self.item_count == 0 {
             ""
@@ -62,7 +66,9 @@ impl<'a> Dropdown<'a> {
         }
     }
 
-    /// Xử lý sự kiện. Trả `Some(DropdownEvent)` khi người dùng chọn mục mới.
+    /// Xử lý sự kiện. Trả `Some(DropdownEvent)` khi trạng thái thay đổi
+    /// (mở/đóng/hover/chọn) để caller biết vẽ lại; `selected` trong event
+    /// là chỉ số mục hiện tại (thay đổi thực sự thì gọi mới xử lý).
     pub fn on_event(&mut self, event: InputEvent, rect: Rect) -> Option<DropdownEvent> {
         if !self.open {
             // Đóng: click vào vùng bấm mở danh sách.
@@ -70,7 +76,9 @@ impl<'a> Dropdown<'a> {
                 InputEvent::MouseLeftClick(mx, my) => {
                     if rect.contains(mx, my) {
                         self.open = true;
+                        self.pre_edit = self.selected;
                         self.hover = Some(self.selected);
+                        return Some(DropdownEvent { id: self.id, selected: self.selected });
                     }
                     None
                 }
@@ -99,31 +107,42 @@ impl<'a> Dropdown<'a> {
                     self.open = false;
                     self.hover = None;
                     self.scroll_start = 0;
-                    None
+                    return Some(DropdownEvent { id: self.id, selected: self.selected });
                 }
                 InputEvent::MouseMove(mx, my) => {
                     let list_y = rect.y.saturating_add(DROPDOWN_H);
                     let list_h = ITEM_H.saturating_mul(VISIBLE_ITEMS);
+                    let mut changed = false;
                     if mx >= rect.x && mx < rect.x.saturating_add(rect.w)
                         && my >= list_y && my < list_y.saturating_add(list_h)
                     {
                         let row = (my.saturating_sub(list_y)) / ITEM_H;
                         let index = self.scroll_start.saturating_add(row);
                         if index < self.item_count {
-                            self.hover = Some(index);
-                        } else {
+                            if self.hover != Some(index) {
+                                self.hover = Some(index);
+                                changed = true;
+                            }
+                        } else if self.hover.is_some() {
                             self.hover = None;
+                            changed = true;
                         }
-                    } else {
+                    } else if self.hover.is_some() {
                         self.hover = None;
+                        changed = true;
+                    }
+                    if changed {
+                        return Some(DropdownEvent { id: self.id, selected: self.selected });
                     }
                     None
                 }
                 InputEvent::Key(KeyEvent::Esc) => {
+                    // Hoàn tác giá trị trước khi mở danh sách.
+                    self.selected = self.pre_edit;
                     self.open = false;
                     self.hover = None;
                     self.scroll_start = 0;
-                    None
+                    return Some(DropdownEvent { id: self.id, selected: self.selected });
                 }
                 InputEvent::Key(KeyEvent::Up) => {
                     if self.selected > 0 {
@@ -131,7 +150,7 @@ impl<'a> Dropdown<'a> {
                     }
                     self.hover = Some(self.selected);
                     self.ensure_visible();
-                    None
+                    return Some(DropdownEvent { id: self.id, selected: self.selected });
                 }
                 InputEvent::Key(KeyEvent::Down) => {
                     if self.selected + 1 < self.item_count {
@@ -139,13 +158,13 @@ impl<'a> Dropdown<'a> {
                     }
                     self.hover = Some(self.selected);
                     self.ensure_visible();
-                    None
+                    return Some(DropdownEvent { id: self.id, selected: self.selected });
                 }
                 InputEvent::Key(KeyEvent::Enter) => {
                     self.open = false;
                     self.hover = None;
                     self.scroll_start = 0;
-                    Some(DropdownEvent { id: self.id, selected: self.selected })
+                    return Some(DropdownEvent { id: self.id, selected: self.selected });
                 }
                 _ => None,
             }
@@ -167,32 +186,35 @@ impl<'a> Dropdown<'a> {
         let selected_text = if self.item_count == 0 {
             crate::i18n::tr("(trống)")
         } else {
-            self.items[self.selected]
+            crate::i18n::tr(self.items[self.selected])
         };
 
         canvas.fill_rect(rect.x, rect.y, rect.w, DROPDOWN_H, theme::NEUTRAL_100);
         canvas.draw_border(rect.x, rect.y, rect.w, DROPDOWN_H, theme::CONTROL_STROKE);
 
-        // Nhãn (nếu có).
+        // Nhãn (nếu có), đã dịch i18n.
         if !self.label.is_empty() {
+            let label = crate::i18n::tr(self.label);
             canvas.draw_text(
                 rect.x.saturating_add(6),
                 rect.y.saturating_add(DROPDOWN_H.saturating_sub(text::FONT_HEIGHT) / 2),
-                self.label,
+                label,
                 theme::NEUTRAL_700,
                 theme::NEUTRAL_100,
             );
         }
 
-        // Giá trị đang chọn.
-        let value_x = if self.label.is_empty() { rect.x.saturating_add(6) } else { rect.x.saturating_add(120) };
+        // Giá trị đang chọn: clip theo không gian còn lại (trừ nhãn + mũi tên).
+        let label_w = if self.label.is_empty() { 0 } else { 120 };
+        let value_x = rect.x.saturating_add(6).saturating_add(label_w);
+        let clip_w = rect.w.saturating_add(6).saturating_sub(label_w).saturating_sub(30);
         canvas.draw_text_clipped(
             value_x,
             rect.y.saturating_add(DROPDOWN_H.saturating_sub(text::FONT_HEIGHT) / 2),
             selected_text,
             theme::NEUTRAL_900,
             theme::NEUTRAL_100,
-            rect.w.saturating_sub(30),
+            clip_w,
         );
 
         // Mũi tên mở/đóng góc phải.

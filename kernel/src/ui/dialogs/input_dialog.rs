@@ -62,42 +62,33 @@ impl<const N: usize> FixedStr<N> {
         true
     }
 
-    /// Xóa ký tự trước con trỏ (Backspace).
+    /// Xóa ký tự trước con trỏ (Backspace). Dùng `text::previous` để lùi về
+    /// ranh giới UTF-8 trước con trỏ (xử lý đúng dấu tổ hợp tiếng Việt).
     fn backspace(&mut self, cursor: &mut usize) {
         if *cursor == 0 || self.len == 0 {
             return;
         }
-        let text = core::str::from_utf8(&self.bytes[..self.len]).unwrap_or("");
-        // Tìm ranh giới ký tự gần nhất trước con trỏ.
-        let mut cut = *cursor;
-        while cut > 0 && !text.is_char_boundary(cut) {
-            cut -= 1;
+        let cut = text::previous(&self.bytes[..self.len], *cursor);
+        if cut < *cursor {
+            let drop = *cursor - cut;
+            self.bytes.copy_within(*cursor..self.len, cut);
+            self.len -= drop;
+            *cursor = cut;
         }
-        if cut == *cursor {
-            return;
-        }
-        let drop = *cursor - cut;
-        self.bytes.copy_within(*cursor..self.len, cut);
-        self.len -= drop;
-        *cursor = cut;
     }
 
-    /// Xóa ký tự tại con trỏ (Delete).
+    /// Xóa ký tự tại con trỏ (Delete). Dùng `text::next` để tiến đến ranh
+    /// giới UTF-8 sau con trỏ.
     fn delete(&mut self, cursor: &mut usize) {
         if *cursor >= self.len || self.len == 0 {
             return;
         }
-        let text = core::str::from_utf8(&self.bytes[..self.len]).unwrap_or("");
-        let mut cut = *cursor;
-        while cut < self.len && !text.is_char_boundary(cut) {
-            cut += 1;
+        let cut = text::next(&self.bytes[..self.len], *cursor);
+        if cut > *cursor {
+            let drop = cut - *cursor;
+            self.bytes.copy_within(cut..self.len, *cursor);
+            self.len -= drop;
         }
-        if cut == *cursor {
-            return;
-        }
-        let drop = cut - *cursor;
-        self.bytes.copy_within(cut..self.len, *cursor);
-        self.len -= drop;
     }
 }
 
@@ -160,12 +151,10 @@ impl InputDialog {
         self.buf.text()
     }
 
-    /// Sao chép văn bản nhập vào `out`, trả về số byte đã sao chép.
+    /// Sao chép văn bản nhập vào `out`, trả về số byte đã sao chép. Cắt đúng
+    /// ranh giới UTF-8 và không ghi vượt quá `out`.
     pub fn copy_text(&self, out: &mut [u8]) -> usize {
-        let t = self.buf.text();
-        let n = t.as_bytes().len().min(out.len());
-        out[..n].copy_from_slice(t.as_bytes());
-        n
+        text::copy(self.buf.text(), out)
     }
 
     /// Khung cửa sổ trên màn hình kích thước `screen_w`/`screen_h`.
@@ -194,22 +183,14 @@ impl InputDialog {
                 return true;
             }
             InputEvent::Key(KeyEvent::Left) => {
-                let text = self.buf.text();
-                let mut cut = self.cursor;
-                while cut > 0 && !text.is_char_boundary(cut) {
-                    cut -= 1;
-                }
+                let cut = text::previous(&self.buf.bytes[..self.buf.len], self.cursor);
                 if cut < self.cursor {
                     self.cursor = cut;
                 }
                 return true;
             }
             InputEvent::Key(KeyEvent::Right) => {
-                let text = self.buf.text();
-                let mut cut = self.cursor;
-                while cut < self.buf.len && !text.is_char_boundary(cut) {
-                    cut += 1;
-                }
+                let cut = text::next(&self.buf.bytes[..self.buf.len], self.cursor);
                 if cut > self.cursor {
                     self.cursor = cut;
                 }
@@ -239,7 +220,6 @@ impl InputDialog {
                 self.selected = 1 - self.selected;
                 return true;
             }
-            InputEvent::Key(KeyEvent::Left | KeyEvent::Right) => return true,
             InputEvent::Key(KeyEvent::Char(' ')) => {
                 if self.selected == 0 {
                     self.confirmed = true;
@@ -252,12 +232,30 @@ impl InputDialog {
             }
             InputEvent::MouseLeftClick(mx, my) => {
                 let rect = Self::layout(self, screen_w, screen_h);
-                if rect.contains(mx, my) {
+                // Click bên ngoài toàn bộ hộp thoại → hủy.
+                if !rect.contains(mx, my) {
+                    self.open = false;
+                    self.cancelled = true;
                     return true;
                 }
-                // Click bên ngoài hộp thoại → hủy.
-                self.open = false;
-                self.cancelled = true;
+                // Hit-test hai nút OK / Hủy ở đáy hộp thoại.
+                let btn_w = BTN_MIN_W;
+                let total_w = btn_w * 2 + BTN_GAP;
+                let start_x = rect.x + rect.w.saturating_sub(PAD).saturating_sub(total_w);
+                let btn_y = rect.y + rect.h.saturating_sub(PAD).saturating_sub(BTN_H);
+                let ok_rect = Rect::new(start_x, btn_y, btn_w, BTN_H);
+                let cancel_rect =
+                    Rect::new(start_x + btn_w + BTN_GAP, btn_y, btn_w, BTN_H);
+                if ok_rect.contains(mx, my) {
+                    self.confirmed = true;
+                    self.open = false;
+                    return true;
+                }
+                if cancel_rect.contains(mx, my) {
+                    self.cancelled = true;
+                    self.open = false;
+                    return true;
+                }
                 return true;
             }
             _ => {}
@@ -289,8 +287,8 @@ impl InputDialog {
         canvas.draw_border(x + PAD, box_y, box_w, box_h, theme::CONTROL_STROKE);
         let text = self.buf.text();
         canvas.draw_text(x + PAD + 8, box_y + 7, text, theme::NEUTRAL_900, theme::NEUTRAL_100);
-        // Con trỏ nháy.
-        let cursor_x = x + PAD + 8 + GuiCanvas::text_width(&text[..self.cursor_chars()]);
+        // Con trỏ nháy: self.cursor là byte offset luôn nằm đúng ranh giới UTF-8.
+        let cursor_x = x + PAD + 8 + GuiCanvas::text_width(&text[..self.cursor]);
         if cursor_x < x + PAD + box_w - 4 {
             canvas.fill_rect(cursor_x, box_y + 6, 1, 18, theme::ACCENT);
         }
@@ -318,10 +316,6 @@ impl InputDialog {
         }
     }
 
-    /// Số ký tự (char) từ đầu đến con trỏ, dùng để tính vị trí vẽ con trỏ.
-    fn cursor_chars(&self) -> usize {
-        self.buf.text()[..self.cursor].chars().count()
-    }
 }
 
 impl Default for InputDialog {

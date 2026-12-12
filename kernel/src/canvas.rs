@@ -615,8 +615,10 @@ impl GuiCanvas {
             crate::theme::DLG_HIGHLIGHT,
         );
 
-        // 6. Tiêu đề đặt trực tiếp trên thân (không kẻ khung header nặng nề).
-        self.draw_text_blend(x + 24, y + 18, title, crate::theme::WHITE);
+        // 6. Tiêu đề đặt trực tiếp trên thân (không kẻ khung header nặng nề),
+        // clip để không đè nút × góc phải.
+        let title_w = w.saturating_sub(24).saturating_sub(40).saturating_sub(16);
+        self.draw_text_clipped(x + 24, y + 18, title, crate::theme::WHITE, crate::theme::DLG_SURFACE, title_w);
 
         // 7. Nút đóng × mảnh ở góc trên phải (hover sáng đỏ kiểu Win11).
         let cx = x + w.saturating_sub(40);

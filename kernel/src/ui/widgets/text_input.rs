@@ -50,41 +50,33 @@ impl<const N: usize> FixedStr<N> {
         true
     }
 
-    /// Xóa ký tự trước con trỏ (Backspace).
+    /// Xóa ký tự trước con trỏ (Backspace). Dùng `text::previous` để lùi về
+    /// ranh giới UTF-8 trước con trỏ.
     fn backspace(&mut self, cursor: &mut usize) {
         if *cursor == 0 || self.len == 0 {
             return;
         }
-        let text = core::str::from_utf8(&self.bytes[..self.len]).unwrap_or("");
-        let mut cut = *cursor;
-        while cut > 0 && !text.is_char_boundary(cut) {
-            cut -= 1;
+        let cut = text::previous(&self.bytes[..self.len], *cursor);
+        if cut < *cursor {
+            let drop = *cursor - cut;
+            self.bytes.copy_within(*cursor..self.len, cut);
+            self.len -= drop;
+            *cursor = cut;
         }
-        if cut == *cursor {
-            return;
-        }
-        let drop = *cursor - cut;
-        self.bytes.copy_within(*cursor..self.len, cut);
-        self.len -= drop;
-        *cursor = cut;
     }
 
-    /// Xóa ký tự tại con trỏ (Delete).
+    /// Xóa ký tự tại con trỏ (Delete). Dùng `text::next` để tiến đến ranh
+    /// giới UTF-8 sau con trỏ.
     fn delete(&mut self, cursor: &mut usize) {
         if *cursor >= self.len || self.len == 0 {
             return;
         }
-        let text = core::str::from_utf8(&self.bytes[..self.len]).unwrap_or("");
-        let mut cut = *cursor;
-        while cut < self.len && !text.is_char_boundary(cut) {
-            cut += 1;
+        let cut = text::next(&self.bytes[..self.len], *cursor);
+        if cut > *cursor {
+            let drop = cut - *cursor;
+            self.bytes.copy_within(cut..self.len, *cursor);
+            self.len -= drop;
         }
-        if cut == *cursor {
-            return;
-        }
-        let drop = cut - *cursor;
-        self.bytes.copy_within(cut..self.len, *cursor);
-        self.len -= drop;
     }
 }
 
@@ -145,62 +137,88 @@ impl<const N: usize> TextInput<N> {
         self.focused = focused;
     }
 
-    /// Xử lý sự kiện nhập. Trả `Some(TextInputEvent)` nếu nội dung thay đổi
-    /// hoặc người dùng nhấn Enter. Trả `true` nếu cần vẽ lại.
-    pub fn on_event(&mut self, event: InputEvent) -> Option<TextInputEvent> {
+    /// Xử lý sự kiện nhập. `rect` là toàn bộ vùng ô nhập (dùng hit-test click
+    /// focus). Trả `Some(TextInputEvent)` nếu nội dung thay đổi hoặc người dùng
+    /// nhấn Enter. Trả `None` nếu không cần vẽ lại.
+    pub fn on_event(&mut self, event: InputEvent, rect: Rect) -> Option<TextInputEvent> {
         match event {
-            InputEvent::Key(KeyEvent::Left) => {
-                let text = self.buf.text();
-                let mut cut = self.cursor;
-                while cut > 0 && !text.is_char_boundary(cut) {
-                    cut -= 1;
+            InputEvent::MouseLeftClick(mx, my) => {
+                if rect.contains(mx, my) {
+                    self.focused = true;
+                    self.cursor = self.buf.len;
+                } else {
+                    self.focused = false;
                 }
+                return None;
+            }
+            InputEvent::Key(KeyEvent::Left) => {
+                if !self.focused {
+                    return None;
+                }
+                let cut = text::previous(&self.buf.bytes[..self.buf.len], self.cursor);
                 if cut < self.cursor {
                     self.cursor = cut;
                 }
-                return None;
+                Some(TextInputEvent::Changed)
             }
             InputEvent::Key(KeyEvent::Right) => {
-                let text = self.buf.text();
-                let mut cut = self.cursor;
-                while cut < self.buf.len && !text.is_char_boundary(cut) {
-                    cut += 1;
+                if !self.focused {
+                    return None;
                 }
+                let cut = text::next(&self.buf.bytes[..self.buf.len], self.cursor);
                 if cut > self.cursor {
                     self.cursor = cut;
                 }
-                return None;
+                Some(TextInputEvent::Changed)
             }
             InputEvent::Key(KeyEvent::Home | KeyEvent::CtrlHome) => {
+                if !self.focused {
+                    return None;
+                }
                 self.cursor = 0;
-                return None;
+                Some(TextInputEvent::Changed)
             }
             InputEvent::Key(KeyEvent::End | KeyEvent::CtrlEnd) => {
+                if !self.focused {
+                    return None;
+                }
                 self.cursor = self.buf.len;
-                return None;
+                Some(TextInputEvent::Changed)
             }
             InputEvent::Key(KeyEvent::Backspace) => {
+                if !self.focused {
+                    return None;
+                }
                 self.buf.backspace(&mut self.cursor);
-                return Some(TextInputEvent::Changed);
+                Some(TextInputEvent::Changed)
             }
             InputEvent::Key(KeyEvent::Delete) => {
+                if !self.focused {
+                    return None;
+                }
                 self.buf.delete(&mut self.cursor);
-                return Some(TextInputEvent::Changed);
+                Some(TextInputEvent::Changed)
             }
             InputEvent::Key(KeyEvent::Char(c)) if !c.is_control() => {
+                if !self.focused {
+                    return None;
+                }
                 self.buf.insert_char(&mut self.cursor, c);
-                return Some(TextInputEvent::Changed);
+                Some(TextInputEvent::Changed)
             }
             InputEvent::Key(KeyEvent::Enter) => {
-                return Some(TextInputEvent::Submitted);
+                if !self.focused {
+                    return None;
+                }
+                Some(TextInputEvent::Submitted)
             }
             InputEvent::Key(KeyEvent::Char('\t')) => {
                 // Tab: bỏ focus (caller xử lý chuyển focus).
+                self.focused = false;
                 return None;
             }
-            _ => {}
+            _ => return None,
         }
-        None
     }
 
     /// Vẽ ô nhập. `rect` là toàn bộ vùng (viền + nền).
@@ -237,8 +255,8 @@ impl<const N: usize> TextInput<N> {
         let avail = rect.w.saturating_sub(pad * 2).saturating_sub(4);
         canvas.draw_text_clipped(text_x, text_y, display, fg, bg, avail);
 
-        // Con trỏ nháy khi focus.
-        if self.focused && !text.is_empty() {
+        // Con trỏ nháy khi focus (hiện cả khi ô chưa có ký tự).
+        if self.focused {
             let cursor_x = text_x.saturating_add(GuiCanvas::text_width(&text[..self.cursor]));
             if cursor_x < rect.x.saturating_add(rect.w).saturating_sub(4) {
                 let cy = rect.y.saturating_add(4);

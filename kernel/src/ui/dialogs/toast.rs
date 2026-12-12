@@ -14,6 +14,7 @@ const CAP: usize = 160;
 const W: usize = 300;
 const H: usize = 56;
 const RADIUS: usize = theme::RADIUS_CONTROL;
+const TASKBAR_HEIGHT: usize = 32;
 
 /// Chuỗi UTF-8 cố định cho nội dung toast.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -85,17 +86,19 @@ impl Toast {
             return;
         }
         let x = screen_w.saturating_sub(W).saturating_sub(16);
-        let y = screen_h.saturating_sub(H).saturating_sub(16);
+        // Đặt trên Taskbar (đáy màn hình) chứ không đè lên nó.
+        let y = screen_h.saturating_sub(H).saturating_sub(16).saturating_sub(TASKBAR_HEIGHT);
         let rect = Rect::new(x, y, W, H);
 
         canvas.fill_round_rect(rect.x, rect.y, rect.w, rect.h, RADIUS, theme::NEUTRAL_800);
         canvas.stroke_round_rect(rect.x, rect.y, rect.w, rect.h, RADIUS, theme::NEUTRAL_600);
 
         let msg = self.msg.text();
-        let tw = GuiCanvas::text_width(msg);
-        let tx = rect.x.saturating_add((rect.w.saturating_sub(tw)) / 2);
+        // Clip nội dung theo chiều rộng hộp (trừ padding 2 bên) để thông báo dài không tràn.
+        let avail_w = rect.w.saturating_sub(20);
+        let tx = rect.x.saturating_add(10);
         let ty = rect.y.saturating_add(rect.h.saturating_sub(text::FONT_HEIGHT) / 2);
-        canvas.draw_text(tx, ty, msg, theme::WHITE, theme::NEUTRAL_800);
+        canvas.draw_text_clipped(tx, ty, msg, theme::WHITE, theme::NEUTRAL_800, avail_w);
     }
 }
 

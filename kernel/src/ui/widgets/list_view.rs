@@ -92,10 +92,15 @@ impl ListView {
         }
     }
 
-    /// Số dòng hiển thị được trong vùng cao `h` (trừ phần mũi tên thanh cuộn).
+    /// Số dòng hiển thị được trong vùng cao `h`.
     pub fn visible_rows(&self, h: usize) -> usize {
-        let track_h = h.saturating_sub(2 * crate::scrollbar::BTN_H);
-        (track_h / self.row_h.max(1)).max(1)
+        (h / self.row_h.max(1)).max(1)
+    }
+
+    /// Tắt/bật highlight dòng chọn (System Log dùng `false` cho danh sách chỉ đọc).
+    pub const fn with_selectable(mut self, selectable: bool) -> Self {
+        self.selectable = selectable;
+        self
     }
 
     /// Đảm bảo dòng `index` nằm trong vùng hiển thị (cuộn đến nếu cần).
@@ -157,7 +162,7 @@ impl ListView {
         }
         if changed {
             self.ensure_visible(self.selected, rows);
-            Some(ListViewEvent::Scrolled)
+            Some(ListViewEvent::Selected(self.selected))
         } else {
             None
         }
@@ -197,8 +202,8 @@ impl ListView {
                     self.scroll_start = next;
                     return Some(ListViewEvent::Scrolled);
                 }
-                // Nhấn vào một dòng (vùng bên trái thanh cuộn).
-                if mx < sb_x && self.total > 0 && my >= rect.y && my < rect.y.saturating_add(rect.h) {
+                // Nhấn vào một dòng (vùng bên trái thanh cuộn, trong rect).
+                if mx >= rect.x && mx < sb_x && self.total > 0 && my >= rect.y && my < rect.y.saturating_add(rect.h) {
                     let row = (my.saturating_sub(rect.y)) / self.row_h.max(1);
                     let index = self.scroll_start.saturating_add(row);
                     if index < self.total {
@@ -222,8 +227,12 @@ impl ListView {
                 self.scroll.on_up();
                 None
             }
-            InputEvent::MouseWheel(_, _, delta) => {
-                let step = if delta > 0 { 3i8 } else { -3i8 };
+            InputEvent::MouseWheel(_, my, delta) => {
+                // Chỉ cuộn nếu con trỏ đang nằm trong vùng danh sách.
+                if my < rect.y || my >= rect.y.saturating_add(rect.h) {
+                    return None;
+                }
+                let step = if delta > 0 { 1i8 } else { -1i8 };
                 let next = scrollbar::wheel(self.scroll_start, step, self.total, rows);
                 if next != self.scroll_start {
                     self.scroll_start = next;
@@ -239,6 +248,7 @@ impl ListView {
                 KeyEvent::End | KeyEvent::CtrlEnd => self.navigate(NavDir::End, rows),
                 KeyEvent::PageUp => self.navigate(NavDir::PageUp, rows),
                 KeyEvent::PageDown => self.navigate(NavDir::PageDown, rows),
+                KeyEvent::Enter => Some(ListViewEvent::Selected(self.selected)),
                 _ => None,
             },
             _ => None,

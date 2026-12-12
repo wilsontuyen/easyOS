@@ -13,6 +13,7 @@
 use crate::canvas::GuiCanvas;
 use crate::clipboard;
 use crate::ps2::InputEvent;
+use crate::text;
 use crate::ui::dialogs::InputDialogResult;
 use crate::vfs::{Vfs, NAME_CAPACITY as MAX_NAME_LEN, PATH_CAPACITY};
 
@@ -80,23 +81,17 @@ impl AppContext {
 
     /// Hiển thị thông báo thoáng qua ở góc dưới bên phải.
     pub fn show_toast(&mut self, message: &str, seconds: u64) {
-        let bytes = message.as_bytes();
-        let n = bytes.len().min(TOAST_MSG_CAP);
         let mut buf = [0u8; TOAST_MSG_CAP];
-        buf[..n].copy_from_slice(&bytes[..n]);
+        let n = text::copy(message, &mut buf);
         self.toast = Some(ToastRequest { msg: buf, msg_len: n, seconds });
     }
 
     /// Hiển thị hộp thoại tiến trình (modal).
     pub fn show_progress(&mut self, title: &str, message: &str) {
-        let title_bytes = title.as_bytes();
-        let title_len = title_bytes.len().min(PROGRESS_TITLE_CAP);
-        let msg_bytes = message.as_bytes();
-        let msg_len = msg_bytes.len().min(PROGRESS_MSG_CAP);
         let mut title_buf = [0u8; PROGRESS_TITLE_CAP];
+        let title_len = text::copy(title, &mut title_buf);
         let mut msg_buf = [0u8; PROGRESS_MSG_CAP];
-        title_buf[..title_len].copy_from_slice(&title_bytes[..title_len]);
-        msg_buf[..msg_len].copy_from_slice(&msg_bytes[..msg_len]);
+        let msg_len = text::copy(message, &mut msg_buf);
         self.progress_show = Some(ProgressRequest {
             title: title_buf,
             title_len,
@@ -118,18 +113,12 @@ impl AppContext {
     /// Mở hộp thoại nhập 1 dòng (modal). `tag` dùng để phân biệt mục đích
     /// khi kết quả quay về qua `App::on_input_result`.
     pub fn open_input_dialog(&mut self, tag: u32, title: &str, prompt: &str, initial: &str) {
-        let title_bytes = title.as_bytes();
-        let title_len = title_bytes.len().min(INPUT_TITLE_CAP);
-        let prompt_bytes = prompt.as_bytes();
-        let prompt_len = prompt_bytes.len().min(INPUT_PROMPT_CAP);
-        let initial_bytes = initial.as_bytes();
-        let initial_len = initial_bytes.len().min(INPUT_INITIAL_CAP);
         let mut title_buf = [0u8; INPUT_TITLE_CAP];
+        let title_len = text::copy(title, &mut title_buf);
         let mut prompt_buf = [0u8; INPUT_PROMPT_CAP];
+        let prompt_len = text::copy(prompt, &mut prompt_buf);
         let mut initial_buf = [0u8; INPUT_INITIAL_CAP];
-        title_buf[..title_len].copy_from_slice(&title_bytes[..title_len]);
-        prompt_buf[..prompt_len].copy_from_slice(&prompt_bytes[..prompt_len]);
-        initial_buf[..initial_len].copy_from_slice(&initial_bytes[..initial_len]);
+        let initial_len = text::copy(initial, &mut initial_buf);
         self.input_open = Some(InputRequest {
             tag,
             title: title_buf,
@@ -143,10 +132,8 @@ impl AppContext {
 
     /// Ghi dữ liệu vào clipboard.
     pub fn clipboard_set(&mut self, value: &str) {
-        let bytes = value.as_bytes();
-        let n = bytes.len().min(PATH_CAPACITY);
         let mut buf = [0u8; PATH_CAPACITY];
-        buf[..n].copy_from_slice(&bytes[..n]);
+        let n = text::copy(value, &mut buf);
         self.clipboard_set = Some((buf, n));
     }
 
