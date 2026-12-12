@@ -1,0 +1,264 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Easy OS Dialog Preview</title>
+<style>
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 24px;
+    font-family: system-ui, -apple-system, Segoe UI, Roboto, Arial, sans-serif;
+    background: #0A224E; color: #F3F3F3;
+  }
+  .wrap { max-width: 900px; margin: 0 auto; display: grid; grid-template-columns: 340px 1fr; gap: 24px; align-items: start; }
+  @media (max-width: 700px) { .wrap { grid-template-columns: 1fr; } }
+  h1 { font-size: 20px; margin: 0 0 8px; }
+  p.lead { color: #BBB; font-size: 13px; margin: 0 0 20px; }
+  .panel { background: #161B2A; border: 1px solid #2B3248; border-radius: 10px; padding: 16px; }
+  .section { font-size: 12px; text-transform: uppercase; letter-spacing: 0.1em; color: #88A0C4; margin: 0 0 10px; font-weight: 700; }
+  .chip {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 10px 12px; border: 1px solid #3A4560; border-radius: 6px;
+    background: #1E2638; color: #D8E0EF; cursor: pointer; margin-bottom: 8px;
+  }
+  .chip:hover { border-color: #4CC2FF; }
+  .chip.active { border-color: #4CC2FF; background: #112A40; color: #7DD2FF; }
+  .chip .hotkey { font-size: 11px; font-family: ui-monospace, Consolas, monospace; opacity: 0.7; }
+  .field { margin-bottom: 12px; }
+  .field label { display: block; font-size: 12px; color: #9FB0C9; margin-bottom: 5px; }
+  .field input, .field textarea {
+    width: 100%; padding: 8px; border: 1px solid #3A4560; border-radius: 6px;
+    background: #161B2A; color: #F3F3F3; font: inherit;
+  }
+  .stage { background: linear-gradient(180deg, #0A224E, #030B22); border: 1px solid #2B3248; border-radius: 10px; min-height: 520px; display: flex; align-items: center; justify-content: center; position: relative; }
+  .open-btn { padding: 10px 20px; border: 1px solid #4CC2FF; border-radius: 6px; background: transparent; color: #7DD2FF; font-weight: 600; cursor: pointer; font-size: 14px; }
+  .open-btn:hover { background: #4CC2FF; color: #0A224E; }
+
+  /* Dialog overlay */
+  .overlay {
+    position: fixed; inset: 0; z-index: 1000;
+    display: none; align-items: center; justify-content: center;
+    background: rgba(8, 8, 8, 0.55); padding: 24px;
+  }
+  .overlay.show { display: flex !important; }
+  .card {
+    width: 100%; max-width: 520px; max-height: 85vh; background: #2C2C2C; border: 1px solid #444;
+    border-radius: 10px; box-shadow: 0 12px 40px rgba(0,0,0,0.6);
+    display: flex; flex-direction: column; animation: in 0.15s ease-out; overflow: hidden;
+  }
+  @keyframes in { from { opacity: 0; transform: translateY(10px); } to { opacity: 1; transform: none; } }
+  .card-head { display: flex; align-items: center; justify-content: space-between; height: 38px; padding: 0 20px; border-bottom: 1px solid #444; border-radius: 9px 9px 0 0; background: #3A3A3A; color: #FFF; }
+  .card-title { font-size: 14px; font-weight: 700; letter-spacing: 0.02em; }
+  .close { width: 28px; height: 28px; border-radius: 50%; border: none; background: transparent; color: #FFF; font-size: 20px; cursor: pointer; display: grid; place-items: center; opacity: 0.9; }
+  .close:hover { background: rgba(255,255,255,0.12); }
+  .card-body { display: flex; align-items: baseline; gap: 14px; padding: 20px 20px 14px 20px; }
+  .msg-wrap { display: flex; flex-direction: column; gap: 8px; width: 100%; max-height: 260px; overflow-y: auto; }
+  .copy-btn { font-size: 16px; padding: 6px 10px; border-radius: 6px; border: 1px solid #555; background: #404040; color: #FFF; cursor: pointer; align-self: flex-end; line-height: 1; }
+  .copy-btn:hover { background: #525252; }
+  .copy-btn.copied { background: #4CC2FF; color: #0A224E; border-color: #7DD2FF; }
+  .badge { width: 30px; height: 30px; border-radius: 7px; display: flex; align-items: center; justify-content: center; color: #FFF; font-weight: 800; font-size: 16px; line-height: 1; flex-shrink: 0; }
+  .badge.i { background: #4CC2FF; color: #0A224E; }
+  .badge.! { background: #F59E0B; color: #000; }
+  .badge.x { background: #F06A6A; }
+  .badge.? { background: #7DD2FF; color: #0A224E; }
+  .msg { font-size: 14px; color: #E8E8E8; line-height: 1.55; overflow-wrap: anywhere; word-break: normal; max-width: 100%; }
+  .card-foot { display: flex; justify-content: flex-end; gap: 10px; padding: 12px 20px 18px; border-top: 1px solid #444; border-radius: 0 0 9px 9px; }
+  .btn { min-width: 100px; height: 34px; padding: 0 20px; border-radius: 6px; border: 1px solid transparent; font-size: 13px; font-weight: 700; cursor: pointer; display: grid; place-items: center; white-space: nowrap; }
+  .btn.primary { background: #4CC2FF; color: #0A224E; border-color: #7DD2FF; }
+  .btn.primary:hover { background: #7DD2FF; }
+  .btn.secondary { background: #404040; color: #FFF; border-color: #555; }
+  .btn.secondary:hover { background: #525252; }
+  .btn.focused { outline: 2px solid #4CC2FF; outline-offset: 2px; }
+  .result { margin-top: 14px; padding: 10px 14px; border-radius: 6px; background: #1E2638; border: 1px solid #3A4560; font-size: 13px; display: none; }
+  .result .lbl { font-size: 11px; text-transform: uppercase; letter-spacing: 0.08em; color: #88A0C4; margin-bottom: 4px; font-weight: 700; }
+  .result .val { font-family: ui-monospace, Consolas, monospace; font-weight: 800; color: #7DD2FF; }
+  .hint { margin-top: 14px; font-size: 12px; color: #9FB0C9; line-height: 1.6; }
+  .hint b { color: #F3F3F3; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div>
+    <h1>Easy OS Dialog Preview</h1>
+    <p class="lead">Mô phỏng <code>kernel/src/dialog.rs</code>: thông báo / cảnh báo / lỗi / xác nhận / hủy — như Windows Message Box trong kernel Easy OS (no_std, không cấp phát bộ nhớ).</p>
+
+    <div class="panel">
+      <p class="section">Loại dialog</p>
+      <div id="chips">
+        <div class="chip active" data-k="info"> <span>Thông báo (Info)</span> <span class="hotkey">OK</span> </div>
+        <div class="chip" data-k="warning"> <span>Cảnh báo (Warning)</span> <span class="hotkey">OK</span> </div>
+        <div class="chip" data-k="error"> <span>Lỗi (Error)</span> <span class="hotkey">OK</span> </div>
+        <div class="chip" data-k="confirm"> <span>Xác nhận (Confirm)</span> <span class="hotkey">Có / Không</span> </div>
+        <div class="chip" data-k="confirmcancel"> <span>Xác nhận + Hủy</span> <span class="hotkey">Có / Không / Hủy</span> </div>
+      </div>
+      <p style="font-size:12px;color:#88A0C4;margin-top:8px;">Tiêu đề sẽ tự lấy theo loại nếu để trống.</p>
+    </div>
+
+    <div class="panel">
+      <p class="section">Nội dung</p>
+      <div class="field">
+        <label>Tiêu đề</label>
+        <input id="titleInput" type="text" placeholder="(để trống = mặc định)">
+      </div>
+      <div class="field">
+        <label>Nội dung</label>
+        <textarea id="msgInput" rows="4">Tệp đã được lưu thành công.</textarea>
+      </div>
+    </div>
+  </div>
+
+  <div class="stage">
+    <button id="openBtn" class="open-btn">Mở dialog</button>
+
+    <div class="overlay" id="overlay">
+      <div class="card" id="card">
+        <div class="card-head">
+          <div class="card-title" id="dTitle">Thông báo</div>
+          <button class="close" id="dClose" title="Đóng (Esc)">✕</button>
+        </div>
+        <div class="card-body">
+          <div class="badge i" id="dBadge">i</div>
+          <div class="msg-wrap">
+            <div class="msg" id="dMsg">Nội dung sẽ hiện ở đây.</div>
+            <button class="copy-btn" id="dCopy" title="Sao chép nội dung" aria-label="Sao chép nội dung">📋</button>
+          </div>
+        </div>
+        <div class="card-foot" id="dFoot"></div>
+      </div>
+    </div>
+  </div>
+
+  <div class="result" id="result">
+    <div class="lbl">Kết quả mà kernel nhận qua <code>Dialog.result()</code></div>
+    <div class="val" id="dResult">—</div>
+  </div>
+  <p class="hint"><b>Enter</b> kích hoạt nút focus &nbsp;•&nbsp; <b>Esc / nút X</b> hủy &nbsp;•&nbsp; <b>← →</b> di chuyển focus &nbsp;•&nbsp; nút được focus có outline xanh.</p>
+</div>
+
+<script>
+  const KINDS = {
+    info: { title: "Thông báo", badge: "i", cls: "i", btns: [{label:"OK", res:"Ok"}] },
+    warning: { title: "Cảnh báo", badge: "!", cls: "!", btns: [{label:"OK", res:"Ok"}] },
+    error: { title: "Lỗi", badge: "x", cls: "x", btns: [{label:"OK", res:"Ok"}] },
+    confirm: { title: "Xác nhận", badge: "?", cls: "?", btns: [{label:"Có [Enter]", res:"Yes"},{label:"Không [Enter]", res:"No"}] },
+    confirmcancel: { title: "Xác nhận", badge: "?", cls: "?", btns: [{label:"Có [Enter]", res:"Yes"},{label:"Không [Enter]", res:"No"},{label:"Hủy [Esc]", res:"Cancel"}] },
+  };
+
+  let state = { k: "info", title: "", msg: "", focused: 0, open: false };
+
+  const chips = document.querySelectorAll("#chips .chip");
+  const titleInput = document.getElementById("titleInput");
+  const msgInput = document.getElementById("msgInput");
+  const openBtn = document.getElementById("openBtn");
+  const overlay = document.getElementById("overlay");
+  const card = document.getElementById("card");
+  const dTitle = document.getElementById("dTitle");
+  const dClose = document.getElementById("dClose");
+  const dBadge = document.getElementById("dBadge");
+  const dMsg = document.getElementById("dMsg");
+  const dFoot = document.getElementById("dFoot");
+  const result = document.getElementById("result");
+  const dResult = document.getElementById("dResult");
+  const dCopy = document.getElementById("dCopy");
+
+  function selectChip(k) {
+    chips.forEach(c => c.classList.toggle("active", c.dataset.k === k));
+    state.k = k;
+  }
+
+  function setDefaults() {
+    const d = KINDS[state.k];
+    titleInput.value = state.title;
+    msgInput.value = state.msg;
+  }
+
+  function openDialog() {
+    state.open = true;
+    state.focused = 0;
+    overlay.classList.add("show");
+    draw();
+    document.addEventListener("keydown", onKey);
+  }
+
+  function closeDialog(res) {
+    state.open = false;
+    overlay.classList.remove("show");
+    document.removeEventListener("keydown", onKey);
+    result.style.display = "block";
+    dResult.textContent = res === undefined ? "—" : res;
+    dResult.style.color = (res === "Cancel" || res === "No") ? "#FB7185" : "#7DD2FF";
+  }
+
+  function draw() {
+    const d = KINDS[state.k];
+    dTitle.textContent = state.title || d.title;
+    dBadge.textContent = d.badge;
+    dBadge.className = "badge " + d.cls;
+    dMsg.textContent = state.msg;
+    dFoot.innerHTML = "";
+    d.btns.forEach((b, i) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "btn " + (i === state.focused ? "primary focused" : "secondary");
+      btn.textContent = b.label;
+      btn.addEventListener("click", () => closeDialog(b.res));
+      dFoot.appendChild(btn);
+    });
+  }
+
+  function onKey(e) {
+    if (!state.open) return;
+    const n = KINDS[state.k].btns.length;
+    if (e.key === "Enter" || e.key === " ") { e.preventDefault(); closeDialog(KINDS[state.k].btns[state.focused].res); return; }
+    if (e.key === "Escape") { e.preventDefault(); closeDialog(KINDS[state.k].btns.some(b => b.res === "Cancel") ? "Cancel" : "Ok"); return; }
+    if (e.key === "ArrowRight" || e.key === "ArrowDown") { e.preventDefault(); state.focused = (state.focused + 1) % n; draw(); return; }
+    if (e.key === "ArrowLeft" || e.key === "ArrowUp") { e.preventDefault(); state.focused = (state.focused + n - 1) % n; draw(); return; }
+  }
+
+  chips.forEach(c => c.addEventListener("click", () => {
+    selectChip(c.dataset.k);
+    const d = KINDS[state.k];
+    state.msg = state.k === "confirmcancel" ? "Bạn chắc chắn muốn tắt máy tính? Dữ liệu chưa lưu sẽ bị mất."
+             : state.k === "confirm" ? "Bạn chắc chắn muốn xóa tệp này?"
+             : state.k === "error" ? "Không thể kết nối đến ổ đĩa mạng."
+             : state.k === "warning" ? "Dung lượng ổ đĩa thấp. Hãy giải phóng không gian."
+             : "Tệp đã được lưu thành công.";
+    state.title = "";
+    titleInput.value = "";
+    msgInput.value = state.msg;
+  }));
+
+  titleInput.addEventListener("input", e => { state.title = e.target.value; if (state.open) draw(); });
+  msgInput.addEventListener("input", e => { state.msg = e.target.value; if (state.open) draw(); });
+  openBtn.addEventListener("click", openDialog);
+  dClose.addEventListener("click", () => closeDialog(KINDS[state.k].btns.some(b => b.res === "Cancel") ? "Cancel" : "Ok"));
+
+  dCopy.addEventListener("click", () => {
+    const text = dMsg.textContent;
+    const done = () => {
+      dCopy.classList.add("copied");
+      setTimeout(() => { dCopy.classList.remove("copied"); }, 1000);
+    };
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(done);
+    } else {
+      // Fallback cho trình duyệt cũ
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.setAttribute("readonly", "");
+      ta.style.position = "absolute";
+      ta.style.left = "-9999px";
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand("copy");
+      document.body.removeChild(ta);
+      done();
+    }
+  });
+
+  // Mặc định chọn Info
+  selectChip("info");
+</script>
+</body>
+</html>

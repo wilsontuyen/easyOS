@@ -4,6 +4,7 @@ use crate::canvas::GuiCanvas;
 use crate::log::LogLevel;
 use crate::context_menu::{ContextAction, ContextTarget, DesktopContextMenu};
 use crate::desktop_menu::{Command, DesktopMenu, STATUS_WIDTH, TASK_START};
+use crate::dialog::{Dialog, DialogResult};
 use crate::explorer::{draw_desktop, DesktopIcon, EasyExplorer, EasyNotepad};
 use crate::vfs::{Vfs,NodeId};
 use crate::power::Action;
@@ -121,6 +122,8 @@ pub struct WindowManager {
     display_request: Option<(usize, usize)>,
     power_dialog_open: bool,
     power_dialog_selected: usize,
+    dialog: Option<Dialog>,
+    pending_power: Option<Action>,
 }
 
 #[derive(Clone, Copy)]
@@ -160,6 +163,8 @@ impl WindowManager {
             display_request: None,
             power_dialog_open: false,
             power_dialog_selected: 1,
+            dialog: None,
+            pending_power: None,
         }
     }
 
@@ -895,6 +900,8 @@ impl WindowManager {
             self.display_open = false;
             self.display_rescue = false;
             self.power_dialog_open = false;
+            self.dialog = None;
+            self.pending_power = None;
             self.ctx_menu.close();
             self.dragging = None;
             if let Some(slot) = self.focused {
@@ -905,6 +912,30 @@ impl WindowManager {
             self.menu.toggle_rescue();
             self.repaint_all = true;
             *full = true;
+            return;
+        }
+        // Hop thoai dung chung la modal: PHAI kiem tra TRUOC xu ly cua so/menu
+        // de chan toan bo su kien chuot/ban phim khi hop thoai dang mo.
+        if let Some(dialog) = self.dialog.as_mut() {
+            let (redraw, done) = dialog.handle(event, self.screen_w, self.screen_h);
+            if matches!(event, InputEvent::MouseMove(_, _)) {
+                *cursor = true;
+            }
+            if redraw {
+                self.repaint_all = true;
+                *full = true;
+            }
+            if let Some(result) = done {
+                let action = self.pending_power.take();
+                self.dialog = None;
+                self.repaint_all = true;
+                *full = true;
+                if matches!(result, DialogResult::Yes) {
+                    if let Some(action) = action {
+                        self.power_request = Some(action);
+                    }
+                }
+            }
             return;
         }
         // Hop thoai cai dat man hinh la modal: PHAI kiem tra TRUOC xu ly cua so/menu
@@ -1024,7 +1055,21 @@ impl WindowManager {
                 Some(Command::LanguageChanged) => self.notice = "Đã đổi ngôn ngữ giao diện.",
                 Some(Command::LanguageSettings) => {},
                 Some(Command::DisplaySettings) => self.open_display_settings(was_rescue),
-                Some(Command::Power(action)) => self.power_request = Some(action),
+                Some(Command::Power(action)) => {
+                    self.menu.close_all();
+                    self.ctx_menu.close();
+                    self.pending_power = Some(action);
+                    let message = match action {
+                        Action::Shutdown => crate::i18n::tr("Bạn chắc chắn muốn tắt máy tính?"),
+                        Action::Restart => crate::i18n::tr("Bạn chắc chắn muốn khởi động lại máy tính?"),
+                    };
+                    self.dialog = Some(Dialog::confirm(
+                        crate::i18n::tr("Xác nhận"),
+                        message,
+                    ));
+                    self.repaint_all = true;
+                    *full = true;
+                }
                 None => {}
             }
             return;
@@ -1643,6 +1688,7 @@ impl WindowManager {
             || self.display_open
             || self.network_settings.is_some()
             || self.power_dialog_open
+            || self.dialog.is_some()
         {
             // Luôn xóa sạch toàn bộ framebuffer vật lý (canvas.info), chứ không chỉ
             // vùng màn hình logic (self.screen_w/self.screen_h). Nếu không, khi đổi
@@ -1694,6 +1740,9 @@ impl WindowManager {
                     canvas.info.height,
                     self.power_dialog_selected,
                 );
+            }
+            if let Some(dialog) = &self.dialog {
+                dialog.render(canvas, canvas.info.width, canvas.info.height);
             }
             self.repaint_all = false;
             (0, 0, canvas.info.width, canvas.info.height)

@@ -55,6 +55,7 @@ mod scrollbar;
 mod discovery;
 mod smb;
 mod desktop_menu;
+mod dialog;
 mod context_menu;
 mod block;
 mod ata;
