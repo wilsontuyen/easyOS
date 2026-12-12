@@ -221,6 +221,7 @@ dependencies = [
  "bootloader_api",
  "spin",
  "uart_16550",
+ "ui_core",
  "x86_64",
 ]
 
@@ -498,6 +499,10 @@ dependencies = [
  "rustversion",
  "x86",
 ]
+
+[[package]]
+name = "ui_core"
+version = "0.1.0"
 
 [[package]]
 name = "unicode-ident"

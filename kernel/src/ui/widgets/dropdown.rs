@@ -8,6 +8,7 @@ use crate::ps2::{InputEvent, KeyEvent};
 use crate::theme;
 use crate::text;
 use crate::ui::geom::Rect;
+use crate::ui::EventOutcome;
 
 const MAX_ITEMS: usize = 8;
 const DROPDOWN_H: usize = 28;
@@ -66,10 +67,9 @@ impl<'a> Dropdown<'a> {
         }
     }
 
-    /// Xử lý sự kiện. Trả `Some(DropdownEvent)` khi trạng thái thay đổi
-    /// (mở/đóng/hover/chọn) để caller biết vẽ lại; `selected` trong event
-    /// là chỉ số mục hiện tại (thay đổi thực sự thì gọi mới xử lý).
-    pub fn on_event(&mut self, event: InputEvent, rect: Rect) -> Option<DropdownEvent> {
+    /// Xử lý sự kiện. Trả `EventOutcome<DropdownEvent>` khi trạng thái thay đổi
+    /// (mở/đóng/hover/chọn); `selected` trong event là chỉ số mục hiện tại.
+    pub fn on_event(&mut self, event: InputEvent, rect: Rect) -> EventOutcome<DropdownEvent> {
         if !self.open {
             // Đóng: click vào vùng bấm mở danh sách.
             match event {
@@ -78,11 +78,11 @@ impl<'a> Dropdown<'a> {
                         self.open = true;
                         self.pre_edit = self.selected;
                         self.hover = Some(self.selected);
-                        return Some(DropdownEvent { id: self.id, selected: self.selected });
+                        return EventOutcome::event(DropdownEvent { id: self.id, selected: self.selected });
                     }
-                    None
+                    EventOutcome::none()
                 }
-                _ => None,
+                _ => EventOutcome::none(),
             }
         } else {
             // Mở: xử lý click chọn mục, click ngoài đóng, phím.
@@ -101,13 +101,13 @@ impl<'a> Dropdown<'a> {
                             self.open = false;
                             self.hover = None;
                             self.scroll_start = 0;
-                            return Some(DropdownEvent { id: self.id, selected: self.selected });
+                            return EventOutcome::event(DropdownEvent { id: self.id, selected: self.selected });
                         }
                     }
                     self.open = false;
                     self.hover = None;
                     self.scroll_start = 0;
-                    return Some(DropdownEvent { id: self.id, selected: self.selected });
+                    EventOutcome::event(DropdownEvent { id: self.id, selected: self.selected })
                 }
                 InputEvent::MouseMove(mx, my) => {
                     let list_y = rect.y.saturating_add(DROPDOWN_H);
@@ -132,9 +132,10 @@ impl<'a> Dropdown<'a> {
                         changed = true;
                     }
                     if changed {
-                        return Some(DropdownEvent { id: self.id, selected: self.selected });
+                        EventOutcome::redraw_only()
+                    } else {
+                        EventOutcome::none()
                     }
-                    None
                 }
                 InputEvent::Key(KeyEvent::Esc) => {
                     // Hoàn tác giá trị trước khi mở danh sách.
@@ -142,7 +143,7 @@ impl<'a> Dropdown<'a> {
                     self.open = false;
                     self.hover = None;
                     self.scroll_start = 0;
-                    return Some(DropdownEvent { id: self.id, selected: self.selected });
+                    EventOutcome::event(DropdownEvent { id: self.id, selected: self.selected })
                 }
                 InputEvent::Key(KeyEvent::Up) => {
                     if self.selected > 0 {
@@ -150,7 +151,7 @@ impl<'a> Dropdown<'a> {
                     }
                     self.hover = Some(self.selected);
                     self.ensure_visible();
-                    return Some(DropdownEvent { id: self.id, selected: self.selected });
+                    EventOutcome::event(DropdownEvent { id: self.id, selected: self.selected })
                 }
                 InputEvent::Key(KeyEvent::Down) => {
                     if self.selected + 1 < self.item_count {
@@ -158,15 +159,15 @@ impl<'a> Dropdown<'a> {
                     }
                     self.hover = Some(self.selected);
                     self.ensure_visible();
-                    return Some(DropdownEvent { id: self.id, selected: self.selected });
+                    EventOutcome::event(DropdownEvent { id: self.id, selected: self.selected })
                 }
                 InputEvent::Key(KeyEvent::Enter) => {
                     self.open = false;
                     self.hover = None;
                     self.scroll_start = 0;
-                    return Some(DropdownEvent { id: self.id, selected: self.selected });
+                    EventOutcome::event(DropdownEvent { id: self.id, selected: self.selected })
                 }
-                _ => None,
+                _ => EventOutcome::none(),
             }
         }
     }

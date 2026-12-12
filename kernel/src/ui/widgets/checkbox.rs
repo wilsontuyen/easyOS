@@ -12,6 +12,7 @@ use crate::ps2::{InputEvent, KeyEvent};
 use crate::text;
 use crate::theme;
 use crate::ui::geom::Rect;
+use crate::ui::EventOutcome;
 
 /// Sự kiện từ Checkbox/ToggleSwitch: `id` của điều khiển và trạng thái mới.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -44,22 +45,22 @@ impl Checkbox {
         self.focused = focused;
     }
 
-    pub fn on_event(&mut self, event: InputEvent, rect: Rect) -> Option<ToggleEvent> {
+    pub fn on_event(&mut self, event: InputEvent, rect: Rect) -> EventOutcome<ToggleEvent> {
         match event {
             InputEvent::MouseLeftClick(mx, my) => {
                 if rect.contains(mx, my) {
                     self.focused = true;
                     self.checked = !self.checked;
-                    return Some(ToggleEvent { id: self.id, checked: self.checked });
+                    return EventOutcome::event(ToggleEvent { id: self.id, checked: self.checked });
                 }
                 self.focused = false;
-                None
+                EventOutcome::none()
             }
             InputEvent::Key(KeyEvent::Enter | KeyEvent::Char(' ')) if self.focused => {
                 self.checked = !self.checked;
-                return Some(ToggleEvent { id: self.id, checked: self.checked });
+                EventOutcome::event(ToggleEvent { id: self.id, checked: self.checked })
             }
-            _ => None,
+            _ => EventOutcome::none(),
         }
     }
 
@@ -118,22 +119,22 @@ impl ToggleSwitch {
         self.focused = focused;
     }
 
-    pub fn on_event(&mut self, event: InputEvent, rect: Rect) -> Option<ToggleEvent> {
+    pub fn on_event(&mut self, event: InputEvent, rect: Rect) -> EventOutcome<ToggleEvent> {
         match event {
             InputEvent::MouseLeftClick(mx, my) => {
                 if rect.contains(mx, my) {
                     self.focused = true;
                     self.checked = !self.checked;
-                    return Some(ToggleEvent { id: self.id, checked: self.checked });
+                    return EventOutcome::event(ToggleEvent { id: self.id, checked: self.checked });
                 }
                 self.focused = false;
-                None
+                EventOutcome::none()
             }
             InputEvent::Key(KeyEvent::Enter | KeyEvent::Char(' ')) if self.focused => {
                 self.checked = !self.checked;
-                return Some(ToggleEvent { id: self.id, checked: self.checked });
+                EventOutcome::event(ToggleEvent { id: self.id, checked: self.checked })
             }
-            _ => None,
+            _ => EventOutcome::none(),
         }
     }
 

@@ -11,6 +11,7 @@ use crate::text;
 use crate::theme;
 use crate::ui::geom::Rect;
 use crate::ui::input::InputEvent;
+use crate::ui::EventOutcome;
 
 /// Biến thể màu của nút.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -68,36 +69,44 @@ impl<'a> Button<'a> {
         self.state = state;
     }
 
-    /// Xử lý sự kiện chuột. Trả về Some(ButtonEvent) khi nút được kích hoạt
+    /// Xử lý sự kiện chuột. Trả về `EventOutcome<ButtonEvent>` khi nút được kích hoạt
     /// (nhấn trong vùng nút). Cập nhật `state` sang Hover/Pressed để render
     /// hiển thị hiệu ứng tương ứng.
-    pub fn on_event(&mut self, event: InputEvent, rect: Rect) -> Option<ButtonEvent> {
+    pub fn on_event(&mut self, event: InputEvent, rect: Rect) -> EventOutcome<ButtonEvent> {
         if matches!(self.state, ButtonState::Disabled) {
-            return None;
+            return EventOutcome::none();
         }
         match event {
             InputEvent::MouseMove(mx, my) => {
-                if rect.contains(mx, my) {
+                let was_hover = matches!(self.state, ButtonState::Hover);
+                let inside = rect.contains(mx, my);
+                if inside && !was_hover {
                     self.state = ButtonState::Hover;
-                } else {
+                    EventOutcome::redraw_only()
+                } else if !inside && was_hover {
                     self.state = ButtonState::Normal;
+                    EventOutcome::redraw_only()
+                } else {
+                    EventOutcome::none()
                 }
-                None
             }
             InputEvent::MouseLeftClick(mx, my) => {
                 if rect.contains(mx, my) {
                     self.state = ButtonState::Pressed;
-                    return Some(ButtonEvent { id: self.id });
+                    EventOutcome::event(ButtonEvent { id: self.id })
+                } else {
+                    EventOutcome::none()
                 }
-                None
             }
             InputEvent::MouseLeftUp(_, _) => {
                 if self.state == ButtonState::Pressed {
                     self.state = ButtonState::Normal;
+                    EventOutcome::redraw_only()
+                } else {
+                    EventOutcome::none()
                 }
-                None
             }
-            _ => None,
+            _ => EventOutcome::none(),
         }
     }
 

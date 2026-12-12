@@ -9,6 +9,7 @@ use crate::canvas::GuiCanvas;
 use crate::ps2::{InputEvent, KeyEvent};
 use crate::text;
 use crate::theme;
+use crate::ui::fixed_str::FixedStr;
 use crate::ui::geom::Rect;
 
 const CAP: usize = 160;
@@ -17,30 +18,6 @@ const H: usize = 200;
 const PAD: usize = 24;
 const BTN_H: usize = 32;
 const RADIUS: usize = theme::RADIUS_CONTROL;
-
-/// Chuỗi UTF-8 cố định cho tiêu đề / thông báo tiến trình.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-struct FixedStr<const N: usize> {
-    bytes: [u8; N],
-    len: usize,
-}
-
-impl<const N: usize> FixedStr<N> {
-    const fn new() -> Self {
-        Self { bytes: [0; N], len: 0 }
-    }
-
-    fn text(&self) -> &str {
-        core::str::from_utf8(&self.bytes[..self.len]).unwrap_or("")
-    }
-
-    fn set(&mut self, s: &str) {
-        let bytes = s.as_bytes();
-        let n = text::prefix_len(s, bytes.len().min(N));
-        self.bytes[..n].copy_from_slice(&bytes[..n]);
-        self.len = n;
-    }
-}
 
 /// Hộp thoại tiến trình.
 pub struct ProgressDialog {

@@ -21,7 +21,7 @@ impl Point {
 }
 
 /// Hình chữ nhật trục trùng: góc trên trái (x, y), kích thước (w, h).
-/// Tất cả hệ toạ độ là pixel trên khung hình logic của cửa sổ / màn hình.
+/// Tất cả hệ tọa độ là pixel trên khung hình logic của cửa sổ / màn hình.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Hash)]
 pub struct Rect {
     pub x: usize,
@@ -165,5 +165,105 @@ impl Rect {
             .saturating_add(self.h)
             .max(other.y.saturating_add(other.h));
         Rect::new(x, y, right.saturating_sub(x), bottom.saturating_sub(y))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rect_contains() {
+        let r = Rect::new(10, 10, 100, 50);
+        assert!(r.contains(10, 10));           // trên ranh trên/trái (trong)
+        assert!(r.contains(109, 59));          // dưới/phải gần ranh (trong)
+        assert!(!r.contains(110, 10));         // ngoài ranh phải
+        assert!(!r.contains(10, 60));          // ngoài ranh dưới
+        assert!(!r.contains(5, 10));           // ngoài ranh trái
+        assert!(!r.contains(10, 5));           // ngoài ranh trên
+    }
+
+    #[test]
+    fn rect_is_empty() {
+        assert!(Rect::new(0, 0, 0, 50).is_empty());
+        assert!(Rect::new(0, 0, 100, 0).is_empty());
+        assert!(!Rect::new(0, 0, 1, 1).is_empty());
+    }
+
+    #[test]
+    fn rect_split_top() {
+        let r = Rect::new(0, 0, 100, 100);
+        let (top, bottom) = r.split_top(30);
+        assert_eq!(top, Rect::new(0, 0, 100, 30));
+        assert_eq!(bottom, Rect::new(0, 30, 100, 70));
+    }
+
+    #[test]
+    fn rect_split_top_clamped() {
+        let r = Rect::new(0, 0, 100, 20);
+        let (top, bottom) = r.split_top(50);
+        assert_eq!(top, Rect::new(0, 0, 100, 20));
+        assert_eq!(bottom, Rect::new(0, 20, 100, 0));
+    }
+
+    #[test]
+    fn rect_split_bottom() {
+        let r = Rect::new(0, 0, 100, 100);
+        let (top, bottom) = r.split_bottom(30);
+        assert_eq!(top, Rect::new(0, 0, 100, 70));
+        assert_eq!(bottom, Rect::new(0, 70, 100, 30));
+    }
+
+    #[test]
+    fn rect_split_left() {
+        let r = Rect::new(10, 10, 100, 50);
+        let (left, right) = r.split_left(30);
+        assert_eq!(left, Rect::new(10, 10, 30, 50));
+        assert_eq!(right, Rect::new(40, 10, 70, 50));
+    }
+
+    #[test]
+    fn rect_split_right() {
+        let r = Rect::new(10, 10, 100, 50);
+        let (left, right) = r.split_right(30);
+        assert_eq!(left, Rect::new(10, 10, 70, 50));
+        assert_eq!(right, Rect::new(80, 10, 30, 50));
+    }
+
+    #[test]
+    fn rect_center_in() {
+        let child = Rect::new(0, 0, 20, 10);
+        let parent = Rect::new(100, 100, 200, 200);
+        let c = child.center_in(parent);
+        assert_eq!(c, Rect::new(140, 145, 20, 10));
+    }
+
+    #[test]
+    fn rect_intersection() {
+        let a = Rect::new(0, 0, 50, 50);
+        let b = Rect::new(30, 30, 50, 50);
+        assert_eq!(a.intersection(b), Rect::new(30, 30, 20, 20));
+
+        let c = Rect::new(100, 100, 10, 10);
+        assert_eq!(a.intersection(c), Rect::new(100, 100, 0, 0));
+    }
+
+    #[test]
+    fn rect_union() {
+        let a = Rect::new(0, 0, 50, 50);
+        let b = Rect::new(30, 30, 50, 50);
+        assert_eq!(a.union(b), Rect::new(0, 0, 80, 80));
+    }
+
+    #[test]
+    fn rect_inset() {
+        let r = Rect::new(10, 10, 100, 100);
+        let inner = r.inset(10);
+        assert_eq!(inner, Rect::new(20, 20, 80, 80));
+
+        // Không bao giờ nhỏ hơn 0.
+        let tiny = Rect::new(0, 0, 5, 5).inset(10);
+        assert!(tiny.w == 0 || tiny.h == 0);
+        assert!(!tiny.contains(0, 0));
     }
 }

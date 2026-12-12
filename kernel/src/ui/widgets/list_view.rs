@@ -13,6 +13,7 @@ use crate::theme;
 use crate::timer;
 use crate::ui::geom::Rect;
 use crate::ui::input::{InputEvent, KeyEvent};
+use crate::ui::EventOutcome;
 
 /// Hướng di chuyển chọn dùng phím bàn.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -118,9 +119,9 @@ impl ListView {
     }
 
     /// Điều hướng bằng phím. Trả về sự kiện nếu chọn (và do đó cuộn) thay đổi.
-    pub fn navigate(&mut self, dir: NavDir, rows: usize) -> Option<ListViewEvent> {
+    pub fn navigate(&mut self, dir: NavDir, rows: usize) -> EventOutcome<ListViewEvent> {
         if self.total == 0 {
-            return None;
+            return EventOutcome::none();
         }
         let mut changed = false;
         match dir {
@@ -162,9 +163,9 @@ impl ListView {
         }
         if changed {
             self.ensure_visible(self.selected, rows);
-            Some(ListViewEvent::Selected(self.selected))
+            EventOutcome::event(ListViewEvent::Selected(self.selected))
         } else {
-            None
+            EventOutcome::none()
         }
     }
 
@@ -176,7 +177,7 @@ impl ListView {
         event: InputEvent,
         rect: Rect,
         content_h: usize,
-    ) -> Option<ListViewEvent> {
+    ) -> EventOutcome<ListViewEvent> {
         let rows = self.visible_rows(content_h);
         let sb_x = rect.x.saturating_add(rect.w.saturating_sub(SCROLL_W));
 
@@ -187,12 +188,12 @@ impl ListView {
                 );
                 if let Some(next) = moved {
                     self.scroll_start = next;
-                    return Some(ListViewEvent::Scrolled);
+                    return EventOutcome::event(ListViewEvent::Scrolled);
                 }
                 if hover_changed {
-                    return Some(ListViewEvent::Scrolled);
+                    return EventOutcome::redraw_only();
                 }
-                None
+                EventOutcome::none()
             }
             InputEvent::MouseLeftClick(mx, my) => {
                 // Thanh cuộn có ưu tiên.
@@ -200,7 +201,7 @@ impl ListView {
                     mx, my, sb_x, rect.y, rect.h, self.scroll_start, self.total, rows,
                 ) {
                     self.scroll_start = next;
-                    return Some(ListViewEvent::Scrolled);
+                    return EventOutcome::event(ListViewEvent::Scrolled);
                 }
                 // Nhấn vào một dòng (vùng bên trái thanh cuộn, trong rect).
                 if mx >= rect.x && mx < sb_x && self.total > 0 && my >= rect.y && my < rect.y.saturating_add(rect.h) {
@@ -215,30 +216,30 @@ impl ListView {
                         self.selected = index;
                         self.ensure_visible(index, rows);
                         return if dbl {
-                            Some(ListViewEvent::DoubleClicked(index))
+                            EventOutcome::event(ListViewEvent::DoubleClicked(index))
                         } else {
-                            Some(ListViewEvent::Selected(index))
+                            EventOutcome::event(ListViewEvent::Selected(index))
                         };
                     }
                 }
-                None
+                EventOutcome::none()
             }
             InputEvent::MouseLeftUp(_, _) => {
                 self.scroll.on_up();
-                None
+                EventOutcome::none()
             }
             InputEvent::MouseWheel(_, my, delta) => {
                 // Chỉ cuộn nếu con trỏ đang nằm trong vùng danh sách.
                 if my < rect.y || my >= rect.y.saturating_add(rect.h) {
-                    return None;
+                    return EventOutcome::none();
                 }
                 let step = if delta > 0 { 1i8 } else { -1i8 };
                 let next = scrollbar::wheel(self.scroll_start, step, self.total, rows);
                 if next != self.scroll_start {
                     self.scroll_start = next;
-                    Some(ListViewEvent::Scrolled)
+                    EventOutcome::event(ListViewEvent::Scrolled)
                 } else {
-                    None
+                    EventOutcome::none()
                 }
             }
             InputEvent::Key(key) => match key {
@@ -248,10 +249,10 @@ impl ListView {
                 KeyEvent::End | KeyEvent::CtrlEnd => self.navigate(NavDir::End, rows),
                 KeyEvent::PageUp => self.navigate(NavDir::PageUp, rows),
                 KeyEvent::PageDown => self.navigate(NavDir::PageDown, rows),
-                KeyEvent::Enter => Some(ListViewEvent::Selected(self.selected)),
-                _ => None,
+                KeyEvent::Enter => EventOutcome::event(ListViewEvent::Selected(self.selected)),
+                _ => EventOutcome::none(),
             },
-            _ => None,
+            _ => EventOutcome::none(),
         }
     }
 

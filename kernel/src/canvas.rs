@@ -224,7 +224,16 @@ impl GuiCanvas {
             return;
         }
         let base = self.get_pixel(x, y);
-        self.put_pixel(x, y, crate::theme::blend(base, color, alpha));
+        // Dùng blend_rgb (dịch bit >> 8) thay theme::blend (3 phép chia / 255)
+        // để nhanh hơn trên CPU thuần, đặc biệt là soft_shadow / drop_shadow vẽ nhiều pixel.
+        let base_u32 = ((base.0 as u32) << 16) | ((base.1 as u32) << 8) | (base.2 as u32);
+        let fg_u32 = ((color.0 as u32) << 16) | ((color.1 as u32) << 8) | (color.2 as u32);
+        let out = blend_rgb(base_u32, fg_u32, alpha);
+        self.put_pixel(
+            x,
+            y,
+            ((out >> 16) as u8, ((out >> 8) & 0xFF) as u8, (out & 0xFF) as u8),
+        );
     }
 
     pub fn fill_rect_alpha(&mut self, x: usize, y: usize, w: usize, h: usize, color: Rgb, alpha: u8) {

@@ -14,6 +14,7 @@ use crate::i18n;
 use crate::ps2::{InputEvent, KeyEvent};
 use crate::theme;
 use crate::text;
+use crate::ui::fixed_str::FixedStr;
 
 const TITLE_CAP: usize = 96;
 const MESSAGE_CAP: usize = 1024;
@@ -29,31 +30,6 @@ const BTN_MAX_W: usize = 220;
 const LINE_H: usize = text::FONT_HEIGHT + 7;
 const ICON_BADGE: usize = 36;
 const RADIUS_BTN: usize = 6;
-
-/// Chuỗi UTF-8 cố định, cắt ở ranh giới ký tự nếu quá dài.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-struct FixedStr<const N: usize> {
-    bytes: [u8; N],
-    len: usize,
-}
-
-impl<const N: usize> FixedStr<N> {
-    const fn new() -> Self {
-        Self { bytes: [0; N], len: 0 }
-    }
-
-    fn text(&self) -> &str {
-        core::str::from_utf8(&self.bytes[..self.len]).unwrap_or("")
-    }
-
-    /// Sao chép `s` vào bộ đệm, cắt ở ranh giới UTF-8 gần nhất nếu quá dài.
-    fn set(&mut self, s: &str) {
-        let bytes = s.as_bytes();
-        let n = text::prefix_len(s, bytes.len().min(N));
-        self.bytes[..n].copy_from_slice(&bytes[..n]);
-        self.len = n;
-    }
-}
 
 // ---------------------------------------------------------------------------
 // Loại biểu tượng, nút bấm và kết quả
@@ -812,7 +788,8 @@ pub enum DialogOwner {
     System,
     Explorer,
     SystemLog,
-    // Sau này có thể thêm: App(u32),
+    /// Một app user-space nhận dạng bằng id (tương lai: App tray, Notepad, Settings…).
+    App(u32),
 }
 
 /// Hộp thoại đang mở duy nhất, sở hữu bởi WindowManager.

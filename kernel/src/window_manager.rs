@@ -134,6 +134,9 @@ pub struct WindowManager {
     input_result_text: [u8; 256],
     input_result_text_len: usize,
     pending_power: Option<Action>,
+    /// Ngữ cảnh overlay cố định: reset trước mỗi handle_event thay vì khởi tạo
+    /// ~2–5 KiB tạm thời trên stack syscall 16 KiB mỗi khung sự kiện.
+    app_ctx: AppContext,
 }
 
 #[derive(Clone, Copy)]
@@ -181,6 +184,7 @@ impl WindowManager {
             input_result_text: [0; 256],
             input_result_text_len: 0,
             pending_power: None,
+            app_ctx: AppContext::new(),
         }
     }
 
@@ -1051,9 +1055,9 @@ impl WindowManager {
             let window=self.windows[slot].as_mut().unwrap();
             if leave {window.app.address.close();}
             if !self.menu.visible() && (window.app.modal() || (window.app.address.editing && matches!(event,InputEvent::Key(key) if !matches!(key,KeyEvent::AltTab|KeyEvent::AltF4|KeyEvent::SystemMenu|KeyEvent::SystemMenuRescue)))) {
-                let mut ctx = AppContext::new();
-                window.app.handle_event(event, fs, &mut ctx, full, input, cursor);
-                Self::apply_app_requests(self, ctx, full);
+                self.app_ctx = AppContext::new();
+                window.app.handle_event(event, fs, &mut self.app_ctx, full, input, cursor);
+                Self::apply_app_requests(self, full);
                 *full = true;
                 return;
             }
@@ -1096,11 +1100,11 @@ impl WindowManager {
                     };
                     let app = &mut self.windows[slot].as_mut().unwrap().app;
                     app.view_type = crate::explorer::ExplorerView::Files;
-                    let mut ctx = AppContext::new();
-                    app.begin_rename_computer_pub(&mut ctx);
+                    self.app_ctx = AppContext::new();
+                    app.begin_rename_computer_pub(&mut self.app_ctx);
                     self.repaint_all = true;
                     *full = true;
-                    Self::apply_app_requests(self, ctx, full);
+                    Self::apply_app_requests(self, full);
                     return;
                 }
                 ContextAction::DisplaySettings => self.open_display_settings(false),
@@ -1159,9 +1163,9 @@ impl WindowManager {
         match event {
             InputEvent::MouseWheel(mx, my, _) => {
                 if let Some(slot) = self.hit_window(mx, my) {
-                    let mut ctx = AppContext::new();
-                    self.windows[slot].as_mut().unwrap().app.handle_event(event, fs, &mut ctx, full, input, cursor);
-                    Self::apply_app_requests(self, ctx, full);
+                    self.app_ctx = AppContext::new();
+                    self.windows[slot].as_mut().unwrap().app.handle_event(event, fs, &mut self.app_ctx, full, input, cursor);
+                    Self::apply_app_requests(self, full);
                     self.repaint_all = true;
                     *full = true;
                 }
@@ -1196,9 +1200,9 @@ impl WindowManager {
                     for slot in 0..MAX_WINDOWS {
                         if let Some(window) = self.windows[slot].as_mut() {
                             if Some(slot) == hovered || window.app.is_dragging_scrollbar() {
-                                let mut ctx = AppContext::new();
-                                window.app.handle_event(event, fs, &mut ctx, full, input, cursor);
-                                Self::apply_app_requests(self, ctx, full);
+                                self.app_ctx = AppContext::new();
+                                window.app.handle_event(event, fs, &mut self.app_ctx, full, input, cursor);
+                                Self::apply_app_requests(self, full);
                             } else if (Some(slot) == previous_hover || Some(slot) == self.focused)
                                 && window.app.clear_all_hovers()
                             {
@@ -1225,9 +1229,9 @@ impl WindowManager {
                 }
                 self.dragging = None;
                 if let Some(slot) = self.focused {
-                    let mut ctx = AppContext::new();
-                    self.windows[slot].as_mut().unwrap().app.handle_event(event, fs, &mut ctx, full, input, cursor);
-                    Self::apply_app_requests(self, ctx, full);
+                    self.app_ctx = AppContext::new();
+                    self.windows[slot].as_mut().unwrap().app.handle_event(event, fs, &mut self.app_ctx, full, input, cursor);
+                    Self::apply_app_requests(self, full);
                 }
                 return;
             }
@@ -1379,8 +1383,8 @@ impl WindowManager {
             return;
         };
         let window = self.windows[slot].as_mut().unwrap();
-        let mut ctx = AppContext::new();
-        window.app.handle_event(event, fs, &mut ctx, full, input, cursor);
+        self.app_ctx = AppContext::new();
+        window.app.handle_event(event, fs, &mut self.app_ctx, full, input, cursor);
         if let Some(action) = window.app.setup_power.take() {
             self.power_request = Some(action);
         }
@@ -1558,6 +1562,10 @@ impl WindowManager {
                     }
                 }
             }
+            DialogOwner::App(_) => {
+                // Chua co app user-space nhan duong dien App(id); bo qua tam thoi,
+                // se tien route den cua so tuong ung khi co mapping id <-> slot.
+            }
         }
     }
 
@@ -1575,10 +1583,9 @@ impl WindowManager {
                 for slot in 0..MAX_WINDOWS {
                     if let Some(window) = self.windows[slot].as_mut() {
                         if window.kind == Kind::Explorer || window.kind == Kind::Log {
-                            let mut ctx = AppContext::new();
                             let mut full = false;
-                            window.app.on_input_result(tag, result, text, fs, &mut ctx);
-                            Self::apply_app_requests(self, ctx, &mut full);
+                            window.app.on_input_result(tag, result, text, fs, &mut self.app_ctx);
+                            Self::apply_app_requests(self, &mut full);
                             if full {
                                 self.repaint_all = true;
                             }
@@ -1588,28 +1595,31 @@ impl WindowManager {
                 }
             }
             DialogOwner::System => {}
+            DialogOwner::App(_) => {
+                // Chua co app user-space nhan duong dien App(id); bo qua tam thoi.
+            }
         }
     }
 
     /// Thuc thi cac yeu cầu overlay mà app da ghi vao AppContext trong handle_event.
-    fn apply_app_requests(&mut self, mut ctx: AppContext, full: &mut bool) {
-        if let Some(toast) = ctx.toast.take() {
+    fn apply_app_requests(&mut self, full: &mut bool) {
+        if let Some(toast) = self.app_ctx.toast.take() {
             let text = core::str::from_utf8(&toast.msg[..toast.msg_len]).unwrap_or("");
             self.show_toast(text, toast.seconds);
         }
-        if let Some(progress) = ctx.progress_show.take() {
+        if let Some(progress) = self.app_ctx.progress_show.take() {
             self.show_progress(
                 core::str::from_utf8(&progress.title[..progress.title_len]).unwrap_or(""),
                 core::str::from_utf8(&progress.message[..progress.message_len]).unwrap_or(""),
             );
         }
-        if let Some(value) = ctx.progress_set.take() {
+        if let Some(value) = self.app_ctx.progress_set.take() {
             self.set_progress(value);
         }
-        if ctx.progress_close {
+        if self.app_ctx.progress_close {
             self.close_progress();
         }
-        if let Some(req) = ctx.input_open.take() {
+        if let Some(req) = self.app_ctx.input_open.take() {
             self.open_input_dialog(
                 DialogOwner::Explorer,
                 req.tag,
@@ -1618,7 +1628,22 @@ impl WindowManager {
                 core::str::from_utf8(&req.initial[..req.initial_len]).unwrap_or(""),
             );
         }
-        if let Some((buf, len)) = ctx.clipboard_set.take() {
+        if let Some(req) = self.app_ctx.message_box.take() {
+            self.open_dialog(
+                DialogOwner::Explorer,
+                req.tag,
+                Dialog::from_params(crate::dialog::MessageBoxParams {
+                    owner: None,
+                    title: req.title.text(),
+                    message: req.message.text(),
+                    icon: req.icon,
+                    buttons: req.buttons,
+                    default_button: req.default_button,
+                    danger_button: req.danger_button,
+                }),
+            );
+        }
+        if let Some((buf, len)) = self.app_ctx.clipboard_set.take() {
             let text = core::str::from_utf8(&buf[..len]).unwrap_or("");
             let _ = crate::clipboard::set(text);
         }

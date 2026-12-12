@@ -12,9 +12,11 @@
 
 use crate::canvas::GuiCanvas;
 use crate::clipboard;
+use crate::dialog::{DialogButtons, DialogIcon, DialogResult};
 use crate::ps2::InputEvent;
 use crate::text;
 use crate::ui::dialogs::InputDialogResult;
+use crate::ui::fixed_str::FixedStr;
 use crate::vfs::{Vfs, NAME_CAPACITY as MAX_NAME_LEN, PATH_CAPACITY};
 
 const TOAST_MSG_CAP: usize = 160;
@@ -23,6 +25,8 @@ const PROGRESS_MSG_CAP: usize = 160;
 const INPUT_TITLE_CAP: usize = 96;
 const INPUT_PROMPT_CAP: usize = 256;
 const INPUT_INITIAL_CAP: usize = MAX_NAME_LEN;
+const MESSAGE_BOX_TITLE_CAP: usize = 96;
+const MESSAGE_BOX_MSG_CAP: usize = 1024;
 
 /// Yêu cầu hiển thị toast (app đặt, WM xử lý sau handle_event).
 pub struct ToastRequest {
@@ -51,6 +55,17 @@ pub struct InputRequest {
     pub initial_len: usize,
 }
 
+/// Yêu cầu hiển thị hộp thoại thông báo/các nhắc (message box) modal.
+pub struct MessageBoxRequest {
+    pub tag: u32,
+    pub title: FixedStr<MESSAGE_BOX_TITLE_CAP>,
+    pub message: FixedStr<MESSAGE_BOX_MSG_CAP>,
+    pub icon: DialogIcon,
+    pub buttons: DialogButtons,
+    pub default_button: usize,
+    pub danger_button: Option<usize>,
+}
+
 /// Ngữ cảnh được truyền vào app mỗi khung sự kiện.
 pub struct AppContext {
     /// Yêu cầu hiển thị toast.
@@ -63,6 +78,8 @@ pub struct AppContext {
     pub progress_close: bool,
     /// Yêu cầu mở InputDialog.
     pub input_open: Option<InputRequest>,
+    /// Yêu cầu hiển thị hộp thoại thông báo (modal).
+    pub message_box: Option<MessageBoxRequest>,
     /// Yêu cầu ghi clipboard.
     pub clipboard_set: Option<([u8; PATH_CAPACITY], usize)>,
 }
@@ -75,6 +92,7 @@ impl AppContext {
             progress_set: None,
             progress_close: false,
             input_open: None,
+            message_box: None,
             clipboard_set: None,
         }
     }
@@ -130,6 +148,33 @@ impl AppContext {
         });
     }
 
+    /// Mở hộp thoại thông báo / xác nhận (modal). `tag` dùng để phân biệt mục đích
+    /// khi kết quả quay về qua `App::on_dialog_result`.
+    pub fn open_message_box(
+        &mut self,
+        tag: u32,
+        title: &str,
+        message: &str,
+        icon: DialogIcon,
+        buttons: DialogButtons,
+        default_button: usize,
+        danger_button: Option<usize>,
+    ) {
+        let mut title_buf = FixedStr::new();
+        title_buf.set(title);
+        let mut msg_buf = FixedStr::new();
+        msg_buf.set(message);
+        self.message_box = Some(MessageBoxRequest {
+            tag,
+            title: title_buf,
+            message: msg_buf,
+            icon,
+            buttons,
+            default_button,
+            danger_button,
+        });
+    }
+
     /// Ghi dữ liệu vào clipboard.
     pub fn clipboard_set(&mut self, value: &str) {
         let mut buf = [0u8; PATH_CAPACITY];
@@ -177,6 +222,15 @@ pub trait App {
         _result: InputDialogResult,
         _text: &str,
         _fs: &mut Vfs,
+        _ctx: &mut AppContext,
+    ) {
+    }
+
+    /// Kết quả từ MessageBox (được WM gọi sau khi hộp thoại đóng).
+    fn on_dialog_result(
+        &mut self,
+        _tag: u32,
+        _result: DialogResult,
         _ctx: &mut AppContext,
     ) {
     }

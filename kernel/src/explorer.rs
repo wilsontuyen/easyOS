@@ -3184,7 +3184,7 @@ impl EasyExplorer {
                         let mut clicked = None;
                         for (id, rect) in btns.iter() {
                             let mut b = Button::new(*id, "", ButtonKind::Secondary);
-                            if b.on_event(event, *rect).is_some() {
+                            if b.on_event(event, *rect).event.is_some() {
                                 clicked = Some(*id);
                                 break;
                             }
@@ -3300,7 +3300,8 @@ impl EasyExplorer {
                                 list_w,
                                 list_h,
                             );
-                            if self.file_list.on_event(event, list_rect, list_h).is_some() {
+                            let outcome = self.file_list.on_event(event, list_rect, list_h);
+                            if outcome.event.is_some() || outcome.redraw {
                                 self.selected_idx = self.file_list.selected;
                                 self.list_start = self.file_list.scroll_start;
                                 *need_window_redraw = true;
