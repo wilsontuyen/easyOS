@@ -118,6 +118,18 @@ impl ListView {
         self.scroll_start = self.scroll_start.min(max_start);
     }
 
+    /// Cuộn một bước theo hướng `delta` (dùng cho rê chuột giữ nút lên/xuống thanh cuộn).
+    /// Trả `true` nếu vị trí cuộn thay đổi.
+    pub fn poll_hover(&mut self, delta: isize, total: usize, rows: usize) -> bool {
+        let next = scrollbar::wheel(self.scroll_start, delta as i8, total, rows);
+        if next != self.scroll_start {
+            self.scroll_start = next;
+            true
+        } else {
+            false
+        }
+    }
+
     /// Điều hướng bằng phím. Trả về sự kiện nếu chọn (và do đó cuộn) thay đổi.
     pub fn navigate(&mut self, dir: NavDir, rows: usize) -> EventOutcome<ListViewEvent> {
         if self.total == 0 {
@@ -228,9 +240,12 @@ impl ListView {
                 self.scroll.on_up();
                 EventOutcome::none()
             }
-            InputEvent::MouseWheel(_, my, delta) => {
+            InputEvent::MouseWheel(mx, my, delta) => {
                 // Chỉ cuộn nếu con trỏ đang nằm trong vùng danh sách.
-                if my < rect.y || my >= rect.y.saturating_add(rect.h) {
+                if !rect.contains(mx, my) {
+                    return EventOutcome::none();
+                }
+                if delta == 0 {
                     return EventOutcome::none();
                 }
                 let step = if delta > 0 { 1i8 } else { -1i8 };
@@ -249,7 +264,13 @@ impl ListView {
                 KeyEvent::End | KeyEvent::CtrlEnd => self.navigate(NavDir::End, rows),
                 KeyEvent::PageUp => self.navigate(NavDir::PageUp, rows),
                 KeyEvent::PageDown => self.navigate(NavDir::PageDown, rows),
-                KeyEvent::Enter => EventOutcome::event(ListViewEvent::Selected(self.selected)),
+                KeyEvent::Enter => {
+                    if self.total > 0 {
+                        EventOutcome::event(ListViewEvent::Selected(self.selected))
+                    } else {
+                        EventOutcome::none()
+                    }
+                }
                 _ => EventOutcome::none(),
             },
             _ => EventOutcome::none(),

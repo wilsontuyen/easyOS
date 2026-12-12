@@ -7,11 +7,11 @@
 
 use crate::canvas::GuiCanvas;
 use crate::i18n;
-use crate::ps2::{InputEvent, KeyEvent};
 use crate::text;
 use crate::theme;
 use crate::ui::fixed_str::FixedStr;
 use crate::ui::geom::Rect;
+use crate::ui::input::{InputEvent, KeyEvent};
 
 const TITLE_CAP: usize = 96;
 const PROMPT_CAP: usize = 256;
@@ -60,7 +60,7 @@ impl InputDialog {
         self.title.set(title);
         self.prompt.set(prompt);
         self.buf.set(initial);
-        self.cursor = self.buf.len;
+        self.cursor = self.buf.len();
         self.selected = 0;
         self.confirmed = false;
         self.cancelled = false;
@@ -107,19 +107,23 @@ impl InputDialog {
                 return true;
             }
             InputEvent::Key(KeyEvent::Enter) => {
-                self.confirmed = true;
+                if self.selected == 0 {
+                    self.confirmed = true;
+                } else {
+                    self.cancelled = true;
+                }
                 self.open = false;
                 return true;
             }
             InputEvent::Key(KeyEvent::Left) => {
-                let cut = text::previous(&self.buf.bytes[..self.buf.len], self.cursor);
+                let cut = self.buf.prev_cursor(self.cursor);
                 if cut < self.cursor {
                     self.cursor = cut;
                 }
                 return true;
             }
             InputEvent::Key(KeyEvent::Right) => {
-                let cut = text::next(&self.buf.bytes[..self.buf.len], self.cursor);
+                let cut = self.buf.next_cursor(self.cursor);
                 if cut > self.cursor {
                     self.cursor = cut;
                 }
@@ -130,7 +134,7 @@ impl InputDialog {
                 return true;
             }
             InputEvent::Key(KeyEvent::End | KeyEvent::CtrlEnd) => {
-                self.cursor = self.buf.len;
+                self.cursor = self.buf.len();
                 return true;
             }
             InputEvent::Key(KeyEvent::Backspace) => {
@@ -147,16 +151,6 @@ impl InputDialog {
             }
             InputEvent::Key(KeyEvent::Char('\t')) => {
                 self.selected = 1 - self.selected;
-                return true;
-            }
-            InputEvent::Key(KeyEvent::Char(' ')) => {
-                if self.selected == 0 {
-                    self.confirmed = true;
-                    self.open = false;
-                } else {
-                    self.cancelled = true;
-                    self.open = false;
-                }
                 return true;
             }
             InputEvent::MouseLeftClick(mx, my) => {
@@ -203,10 +197,10 @@ impl InputDialog {
         canvas.fill_rect(x, y, w, h, theme::DLG_SURFACE);
         canvas.draw_border(x, y, w, h, theme::DLG_BORDER);
         canvas.fill_rect(x, y, w, 46, theme::DLG_FOOTER);
-        canvas.draw_text(x + PAD, y + 12, self.title.text(), theme::DLG_TEXT, theme::DLG_FOOTER);
+        canvas.draw_text_clipped(x + PAD, y + 12, self.title.text(), theme::DLG_TEXT, theme::DLG_FOOTER, w.saturating_sub(2 * PAD));
 
         // Nhãn hướng dẫn.
-        canvas.draw_text(x + PAD, y + 72, self.prompt.text(), theme::DLG_MUTED, theme::DLG_SURFACE);
+        canvas.draw_text_clipped(x + PAD, y + 72, self.prompt.text(), theme::DLG_MUTED, theme::DLG_SURFACE, w.saturating_sub(2 * PAD));
 
         // Ô nhập.
         let box_y = y + 108;
@@ -215,7 +209,7 @@ impl InputDialog {
         canvas.fill_rect(x + PAD, box_y, box_w, box_h, theme::NEUTRAL_100);
         canvas.draw_border(x + PAD, box_y, box_w, box_h, theme::CONTROL_STROKE);
         let text = self.buf.text();
-        canvas.draw_text(x + PAD + 8, box_y + 7, text, theme::NEUTRAL_900, theme::NEUTRAL_100);
+        canvas.draw_text_clipped(x + PAD + 8, box_y + 7, text, theme::NEUTRAL_900, theme::NEUTRAL_100, box_w.saturating_sub(16));
         // Con trỏ nháy: self.cursor là byte offset luôn nằm đúng ranh giới UTF-8.
         let cursor_x = x + PAD + 8 + GuiCanvas::text_width(&text[..self.cursor]);
         if cursor_x < x + PAD + box_w - 4 {

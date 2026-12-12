@@ -6,11 +6,11 @@
 #![allow(dead_code)]
 
 use crate::canvas::GuiCanvas;
-use crate::ps2::{InputEvent, KeyEvent};
 use crate::text;
 use crate::theme;
 use crate::ui::fixed_str::FixedStr;
 use crate::ui::geom::Rect;
+use crate::ui::input::{InputEvent, KeyEvent};
 
 const CAP: usize = 160;
 const W: usize = 420;
@@ -114,9 +114,9 @@ impl ProgressDialog {
         canvas.fill_rect(rect.x, rect.y, rect.w, rect.h, theme::DLG_SURFACE);
         canvas.draw_border(rect.x, rect.y, rect.w, rect.h, theme::DLG_BORDER);
         canvas.fill_rect(rect.x, rect.y, rect.w, 46, theme::DLG_FOOTER);
-        canvas.draw_text(rect.x + PAD, rect.y + 12, self.title.text(), theme::DLG_TEXT, theme::DLG_FOOTER);
+        canvas.draw_text_clipped(rect.x + PAD, rect.y + 12, self.title.text(), theme::DLG_TEXT, theme::DLG_FOOTER, rect.w.saturating_sub(2 * PAD));
 
-        canvas.draw_text(rect.x + PAD, rect.y + 72, self.message.text(), theme::DLG_MUTED, theme::DLG_SURFACE);
+        canvas.draw_text_clipped(rect.x + PAD, rect.y + 72, self.message.text(), theme::DLG_MUTED, theme::DLG_SURFACE, rect.w.saturating_sub(2 * PAD));
 
         // Thanh nền tiến trình.
         let bar_y = rect.y + 108;
@@ -153,12 +153,13 @@ impl ProgressDialog {
         pos += 1;
         let pct = core::str::from_utf8(&pct_buf[..pos]).unwrap_or("");
         let tw = GuiCanvas::text_width(pct);
-        canvas.draw_text(
+        canvas.draw_text_clipped(
             rect.x + rect.w.saturating_sub(PAD).saturating_sub(tw),
             bar_y.saturating_sub(24),
             pct,
             theme::DLG_TEXT,
             theme::DLG_SURFACE,
+            tw,
         );
 
         // Nút Hủy.

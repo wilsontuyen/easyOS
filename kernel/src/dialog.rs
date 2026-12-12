@@ -11,10 +11,10 @@
 
 use crate::canvas::GuiCanvas;
 use crate::i18n;
-use crate::ps2::{InputEvent, KeyEvent};
 use crate::theme;
 use crate::text;
 use crate::ui::fixed_str::FixedStr;
+use crate::ui::input::{InputEvent, KeyEvent};
 
 const TITLE_CAP: usize = 96;
 const MESSAGE_CAP: usize = 1024;

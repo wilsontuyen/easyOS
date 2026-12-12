@@ -13,10 +13,10 @@
 use crate::canvas::GuiCanvas;
 use crate::clipboard;
 use crate::dialog::{DialogButtons, DialogIcon, DialogResult};
-use crate::ps2::InputEvent;
 use crate::text;
 use crate::ui::dialogs::InputDialogResult;
 use crate::ui::fixed_str::FixedStr;
+use crate::ui::input::InputEvent;
 use crate::vfs::{Vfs, NAME_CAPACITY as MAX_NAME_LEN, PATH_CAPACITY};
 
 const TOAST_MSG_CAP: usize = 160;
@@ -184,12 +184,7 @@ impl AppContext {
 
     /// Đọc nội dung clipboard vào `buf`, trả về số byte đã sao chép.
     pub fn clipboard_get(&self, buf: &mut [u8]) -> usize {
-        clipboard::with_text(|text| {
-            let bytes = text.as_bytes();
-            let n = bytes.len().min(buf.len());
-            buf[..n].copy_from_slice(&bytes[..n]);
-            n
-        })
+        clipboard::with_text(|text| text::copy(text, buf))
     }
 }
 

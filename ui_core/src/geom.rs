@@ -235,7 +235,7 @@ mod tests {
         let child = Rect::new(0, 0, 20, 10);
         let parent = Rect::new(100, 100, 200, 200);
         let c = child.center_in(parent);
-        assert_eq!(c, Rect::new(140, 145, 20, 10));
+        assert_eq!(c, Rect::new(190, 195, 20, 10));
     }
 
     #[test]

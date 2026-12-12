@@ -78,16 +78,26 @@ impl<'a> Button<'a> {
         }
         match event {
             InputEvent::MouseMove(mx, my) => {
-                let was_hover = matches!(self.state, ButtonState::Hover);
                 let inside = rect.contains(mx, my);
-                if inside && !was_hover {
-                    self.state = ButtonState::Hover;
-                    EventOutcome::redraw_only()
-                } else if !inside && was_hover {
-                    self.state = ButtonState::Normal;
-                    EventOutcome::redraw_only()
+                if self.state == ButtonState::Pressed {
+                    // Giữ nguyên Pressed khi rê chuột trong nút (không nhảy về Hover).
+                    if inside {
+                        EventOutcome::none()
+                    } else {
+                        self.state = ButtonState::Normal;
+                        EventOutcome::redraw_only()
+                    }
                 } else {
-                    EventOutcome::none()
+                    let was_hover = matches!(self.state, ButtonState::Hover);
+                    if inside && !was_hover {
+                        self.state = ButtonState::Hover;
+                        EventOutcome::redraw_only()
+                    } else if !inside && was_hover {
+                        self.state = ButtonState::Normal;
+                        EventOutcome::redraw_only()
+                    } else {
+                        EventOutcome::none()
+                    }
                 }
             }
             InputEvent::MouseLeftClick(mx, my) => {
@@ -98,9 +108,13 @@ impl<'a> Button<'a> {
                     EventOutcome::none()
                 }
             }
-            InputEvent::MouseLeftUp(_, _) => {
+            InputEvent::MouseLeftUp(mx, my) => {
                 if self.state == ButtonState::Pressed {
-                    self.state = ButtonState::Normal;
+                    if rect.contains(mx, my) {
+                        self.state = ButtonState::Hover;
+                    } else {
+                        self.state = ButtonState::Normal;
+                    }
                     EventOutcome::redraw_only()
                 } else {
                     EventOutcome::none()

@@ -8,11 +8,11 @@
 #![allow(dead_code)]
 
 use crate::canvas::GuiCanvas;
-use crate::ps2::{InputEvent, KeyEvent};
 use crate::text;
 use crate::theme;
 use crate::ui::geom::Rect;
 use crate::ui::EventOutcome;
+use crate::ui::input::{InputEvent, KeyEvent};
 
 /// Sự kiện từ Checkbox/ToggleSwitch: `id` của điều khiển và trạng thái mới.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -53,8 +53,12 @@ impl Checkbox {
                     self.checked = !self.checked;
                     return EventOutcome::event(ToggleEvent { id: self.id, checked: self.checked });
                 }
-                self.focused = false;
-                EventOutcome::none()
+                if self.focused {
+                    self.focused = false;
+                    EventOutcome::redraw_only()
+                } else {
+                    EventOutcome::none()
+                }
             }
             InputEvent::Key(KeyEvent::Enter | KeyEvent::Char(' ')) if self.focused => {
                 self.checked = !self.checked;
@@ -127,8 +131,12 @@ impl ToggleSwitch {
                     self.checked = !self.checked;
                     return EventOutcome::event(ToggleEvent { id: self.id, checked: self.checked });
                 }
-                self.focused = false;
-                EventOutcome::none()
+                if self.focused {
+                    self.focused = false;
+                    EventOutcome::redraw_only()
+                } else {
+                    EventOutcome::none()
+                }
             }
             InputEvent::Key(KeyEvent::Enter | KeyEvent::Char(' ')) if self.focused => {
                 self.checked = !self.checked;

@@ -41,6 +41,26 @@ impl<const N: usize> FixedStr<N> {
         self.len == 0
     }
 
+    /// Di chuyển con trỏ về ranh giới UTF-8 ngay trước `cursor` (dùng cho Backspace / Left).
+    /// Trả `0` nếu đã ở đầu hoặc buffer rỗng.
+    pub fn prev_cursor(&self, cursor: usize) -> usize {
+        if cursor == 0 || self.len == 0 {
+            return 0;
+        }
+        let cut = text::previous(&self.bytes[..self.len], cursor);
+        if cut < cursor { cut } else { cursor }
+    }
+
+    /// Di chuyển con trỏ về ranh giới UTF-8 ngay sau `cursor` (dùng cho Delete / Right).
+    /// Trả `self.len` nếu đã ở cuối hoặc buffer rỗng.
+    pub fn next_cursor(&self, cursor: usize) -> usize {
+        if cursor >= self.len || self.len == 0 {
+            return self.len;
+        }
+        let cut = text::next(&self.bytes[..self.len], cursor);
+        if cut > cursor { cut } else { cursor }
+    }
+
     /// Xóa nội dung.
     pub fn clear(&mut self) {
         self.len = 0;
@@ -54,6 +74,8 @@ impl<const N: usize> FixedStr<N> {
         if self.len + b.len() > N {
             return false;
         }
+        // Clamp cursor vào ranh giới hợp lệ để tránh panic nếu caller truyền sai.
+        *cursor = (*cursor).min(self.len);
         // Dịch phần đuôi sang phải để chừa chỗ tại con trỏ (xử lý đúng vùng chồng lấp).
         self.bytes.copy_within(*cursor..self.len, *cursor + b.len());
         self.bytes[*cursor..*cursor + b.len()].copy_from_slice(b);

@@ -24,7 +24,7 @@ pub mod app;
 pub use fixed_str::FixedStr;
 pub use ui_core::geom;
 pub use geom::{Point, Rect};
-pub use widgets::{Button, ButtonEvent, ButtonKind, ButtonState, ListView, ListViewEvent, NavDir, TextInput, Checkbox, ToggleSwitch, ToggleEvent, Dropdown, DropdownEvent};
+pub use widgets::{Button, ButtonEvent, ButtonKind, ButtonState, ListView, ListViewEvent, NavDir, TextInput, TextInputEvent, Checkbox, ToggleSwitch, ToggleEvent, Dropdown, DropdownEvent};
 pub use dialogs::{InputDialog, InputDialogResult, Toast, ProgressDialog};
 pub use app::{App, AppContext};
 
@@ -45,6 +45,10 @@ impl<E> EventOutcome<E> {
     }
     pub fn redraw_only() -> Self {
         Self { redraw: true, consumed: false, event: None }
+    }
+    /// Sự kiện đã bị dùng (consumed) và cần vẽ lại, nhưng không kèm event nghiệp vụ.
+    pub fn consumed() -> Self {
+        Self { redraw: true, consumed: true, event: None }
     }
     pub fn none() -> Self {
         Self { redraw: false, consumed: false, event: None }

@@ -1409,7 +1409,7 @@ impl WindowManager {
             *full = true;
         }
         // Xu ly yeu cau overlay cua App sau khi tat ca viec su dung window da xong.
-        Self::apply_app_requests(self, ctx, full);
+        Self::apply_app_requests(self, full);
     }
 
     pub fn poll_background(&mut self, mouse_x: usize, mouse_y: usize, fs: &mut Vfs) -> bool {

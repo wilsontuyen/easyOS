@@ -4,11 +4,11 @@
 #![allow(dead_code)]
 
 use crate::canvas::GuiCanvas;
-use crate::ps2::{InputEvent, KeyEvent};
 use crate::theme;
 use crate::text;
 use crate::ui::geom::Rect;
 use crate::ui::EventOutcome;
+use crate::ui::input::{InputEvent, KeyEvent};
 
 const MAX_ITEMS: usize = 8;
 const DROPDOWN_H: usize = 28;
@@ -78,7 +78,7 @@ impl<'a> Dropdown<'a> {
                         self.open = true;
                         self.pre_edit = self.selected;
                         self.hover = Some(self.selected);
-                        return EventOutcome::event(DropdownEvent { id: self.id, selected: self.selected });
+                        return EventOutcome::consumed();
                     }
                     EventOutcome::none()
                 }
@@ -107,7 +107,7 @@ impl<'a> Dropdown<'a> {
                     self.open = false;
                     self.hover = None;
                     self.scroll_start = 0;
-                    EventOutcome::event(DropdownEvent { id: self.id, selected: self.selected })
+                    EventOutcome::consumed()
                 }
                 InputEvent::MouseMove(mx, my) => {
                     let list_y = rect.y.saturating_add(DROPDOWN_H);
@@ -143,7 +143,7 @@ impl<'a> Dropdown<'a> {
                     self.open = false;
                     self.hover = None;
                     self.scroll_start = 0;
-                    EventOutcome::event(DropdownEvent { id: self.id, selected: self.selected })
+                    EventOutcome::consumed()
                 }
                 InputEvent::Key(KeyEvent::Up) => {
                     if self.selected > 0 {
@@ -151,7 +151,7 @@ impl<'a> Dropdown<'a> {
                     }
                     self.hover = Some(self.selected);
                     self.ensure_visible();
-                    EventOutcome::event(DropdownEvent { id: self.id, selected: self.selected })
+                    EventOutcome::consumed()
                 }
                 InputEvent::Key(KeyEvent::Down) => {
                     if self.selected + 1 < self.item_count {
@@ -159,7 +159,7 @@ impl<'a> Dropdown<'a> {
                     }
                     self.hover = Some(self.selected);
                     self.ensure_visible();
-                    EventOutcome::event(DropdownEvent { id: self.id, selected: self.selected })
+                    EventOutcome::consumed()
                 }
                 InputEvent::Key(KeyEvent::Enter) => {
                     self.open = false;
@@ -208,7 +208,11 @@ impl<'a> Dropdown<'a> {
         // Giá trị đang chọn: clip theo không gian còn lại (trừ nhãn + mũi tên).
         let label_w = if self.label.is_empty() { 0 } else { 120 };
         let value_x = rect.x.saturating_add(6).saturating_add(label_w);
-        let clip_w = rect.w.saturating_add(6).saturating_sub(label_w).saturating_sub(30);
+        let clip_w = rect
+            .w
+            .saturating_sub(6)
+            .saturating_sub(label_w)
+            .saturating_sub(26);
         canvas.draw_text_clipped(
             value_x,
             rect.y.saturating_add(DROPDOWN_H.saturating_sub(text::FONT_HEIGHT) / 2),
@@ -256,12 +260,13 @@ impl<'a> Dropdown<'a> {
             let text_fg = if is_selected { theme::WHITE } else { theme::NEUTRAL_900 };
 
             canvas.fill_rect(list_x + 2, row_y, list_w.saturating_sub(4), ITEM_H.saturating_sub(2), row_bg);
-            canvas.draw_text(
+            canvas.draw_text_clipped(
                 list_x + 8,
                 row_y.saturating_add(ITEM_H.saturating_sub(text::FONT_HEIGHT) / 2),
                 crate::i18n::tr(self.items[i]),
                 text_fg,
                 row_bg,
+                list_w.saturating_sub(12),
             );
         }
     }

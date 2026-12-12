@@ -4,12 +4,12 @@
 #![allow(dead_code)]
 
 use crate::canvas::GuiCanvas;
-use crate::ps2::{InputEvent, KeyEvent};
 use crate::text;
 use crate::theme;
 use crate::ui::fixed_str::FixedStr;
 use crate::ui::geom::Rect;
 use crate::ui::EventOutcome;
+use crate::ui::input::{InputEvent, KeyEvent};
 
 /// Sự kiện từ TextInput.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -54,9 +54,8 @@ impl<const N: usize> TextInput<N> {
     /// Đặt nội dung (dùng khi khởi tạo từ giá trị đã có).
     pub fn set_text(&mut self, s: &str) {
         self.buf.set(s);
-        self.cursor = self.buf.len;
+        self.cursor = self.buf.len();
     }
-
     /// Xóa nội dung.
     pub fn clear(&mut self) {
         self.buf.clear();
@@ -77,10 +76,10 @@ impl<const N: usize> TextInput<N> {
                 if rect.contains(mx, my) {
                     if !self.focused {
                         self.focused = true;
-                        self.cursor = self.buf.len;
-                        EventOutcome::redraw_only()
+                        self.cursor = self.buf.len();
+                        EventOutcome::consumed()
                     } else {
-                        EventOutcome::none()
+                        EventOutcome::consumed()
                     }
                 } else if self.focused {
                     self.focused = false;
@@ -93,35 +92,35 @@ impl<const N: usize> TextInput<N> {
                 if !self.focused {
                     return EventOutcome::none();
                 }
-                let cut = text::previous(&self.buf.bytes[..self.buf.len], self.cursor);
+                let cut = self.buf.prev_cursor(self.cursor);
                 if cut < self.cursor {
                     self.cursor = cut;
                 }
-                EventOutcome::redraw_only()
+                EventOutcome::consumed()
             }
             InputEvent::Key(KeyEvent::Right) => {
                 if !self.focused {
                     return EventOutcome::none();
                 }
-                let cut = text::next(&self.buf.bytes[..self.buf.len], self.cursor);
+                let cut = self.buf.next_cursor(self.cursor);
                 if cut > self.cursor {
                     self.cursor = cut;
                 }
-                EventOutcome::redraw_only()
+                EventOutcome::consumed()
             }
             InputEvent::Key(KeyEvent::Home | KeyEvent::CtrlHome) => {
                 if !self.focused {
                     return EventOutcome::none();
                 }
                 self.cursor = 0;
-                EventOutcome::redraw_only()
+                EventOutcome::consumed()
             }
             InputEvent::Key(KeyEvent::End | KeyEvent::CtrlEnd) => {
                 if !self.focused {
                     return EventOutcome::none();
                 }
-                self.cursor = self.buf.len;
-                EventOutcome::redraw_only()
+                self.cursor = self.buf.len();
+                EventOutcome::consumed()
             }
             InputEvent::Key(KeyEvent::Backspace) => {
                 if !self.focused {
@@ -152,8 +151,12 @@ impl<const N: usize> TextInput<N> {
             }
             InputEvent::Key(KeyEvent::Char('\t')) => {
                 // Tab: bỏ focus (caller xử lý chuyển focus).
-                self.focused = false;
-                EventOutcome::none()
+                if self.focused {
+                    self.focused = false;
+                    EventOutcome::redraw_only()
+                } else {
+                    EventOutcome::none()
+                }
             }
             _ => EventOutcome::none(),
         }
