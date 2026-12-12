@@ -186,3 +186,24 @@ Easy OS aims to run real 32-bit Windows applications, including applications suc
 - Trước khi tuyên bố ISO chạy được trên một hypervisor, phải boot kiểm thử
   trên hypervisor đó. VirtualBox dùng Other/Unknown (64-bit), Legacy BIOS,
   bật Long Mode và PAE/NX.
+
+## 9. Quy tắc ngôn ngữ giao diện (i18n)
+
+### 9.1. Nguyên tắc viết message / text
+
+- Mọi chuỗi hiển thị ra giao diện (message, label, thông báo, nút bấm, hướng dẫn) phải viết **tiếng Việt có dấu** (VD: `XÓA`, `TẠO`, `HỆ THỐNG`, `CẦN`). Tuyệt đối không viết tiếng Việt không dấu (VD: `XOA`, `TAO`, `HE THONG`, `CAN`) trong mã nguồn.
+- Ngoại lệ duy nhất: **cụm từ xác nhận gõ phải** của trình cài đặt (`XOA BO`, `XOA TAT CA`, `XOA NHANH`) vì đường nhập của trình cài đặt chỉ xử lý ASCII (`to_ascii_uppercase`), không gõ được dấu. Những cụm này giữ viết Latin không dấu và được dịch sang tiếng Anh (`ERASE`, `ERASE ALL`, `QUICK ERASE`) trong gói ngôn ngữ Anh.
+
+### 9.2. Cập nhật gói ngôn ngữ
+
+- Mỗi khi thêm một message/text tiếng Việt mới, phải **cùng lúc**:
+  1. Thêm vào `languages/vi.json` với khóa = giá trị (tiếng Việt có dấu là khóa ổn định).
+  2. Thêm bản dịch tiếng Anh vào `languages/en.json` cùng khóa, giữ đúng chỗ trống định dạng (`{}`, `{:08X}`...) và phím tắt.
+  3. Chạy `rtk proxy python tools/generate_languages.py` để sinh lại `kernel/src/language_data.rs`, rồi `--check` để xác nhận.
+- Không được viết message tiếng Việt cứng (hardcoded) bên ngoài `i18n::tr()` / `tr_write!` (gói chính) và `installer_lang::ilt()` / `ilt_write!` (trình cài đặt), nếu không giao diện sẽ "lộ xộn" (hiện tiếng Việt ngay cả khi chọn Anh).
+- Log chẩn đoán kỹ thuật (`serial_println`, `log_info`, `log_error`, crash screen) giữ nguyên tiếng Việt có dấu, không bắt buộc nhét vào gói ngôn ngữ.
+
+### 9.3. Kiểm tra
+
+- `python tools/generate_languages.py --check` phải pass trước khi commit.
+- Test đơn vị `tests/i18n.rs` phải pass.

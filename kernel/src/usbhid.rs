@@ -517,12 +517,12 @@ pub fn register_interface<C: UsbController>(
     protocol: u8,
 ) -> Result<(), &'static str> {
     if iface_index >= dev.interface_count {
-        return Err("HID: interface index khong hop le.");
+        return Err("HID: interface index không hợp lệ.");
     }
     let itf = dev.interfaces[iface_index];
     let ep = dev
         .interrupt_in_endpoint(iface_index)
-        .ok_or("HID: khong tim thay endpoint interrupt IN")?;
+        .ok_or("HID: không tìm thấy endpoint interrupt IN")?;
 
     let mut parsed_info: Option<ParsedReportInfo> = None;
     if itf.subclass != usb::USB_SUBCLASS_BOOT_INTERFACE || protocol == 0x03 {
@@ -539,7 +539,7 @@ pub fn register_interface<C: UsbController>(
 
     if want_kb {
         if state.keyboard_count >= state.keyboards.len() {
-            return Err("HID: qua nhieu ban phim.");
+            return Err("HID: quá nhiều bàn phím.");
         }
         let kb_rid = parsed_info.and_then(|p| p.kb_report_id);
         let offset = usize::from(kb_rid.is_some()) as u8;
@@ -560,7 +560,7 @@ pub fn register_interface<C: UsbController>(
 
     if want_mouse {
         if state.mouse_count >= state.mice.len() {
-            return Err("HID: qua nhieu chuot.");
+            return Err("HID: quá nhiều chuột.");
         }
         let layout = parsed_info
             .map(|p| p.mouse_layout)
@@ -578,7 +578,7 @@ pub fn register_interface<C: UsbController>(
     }
 
     if !want_kb && !want_mouse {
-        return Err("HID: protocol khong ho tro.");
+        return Err("HID: protocol không hỗ trợ.");
     }
     Ok(())
 }
@@ -600,15 +600,15 @@ pub fn register_device(
     }
     let iface = chosen_iface
         .or_else(|| dev.hid_interface())
-        .ok_or("HID: khong tim thay interface HID")?;
+        .ok_or("HID: không tìm thấy interface HID")?;
     let ep = dev
         .interrupt_in_endpoint(iface)
-        .ok_or("HID: khong tim thay endpoint interrupt IN")?;
+        .ok_or("HID: không tìm thấy endpoint interrupt IN")?;
 
     match protocol {
         0x01 => {
             if state.keyboard_count >= state.keyboards.len() {
-                return Err("HID: qua nhieu ban phim.");
+                return Err("HID: quá nhiều bàn phím.");
             }
             state.keyboards[state.keyboard_count] = Some(HidKeyboard {
                 dev_idx,
@@ -626,7 +626,7 @@ pub fn register_device(
         }
         0x02 => {
             if state.mouse_count >= state.mice.len() {
-                return Err("HID: qua nhieu chuot.");
+                return Err("HID: quá nhiều chuột.");
             }
             state.mice[state.mouse_count] = Some(HidMouse {
                 dev_idx,
@@ -639,7 +639,7 @@ pub fn register_device(
             });
             state.mouse_count += 1;
         }
-        _ => return Err("HID: protocol khong ho tro."),
+        _ => return Err("HID: protocol không hỗ trợ."),
     }
     Ok(())
 }

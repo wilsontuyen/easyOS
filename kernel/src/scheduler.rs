@@ -47,7 +47,7 @@ impl Scheduler {
         self.threads[slot] = Some(thread);
         self.ready_push(id);
         serial_println!("[SCHED] Tao thread #{} '{}'", id, self.threads[slot].as_ref().unwrap().name);
-        log_info("SCHED: tao thread moi");
+        log_info("SCHED: tạo thread mới");
         id
     }
 
@@ -104,20 +104,20 @@ impl Scheduler {
                                 t.state = ThreadState::Ready;
                                 self.threads[slot] = Some(t);
                                 self.ready_push(cur_id);
-                                serial_println!("[SCHED] Thread #{} chuyen sang Ready (con {} lan)", cur_id, t.runs_left);
+                                serial_println!("[SCHED] Thread #{} chuyển sang Ready (con {} lần)", cur_id, t.runs_left);
                             } else {
                                 t.state = ThreadState::Terminated;
                                 self.threads[slot] = Some(t);
-                                serial_println!("[SCHED] Thread #{} het luot chay, ket thuc", cur_id);
+                                serial_println!("[SCHED] Thread #{} hết lượt chạy, kết thúc", cur_id);
                             }
                         } else {
                             t.state = ThreadState::Terminated;
                             self.threads[slot] = Some(t);
-                            serial_println!("[SCHED] Thread #{} da het luot, ket thuc", cur_id);
+                            serial_println!("[SCHED] Thread #{} đã hết lượt, kết thúc", cur_id);
                         }
                     }
                     ThreadState::Terminated => {
-                        serial_println!("[SCHED] Thread #{} da ket thuc, bo qua", cur_id);
+                        serial_println!("[SCHED] Thread #{} đã kết thúc, bỏ qua", cur_id);
                     }
                     _ => {}
                 }
@@ -128,7 +128,7 @@ impl Scheduler {
         loop {
             if self.ready_count == 0 {
                 self.current = None;
-                serial_println!("[SCHED] Khong con thread san sang");
+                serial_println!("[SCHED] Không còn thread sẵn sàng");
                 return None;
             }
             let next_id = self.ready_pop().unwrap();
@@ -179,8 +179,8 @@ impl Scheduler {
         if let Some(cur_id) = self.current {
             if let Some(t) = self.thread_by_id_mut(cur_id) {
                 t.state = ThreadState::Terminated;
-                serial_println!("[SCHED] Thread #{} ket thuc (Terminated)", cur_id);
-                log_info("SCHED: thread hien tai ket thuc");
+                serial_println!("[SCHED] Thread #{} kết thúc (Terminated)", cur_id);
+                log_info("SCHED: thread hiện tại kết thúc");
             }
         }
     }
@@ -200,7 +200,7 @@ impl Scheduler {
         self.current_cr3 = self.thread_by_id(id).map_or(0, |t| t.cr3);
         if let Some(t) = self.thread_by_id_mut(id) {
             t.state = ThreadState::Running;
-            serial_println!("[SCHED] Dat thread hien tai #{} '{}'", id, t.name);
+            serial_println!("[SCHED] Đặt thread hiện tại #{} '{}'", id, t.name);
         }
     }
 
@@ -227,14 +227,14 @@ impl Scheduler {
                 if let Some(t) = self.thread_by_id_mut(cur_id) {
                     t.state = ThreadState::Terminated;
                 }
-                serial_println!("[SCHED] Timer preempt thread #{} het luot, ket thuc", cur_id);
+                serial_println!("[SCHED] Timer preempt thread #{} hết lượt, kết thúc", cur_id);
             } else {
                 if let Some(t) = self.thread_by_id_mut(cur_id) {
                     t.state = ThreadState::Ready;
                 }
                 self.ready_push(cur_id);
                 serial_println!(
-                    "[SCHED] Timer preempt thread #{} -> Ready (con {} lan)",
+                    "[SCHED] Timer preempt thread #{} -> Ready (con {} lần)",
                     cur_id, runs_left
                 );
             }

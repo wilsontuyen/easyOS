@@ -144,12 +144,12 @@ impl TraceRecorder {
         for e in self.events.iter_mut() {
             *e = None;
         }
-        serial_println!("[TRACE] Recorder da bat ghi.");
+        serial_println!("[TRACE] Recorder đã bắt ghi.");
     }
 
     pub fn disable(&mut self) {
         self.enabled = false;
-        serial_println!("[TRACE] Recorder da tat.");
+        serial_println!("[TRACE] Recorder đã tắt.");
     }
 
     pub fn record(&mut self, event: TraceEvent) {
@@ -204,21 +204,21 @@ impl TraceRecorder {
     /// Deserialize trace từ bytes (đọc từ file)
     pub fn deserialize(data: &[u8]) -> Result<Self, &'static str> {
         if data.len() < TRACE_HEADER_SIZE {
-            return Err("Du lieu qua nho, khong chua header trace!");
+            return Err("Dữ liệu quá nhỏ, không chứa header trace!");
         }
 
         let header_bytes: &[u8; TRACE_HEADER_SIZE] =
-            data[..TRACE_HEADER_SIZE].try_into().map_err(|_| "Loi cat header")?;
+            data[..TRACE_HEADER_SIZE].try_into().map_err(|_| "Lỗi cắt header")?;
         let header = TraceHeader::from_bytes(header_bytes);
 
         if !header.is_valid() {
-            return Err("Magic khong hop le, khong phai file .BIE trace!");
+            return Err("Magic không hợp lệ, không phải file .BIE trace!");
         }
 
         let event_count = header.event_count as usize;
         let expected_size = TRACE_HEADER_SIZE + event_count * TRACE_EVENT_SIZE;
         if data.len() < expected_size {
-            return Err("Du lieu file be qua so su kien ghi trong header!");
+            return Err("Dữ liệu file bé quá số sự kiện ghi trong header!");
         }
 
         let mut recorder = Self {
@@ -231,7 +231,7 @@ impl TraceRecorder {
             let start = TRACE_HEADER_SIZE + i * TRACE_EVENT_SIZE;
             let end = start + TRACE_EVENT_SIZE;
             let ev_bytes: &[u8; TRACE_EVENT_SIZE] =
-                data[start..end].try_into().map_err(|_| "Loi cat su kien")?;
+                data[start..end].try_into().map_err(|_| "Lỗi cắt sự kiện")?;
             recorder.events[i] = Some(TraceEvent::from_bytes(ev_bytes));
             recorder.count += 1;
         }
@@ -267,13 +267,13 @@ pub fn save_trace_to_fs(fs: &mut crate::vfs::Vfs, parent_dir: crate::vfs::NodeId
     let len = match rec.serialize(&mut buf) {
         Ok(l) => l,
         Err(e) => {
-            serial_println!("[TRACE LOI] {}", e);
+            serial_println!("[TRACE LỖI] {}", e);
             return None;
         }
     };
     let id = fs.create_file(parent_dir, file_name, &buf[..len]);
-    if id.is_some(){serial_println!("[TRACE] Da luu {} su kien vao file '{}' ({} bytes).",rec.count,file_name,len);}
-    else{serial_println!("[TRACE LOI] {}",fs.last_error.unwrap_or("Khong tao duoc file trace."));}
+    if id.is_some(){serial_println!("[TRACE] Đã lưu {} sự kiện vào file '{}' ({} bytes).",rec.count,file_name,len);}
+    else{serial_println!("[TRACE LỖI] {}",fs.last_error.unwrap_or("Không tạo được file trace."));}
     id
 }
 
@@ -282,9 +282,9 @@ pub fn load_trace_from_fs(fs: &mut crate::vfs::Vfs, node_idx: crate::vfs::NodeId
     use crate::vfs::File;
     let size=fs.stat(node_idx)?.size;
     if size == 0 {
-        return Err("File trong!");
+        return Err("File trống!");
     }
-    let mut data=[0;2048];if size>data.len() as u64{return Err("Trace vuot bo dem doc 2048 byte.");}
+    let mut data=[0;2048];if size>data.len() as u64{return Err("Trace vượt bộ đệm đọc 2048 byte.");}
     let mut file=fs.open(node_idx)?;let mut used=0;
     while used<size as usize{let n=file.read(&mut data[used..size as usize])?;if n==0{return Err("Trace bi cut.");}used+=n;}
     TraceRecorder::deserialize(&data[..used])

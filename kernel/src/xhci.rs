@@ -383,7 +383,7 @@ impl SingleXhci {
 
         let raw_lo = device.read_bar(0x10);
         if raw_lo & 1 != 0 {
-            return Err("xHCI: BAR0 khong phai MMIO.");
+            return Err("xHCI: BAR0 không phải MMIO.");
         }
         let bar_hi = if (raw_lo & 0x6) == 0x4 {
             device.read_bar(0x14)
@@ -411,7 +411,7 @@ impl SingleXhci {
                 let frame = PhysFrame::containing_address(PhysAddr::new(start + offset));
                 mapper
                     .map_to(page, frame, flags, &mut *frames)
-                    .map_err(|_| "xHCI: map_to MMIO that bai.")?
+                    .map_err(|_| "xHCI: map_to MMIO thất bại.")?
                     .flush();
             }
             Ok(())
@@ -577,7 +577,7 @@ impl SingleXhci {
             busy_wait_us(1000);
         }
         if !halted {
-            return Err("xHCI: controller khong dung (HCH timeout).");
+            return Err("xHCI: controller không dung (HCH timeout).");
         }
 
         // 2. Reset controller (HCRST) va cho HCRST == 0 && CNR == 0
@@ -667,7 +667,7 @@ impl SingleXhci {
             busy_wait_us(1000);
         }
         if !running {
-            return Err("xHCI: controller khong chuyen sang trang thai Run.");
+            return Err("xHCI: controller không chuyển sang trạng thái Run.");
         }
 
         // Bat nguon cong (Port Power) neu can
@@ -789,7 +789,7 @@ impl SingleXhci {
         }
         let psc = self.read_port32(port, PORTSC);
         if (psc & PORTSC_CCS) == 0 {
-            return Err("xHCI: cong khong co thiet bi.");
+            return Err("xHCI: cổng không có thiết bị.");
         }
 
         if (psc & PORTSC_PED) != 0 {
@@ -809,7 +809,7 @@ impl SingleXhci {
                 busy_wait_us(10_000);
                 let after = self.read_port32(port, PORTSC);
                 if (after & PORTSC_PED) == 0 {
-                    return Err("xHCI: port khong enable sau reset.");
+                    return Err("xHCI: port không enable sau reset.");
                 }
                 let speed_id = ((after & PORTSC_SPEED_MASK) >> PORTSC_SPEED_SHIFT) as u8;
                 let speed = speed_from_id(speed_id);
@@ -825,7 +825,7 @@ impl SingleXhci {
         let ev = self.submit_command(0, 0, 0, TRB_TYPE_ENABLE_SLOT << TRB_TYPE_SHIFT)?;
         let hw_slot = ((ev.control >> 24) & 0xFF) as u8;
         if hw_slot == 0 || hw_slot > self.max_slots {
-            return Err("xHCI: slot ID khong hop le.");
+            return Err("xHCI: slot ID không hợp lệ.");
         }
         let (dev_ctx_phys, dev_ctx_virt) = self.alloc_zeroed_page()?;
         self.dcbaa_virt
@@ -992,7 +992,7 @@ impl SingleXhci {
     ) -> Result<usize, &'static str> {
         if hw_slot == 0 || (hw_slot as usize) > MAX_HW_SLOTS || !self.slots[hw_slot as usize].active
         {
-            return Err("xHCI: slot khong hoat dong.");
+            return Err("xHCI: slot không hoạt động.");
         }
 
         let is_in = (bm_request_type & 0x80) != 0;
@@ -1096,12 +1096,12 @@ impl SingleXhci {
     ) -> Result<usize, &'static str> {
         let ep_num = ep.addr & 0x0F;
         if ep_num == 0 || ep_num > 15 {
-            return Err("xHCI: endpoint number khong hop le.");
+            return Err("xHCI: endpoint number không hợp lệ.");
         }
         let dci = ep_num * 2 + 1;
 
         if (self.slots[hw_slot as usize].failed_dci_mask & (1u32 << dci)) != 0 {
-            return Err("xHCI: endpoint da loi truoc do (bo qua).");
+            return Err("xHCI: endpoint đã lỗi trước đó (bỏ qua).");
         }
 
         for (idx, item) in self.slots[hw_slot as usize].intr_eps.iter().enumerate() {
@@ -1202,7 +1202,7 @@ impl SingleXhci {
     ) -> Result<usize, &'static str> {
         if hw_slot == 0 || (hw_slot as usize) > MAX_HW_SLOTS || !self.slots[hw_slot as usize].active
         {
-            return Err("xHCI: slot khong hoat dong.");
+            return Err("xHCI: slot không hoạt động.");
         }
 
         let ep_idx = self.ensure_intr_in_endpoint(hw_slot, ep)?;
@@ -1255,7 +1255,7 @@ impl XhciController {
 
     fn alloc_virt_slot(&mut self, ctrl_idx: u8, hw_slot: u8) -> Result<u8, &'static str> {
         if (self.next_virt_slot as usize) > MAX_TOTAL_SLOTS {
-            return Err("xHCI: da dat gioi han 64 thiet bi USB.");
+            return Err("xHCI: đã đặt giới hạn 64 thiết bị USB.");
         }
         let virt_slot = self.next_virt_slot;
         self.next_virt_slot += 1;
@@ -1275,7 +1275,7 @@ impl UsbController for XhciController {
 
     fn poll_port(&mut self, port: u8) -> Result<Option<UsbSpeed>, &'static str> {
         let Some(ctrl) = self.controllers[0].as_mut() else {
-            return Err("xHCI: khong co controller.");
+            return Err("xHCI: không có controller.");
         };
         if port >= ctrl.num_ports {
             return Err("xHCI: port vuot qua so luong.");
@@ -1292,7 +1292,7 @@ impl UsbController for XhciController {
 
     fn reset_port(&mut self, port: u8) -> Result<UsbSpeed, &'static str> {
         let Some(ctrl) = self.controllers[0].as_mut() else {
-            return Err("xHCI: khong co controller.");
+            return Err("xHCI: không có controller.");
         };
         unsafe { ctrl.reset_port_internal(port).map(|(s, _)| s) }
     }
@@ -1309,10 +1309,10 @@ impl UsbController for XhciController {
     ) -> Result<usize, &'static str> {
         let idx = dev.slot as usize;
         let Some((ctrl_idx, hw_slot)) = self.slot_map.get(idx).and_then(|&x| x) else {
-            return Err("xHCI: virtual slot khong ton tai.");
+            return Err("xHCI: virtual slot không tồn tại.");
         };
         let Some(ctrl) = self.controllers[ctrl_idx as usize].as_mut() else {
-            return Err("xHCI: controller khong ton tai.");
+            return Err("xHCI: controller không tồn tại.");
         };
         unsafe {
             ctrl.control_transfer_hw(
@@ -1335,10 +1335,10 @@ impl UsbController for XhciController {
     ) -> Result<usize, &'static str> {
         let idx = dev.slot as usize;
         let Some((ctrl_idx, hw_slot)) = self.slot_map.get(idx).and_then(|&x| x) else {
-            return Err("xHCI: virtual slot khong ton tai.");
+            return Err("xHCI: virtual slot không tồn tại.");
         };
         let Some(ctrl) = self.controllers[ctrl_idx as usize].as_mut() else {
-            return Err("xHCI: controller khong ton tai.");
+            return Err("xHCI: controller không tồn tại.");
         };
         unsafe { ctrl.poll_interrupt_in_nonblocking(hw_slot, ep, data) }
     }
@@ -1421,7 +1421,7 @@ pub unsafe fn start(
     }; MAX_CONTROLLERS];
     let found = pci::find_all_by_class_prog_if(0x0C, 0x03, 0x30, &mut pci_devs);
     if found == 0 {
-        return Err("xHCI: khong tim thay controller USB 3.0 (0C:03:30) tren PCI.");
+        return Err("xHCI: không tìm thấy controller USB 3.0 (0C:03:30) trên PCI.");
     }
 
     let phys_offset = phys_offset_virt.as_u64();
@@ -1442,7 +1442,7 @@ pub unsafe fn start(
                     mgr.controller_count += 1;
                 }
                 Err(e) => serial_println!(
-                    "[xHCI {:02x}:{:02x}.{}] init loi: {}",
+                    "[xHCI {:02x}:{:02x}.{}] init lỗi: {}",
                     dev.bus,
                     dev.slot,
                     dev.function,
@@ -1450,7 +1450,7 @@ pub unsafe fn start(
                 ),
             },
             Err(e) => serial_println!(
-                "[xHCI {:02x}:{:02x}.{}] map MMIO loi: {}",
+                "[xHCI {:02x}:{:02x}.{}] map MMIO lỗi: {}",
                 dev.bus,
                 dev.slot,
                 dev.function,
@@ -1460,7 +1460,7 @@ pub unsafe fn start(
     }
 
     if mgr.controller_count == 0 {
-        return Err("xHCI: khong khoi tao duoc controller nao.");
+        return Err("xHCI: không khởi tạo được controller nào.");
     }
     Ok(mgr)
 }
@@ -1491,7 +1491,7 @@ unsafe fn enumerate_device_at(
         match ctrl.enable_hw_slot() {
             Ok(s) => s,
             Err(e) => {
-                serial_println!("[xHCI] enable_slot loi: {}", e);
+                serial_println!("[xHCI] enable_slot lỗi: {}", e);
                 return;
             }
         }
@@ -1509,7 +1509,7 @@ unsafe fn enumerate_device_at(
             parent_hub_slot,
             parent_port_1based,
         ) {
-            serial_println!("[xHCI] address_device loi: {}", e);
+            serial_println!("[xHCI] address_device lỗi: {}", e);
             return;
         }
     }
@@ -1539,7 +1539,7 @@ unsafe fn enumerate_device_at(
         )
         .is_err()
     {
-        serial_println!("[xHCI] doc Device Descriptor (8B) that bai");
+        serial_println!("[xHCI] đọc Device Descriptor (8B) thất bại");
         return;
     }
     if desc8[7] != 0 {
@@ -1667,7 +1667,7 @@ unsafe fn enumerate_device_at(
         )
         .is_err()
     {
-        serial_println!("[xHCI] SET_CONFIGURATION that bai");
+        serial_println!("[xHCI] SET_CONFIGURATION thất bại");
         return;
     }
 
@@ -1723,7 +1723,7 @@ unsafe fn enumerate_device_at(
                     let is_intr = (ep.attr & 0x03) == 3;
                     if is_in && is_intr {
                         if let Err(e) = ctrl.ensure_intr_in_endpoint(hw_slot, ep) {
-                            serial_println!("[xHCI] configure intr EP {:#04x} loi: {}", ep.addr, e);
+                            serial_println!("[xHCI] configure intr EP {:#04x} lỗi: {}", ep.addr, e);
                         }
                     }
                 }

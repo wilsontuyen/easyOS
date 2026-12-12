@@ -150,7 +150,7 @@ pub fn set_installer_image(image: Option<&'static [u8]>) {
     match image {
         Some(bytes) => {
             serial_println!("[SETUP] payload ready bytes={}", bytes.len());
-            log_info("Setup payload ESSETUP1 san sang trong ramdisk");
+            log_info("Setup payload ESSETUP1 đã sẵn sàng trong ramdisk");
         }
         None => {
             serial_println!("[SETUP] no payload (disk boot) - setup hidden");
@@ -904,8 +904,8 @@ impl DiskSetup {
                 {
                     self.selected_row = pos;
                 }
-                // Phân vùng vừa tạo mới (chưa từng có dữ liệu) → cài luôn, không cần xác nhận XOA BO.
-                // Phân vùng đã có dữ liệu (existing_fat32) → yêu cầu gõ XOA BO trước khi ghi đè.
+                // Phân vùng vừa tạo mới (chưa từng có dữ liệu) → cài luôn, không cần xác nhận XÓA BỎ.
+                // Phân vùng đã có dữ liệu (existing_fat32) → yêu cầu gõ XÓA BỎ trước khi ghi đè.
                 if !self.plan.partitions[target_part].existing_fat32 {
                     self.backup_plan = None;
                     self.input.fill(0);
@@ -952,7 +952,7 @@ impl DiskSetup {
                     target_part,
                     self.plan.count
                 );
-                log_info("Bat dau cai dat Easy OS xuong o dia");
+                log_info("Bắt đầu cài Easy OS xuống ổ đĩa");
                 self.backup_plan = None;
                 self.job = Some(job);
                 self.mode = Mode::Installing;
@@ -1133,7 +1133,7 @@ impl DiskSetup {
                         target_part,
                         self.plan.count
                     );
-                    log_info("Cai dat Easy OS va FAT32 hoan tat");
+                    log_info("Cài Easy OS và FAT32 hoàn tất");
                 }
                 true
             }

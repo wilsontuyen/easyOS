@@ -94,7 +94,7 @@ pub fn init() {
     }
 
     serial_println!(
-        "[GDT] Da khoi tao GDT & TSS: KCode=0x{:X}, KData=0x{:X}, UData=0x{:X}, UCode=0x{:X}, UCode32=0x{:X}, TSS=0x{:X}",
+        "[GDT] Đã khởi tạo GDT & TSS: KCode=0x{:X}, KData=0x{:X}, UData=0x{:X}, UCode=0x{:X}, UCode32=0x{:X}, TSS=0x{:X}",
         GDT.1.kernel_code.0,
         GDT.1.kernel_data.0,
         GDT.1.user_data.0,

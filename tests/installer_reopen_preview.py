@@ -69,8 +69,8 @@ def main():
         raw_shot(s, "second_after_500ms")
         begins = s.log().count("[DRIVES] scan begin")
         assert begins == begins_after_first, (
-            f"Lan 2 DA quet lai: scan begin {begins_after_first} -> {begins}")
-        print(f"OK: scan begin x{begins} (lan 2 dung cache, khong quet lai)")
+            f"Lần 2 ĐÃ quét lại: scan begin {begins_after_first} -> {begins}")
+        print(f"OK: scan begin x{begins} (lần 2 dùng cache, không quét lại)")
         s.healthy()
     print("Artifacts:", OUT)
 

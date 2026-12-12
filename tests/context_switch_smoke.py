@@ -53,14 +53,14 @@ def main():
                 for tid in range(2):
                     found = re.search(r"\[CONTEXT TEST\] PASS tid={} PIT=(\d+) yields=16 exit=0".format(tid), log)
                     assert found and int(found.group(1)) >= 16, "Missing successful thread {}".format(tid)
-                preemptions = re.findall(r"Timer preempt thread #([01]) -> Ready \(con (\d+) lan\)", log)
+                preemptions = re.findall(r"Timer preempt thread #([01]) -> Ready \(con (\d+) lần\)", log)
                 expected = [(str(tid), str(10000 - round_number))
                             for round_number in range(1, 17) for tid in range(2)]
                 assert preemptions[:32] == expected, "Round robin or single budget charge failed"
                 reloads = re.findall(r"\[TIMER\] reload CR3 0x[0-9A-F]+ -> (0x[0-9A-F]+)", log)
                 assert len(set(reloads)) == 2, "Both hardware CR3 roots must be activated"
                 assert "[CONTEXT TEST] PASS complete: both threads exited normally" in log
-            assert "[OK] Khoi dong Easy Explorer GUI" in log
+            assert "[OK] Khởi động Easy Explorer GUI" in log
             print("PASS: default PE32+ demo, GUI/PS2 ready" if args.normal else
                   "PASS: both threads preserved GPR/RSP across PIT preemption and 16 yields, exited normally, GUI/PS2 ready")
             print("Serial: " + str(serial))

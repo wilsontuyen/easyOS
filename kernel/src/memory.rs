@@ -186,7 +186,7 @@ pub unsafe fn create_process_pml4(
 ) -> Result<PhysFrame<Size4KiB>, &'static str> {
     let new_pml4_frame = frame_allocator
         .allocate_frame()
-        .ok_or("Khong the cap phat frame cho PML4 moi")?;
+        .ok_or("Không thể cấp phát frame cho PML4 mới")?;
 
     let kernel_pml4 = active_level_4_table(physical_memory_offset);
     let new_pml4_ptr = (physical_memory_offset + new_pml4_frame.start_address().as_u64())
@@ -212,7 +212,7 @@ pub fn print_memory_map(regions: &MemoryRegions) {
         let kind_str = match region.kind {
             MemoryRegionKind::Usable => {
                 total_usable_bytes += size;
-                "Usable (RAM Kha Dung)"
+                "Usable (RAM Khả Dụng)"
             }
             MemoryRegionKind::Bootloader => {
                 total_reserved_bytes += size;
@@ -235,7 +235,7 @@ pub fn print_memory_map(regions: &MemoryRegions) {
     }
 
     serial_println!(
-        "[MEM] Tong Usable RAM: {} MiB | Reserved/System: {} MiB",
+        "[MEM] Tổng Usable RAM: {} MiB | Reserved/System: {} MiB",
         total_usable_bytes / (1024 * 1024),
         total_reserved_bytes / (1024 * 1024)
     );
@@ -320,7 +320,7 @@ where
                 Err(x86_64::structures::paging::mapper::MapToError::PageAlreadyMapped(_)) => {
                     // Nếu đã được ánh xạ trước đó, bỏ qua
                 }
-                Err(_) => return Err("Loi khi map page trong bang phan trang 4 cap!"),
+                Err(_) => return Err("Lỗi khi map page trong bảng phân trang 4 cấp!"),
             }
         }
         current_phys += 4096u64;
@@ -352,12 +352,12 @@ pub fn init(
 
     // 3. Khởi tạo bảng phân trang 4 cấp (OffsetPageTable)
     let phys_offset = physical_memory_offset
-        .expect("Bootloader phai bat mapping physical memory!");
+        .expect("Bootloader phải bật mapping physical memory!");
     let phys_virt = VirtAddr::new(phys_offset);
 
     let mut mapper = unsafe { init_offset_page_table(phys_virt) };
     serial_println!(
-        "[MEM] Bang phan trang 4 cap (PML4, PDPT, PD, PT) da duoc thiet lap tai PhysMemOffset: 0x{:016X}",
+        "[MEM] Bảng phân trang 4 cấp (PML4, PDPT, PD, PT) đã được thiết lập tại PhysMemOffset: 0x{:016X}",
         phys_offset
     );
 
@@ -371,14 +371,14 @@ pub fn init(
         match map_higher_half(&mut mapper, &mut *allocator, higher_half_virt, phys_base, map_size) {
             Ok(_) => {
                 serial_println!(
-                    "[MEM] Anh xa Higher-Half thanh cong: Virt 0x{:016X} -> Phys 0x{:016X} ({} MiB)",
+                    "[MEM] Ánh xạ Higher-Half thành công: Virt 0x{:016X} -> Phys 0x{:016X} ({} MiB)",
                     HIGHER_HALF_BASE,
                     0x0,
                     map_size / (1024 * 1024)
                 );
             }
             Err(e) => {
-                serial_println!("[MEM LOI] Anh xa Higher-Half that bai: {}", e);
+                serial_println!("[MEM LỖI] Ánh xạ Higher-Half thất bại: {}", e);
             }
         }
     }
@@ -404,7 +404,7 @@ pub fn init(
                     frame.start_address()
                 );
             } else {
-                serial_println!("[MEM LOI] Khong the cap phat frame cho kernel stack!");
+                serial_println!("[MEM LỖI] Không thể cấp phát frame cho kernel stack!");
             }
         }
     }
@@ -427,7 +427,7 @@ pub fn init(
                     frame.start_address()
                 );
             } else {
-                serial_println!("[MEM LOI] Khong the cap phat frame cho Double Fault IST stack!");
+                serial_println!("[MEM LỖI] Không thể cấp phát frame cho Double Fault IST stack!");
             }
         }
     }

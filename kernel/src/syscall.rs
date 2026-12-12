@@ -190,13 +190,13 @@ pub extern "C" fn syscall_dispatcher(id: u64, arg1: u64, arg2: u64, arg3: u64) -
                 if let Ok(s) = core::str::from_utf8(slice) {
                     serial_println!("[SYSCALL SYS_PRINT] {}", s);
                 } else {
-                    serial_println!("[SYSCALL SYS_PRINT] (Du lieu khong phai chuoi UTF-8 hop le)");
+                    serial_println!("[SYSCALL SYS_PRINT] (Dữ liệu không phải chuỗi UTF-8 hợp lệ)");
                 }
             }
             0
         }
         SYS_YIELD => {
-            serial_println!("[SYSCALL SYS_YIELD] Thread yeu cau nhuong CPU.");
+            serial_println!("[SYSCALL SYS_YIELD] Thread yêu cầu nhượng CPU.");
             log_info("SYSCALL: SYS_YIELD");
 
             // Toan bo luoc trinh trong mot lock de tranh deadlock (schedule_next cung lock SCHEDULER)
@@ -248,7 +248,7 @@ pub extern "C" fn syscall_dispatcher(id: u64, arg1: u64, arg2: u64, arg3: u64) -
         SYS_EXIT => {
             #[cfg(feature = "context-self-test")]
             crate::context_self_test::on_exit(arg1);
-            serial_println!("[SYSCALL SYS_EXIT] Thread Ring 3 ket thuc voi ma thoat: {}", arg1);
+            serial_println!("[SYSCALL SYS_EXIT] Thread Ring 3 kết thúc với mã thoát: {}", arg1);
             trace::trace_syscall_exit(arg1);
             log_info("SYSCALL: SYS_EXIT");
 
@@ -276,11 +276,11 @@ pub extern "C" fn syscall_dispatcher(id: u64, arg1: u64, arg2: u64, arg3: u64) -
                 unsafe { x86_64::instructions::interrupts::enable(); }
                 match unsafe { crate::SAVED_BOOT_INFO.take() } {
                     Some(boot_info) => {
-                        serial_println!("[GUI] SAVED_BOOT_INFO lay duoc, khoi dong run_gui()...");
+                        serial_println!("[GUI] SAVED_BOOT_INFO lấy được, khởi động run_gui()...");
                         crate::run_gui(boot_info);
                     }
                     None => {
-                        serial_println!("[GUI LOI] SAVED_BOOT_INFO la None, khong the khoi dong GUI!");
+                        serial_println!("[GUI LỖI] SAVED_BOOT_INFO là None, không thể khởi động GUI!");
                     }
                 }
                 loop {
@@ -302,7 +302,7 @@ pub extern "C" fn syscall_dispatcher(id: u64, arg1: u64, arg2: u64, arg3: u64) -
             tid as u64
         }
         SYS_THREAD_EXIT => {
-            serial_println!("[SYSCALL SYS_THREAD_EXIT] Thread hien tai ket thuc.");
+            serial_println!("[SYSCALL SYS_THREAD_EXIT] Thread hiện tại kết thúc.");
             log_info("SYSCALL: SYS_THREAD_EXIT");
 
             let result = {
@@ -327,11 +327,11 @@ pub extern "C" fn syscall_dispatcher(id: u64, arg1: u64, arg2: u64, arg3: u64) -
                 unsafe { x86_64::instructions::interrupts::enable(); }
                 match unsafe { crate::SAVED_BOOT_INFO.take() } {
                     Some(boot_info) => {
-                        serial_println!("[GUI] SAVED_BOOT_INFO lay duoc, khoi dong run_gui()...");
+                        serial_println!("[GUI] SAVED_BOOT_INFO lấy được, khởi động run_gui()...");
                         crate::run_gui(boot_info);
                     }
                     None => {
-                        serial_println!("[GUI LOI] SAVED_BOOT_INFO la None, khong the khoi dong GUI!");
+                        serial_println!("[GUI LỖI] SAVED_BOOT_INFO là None, không thể khởi động GUI!");
                     }
                 }
                 loop {
@@ -376,7 +376,7 @@ pub fn init() {
     }
 
     serial_println!(
-        "[SYSCALL] Da thiet lap IA32_LSTAR=0x{:X}, IA32_STAR da kich hoat cho Ring 3!",
+        "[SYSCALL] Đã thiết lập IA32_LSTAR=0x{:X}, IA32_STAR đã kích hoạt cho Ring 3!",
         syscall_entry as *const () as usize as u64
     );
 }

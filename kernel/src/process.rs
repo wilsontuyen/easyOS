@@ -99,7 +99,7 @@ global_asm!(
     "jmp 2b",
 
     "user_sample_msg:",
-    ".ascii \"[USER MODE (Ring 3)] Goi Syscall sys_print thanh cong tu x86_64!\\n\"",
+    ".ascii \"[USER MODE (Ring 3)] Gọi Syscall sys_print thành công từ x86_64!\\n\"",
     "user_sample_code_end:"
 );
 
@@ -111,7 +111,7 @@ extern "C" {
 /// Nạp và chạy một tiến trình mẫu trong User Mode (Ring 3)
 pub fn run_sample_user_process(mapper: &mut OffsetPageTable<'static>, phys_mem_offset: VirtAddr) {
     serial_println!("====================================================");
-    serial_println!("[PROCESS] Dang tao va thiet lap tien trinh User Mode (Ring 3)...");
+    serial_println!("[PROCESS] Đang tạo và thiết lập tiến trình User Mode (Ring 3)...");
 
     let (active_cr3, _) = Cr3::read();
     let mut allocator = FRAME_ALLOCATOR.lock();
@@ -119,7 +119,7 @@ pub fn run_sample_user_process(mapper: &mut OffsetPageTable<'static>, phys_mem_o
     // 1. Cấp phát khung trang vật lý cho User Code (4KiB)
     let code_frame = allocator
         .allocate_frame()
-        .expect("Khong du bo nho cap phat trang code user!");
+        .expect("Không đủ bộ nhớ cấp phát trang code user!");
     let code_virt = VirtAddr::new(USER_CODE_VIRT_ADDR);
     let code_page = Page::<Size4KiB>::containing_address(code_virt);
 
@@ -130,7 +130,7 @@ pub fn run_sample_user_process(mapper: &mut OffsetPageTable<'static>, phys_mem_o
         match mapper.map_to(code_page, code_frame, flags, &mut *allocator) {
             Ok(flush) => flush.ignore(),
             Err(e) => {
-                serial_println!("[PROCESS LOI] Khong the map code page: {:?}", e);
+                serial_println!("[PROCESS LỖI] Không thể map code page: {:?}", e);
                 return;
             }
         }
@@ -160,13 +160,13 @@ pub fn run_sample_user_process(mapper: &mut OffsetPageTable<'static>, phys_mem_o
     for i in 0..stack_pages_count {
         let stack_frame = allocator
             .allocate_frame()
-            .expect("Khong du bo nho cap phat stack user!");
+            .expect("Không đủ bộ nhớ cấp phát stack user!");
         let page = Page::<Size4KiB>::containing_address(stack_base_virt + (i as u64) * 4096);
         unsafe {
             match mapper.map_to(page, stack_frame, flags, &mut *allocator) {
                 Ok(flush) => flush.ignore(),
                 Err(e) => {
-                    serial_println!("[PROCESS LOI] Khong the map stack page: {:?}", e);
+                    serial_println!("[PROCESS LỖI] Không thể map stack page: {:?}", e);
                     return;
                 }
             }
@@ -176,7 +176,7 @@ pub fn run_sample_user_process(mapper: &mut OffsetPageTable<'static>, phys_mem_o
 
     let user_stack_top = stack_base_virt + (USER_STACK_SIZE as u64) - 16;
     serial_println!(
-        "[PROCESS] Da khoi tao User Stack tai Virt 0x{:016X} -> Top 0x{:016X}",
+        "[PROCESS] Đã khởi tạo User Stack tại Virt 0x{:016X} -> Top 0x{:016X}",
         USER_STACK_VIRT_ADDR,
         user_stack_top.as_u64()
     );
@@ -192,7 +192,7 @@ pub fn run_sample_user_process(mapper: &mut OffsetPageTable<'static>, phys_mem_o
     );
 
     serial_println!(
-        "[PROCESS] Tien trinh #{} '{}' san sang. Chuyen quyen tu Ring 0 sang Ring 3 bang lenh IRETQ...",
+        "[PROCESS] Tiến trình #{} '{}' sẵn sàng. Chuyển quyền từ Ring 0 sang Ring 3 bằng lệnh IRETQ...",
         process.id,
         process.name
     );
@@ -211,6 +211,6 @@ pub fn run_sample_user_process(mapper: &mut OffsetPageTable<'static>, phys_mem_o
     }
 
     serial_println!("====================================================");
-    serial_println!("[PROCESS] Tien trinh Ring 3 da thoat sach se. Da chuyen quyen an toan ve Kernel (Ring 0)!");
+    serial_println!("[PROCESS] Tiến trình Ring 3 đã thoát sạch sẽ. Đã chuyển quyền an toàn về Kernel (Ring 0)!");
     serial_println!("====================================================");
 }

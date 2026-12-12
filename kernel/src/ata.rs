@@ -81,7 +81,7 @@ impl Disk {
             }
             core::hint::spin_loop();
         }
-        Err("ATA dang ban qua lau.")
+        Err("ATA đang bận quá lâu.")
     }
 }
 

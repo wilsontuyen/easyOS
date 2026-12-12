@@ -408,7 +408,7 @@ impl WindowManager {
         self.repaint_all = true;
         self.notice = "";
         crate::serial_println!(
-            "[DISPLAY] mo cai dat man hinh (hien tai {} x {})",
+            "[DISPLAY] mở cài đặt màn hình (hiện tại {} x {})",
             self.screen_w,
             self.screen_h
         );
@@ -418,7 +418,7 @@ impl WindowManager {
         self.display_open = false;
         self.display_rescue = false;
         self.repaint_all = true;
-        crate::serial_println!("[DISPLAY] dong cai dat man hinh");
+        crate::serial_println!("[DISPLAY] đóng cài đặt màn hình");
     }
 
     /// Queue the hardware mode change for the GUI loop, which owns the canvas and mouse.

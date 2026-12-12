@@ -159,10 +159,10 @@ def main():
         # Đang quét: bảng chọn ngôn ngữ TẮT; quét xong bảng mới hiện → Enter
         # xác nhận Tiếng Việt.
         s.confirm_language_after_scan()
-        s.wait_log("[NTFS-LBL] start=2048 nhan=System Reserved")
-        s.wait_log("[NTFS-LBL] start=165888 nhan=Windows 11 Pro")
-        s.wait_log("[NTFS-LBL] start=780288 nhan=Dữ liệu")
-        s.wait_log("[NTFS-LBL] start=946176 nhan=Recovery")
+        s.wait_log("[NTFS-LBL] start=2048 nhãn=System Reserved")
+        s.wait_log("[NTFS-LBL] start=165888 nhãn=Windows 11 Pro")
+        s.wait_log("[NTFS-LBL] start=780288 nhãn=Dữ liệu")
+        s.wait_log("[NTFS-LBL] start=946176 nhãn=Recovery")
         s.shot("setup_vi_ntfs_labels")
 
         # Close and reopen Setup in English (press '2' / Right + Enter) to verify "Label" header too!

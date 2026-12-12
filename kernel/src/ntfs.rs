@@ -1177,7 +1177,7 @@ pub fn volume_label(d: &mut impl BlockDevice, start: u64, out: &mut [u8]) -> Opt
     let Some(attr) = attr_opt else {
         if NtfsFs::find_attr(&vol, rb, ATTR_VOLUME_INFO).is_some() {
             let mut m = Msg::new();
-            let _ = core::write!(m, "[NTFS-LBL] start={} nhan=(trong, khong co 0x60)", start);
+            let _ = core::write!(m, "[NTFS-LBL] start={} nhãn=(trống, không có 0x60)", start);
             log_ntfs(m.text());
             return Some(0);
         }
@@ -1196,7 +1196,7 @@ pub fn volume_label(d: &mut impl BlockDevice, start: u64, out: &mut [u8]) -> Opt
     }
     if clen == 0 {
         let mut m = Msg::new();
-        let _ = core::write!(m, "[NTFS-LBL] start={} nhan=(trong)", start);
+        let _ = core::write!(m, "[NTFS-LBL] start={} nhãn=(trống)", start);
         log_ntfs(m.text());
         return Some(0);
     }
@@ -1208,7 +1208,7 @@ pub fn volume_label(d: &mut impl BlockDevice, start: u64, out: &mut [u8]) -> Opt
     let mut m = Msg::new();
     let _ = core::write!(
         m,
-        "[NTFS-LBL] start={} nhan={}",
+        "[NTFS-LBL] start={} nhãn={}",
         start,
         core::str::from_utf8(&out[..trimmed]).unwrap_or("?")
     );

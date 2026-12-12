@@ -195,7 +195,7 @@ class GuiSession:
     def windows(self):
         windows = {}
         for line in self.log().splitlines():
-            if "[OK] Khoi dong Kernel x86_64" in line:
+            if "[OK] Khởi động Kernel x86_64" in line:
                 windows.clear()
             opened = re.search(r"\[WM\] opened id=(\d+) slot=(\d+) kind=(.*?) x=(\d+) y=(\d+) count=(\d+)", line)
             moved = re.search(r"\[WM\] moved id=(\d+) x=(\d+) y=(\d+)", line)

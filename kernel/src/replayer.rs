@@ -28,21 +28,21 @@ impl TraceReplayer {
     /// Tạo replayer từ dữ liệu bytes (ví dụ đọc từ file .bie)
     pub fn new_from_bytes(data: &[u8]) -> Result<Self, &'static str> {
         if data.len() < TRACE_HEADER_SIZE {
-            return Err("Du lieu qua nho, khong chua header trace!");
+            return Err("Dữ liệu quá nhỏ, không chứa header trace!");
         }
 
         let header_bytes: &[u8; TRACE_HEADER_SIZE] =
-            data[..TRACE_HEADER_SIZE].try_into().map_err(|_| "Loi cat header")?;
+            data[..TRACE_HEADER_SIZE].try_into().map_err(|_| "Lỗi cắt header")?;
         let header = crate::trace::TraceHeader::from_bytes(header_bytes);
 
         if !header.is_valid() {
-            return Err("Magic khong hop le, khong phai file .BIE trace!");
+            return Err("Magic không hợp lệ, không phải file .BIE trace!");
         }
 
         let event_count = header.event_count as usize;
         let expected_size = TRACE_HEADER_SIZE + event_count * TRACE_EVENT_SIZE;
         if data.len() < expected_size {
-            return Err("Du lieu file be qua so su kien!");
+            return Err("Dữ liệu file bé quá số sự kiện!");
         }
 
         let mut buf = [0u8; 4096];
@@ -72,13 +72,13 @@ impl TraceReplayer {
 
     /// Chạy replay toàn bộ trace
     pub fn replay(&mut self) -> ReplayResult {
-        serial_println!("[REPLAYER] Bat dau replay {} su kien...", self.event_count);
+        serial_println!("[REPLAYER] Bắt đầu replay {} sự kiện...", self.event_count);
 
         while self.current_event < self.event_count {
             let start = TRACE_HEADER_SIZE + self.current_event * TRACE_EVENT_SIZE;
             let end = start + TRACE_EVENT_SIZE;
             if end > self.data_len {
-                return ReplayResult::Error("Du lieu trace bi cat ngang!");
+                return ReplayResult::Error("Dữ liệu trace bị cắt ngang!");
             }
 
             let ev_bytes: &[u8; TRACE_EVENT_SIZE] =
@@ -98,7 +98,7 @@ impl TraceReplayer {
                 }
                 t if t == TraceEventType::SyscallExit as u8 => {
                     // SyscallExit da duoc xu ly ngay sau SyscallEnter trong replayer
-                    serial_println!("[REPLAYER]   (SyscallExit ghi danh dau ket thuc)");
+                    serial_println!("[REPLAYER]   (SyscallExit ghi dấu đầu kết thúc)");
                 }
                 t if t == TraceEventType::ProgramExit as u8 => {
                     serial_println!("[REPLAYER] Chuong trình ket thúc theo trace.");
@@ -106,14 +106,14 @@ impl TraceReplayer {
                     return ReplayResult::Success;
                 }
                 _ => {
-                    return ReplayResult::Error("Loai su kien trace khong xac dinh!");
+                    return ReplayResult::Error("Loại sự kiện trace không xác định!");
                 }
             }
 
             self.current_event += 1;
         }
 
-        serial_println!("[REPLAYER] Hoan tat replay tat ca su kien.");
+        serial_println!("[REPLAYER] Hoàn tất replay tất cả sự kiện.");
         ReplayResult::Success
     }
 

@@ -254,13 +254,13 @@ pub fn copy_computer_name(out: &mut [u8]) -> usize {
 pub fn set_computer_name(name: &str) -> Result<(), &'static str> {
     let bytes = name.as_bytes();
     if bytes.is_empty() {
-        return Err("Ten may khong duoc bo trong.");
+        return Err("Tên máy không được bỏ trống.");
     }
     if bytes.len() > MAX_COMPUTER_NAME {
-        return Err("Ten may toi da 32 ky tu.");
+        return Err("Tên máy tối đa 32 ký tự.");
     }
     if bytes.iter().any(|&c| c < 0x20 || c == 0x7f) {
-        return Err("Ten may chua ky tu khong hop le.");
+        return Err("Tên máy chứa ký tự không hợp lệ.");
     }
     unsafe {
         NAME[..bytes.len()].copy_from_slice(bytes);

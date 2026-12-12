@@ -1946,7 +1946,7 @@ impl SmbClient {
             }
             if self.task == TaskKind::QueryFsSize {
                 self.step = Step::Idle;
-                self.share_fs_state = ShareFsState::Unavailable("Khong du quyen doc dung luong chia se.");
+                self.share_fs_state = ShareFsState::Unavailable("Không đủ quyền đọc dung lượng chia se.");
                 self.status = self.prev_ready_status;
                 self.task = TaskKind::None;
                 return;
@@ -1957,7 +1957,7 @@ impl SmbClient {
         }
         if self.task == TaskKind::QueryFsSize {
             self.step = Step::Idle;
-            self.share_fs_state = ShareFsState::Unavailable("May chu khong tra ve thong tin dung luong.");
+            self.share_fs_state = ShareFsState::Unavailable("Máy chủ không trả về thông tin dung lượng.");
             self.status = self.prev_ready_status;
             self.task = TaskKind::None;
             return;
@@ -2287,16 +2287,16 @@ impl SmbClient {
                                 self.share_fs_state = ShareFsState::Ready(info);
                             } else {
                                 self.share_fs_state = ShareFsState::Unavailable(
-                                    "Du lieu dung luong chia se khong hop le.",
+                                    "Dữ liệu dung lượng chia se không hợp lệ.",
                                 );
                             }
                         } else {
                             self.share_fs_state =
-                                ShareFsState::Unavailable("Phan hoi dung luong chia se bi cat.");
+                                ShareFsState::Unavailable("Phản hồi dung lượng chia se bị cắt.");
                         }
                     } else {
                         self.share_fs_state = ShareFsState::Unavailable(
-                            "May chu khong cung cap thong tin dung luong chia se.",
+                            "Máy chủ không cung cấp thông tin dung lượng chia se.",
                         );
                     }
                     self.prepare_close();

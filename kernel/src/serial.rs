@@ -28,7 +28,7 @@ pub fn _print(args: ::core::fmt::Arguments) {
         SERIAL1
             .lock()
             .write_fmt(args)
-            .expect("Ghi ra cong Serial that bai");
+            .expect("Ghi ra cổng Serial thất bại");
     });
 }
 

@@ -133,12 +133,12 @@ pub fn load_pe_binary(
 
     // 1. Kiểm tra kích thước tối thiểu cho DOS Header
     if file_bytes.len() < size_of::<ImageDosHeader>() {
-        return Err("File qua nho, khong du chua DOS Header!");
+        return Err("File quá nhỏ, không đủ chứa DOS Header!");
     }
 
     let dos_header: ImageDosHeader = unsafe { core::ptr::read_unaligned(file_bytes.as_ptr() as *const ImageDosHeader) };
     if dos_header.e_magic != IMAGE_DOS_SIGNATURE {
-        return Err("Chu ky DOS Header khong hop le (khong phai 'MZ')!");
+        return Err("Chữ ký DOS Header không hợp lệ (không phải 'MZ')!");
     }
 
     let pe_offset = dos_header.e_lfanew as usize;
@@ -149,7 +149,7 @@ pub fn load_pe_binary(
     // 2. Kiểm tra chữ ký PE Signature ("PE\0\0")
     let pe_sig = unsafe { core::ptr::read_unaligned(file_bytes.as_ptr().add(pe_offset) as *const u32) };
     if pe_sig != IMAGE_NT_SIGNATURE {
-        return Err("Chu ky PE Signature khong hop le (khong phai 'PE\\0\\0')!");
+        return Err("Chữ ký PE Signature không hợp lệ (không phải 'PE\\0\\0')!");
     }
 
     // 3. Đọc COFF File Header
@@ -159,7 +159,7 @@ pub fn load_pe_binary(
     };
 
     if file_header.machine != IMAGE_FILE_MACHINE_AMD64 {
-        return Err("Kien truc file PE khong phai la x86_64 (IMAGE_FILE_MACHINE_AMD64)!");
+        return Err("Kiến trúc file PE không phải là x86_64 (IMAGE_FILE_MACHINE_AMD64)!");
     }
 
     // 4. Đọc Optional Header 64-bit (PE32+)
@@ -169,7 +169,7 @@ pub fn load_pe_binary(
     };
 
     if opt_header.magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC {
-        return Err("Dinh dang khong phai PE32+ (64-bit Optional Header)!");
+        return Err("Định dạng không phải PE32+ (64-bit Optional Header)!");
     }
 
     let image_base = opt_header.image_base;
@@ -244,13 +244,13 @@ pub fn load_pe_binary(
 
             let frame = allocator
                 .allocate_frame()
-                .ok_or("Khong du RAM vat ly de cap phat Section PE!")?;
+                .ok_or("Không đủ RAM vật lý để cấp phát Section PE!")?;
 
             unsafe {
                 match mapper.map_to(page, frame, flags, &mut *allocator) {
                     Ok(flush) => flush.ignore(),
                     Err(x86_64::structures::paging::mapper::MapToError::PageAlreadyMapped(_)) => {}
-                    Err(_) => return Err("Loi khi map trang Section vao bang phan trang 4 cap!"),
+                    Err(_) => return Err("Lỗi khi map trang Section vào bảng phân trang 4 cấp!"),
                 }
 
                 // Đảm bảo toàn bộ bảng trang cha (PML4, PDPT, PD) có cờ USER_ACCESSIBLE
@@ -279,7 +279,7 @@ pub fn load_pe_binary(
                         let src_ptr = file_bytes.as_ptr().add(file_src_offset);
                         core::ptr::copy_nonoverlapping(src_ptr, frame_dst, bytes_to_copy);
                         serial_println!(
-                            "  [PE] Da chep {} bytes tu file offset 0x{:X} vao RAM Virt 0x{:016X}",
+                            "  [PE] Đã chép {} bytes từ file offset 0x{:X} vào RAM Virt 0x{:016X}",
                             bytes_to_copy,
                             file_src_offset,
                             page_virt.as_u64()
@@ -292,7 +292,7 @@ pub fn load_pe_binary(
 
     serial_println!("====================================================");
     serial_println!(
-        "[PE] Nap thanh cong file PE 64-bit vao RAM! EntryPoint: 0x{:016X}",
+        "[PE] Nạp thành công file PE 64-bit vào RAM! EntryPoint: 0x{:016X}",
         entry_point_virt.as_u64()
     );
 

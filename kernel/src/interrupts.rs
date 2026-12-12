@@ -32,7 +32,7 @@ fn fatal_screen(tag: &str, detail: core::fmt::Arguments<'_>) {
     let mut buf = Buf([0; 88], 0);
     let _ = core::fmt::Write::write_fmt(&mut buf, format_args!("{}", detail));
     let text = core::str::from_utf8(&buf.0[..buf.1]).unwrap_or("");
-    crate::display::emergency_screen([tag, text, "", "HLT - Can khoi dong lai"]);
+    crate::display::emergency_screen([tag, text, "", "HLT - Cần khởi động lại"]);
 }
 
 /// IDT bang bang cong o che do pub de cac module khac (vd: timer) co the
@@ -132,7 +132,7 @@ pub fn init() {
         IDT.load();
     }
 
-    serial_println!("[IDT] Da khoi tao IDT va dang ky cac Exception Handlers thanh cong (kem int 0x80 DPL=3)");
+    serial_println!("[IDT] Đã khởi tạo IDT và đăng ký các Exception Handlers thành công (kèm int 0x80 DPL=3)");
 }
 
 /// Handler xử lý Breakpoint Exception (#BP)
@@ -153,7 +153,7 @@ extern "x86-interrupt" fn breakpoint_handler(stack_frame: InterruptStackFrame) {
         stack_frame.stack_pointer.as_u64(),
         stack_frame.stack_segment.0
     );
-    serial_println!("  Trang thai: Da xu ly Breakpoint, tiep tuc thuc thi chuong trinh.");
+    serial_println!("  Trạng thái: Đã xử lý Breakpoint, tiếp tục thực thi chương trình.");
     serial_println!("=============================================================");
 }
 
@@ -167,7 +167,7 @@ extern "x86-interrupt" fn double_fault_handler(
     crate::crash_log::capture(format_args!("DOUBLE FAULT code={:#x} RIP={:#x} RSP={:#x}",
         error_code, stack_frame.instruction_pointer.as_u64(), stack_frame.stack_pointer.as_u64()));
     fatal_screen(
-        "#DF DOUBLE FAULT (He thong dung lai)",
+        "#DF DOUBLE FAULT (Hệ thống dừng lại)",
 
         format_args!(
             "RIP={:#x} RSP={:#x} code={:#x}",
@@ -194,8 +194,8 @@ extern "x86-interrupt" fn double_fault_handler(
         stack_frame.stack_pointer.as_u64(),
         stack_frame.stack_segment.0
     );
-    serial_println!("  Ngan xep duoc su dung: IST (Interrupt Stack Table) rieng biet");
-    serial_println!("  He thong buoc phai dung lai (HALT) de phong ngua Triple Fault.");
+    serial_println!("  Ngăn xếp được sử dụng: IST (Interrupt Stack Table) riêng biệt");
+    serial_println!("  Hệ thống buộc phải dừng lại (HALT) để phòng ngừa Triple Fault.");
     serial_println!("!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!");
     loop {
         x86_64::instructions::hlt();
@@ -237,7 +237,7 @@ extern "x86-interrupt" fn general_protection_fault_handler(
         stack_frame.stack_pointer.as_u64(),
         stack_frame.stack_segment.0
     );
-    serial_println!("  Loi nghiem trong khong the phuc hoi tu dong. Dung he thong.");
+    serial_println!("  Lỗi nghiêm trọng không thể phục hồi tự động. Dừng hệ thống.");
     serial_println!("-------------------------------------------------------------");
     loop {
         x86_64::instructions::hlt();
@@ -286,7 +286,7 @@ extern "x86-interrupt" fn divide_error_handler(f: InterruptStackFrame) {
 }
 
 extern "x86-interrupt" fn invalid_opcode_handler(f: InterruptStackFrame) {
-    freeze_common("#UD INVALID OPCODE (Lenh khong hop le)", &f, None, true)
+    freeze_common("#UD INVALID OPCODE (Lệnh không hợp lệ)", &f, None, true)
 }
 
 extern "x86-interrupt" fn stack_segment_fault_handler(f: InterruptStackFrame, code: u64) {
@@ -316,7 +316,7 @@ extern "x86-interrupt" fn non_maskable_interrupt_handler(f: InterruptStackFrame)
 
 extern "x86-interrupt" fn machine_check_handler(f: InterruptStackFrame) -> ! {
     // #MC: lỗi phần cứng CPU/bộ nhớ — không đụng đĩa.
-    freeze_common("#MC MACHINE CHECK (Loi phan cung)", &f, None, false)
+    freeze_common("#MC MACHINE CHECK (Lỗi phần cứng)", &f, None, false)
 }
 
 /// Handler xử lý Page Fault (#PF)
@@ -330,7 +330,7 @@ extern "x86-interrupt" fn page_fault_handler(
     crate::crash_log::capture(format_args!("PAGE FAULT code={:#x} CR2={:#x} RIP={:#x} RSP={:#x}",
         error_code.bits(), fault_addr_raw, stack_frame.instruction_pointer.as_u64(), stack_frame.stack_pointer.as_u64()));
     fatal_screen(
-        "#PF PAGE FAULT (He thong dung lai)",
+        "#PF PAGE FAULT (Hệ thống dừng lại)",
 
         format_args!(
             "CR2={:#x} RIP={:#x} code={:#x}",
@@ -343,14 +343,14 @@ extern "x86-interrupt" fn page_fault_handler(
     serial_println!("-------------------------------------------------------------");
     serial_println!("--------------- [EXCEPTION #PF: PAGE FAULT] -----------------");
     serial_println!("-------------------------------------------------------------");
-    serial_println!("  Dia chi truy cap gay loi (CR2): 0x{:016X}", fault_addr_raw);
+    serial_println!("  Địa chỉ truy cập gây lỗi (CR2): 0x{:016X}", fault_addr_raw);
     serial_println!("  Error Code Raw: 0x{:X}", error_code.bits());
     serial_println!(
-        "    - Phan loai nguyen nhan : {}",
+        "    - Phân loại nguyên nhân : {}",
         if error_code.contains(PageFaultErrorCode::PROTECTION_VIOLATION) {
-            "Protection Violation (Trang ton tai nhung sai quyen han)"
+            "Protection Violation (Trang tồn tại nhưng sai quyền hạn)"
         } else {
-            "Not Present (Trang chua duoc anh xa)"
+            "Not Present (Trang chưa được ánh xạ)"
         }
     );
     serial_println!(
@@ -358,7 +358,7 @@ extern "x86-interrupt" fn page_fault_handler(
         if error_code.contains(PageFaultErrorCode::CAUSED_BY_WRITE) {
             "Ghi (Write)"
         } else {
-            "Doc (Read)"
+            "Đọc (Read)"
         }
     );
     serial_println!(
@@ -370,11 +370,11 @@ extern "x86-interrupt" fn page_fault_handler(
         }
     );
     serial_println!(
-        "    - Chi lenh thuc thi     : {}",
+        "    - Chỉ lệnh thực thi     : {}",
         if error_code.contains(PageFaultErrorCode::INSTRUCTION_FETCH) {
-            "Nap chi lenh (Instruction Fetch - NX violation)"
+            "Nạp chỉ lệnh (Instruction Fetch - NX violation)"
         } else {
-            "Truy cap du lieu (Data Access)"
+            "Truy cập dữ liệu (Data Access)"
         }
     );
     serial_println!(
@@ -391,8 +391,8 @@ extern "x86-interrupt" fn page_fault_handler(
         stack_frame.stack_pointer.as_u64(),
         stack_frame.stack_segment.0
     );
-    serial_println!("  Hien tai Easy OS chua co On-Demand Paging / Ring 3 Crash Recovery.");
-    serial_println!("  Dung he thong de bao toan trang thai bo nho.");
+    serial_println!("  Hiện tại Easy OS chưa có On-Demand Paging / Ring 3 Crash Recovery.");
+    serial_println!("  Dừng hệ thống để bảo toàn trạng thái bộ nhớ.");
     serial_println!("-------------------------------------------------------------");
     loop {
         x86_64::instructions::hlt();
@@ -521,7 +521,7 @@ pub extern "C" fn compat_int80_dispatcher(
 
     // Xác thực nguồn gốc: Phải xuất phát từ User Mode (RPL = 3)
     if (cs & 3) != 3 {
-        serial_println!("[INT 0x80 CANH BAO] Tu choi xu ly: yeu cau khong phai tu Ring 3 (CS=0x{:X})", cs);
+        serial_println!("[INT 0x80 CANH BAO] Từ chối xử lý: yêu cầu không phải từ Ring 3 (CS=0x{:X})", cs);
         return 1;
     }
 
@@ -529,34 +529,34 @@ pub extern "C" fn compat_int80_dispatcher(
         1 => {
             // Yêu cầu 1: Diagnostic Ping từ 32-bit payload
             serial_println!("================ [INT 0x80: COMPATIBILITY MODE PING] ================");
-            serial_println!("  Nguon phat            : IA-32e Compatibility Mode (Ring 3)");
-            serial_println!("  Ma lenh yeu cau (EAX) : 0x{:08X}", eax as u32);
-            serial_println!("  Du lieu truyen  (EBX) : 0x{:08X}", ebx as u32);
+            serial_println!("  Nguồn phát            : IA-32e Compatibility Mode (Ring 3)");
+            serial_println!("  Mã lệnh yêu cầu (EAX) : 0x{:08X}", eax as u32);
+            serial_println!("  Dữ liệu truyền  (EBX) : 0x{:08X}", ebx as u32);
             serial_println!("  Code Segment    (CS)  : 0x{:04X} (User Code 32-bit, DPL=3)", cs);
             serial_println!("  Stack Segment   (SS)  : 0x{:04X} (User Data, DPL=3)", ss);
             serial_println!("  Return EIP            : 0x{:08X}", eip);
             serial_println!("  Return ESP            : 0x{:08X}", esp);
             serial_println!("  RFLAGS                : 0x{:016X}", rflags);
-            serial_println!("  Hanh dong             : Ghi nhan su kien va thuc hien IRETQ tro ve ma 32-bit...");
+            serial_println!("  Hành động             : Ghi nhận sự kiện và thực hiện IRETQ trở về mã 32-bit...");
             serial_println!("======================================================================");
             0 // Trả về 0 để iretq tiếp tục thực thi mã 32-bit
         }
         2 => {
             // Yêu cầu 2: Diagnostic Exit sau khi thực thi lệnh 32-bit thành công
             serial_println!("================ [INT 0x80: COMPATIBILITY MODE EXIT] ================");
-            serial_println!("  Ma lenh ket thuc (EAX): 0x{:08X}", eax as u32);
-            serial_println!("  Gia tri EBX nhan duoc : 0x{:08X}", ebx as u32);
+            serial_println!("  Mã lệnh kết thúc (EAX): 0x{:08X}", eax as u32);
+            serial_println!("  Giá trị EBX nhận được : 0x{:08X}", ebx as u32);
             if (ebx as u32) == 0x12345679 {
-                serial_println!("  Kiem tra lenh 32-bit  : HOP LE! Lenh 32-bit 'inc ebx' (opcode 0x43) da tang EBX tu 0x12345678 len 0x12345679.");
+                serial_println!("  Kiểm tra lệnh 32-bit  : HỢP LỆ! Lệnh 32-bit 'inc ebx' (opcode 0x43) đã tăng EBX từ 0x12345678 lên 0x12345679.");
             } else {
-                serial_println!("  Kiem tra lenh 32-bit  : KHONG KHOP! Gia tri EBX khong dung ket qua mong doi.");
+                serial_println!("  Kiểm tra lệnh 32-bit  : KHÔNG KHỚP! Giá trị EBX không đúng kết quả mong đợi.");
             }
-            serial_println!("  Hanh dong             : Hoan tat chu trinh 32-bit, tro ve an toan 64-bit Kernel!");
+            serial_println!("  Hành động             : Hoàn tất chu trình 32-bit, trở về an toàn 64-bit Kernel!");
             serial_println!("======================================================================");
             1 // Trả về 1 để thoát về 64-bit kernel
         }
         _ => {
-            serial_println!("[INT 0x80] Ma lenh chẩn đoán khong xac dinh: EAX=0x{:X}", eax);
+            serial_println!("[INT 0x80] Mã lệnh chẩn đoán không xác định: EAX=0x{:X}", eax);
             1
         }
     }

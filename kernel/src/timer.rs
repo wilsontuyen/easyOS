@@ -92,7 +92,7 @@ pub fn init() {
     }
 
     serial_println!(
-        "[TIMER] PIC remapped + PIT init at {} Hz (IDT 0x{:02X}, handler dang ky boi caller)",
+        "[TIMER] PIC remapped + PIT init at {} Hz (IDT 0x{:02X}, handler đăng ký bởi caller)",
         TIMER_FREQUENCY_HZ,
         IDT_TIMER_IRQ
     );
