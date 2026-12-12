@@ -183,9 +183,9 @@
   "Hệ thống": "Hệ thống",
   "Hệ thống bộ nhớ ảo + Frame Allocator đã khởi tạo": "Hệ thống bộ nhớ ảo + Frame Allocator đã khởi tạo",
   "Hệ thống đang chạy từ ổ cứng. Hãy khởi động từ ISO để cài đặt.": "Hệ thống đang chạy từ ổ cứng. Hãy khởi động từ ISO để cài đặt.",
-  "Hủy [Esc]": "Hủy [Esc]",
-  "Có [Enter]": "Có [Enter]",
-  "Không [Enter]": "Không [Enter]",
+  "Hủy": "Hủy",
+  "Có": "Có",
+  "Không": "Không",
   "OK": "OK",
   "?: Trợ giúp   •   Enter: xác nhận   •   Esc hoặc X: hủy": "?: Trợ giúp   •   Enter: xác nhận   •   Esc hoặc X: hủy",
   "Bạn chắc chắn muốn tắt máy tính?": "Bạn chắc chắn muốn tắt máy tính?",
@@ -709,5 +709,6 @@
   "Ổ đĩa đã gặp lỗi I/O. Hãy khởi động lại trước khi ghi.": "Ổ đĩa đã gặp lỗi I/O. Hãy khởi động lại trước khi ghi.",
   "Ổ đĩa đã ngắt kết nối.": "Ổ đĩa đã ngắt kết nối.",
   "Ổ đĩa đã được ngắt gắn kết hoặc thay thế.": "Ổ đĩa đã được ngắt gắn kết hoặc thay thế.",
-  "Ổ đĩa: <{}>   |   Hệ thống tệp: FAT32": "Ổ đĩa: <{}>   |   Hệ thống tệp: FAT32"
+  "Ổ đĩa: <{}>   |   Hệ thống tệp: FAT32": "Ổ đĩa: <{}>   |   Hệ thống tệp: FAT32",
+  "Trái/Phải hoặc Tab: chọn   Enter: xác nhận   Esc: hủy": "Trái/Phải hoặc Tab: chọn   Enter: xác nhận   Esc: hủy"
 }

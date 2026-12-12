@@ -668,7 +668,7 @@ impl DesktopMenu {
                     panel,
                 );
                 for (bx, selected, text) in [
-                    (x + 24, !self.confirm_yes, crate::i18n::tr("Hủy [Esc]")),
+                    (x + 24, !self.confirm_yes, crate::i18n::tr("Hủy")),
                     (
                         x + 240,
                         self.confirm_yes,
@@ -713,7 +713,7 @@ impl DesktopMenu {
             canvas.draw_text(x + 38, ry + 11, name, fg, color);
         }
         canvas.draw_text(x + 20, y + 160, crate::i18n::tr("Áp dụng trong phiên này; không cần khởi động lại."), crate::theme::TASKBAR_TEXT_DIM, bg);
-        for (offset, label) in [(20, "Áp dụng [Enter]"), (240, "Hủy [Esc]")] {
+        for (offset, label) in [(20, "Áp dụng [Enter]"), (240, "Hủy")] {
             let color = if offset == 20 { crate::theme::ACCENT } else { crate::theme::FLYOUT_HOVER };
             canvas.fill_round_rect(x + offset, y + 190, 200, 32, crate::theme::RADIUS_CONTROL, color);
             canvas.draw_text(x + offset + 14, y + 199, crate::i18n::tr(label), fg, color);

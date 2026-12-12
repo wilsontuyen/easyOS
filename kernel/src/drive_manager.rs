@@ -1500,7 +1500,7 @@ impl DriveManager {
             let error = &d.error[..end];
             canvas.draw_text(dx + 20, dy + 216, crate::i18n::tr(error), crate::theme::ROSE_400, panel);
             draw_button(canvas, dx + 20, dy + 238, 130, crate::i18n::tr("Tạo [Enter]"));
-            draw_button(canvas, dx + dw - 150, dy + 238, 130, crate::i18n::tr("Hủy [Esc]"));
+            draw_button(canvas, dx + dw - 150, dy + 238, 130, crate::i18n::tr("Hủy"));
         }
     }
     fn dialog_rect(x: usize, y: usize, w: usize, h: usize) -> (usize, usize, usize) {

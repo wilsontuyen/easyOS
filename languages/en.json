@@ -183,9 +183,9 @@
   "Hệ thống": "System",
   "Hệ thống bộ nhớ ảo + Frame Allocator đã khởi tạo": "Virtual memory system + Frame Allocator initialized",
   "Hệ thống đang chạy từ ổ cứng. Hãy khởi động từ ISO để cài đặt.": "Running from disk. Boot from the ISO to install.",
-  "Hủy [Esc]": "Cancel [Esc]",
-  "Có [Enter]": "Yes [Enter]",
-  "Không [Enter]": "No [Enter]",
+  "Hủy": "Cancel",
+  "Có": "Yes",
+  "Không": "No",
   "OK": "OK",
   "?: Trợ giúp   •   Enter: xác nhận   •   Esc hoặc X: hủy": "?: Help   •   Enter: confirm   •   Esc or X: cancel",
   "Bạn chắc chắn muốn tắt máy tính?": "Are you sure you want to shut down the computer?",
@@ -709,5 +709,6 @@
   "Ổ đĩa đã gặp lỗi I/O. Hãy khởi động lại trước khi ghi.": "The disk encountered an I/O error. Restart before writing.",
   "Ổ đĩa đã ngắt kết nối.": "The disk was disconnected.",
   "Ổ đĩa đã được ngắt gắn kết hoặc thay thế.": "The drive was unmounted or replaced.",
-  "Ổ đĩa: <{}>   |   Hệ thống tệp: FAT32": "Drive: <{}>   |   Filesystem: FAT32"
+  "Ổ đĩa: <{}>   |   Hệ thống tệp: FAT32": "Drive: <{}>   |   Filesystem: FAT32",
+  "Trái/Phải hoặc Tab: chọn   Enter: xác nhận   Esc: hủy": "Left/Right or Tab: select   Enter: confirm   Esc: cancel"
 }

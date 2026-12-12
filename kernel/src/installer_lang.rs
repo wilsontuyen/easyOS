@@ -102,7 +102,7 @@ pub static ENGLISH: &[(&str, &str)] = &[
     ("Hãy chọn một phân vùng để đánh dấu Định dạng FAT32.", "Select a partition to mark for FAT32 formatting."),
     ("Hãy xóa phân vùng cũ đè lên vùng khởi động đầu đĩa trước.", "Delete the old partition overlapping the start-of-disk boot area first."),
     ("Hệ thống đang chạy từ ổ cứng. Hãy khởi động từ ISO để cài đặt.", "Running from disk. Boot from the ISO to install."),
-    ("Hủy [Esc]", "Cancel [Esc]"),
+    ("Hủy", "Cancel [Esc]"),
     ("Hủy bỏ [Esc]", "Cancel [Esc]"),
     ("ISO CÀI ĐẶT: SẴN SÀNG", "INSTALL ISO: READY"),
     ("Khác", "Other"),

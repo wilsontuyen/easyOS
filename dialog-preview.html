@@ -141,8 +141,8 @@
     info: { title: "Thông báo", badge: "i", cls: "i", btns: [{label:"OK", res:"Ok"}] },
     warning: { title: "Cảnh báo", badge: "!", cls: "!", btns: [{label:"OK", res:"Ok"}] },
     error: { title: "Lỗi", badge: "x", cls: "x", btns: [{label:"OK", res:"Ok"}] },
-    confirm: { title: "Xác nhận", badge: "?", cls: "?", btns: [{label:"Có [Enter]", res:"Yes"},{label:"Không [Enter]", res:"No"}] },
-    confirmcancel: { title: "Xác nhận", badge: "?", cls: "?", btns: [{label:"Có [Enter]", res:"Yes"},{label:"Không [Enter]", res:"No"},{label:"Hủy [Esc]", res:"Cancel"}] },
+    confirm: { title: "Xác nhận", badge: "?", cls: "?", btns: [{label:"Có", res:"Yes"},{label:"Không", res:"No"}] },
+    confirmcancel: { title: "Xác nhận", badge: "?", cls: "?", btns: [{label:"Có", res:"Yes"},{label:"Không", res:"No"},{label:"Hủy", res:"Cancel"}] },
   };
 
   let state = { k: "info", title: "", msg: "", focused: 0, open: false };
@@ -211,8 +211,15 @@
     if (!state.open) return;
     const n = KINDS[state.k].btns.length;
     if (e.key === "Enter" || e.key === " ") { e.preventDefault(); closeDialog(KINDS[state.k].btns[state.focused].res); return; }
-    if (e.key === "Escape") { e.preventDefault(); closeDialog(KINDS[state.k].btns.some(b => b.res === "Cancel") ? "Cancel" : "Ok"); return; }
-    if (e.key === "ArrowRight" || e.key === "ArrowDown") { e.preventDefault(); state.focused = (state.focused + 1) % n; draw(); return; }
+    if (e.key === "Escape") {
+      e.preventDefault();
+      const btns = KINDS[state.k].btns;
+      if (btns.some(b => b.res === "Cancel")) closeDialog("Cancel");
+      else if (btns.some(b => b.res === "No")) closeDialog("No");
+      else closeDialog("Ok");
+      return;
+    }
+    if (e.key === "ArrowRight" || e.key === "ArrowDown" || e.key === "Tab") { e.preventDefault(); state.focused = (state.focused + 1) % n; draw(); return; }
     if (e.key === "ArrowLeft" || e.key === "ArrowUp") { e.preventDefault(); state.focused = (state.focused + n - 1) % n; draw(); return; }
   }
 
@@ -232,7 +239,12 @@
   titleInput.addEventListener("input", e => { state.title = e.target.value; if (state.open) draw(); });
   msgInput.addEventListener("input", e => { state.msg = e.target.value; if (state.open) draw(); });
   openBtn.addEventListener("click", openDialog);
-  dClose.addEventListener("click", () => closeDialog(KINDS[state.k].btns.some(b => b.res === "Cancel") ? "Cancel" : "Ok"));
+  dClose.addEventListener("click", () => {
+    const btns = KINDS[state.k].btns;
+    if (btns.some(b => b.res === "Cancel")) closeDialog("Cancel");
+    else if (btns.some(b => b.res === "No")) closeDialog("No");
+    else closeDialog("Ok");
+  });
 
   dCopy.addEventListener("click", () => {
     const text = dMsg.textContent;

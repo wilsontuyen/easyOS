@@ -4,7 +4,7 @@ use crate::canvas::GuiCanvas;
 use crate::log::LogLevel;
 use crate::context_menu::{ContextAction, ContextTarget, DesktopContextMenu};
 use crate::desktop_menu::{Command, DesktopMenu, STATUS_WIDTH, TASK_START};
-use crate::dialog::{Dialog, DialogResult};
+use crate::dialog::{ActiveDialog, Dialog, DialogButtons, DialogIcon, DialogOwner, DialogQueue, DialogResult, MessageBoxParams};
 use crate::explorer::{draw_desktop, DesktopIcon, EasyExplorer, EasyNotepad};
 use crate::vfs::{Vfs,NodeId};
 use crate::power::Action;
@@ -14,6 +14,7 @@ use crate::installer_gui;
 use core::fmt::{self, Write};
 
 pub const MAX_WINDOWS: usize = 64;
+pub const MAX_DIALOG_QUEUE: usize = 4;
 const TASKBAR_HEIGHT: usize = 32;
 pub const CLOCK_WIDTH: usize = 100;
 pub const NET_ICON_WIDTH: usize = 38;
@@ -34,6 +35,7 @@ const DISPLAY_PRESETS: &[(usize, usize, &'static str)] = &[
     (1920, 1080, "1920 x 1080"),
 ];
 
+/// Mot bai trong dialog duy nhat cua WindowManager: owner + tag + dialog.
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Kind {
     Explorer,
@@ -122,7 +124,7 @@ pub struct WindowManager {
     display_request: Option<(usize, usize)>,
     power_dialog_open: bool,
     power_dialog_selected: usize,
-    dialog: Option<Dialog>,
+    dialogs: DialogQueue,
     pending_power: Option<Action>,
 }
 
@@ -163,7 +165,7 @@ impl WindowManager {
             display_request: None,
             power_dialog_open: false,
             power_dialog_selected: 1,
-            dialog: None,
+            dialogs: DialogQueue::new(),
             pending_power: None,
         }
     }
@@ -299,6 +301,7 @@ impl WindowManager {
             return;
         }
         let id = self.windows[slot].as_ref().unwrap().id;
+        let kind = self.windows[slot].as_ref().unwrap().kind;
         self.windows[slot] = None;
         let position = self.order[..self.count]
             .iter()
@@ -311,6 +314,14 @@ impl WindowManager {
         self.selected_icon = DesktopIcon::None;
         self.repaint_all = true;
         self.notice = "";
+        // Huy tat ca dialog cua cua so dang dong de khong con dialog mo cot.
+        if self.dialogs.cancel_owner(match kind {
+            Kind::Explorer => DialogOwner::Explorer,
+            Kind::Log => DialogOwner::SystemLog,
+            Kind::Notepad | Kind::Setup => DialogOwner::System,
+        }) {
+            self.repaint_all = true;
+        }
         crate::serial_println!("[WM] closed id={} count={}", id, self.count);
         if let Some(focused) = self.focused {
             crate::serial_println!(
@@ -649,7 +660,7 @@ impl WindowManager {
         let btn_h = 32;
         let btn_y = y + 318;
         let apply_label = crate::i18n::tr("Áp dụng [Enter]");
-        let cancel_label = crate::i18n::tr("Hủy [Esc]");
+        let cancel_label = crate::i18n::tr("Hủy");
         canvas.fill_round_rect(x + 18, btn_y, 204, btn_h, crate::theme::RADIUS_CONTROL, crate::theme::ACCENT);
         canvas.draw_text(x + 18 + 204usize.saturating_sub(GuiCanvas::text_width(apply_label)) / 2, btn_y + 8, apply_label, white, crate::theme::ACCENT);
         canvas.fill_round_rect(x + 242, btn_y, 220, btn_h, crate::theme::RADIUS_CONTROL, crate::theme::FLYOUT_HOVER);
@@ -810,7 +821,7 @@ impl WindowManager {
         );
 
         let exec_lbl = crate::i18n::tr("Thực hiện [Enter]");
-        let cancel_lbl = crate::i18n::tr("Hủy [Esc]");
+        let cancel_lbl = crate::i18n::tr("Hủy");
         canvas.fill_round_rect(x + 20, y + 188, 200, 32, crate::theme::RADIUS_CONTROL, crate::theme::ACCENT);
         canvas.draw_text(
             x + 20 + 200usize.saturating_sub(GuiCanvas::text_width(exec_lbl)) / 2,
@@ -900,7 +911,7 @@ impl WindowManager {
             self.display_open = false;
             self.display_rescue = false;
             self.power_dialog_open = false;
-            self.dialog = None;
+            self.dialogs = DialogQueue::new();
             self.pending_power = None;
             self.ctx_menu.close();
             self.dragging = None;
@@ -916,8 +927,9 @@ impl WindowManager {
         }
         // Hop thoai dung chung la modal: PHAI kiem tra TRUOC xu ly cua so/menu
         // de chan toan bo su kien chuot/ban phim khi hop thoai dang mo.
-        if let Some(dialog) = self.dialog.as_mut() {
-            let (redraw, done) = dialog.handle(event, self.screen_w, self.screen_h);
+        let (sw, sh) = (self.screen_w, self.screen_h);
+        if let Some(active) = self.dialogs.current_mut() {
+            let (redraw, done) = active.dialog.handle(event, sw, sh);
             if matches!(event, InputEvent::MouseMove(_, _)) {
                 *cursor = true;
             }
@@ -926,8 +938,12 @@ impl WindowManager {
                 *full = true;
             }
             if let Some(result) = done {
+                let entry = self.dialogs.pop_front();
+                if let Some(entry) = entry {
+                    let (owner, tag) = (entry.owner, entry.tag);
+                    self.dispatch_dialog_result(owner, tag, result);
+                }
                 let action = self.pending_power.take();
-                self.dialog = None;
                 self.repaint_all = true;
                 *full = true;
                 if matches!(result, DialogResult::Yes) {
@@ -1063,10 +1079,16 @@ impl WindowManager {
                         Action::Shutdown => crate::i18n::tr("Bạn chắc chắn muốn tắt máy tính?"),
                         Action::Restart => crate::i18n::tr("Bạn chắc chắn muốn khởi động lại máy tính?"),
                     };
-                    self.dialog = Some(Dialog::confirm(
-                        crate::i18n::tr("Xác nhận"),
+                    // Nút "Có" (index 0) là hành động nguy hiểm (tắt / khởi động lại) → tô đỏ.
+                    self.open_dialog(DialogOwner::System, 0, Dialog::from_params(MessageBoxParams {
+                        owner: None,
+                        title: crate::i18n::tr("Xác nhận"),
                         message,
-                    ));
+                        icon: DialogIcon::Question,
+                        buttons: DialogButtons::YesNo,
+                        default_button: 1, // focus mặc định vào "Không"
+                        danger_button: Some(0),
+                    }));
                     self.repaint_all = true;
                     *full = true;
                 }
@@ -1368,6 +1390,41 @@ impl WindowManager {
             dirty = true;
         }
         dirty
+    }
+
+    /// Hien hop thoai tai WindowManager. Neu dang co hop thoai khac,
+    /// huy dialog cu (gui ket qua Cancel ve chu cu) truoc khi day moi vao hang doi.
+    pub fn open_dialog(&mut self, owner: DialogOwner, tag: u32, dlg: Dialog) {
+        // Huy dialog cu neu co (tránh kẹt trạng thái modal của app cũ).
+        if let Some(old) = self.dialogs.current_mut() {
+            let old_owner = old.owner;
+            let old_tag = old.tag;
+            self.dialogs.pop_front();
+            self.dispatch_dialog_result(old_owner, old_tag, DialogResult::Cancel);
+        }
+        if !self.dialogs.push(ActiveDialog { owner, tag, dialog: dlg }) {
+            crate::serial_println!("[DIALOG QUEUE] hang doi day, bo qua hop thoai moi");
+        }
+        self.repaint_all = true;
+    }
+
+    /// Dinh tuyen ket qua dialog ve dung app chu (owner + tag).
+    fn dispatch_dialog_result(&mut self, owner: DialogOwner, tag: u32, res: DialogResult) {
+        match owner {
+            DialogOwner::System => {}
+            DialogOwner::Explorer | DialogOwner::SystemLog => {
+                // Hien tai tat ca loai cua so dung EasyExplorer; tim hop Explorer
+                // dau tien va truyen ket qua. App tu luu tag de biet muc dich.
+                for slot in 0..MAX_WINDOWS {
+                    if let Some(window) = self.windows[slot].as_mut() {
+                        if window.kind == Kind::Explorer || window.kind == Kind::Log {
+                            window.app.on_dialog_result(tag, res);
+                            return;
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// Kich thuoc man hinh logic hien tai (sau khi da doi do phan giai).
@@ -1688,7 +1745,7 @@ impl WindowManager {
             || self.display_open
             || self.network_settings.is_some()
             || self.power_dialog_open
-            || self.dialog.is_some()
+            || self.dialogs.len() > 0
         {
             // Luôn xóa sạch toàn bộ framebuffer vật lý (canvas.info), chứ không chỉ
             // vùng màn hình logic (self.screen_w/self.screen_h). Nếu không, khi đổi
@@ -1741,8 +1798,8 @@ impl WindowManager {
                     self.power_dialog_selected,
                 );
             }
-            if let Some(dialog) = &self.dialog {
-                dialog.render(canvas, canvas.info.width, canvas.info.height);
+            if let Some(active) = self.dialogs.current() {
+                active.dialog.render(canvas, canvas.info.width, canvas.info.height);
             }
             self.repaint_all = false;
             (0, 0, canvas.info.width, canvas.info.height)

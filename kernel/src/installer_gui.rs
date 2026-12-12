@@ -2082,7 +2082,7 @@ impl DiskSetup {
                     crate::theme::ACCENT,
                     crate::theme::NEUTRAL_50,
                 );
-                Self::draw_btn(canvas, dx + 20, dy + 136, 180, ilt("Hủy [Esc]"), true, false);
+                Self::draw_btn(canvas, dx + 20, dy + 136, 180, ilt("Hủy"), true, false);
                 Self::draw_btn(canvas, dx + 220, dy + 136, 200, ilt("Áp dụng [Enter]"), true, true);
             }
             Mode::ConfirmErase { target_part } => {

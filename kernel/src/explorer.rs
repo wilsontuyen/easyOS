@@ -2008,6 +2008,18 @@ impl EasyExplorer {
         dirty
     }
 
+    /// Nhan ket qua tu hop thoai xac nhan (duoc goi boi WindowManager::dispatch_dialog_result).
+    pub fn on_dialog_result(&mut self, tag: u32, res: crate::dialog::DialogResult) {
+        crate::serial_println!(
+            "[DIALOG RESULT] window={} tag={} result={:?}",
+            self.win_x * 1000 + self.win_y,
+            tag,
+            res
+        );
+        // App luu tag de biet muc dich (VD: TAG_CONFIRM_DELETE) va thuc hien hanh dong khi res == Yes.
+    }
+
+
     /// Nạp danh sách DiskInfo từ lõi quét dùng chung (không đọc đĩa — chỉ liệt
     /// kê bus đã làm ở ensure_scan) cho cửa sổ phân vùng / thuộc tính ổ.
     fn fill_disk_infos(&mut self) {
@@ -5685,7 +5697,7 @@ impl EasyExplorer {
             panel,
         );
         draw_button(canvas, dx + 20, dy + 194, 140, crate::i18n::tr("Kết nối [Enter]"));
-        draw_button(canvas, dx + dw - 140, dy + 194, 120, crate::i18n::tr("Hủy [Esc]"));
+        draw_button(canvas, dx + dw - 140, dy + 194, 120, crate::i18n::tr("Hủy"));
     }
 
     fn render_network_window(&mut self, canvas: &mut GuiCanvas) {
