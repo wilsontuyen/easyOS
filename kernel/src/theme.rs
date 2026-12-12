@@ -137,6 +137,9 @@ pub const WINDOW_SHADOW_ALPHA: u8 = 70;
 pub const POPUP_SHADOW_BLUR: usize = 10;
 pub const POPUP_SHADOW_ALPHA: u8 = 70;
 
+/// Chiều cao taskbar (dùng chung bởi window_manager.rs và ui/dialogs/toast.rs).
+pub const TASKBAR_H: usize = 32;
+
 // ---------------------------------------------------------------------------
 // Taskbar (dark acrylic over the wallpaper)
 // ---------------------------------------------------------------------------

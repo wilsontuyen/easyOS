@@ -118,11 +118,11 @@ impl ListView {
         self.scroll_start = self.scroll_start.min(max_start);
     }
 
-    /// Cuộn một bước theo hướng `delta` (dùng cho rê chuột giữ nút lên/xuống thanh cuộn).
-    /// Trả `true` nếu vị trí cuộn thay đổi.
-    pub fn poll_hover(&mut self, delta: isize, total: usize, rows: usize) -> bool {
-        let next = scrollbar::wheel(self.scroll_start, delta as i8, total, rows);
-        if next != self.scroll_start {
+    /// Gọi mỗi tick để tự cuộn khi chuột đang rê giữ trên mũi tên lên/xuống
+    /// của thanh cuộn. Trả `true` nếu vị trí cuộn thay đổi.
+    pub fn poll_hover(&mut self, content_h: usize) -> bool {
+        let rows = self.visible_rows(content_h);
+        if let Some(next) = self.scroll.poll_hover(self.scroll_start, self.total, rows) {
             self.scroll_start = next;
             true
         } else {

@@ -97,6 +97,18 @@ impl AppContext {
         }
     }
 
+    /// Reset tất cả yêu cầu overlay về None (gọi trước mỗi handle_event để
+    /// tránh tái tạo toàn bộ struct trên stack syscall 16 KiB mỗi khung hình).
+    pub fn clear(&mut self) {
+        self.toast = None;
+        self.progress_show = None;
+        self.progress_set = None;
+        self.progress_close = false;
+        self.input_open = None;
+        self.message_box = None;
+        self.clipboard_set = None;
+    }
+
     /// Hiển thị thông báo thoáng qua ở góc dưới bên phải.
     pub fn show_toast(&mut self, message: &str, seconds: u64) {
         let mut buf = [0u8; TOAST_MSG_CAP];

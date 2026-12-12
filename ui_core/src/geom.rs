@@ -266,4 +266,55 @@ mod tests {
         assert!(tiny.w == 0 || tiny.h == 0);
         assert!(!tiny.contains(0, 0));
     }
+
+    #[test]
+    fn contains_is_half_open() {
+        let r = Rect::new(10, 20, 100, 50);
+        assert!(r.contains(10, 20));
+        assert!(r.contains(109, 69));
+        assert!(!r.contains(9, 20));
+        assert!(!r.contains(110, 20));
+        assert!(!r.contains(10, 70));
+        assert!(!Rect::new(10, 20, 0, 50).contains(10, 20));
+    }
+
+    #[test]
+    fn inset_and_splits_never_underflow() {
+        let r = Rect::new(10, 10, 20, 10);
+        let shrunk = r.inset(50);
+        assert!(shrunk.is_empty());
+
+        let (top, bottom) = r.split_top(100);
+        assert_eq!(top, r);
+        assert!(bottom.is_empty());
+
+        let (left, right) = r.split_right(100);
+        assert!(left.is_empty());
+        assert_eq!(right, r);
+    }
+
+    #[test]
+    fn split_preserves_total_dimensions() {
+        let r = Rect::new(5, 10, 100, 80);
+        let (t, b) = r.split_top(30);
+        assert_eq!(t, Rect::new(5, 10, 100, 30));
+        assert_eq!(b, Rect::new(5, 40, 100, 50));
+
+        let (l, ri) = r.split_left(40);
+        assert_eq!(l, Rect::new(5, 10, 40, 80));
+        assert_eq!(ri, Rect::new(45, 10, 60, 80));
+    }
+
+    #[test]
+    fn center_intersection_and_union() {
+        let parent = Rect::new(0, 0, 800, 600);
+        let child = Rect::new(0, 0, 200, 100).center_in(parent);
+        assert_eq!(child, Rect::new(300, 250, 200, 100));
+
+        let a = Rect::new(0, 0, 50, 50);
+        let b = Rect::new(25, 25, 50, 50);
+        assert_eq!(a.intersection(b), Rect::new(25, 25, 25, 25));
+        assert_eq!(a.union(b), Rect::new(0, 0, 75, 75));
+        assert!(a.intersection(Rect::new(100, 100, 10, 10)).is_empty());
+    }
 }

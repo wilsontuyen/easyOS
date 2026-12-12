@@ -1,5 +1,6 @@
 //! Multiple native GUI instances in one kernel GUI event loop. These windows
 //! are not user processes or a replacement for the Ring 3 scheduler.
+use crate::theme;
 use crate::canvas::GuiCanvas;
 use crate::log::LogLevel;
 use crate::context_menu::{ContextAction, ContextTarget, DesktopContextMenu};
@@ -17,7 +18,6 @@ use core::fmt::{self, Write};
 
 pub const MAX_WINDOWS: usize = 64;
 pub const MAX_DIALOG_QUEUE: usize = 4;
-const TASKBAR_HEIGHT: usize = 32;
 pub const CLOCK_WIDTH: usize = 100;
 pub const NET_ICON_WIDTH: usize = 38;
 const TRAY_WIDTH: usize = CLOCK_WIDTH + NET_ICON_WIDTH;
@@ -252,7 +252,7 @@ impl WindowManager {
         let cascade = ((id - 1) as usize % 6) * 24;
         let x = (app.win_x + cascade).min(self.screen_w.saturating_sub(app.win_w));
         let y =
-            (app.win_y + cascade).min(self.screen_h.saturating_sub(TASKBAR_HEIGHT + app.win_h + 8));
+            (app.win_y + cascade).min(self.screen_h.saturating_sub(theme::TASKBAR_H + app.win_h + 8));
         app.set_position(x, y);
         self.windows[slot] = Some(Window {
             id,
@@ -390,7 +390,7 @@ impl WindowManager {
                 0,
                 0,
                 self.screen_w,
-                self.screen_h.saturating_sub(TASKBAR_HEIGHT),
+                self.screen_h.saturating_sub(theme::TASKBAR_H),
             );
             true
         };
@@ -490,14 +490,14 @@ impl WindowManager {
             if window.restore_rect.is_some() {
                 window.restore_rect = window.restore_rect.map(|(x,y,rw,rh)| {
                     let rw = rw.min(w);
-                    let rh = rh.min(h.saturating_sub(TASKBAR_HEIGHT));
-                    (x.min(w-rw), y.min(h-TASKBAR_HEIGHT-rh), rw, rh)
+                    let rh = rh.min(h.saturating_sub(theme::TASKBAR_H));
+                    (x.min(w-rw), y.min(h-theme::TASKBAR_H-rh), rw, rh)
                 });
-                app.set_rect(0, 0, w, h.saturating_sub(TASKBAR_HEIGHT));
+                app.set_rect(0, 0, w, h.saturating_sub(theme::TASKBAR_H));
             } else {
                 let width = app.win_w.min(w);
-                let height = app.win_h.min(h.saturating_sub(TASKBAR_HEIGHT));
-                app.set_rect(app.win_x.min(w-width), app.win_y.min(h-TASKBAR_HEIGHT-height), width, height);
+                let height = app.win_h.min(h.saturating_sub(theme::TASKBAR_H));
+                app.set_rect(app.win_x.min(w-width), app.win_y.min(h-theme::TASKBAR_H-height), width, height);
             }
         }
         self.display_open = false;
@@ -1055,7 +1055,7 @@ impl WindowManager {
             let window=self.windows[slot].as_mut().unwrap();
             if leave {window.app.address.close();}
             if !self.menu.visible() && (window.app.modal() || (window.app.address.editing && matches!(event,InputEvent::Key(key) if !matches!(key,KeyEvent::AltTab|KeyEvent::AltF4|KeyEvent::SystemMenu|KeyEvent::SystemMenuRescue)))) {
-                self.app_ctx = AppContext::new();
+                self.app_ctx.clear();
                 window.app.handle_event(event, fs, &mut self.app_ctx, full, input, cursor);
                 Self::apply_app_requests(self, full);
                 *full = true;
@@ -1100,7 +1100,7 @@ impl WindowManager {
                     };
                     let app = &mut self.windows[slot].as_mut().unwrap().app;
                     app.view_type = crate::explorer::ExplorerView::Files;
-                    self.app_ctx = AppContext::new();
+                    self.app_ctx.clear();
                     app.begin_rename_computer_pub(&mut self.app_ctx);
                     self.repaint_all = true;
                     *full = true;
@@ -1163,7 +1163,7 @@ impl WindowManager {
         match event {
             InputEvent::MouseWheel(mx, my, _) => {
                 if let Some(slot) = self.hit_window(mx, my) {
-                    self.app_ctx = AppContext::new();
+                    self.app_ctx.clear();
                     self.windows[slot].as_mut().unwrap().app.handle_event(event, fs, &mut self.app_ctx, full, input, cursor);
                     Self::apply_app_requests(self, full);
                     self.repaint_all = true;
@@ -1180,7 +1180,7 @@ impl WindowManager {
                         .min(self.screen_w.saturating_sub(app.win_w));
                     let y = my
                         .saturating_sub(dy)
-                        .min(self.screen_h.saturating_sub(TASKBAR_HEIGHT + app.win_h + 8));
+                        .min(self.screen_h.saturating_sub(theme::TASKBAR_H + app.win_h + 8));
                     if x != app.win_x || y != app.win_y {
                         app.set_position(x, y);
                         self.repaint_all = true;
@@ -1200,7 +1200,7 @@ impl WindowManager {
                     for slot in 0..MAX_WINDOWS {
                         if let Some(window) = self.windows[slot].as_mut() {
                             if Some(slot) == hovered || window.app.is_dragging_scrollbar() {
-                                self.app_ctx = AppContext::new();
+                                self.app_ctx.clear();
                                 window.app.handle_event(event, fs, &mut self.app_ctx, full, input, cursor);
                                 Self::apply_app_requests(self, full);
                             } else if (Some(slot) == previous_hover || Some(slot) == self.focused)
@@ -1229,14 +1229,14 @@ impl WindowManager {
                 }
                 self.dragging = None;
                 if let Some(slot) = self.focused {
-                    self.app_ctx = AppContext::new();
+                    self.app_ctx.clear();
                     self.windows[slot].as_mut().unwrap().app.handle_event(event, fs, &mut self.app_ctx, full, input, cursor);
                     Self::apply_app_requests(self, full);
                 }
                 return;
             }
             InputEvent::MouseLeftClick(mx, my) => {
-                if my >= self.screen_h.saturating_sub(TASKBAR_HEIGHT) {
+                if my >= self.screen_h.saturating_sub(theme::TASKBAR_H) {
                     if mx >= self.screen_w.saturating_sub(NET_ICON_WIDTH) {
                         self.open_network(fs);
                         self.repaint_all = true;
@@ -1294,7 +1294,7 @@ impl WindowManager {
                 }
             }
             InputEvent::MouseRightClick(mx, my) => {
-                if my >= self.screen_h.saturating_sub(TASKBAR_HEIGHT) {
+                if my >= self.screen_h.saturating_sub(theme::TASKBAR_H) {
                     return;
                 }
                 if let Some(slot) = self.hit_window(mx, my) {
@@ -1383,7 +1383,7 @@ impl WindowManager {
             return;
         };
         let window = self.windows[slot].as_mut().unwrap();
-        self.app_ctx = AppContext::new();
+        self.app_ctx.clear();
         window.app.handle_event(event, fs, &mut self.app_ctx, full, input, cursor);
         if let Some(action) = window.app.setup_power.take() {
             self.power_request = Some(action);
@@ -1711,8 +1711,8 @@ impl WindowManager {
 
     pub fn render_clock_only(&self, canvas: &mut GuiCanvas) -> (usize, usize, usize, usize) {
         let x = canvas.info.width.saturating_sub(TRAY_WIDTH);
-        let y = canvas.info.height.saturating_sub(TASKBAR_HEIGHT);
-        canvas.fill_taskbar(x, y, CLOCK_WIDTH, TASKBAR_HEIGHT);
+        let y = canvas.info.height.saturating_sub(theme::TASKBAR_H);
+        canvas.fill_taskbar(x, y, CLOCK_WIDTH, theme::TASKBAR_H);
         canvas.fill_rect(x + 2, y + 6, 1, 20, crate::theme::NEUTRAL_700);
         let t = self.clock;
         let mut time = Label::new();
@@ -1721,13 +1721,13 @@ impl WindowManager {
         let _ = write!(date, "{:02}/{:02}/{:04}", t.day, t.month, t.year);
         canvas.draw_text_blend(x + 20, y, time.text(), crate::theme::TASKBAR_TEXT);
         canvas.draw_text_blend(x + 13, y + 16, date.text(), crate::theme::TASKBAR_TEXT_DIM);
-        (x, y, CLOCK_WIDTH, TASKBAR_HEIGHT)
+        (x, y, CLOCK_WIDTH, theme::TASKBAR_H)
     }
 
     pub fn render_net_tray_only(&self, canvas: &mut GuiCanvas) -> (usize, usize, usize, usize) {
         let x = canvas.info.width.saturating_sub(NET_ICON_WIDTH);
-        let y = canvas.info.height.saturating_sub(TASKBAR_HEIGHT);
-        canvas.fill_taskbar(x, y, NET_ICON_WIDTH, TASKBAR_HEIGHT);
+        let y = canvas.info.height.saturating_sub(theme::TASKBAR_H);
+        canvas.fill_taskbar(x, y, NET_ICON_WIDTH, theme::TASKBAR_H);
         canvas.fill_rect(x, y + 6, 1, 20, crate::theme::NEUTRAL_700);
 
         let (has_adapter, is_bound, led) = self.last_tray;
@@ -1785,7 +1785,7 @@ impl WindowManager {
                 }
             }
         }
-        (x, y, NET_ICON_WIDTH, TASKBAR_HEIGHT)
+        (x, y, NET_ICON_WIDTH, theme::TASKBAR_H)
     }
 
     pub fn take_power_request(&mut self) -> Option<Action> {
@@ -1906,8 +1906,8 @@ impl WindowManager {
     fn taskbar(&self, canvas: &mut GuiCanvas) {
         // Taskbar luon o duoi cua man hinh VAT LY (canvas.info.height), khong theo
         // kich thuc logic self.screen_h, de khong bi sa vi tri khi doi do phan giai.
-        let y = canvas.info.height.saturating_sub(TASKBAR_HEIGHT);
-        canvas.fill_taskbar(0, y, canvas.info.width, TASKBAR_HEIGHT);
+        let y = canvas.info.height.saturating_sub(theme::TASKBAR_H);
+        canvas.fill_taskbar(0, y, canvas.info.width, theme::TASKBAR_H);
         canvas.fill_rect(0, y, canvas.info.width, 1, crate::theme::TASKBAR_STROKE);
         self.menu.task_button(canvas, canvas.info.height);
         let width = self.task_width();

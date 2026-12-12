@@ -165,7 +165,11 @@ impl<'a> Dropdown<'a> {
                     self.open = false;
                     self.hover = None;
                     self.scroll_start = 0;
-                    EventOutcome::event(DropdownEvent { id: self.id, selected: self.selected })
+                    if self.item_count > 0 {
+                        EventOutcome::event(DropdownEvent { id: self.id, selected: self.selected })
+                    } else {
+                        EventOutcome::consumed()
+                    }
                 }
                 _ => EventOutcome::none(),
             }

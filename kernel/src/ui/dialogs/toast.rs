@@ -15,7 +15,6 @@ const CAP: usize = 160;
 const W: usize = 300;
 const H: usize = 56;
 const RADIUS: usize = theme::RADIUS_CONTROL;
-const TASKBAR_HEIGHT: usize = 32;
 
 /// Một thông báo thoáng qua.
 pub struct Toast {
@@ -64,7 +63,7 @@ impl Toast {
         }
         let x = screen_w.saturating_sub(W).saturating_sub(16);
         // Đặt trên Taskbar (đáy màn hình) chứ không đè lên nó.
-        let y = screen_h.saturating_sub(H).saturating_sub(16).saturating_sub(TASKBAR_HEIGHT);
+        let y = screen_h.saturating_sub(H).saturating_sub(16).saturating_sub(theme::TASKBAR_H);
         let rect = Rect::new(x, y, W, H);
 
         canvas.fill_round_rect(rect.x, rect.y, rect.w, rect.h, RADIUS, theme::NEUTRAL_800);
