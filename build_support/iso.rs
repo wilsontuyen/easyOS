@@ -545,35 +545,47 @@ fn is_valid_fat_short_char(c: char) -> bool {
         )
 }
 
-fn try_strict_83(name: &str) -> Option<[u8; 11]> {
+/// Kiểm tra xem `name` có phải là tên FAT 8.3 hợp lệ (không phân biệt hoa/thường):
+/// base ≤ 8 ký tự, ext ≤ 3 ký tự, không chứa dấu chấm thừa, mọi ký tự khi viết
+/// hoa đều nằm trong tập hợp hợp lệ.
+fn is_valid_fat_83(name: &str) -> bool {
     if name.is_empty() || name == "." || name == ".." {
-        return None;
+        return false;
     }
     let (base, ext) = match name.rsplit_once('.') {
         Some((b, e)) => {
             if b.is_empty() || e.is_empty() || b.contains('.') {
-                return None;
+                return false;
             }
             (b, e)
         }
         None => (name, ""),
     };
     if base.len() > 8 || ext.len() > 3 {
-        return None;
+        return false;
     }
-    if !base.chars().all(is_valid_fat_short_char) || !ext.chars().all(is_valid_fat_short_char) {
-        return None;
-    }
-    let mut out = [b' '; 11];
-    out[..base.len()].copy_from_slice(base.as_bytes());
-    out[8..8 + ext.len()].copy_from_slice(ext.as_bytes());
-    Some(out)
+    base.chars().all(|c| is_valid_fat_short_char(c.to_ascii_uppercase()))
+        && ext.chars().all(|c| is_valid_fat_short_char(c.to_ascii_uppercase()))
 }
 
 fn make_fat_83_name(name: &str, used: &mut HashSet<[u8; 11]>) -> ([u8; 11], bool) {
-    if let Some(exact) = try_strict_83(name) {
-        if used.insert(exact) {
-            return (exact, false);
+    // Kiểm tra tên 8.3 không phân biệt hoa/thường. Nếu hợp lệ và chưa trùng,
+    // giữ tên viết hoa sạch, đặt needs_lfn nếu tên gốc có chữ thường để các
+    // bộ đọc LFN (UEFI/Stage 4) nhìn thấy tên đầy đủ, đồng thời bộ đọc 8.3
+    // thuần (BIOS stage-2) vẫn tìm được qua tên ngắn viết hoa.
+    if is_valid_fat_83(name) {
+        let (base, ext) = match name.rsplit_once('.') {
+            Some((b, e)) => (b.to_ascii_uppercase(), e.to_ascii_uppercase()),
+            None => (name.to_ascii_uppercase(), String::new()),
+        };
+        let mut buf = [b' '; 11];
+        buf[..base.len()].copy_from_slice(base.as_bytes());
+        if !ext.is_empty() {
+            buf[8..8 + ext.len()].copy_from_slice(ext.as_bytes());
+        }
+        let needs_lfn = name.chars().any(|c| c.is_ascii_lowercase());
+        if used.insert(buf) {
+            return (buf, needs_lfn);
         }
     }
 
@@ -684,7 +696,7 @@ fn dot_dir_entry(label: &[u8; 11], cluster: u16) -> [u8; 32] {
 
 /// Đóng gói lại cây file ESP thành ảnh FAT12 hoặc FAT16 siêu gọn, với mọi cluster
 /// căn lề bội số của 2048 byte (`BLOCK`) để ISO 9660/Joliet dùng chung trực tiếp.
-fn build_compact_fat_esp(nodes: &[FatNode]) -> Option<CompactEsp> {
+fn build_compact_fat_esp(nodes: &[FatNode], min_clusters: usize) -> Option<CompactEsp> {
     if nodes.is_empty() {
         return None;
     }
@@ -894,7 +906,7 @@ fn build_compact_fat_esp(nodes: &[FatNode]) -> Option<CompactEsp> {
         }
     }
 
-    let data_clusters = (next_cluster - 2).max(16) as usize;
+    let data_clusters = (next_cluster - 2).max(min_clusters as u32) as usize;
     if data_clusters > 65524 {
         return None;
     }
@@ -1025,6 +1037,84 @@ fn build_compact_fat_esp(nodes: &[FatNode]) -> Option<CompactEsp> {
         image,
         files: packed_files,
     })
+}
+
+/// Gộp hai ảnh FAT (`primary_fat` và `secondary_fat`) thành một cây FatNode duy nhất,
+/// rồi đóng gói bằng `build_compact_fat_esp` với `min_clusters` (ví dụ `4096` để luôn
+/// sinh FAT16 cho ảnh ổ cứng).
+///
+/// Thứ tự ưu tiên: tệp/thư mục của `primary_fat` giữ nguyên; nếu `secondary_fat` có
+/// tên trùng (không phân biệt hoa/thường), giữ bản của `primary`.
+/// Trích xuất toàn bộ slice phân vùng FAT ESP từ ảnh GPT (`hdd_uefi.img`).
+///
+/// GPT Header nằm ở LBA 1 (offset 512) với chữ ký "EFI PART". Partition Entry #0
+/// nằm ở LBA 2 (offset 1024, entry 128 byte): `first_lba` ở +32, `last_lba` ở +40.
+/// Trả về slice `image[first_lba*512 .. (last_lba+1)*512]`.
+pub fn read_uefi_fat_esp(image: &[u8]) -> Option<&[u8]> {
+    if image.len() < 1024 || &image[512..520] != b"EFI PART" {
+        return None;
+    }
+    let entry = image.get(1024..1152)?;
+    let first_lba = u64::from_le_bytes(entry[32..40].try_into().ok()?) as usize;
+    let last_lba = u64::from_le_bytes(entry[40..48].try_into().ok()?) as usize;
+    let start = first_lba.checked_mul(512)?;
+    let end = last_lba.checked_add(1)?.checked_mul(512)?;
+    image.get(start..end)
+}
+
+/// Gộp hai ảnh FAT (`primary_fat` và `secondary_fat`) thành một cây FatNode duy nhất,
+/// rồi đóng gói bằng `build_compact_fat_esp` với `min_clusters` (ví dụ `4096` để luôn
+/// sinh FAT16 cho ảnh ổ cứng).
+///
+/// Thứ tự ưu tiên: tệp/thư mục của `primary_fat` giữ nguyên; nếu `secondary_fat` có
+/// tên trùng (không phân biệt hoa/thường), giữ bản của `primary`.
+pub fn merge_fat_images(
+    primary_fat: &[u8],
+    secondary_fat: &[u8],
+    min_clusters: usize,
+) -> Option<Vec<u8>> {
+    let primary_fs = FatFs::parse(primary_fat)?;
+    let secondary_fs = FatFs::parse(secondary_fat)?;
+
+    let mut merged = primary_fs.read_root();
+    let secondary = secondary_fs.read_root();
+    merge_nodes_recursive(&mut merged, secondary);
+
+    build_compact_fat_esp(&merged, min_clusters).map(|c| c.image)
+}
+
+/// Gộp đệ quy các nút `secondary` vào `primary`. Tên so sánh không phân biệt hoa/thường.
+/// Nếu tên trùng, giữ nút của `primary`.
+fn merge_nodes_recursive(primary: &mut Vec<FatNode>, secondary: Vec<FatNode>) {
+    for sec_node in secondary {
+        match sec_node {
+            FatNode::File { name, data } => {
+                let exists = primary.iter().any(|p| match p {
+                    FatNode::File { name: pname, .. }
+                    | FatNode::Dir { name: pname, .. } => pname.eq_ignore_ascii_case(&name),
+                });
+                if !exists {
+                    primary.push(FatNode::File { name, data });
+                }
+            }
+            FatNode::Dir { name, children } => {
+                if let Some(pos) = primary.iter().position(|p| match p {
+                    FatNode::Dir { name: pname, .. } => pname.eq_ignore_ascii_case(&name),
+                    _ => false,
+                }) {
+                    if let FatNode::Dir {
+                        children: pchildren,
+                        ..
+                    } = &mut primary[pos]
+                    {
+                        merge_nodes_recursive(pchildren, children);
+                    }
+                } else {
+                    primary.push(FatNode::Dir { name, children });
+                }
+            }
+        }
+    }
 }
 
 // ============================================================================
@@ -1205,13 +1295,9 @@ fn make_joliet_ident(name: &str, is_dir: bool, used: &mut HashSet<Vec<u8>>) -> V
     }
 
     let encode = |u: &[u16]| -> Vec<u8> {
-        let mut out = Vec::with_capacity(u.len() * 2 + if is_dir { 0 } else { 4 });
+        let mut out = Vec::with_capacity(u.len() * 2);
         for &code in u {
             out.extend_from_slice(&code.to_be_bytes());
-        }
-        if !is_dir {
-            out.extend_from_slice(&(b';' as u16).to_be_bytes());
-            out.extend_from_slice(&(b'1' as u16).to_be_bytes());
         }
         out
     };
@@ -1560,7 +1646,7 @@ pub fn create_dual_boot(
     }
     let compact_esp = parsed_nodes
         .as_deref()
-        .and_then(build_compact_fat_esp);
+        .and_then(|nodes| build_compact_fat_esp(nodes, 16));
 
     let esp_bytes = if let Some(ref c) = compact_esp {
         c.image.clone()
@@ -1588,7 +1674,7 @@ pub fn create_dual_boot(
     for (idx, name) in [
         (0usize, "GRLDR"),
         (1, "BIOS.IMG"),
-        (3, "MENU.LST"),
+        (3, "menu.lst"),
         (4, "README.TXT"),
         (5, "COPYING.TXT"),
         (6, "FONTLIC.TXT"),
@@ -2090,7 +2176,7 @@ mod tests {
         let svd = &iso[18 * BLOCK..19 * BLOCK];
         let j_root_lba = u32::from_le_bytes(svd[158..162].try_into().unwrap());
         let j_root_len = u32::from_le_bytes(svd[166..170].try_into().unwrap());
-        let target_lfn: Vec<u8> = "easyos-kernel.bin;1"
+        let target_lfn: Vec<u8> = "easyos-kernel.bin"
             .encode_utf16()
             .flat_map(u16::to_be_bytes)
             .collect();

@@ -8,7 +8,7 @@ pub const DEFAULT_BOOT_SECTORS: u32 = 8 * SECTORS_PER_MIB;
 pub const MAX_PARTITIONS: usize = 32;
 pub const MAX_ROWS: usize = 66;
 
-const SYSTEM_README: &[u8] = "Đã cài đặt Easy OS thành công.\r\nPhân vùng khởi động chứa bộ nạp BIOS hiện có.\r\nPhân vùng hệ thống được định dạng FAT32.\r\nTệp trong RAM sẽ mất khi tắt máy; hãy lưu vào ổ FAT32 để giữ dữ liệu.\r\nTháo ISO cài đặt trước khi khởi động từ ổ đĩa này.\r\n".as_bytes();
+const SYSTEM_README: &[u8] = "Đã cài đặt Easy OS thành công.\r\nPhân vùng khởi động chứa bộ nạp BIOS (0x20) và UEFI (0xEF) trên 1 phân vùng FAT ESP chung.\r\nPhân vùng hệ thống được định dạng FAT32.\r\nTệp trong RAM sẽ mất khi tắt máy; hãy lưu vào ổ FAT32 để giữ dữ liệu.\r\nTháo ISO cài đặt trước khi khởi động từ ổ đĩa này.\r\n".as_bytes();
 const DATA_README: &[u8] = "Phân vùng dữ liệu FAT32 của Easy OS.\r\nĐược tạo bằng trình cài đặt và quản lý phân vùng Easy OS.\r\n".as_bytes();
 
 pub fn crc32(bytes: &[u8]) -> u32 {
@@ -363,7 +363,13 @@ impl PartitionPlan {
             let t2 = sector[466];
             let s2 = get32(&sector, 470).unwrap_or(0);
             let n2 = get32(&sector, 474).unwrap_or(0);
-            if t1 == 0x20 && s1 == 1 && n1 > 0 && t2 == 0x0c && s2 == s1.saturating_add(n1) && n2 > 0 {
+            if t1 == 0x20
+                && s1 == 1
+                && n1 > 0
+                && matches!(t2, 0x0c | 0xef)
+                && s2 == s1.saturating_add(n1)
+                && n2 > 0
+            {
                 let end = (s2 as u64 + n2 as u64).div_ceil(SECTORS_PER_MIB as u64) * SECTORS_PER_MIB as u64;
                 if end < total {
                     boot_installed = true;
@@ -1074,7 +1080,7 @@ impl Job {
 
     pub fn label(&self) -> &'static str {
         match self.phase {
-            Phase::Invalidate | Phase::CopyBoot => "Đang chép Easy OS và bộ nạp khởi động BIOS...",
+            Phase::Invalidate | Phase::CopyBoot => "Đang chép Easy OS và bộ nạp khởi động BIOS + UEFI...",
             Phase::FormatReserved(_) | Phase::FormatFats(_) | Phase::FormatRoot(_) => {
                 "Đang định dạng nhanh phân vùng FAT32..."
             }
