@@ -5,6 +5,8 @@ use crate::block::{BlockDevice, Sector};
 use crate::canvas::GuiCanvas;
 use crate::install_disk::{crc32, FatLayout};
 use crate::partitions::Partition;
+use crate::text::{cells, font_glyph, FONT_HEIGHT, FONT_WIDTH};
+use crate::theme::{blend, ACCENT, ACCENT_LIGHT, NEUTRAL_100, NEUTRAL_900, WHITE};
 use bootloader_api::info::{FrameBufferInfo, PixelFormat};
 use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{fence, AtomicU16, AtomicU32, AtomicUsize, Ordering};
@@ -12,6 +14,557 @@ use spin::Mutex;
 use x86_64::instructions::port::Port;
 use x86_64::structures::paging::{Mapper, Page, PageTableFlags, PhysFrame, Size4KiB, Translate};
 use x86_64::{PhysAddr, VirtAddr};
+
+struct BootSplashFb {
+    ptr: u64,
+    byte_len: usize,
+    info: FrameBufferInfo,
+}
+
+static BOOT_SPLASH_FB: Mutex<Option<BootSplashFb>> = Mutex::new(None);
+static BOOT_LOADING_STEP: AtomicUsize = AtomicUsize::new(0);
+static BOOT_LOADING_TICKS: AtomicUsize = AtomicUsize::new(0);
+
+/// Vẽ logo Easy OS khi boot - hiển thị ngay sau khi framebuffer sẵn sàng.
+/// Trả về true nếu vẽ thành công.
+pub fn draw_boot_logo(fb: &mut bootloader_api::info::FrameBuffer) -> bool {
+    let info = fb.info();
+    let width = info.width;
+    let height = info.height;
+    let stride = info.stride;
+    let bpp = info.bytes_per_pixel;
+    let pixel_format = info.pixel_format;
+    let buffer = fb.buffer_mut();
+    let byte_len = buffer.len();
+
+    // Màu sắc cho logo
+    let bg_color: (u8, u8, u8) = NEUTRAL_900; // Nền xanh đen đậm
+    let text_color: (u8, u8, u8) = WHITE; // Trắng
+
+    // Tính toán vị trí giữa màn hình
+    let center_x = width / 2;
+    let center_y = height / 2;
+
+    // Kích thước logo: hình tròn nền + hoa + text
+    let circle_radius: usize = 80;
+    let circle_x = center_x;
+    let circle_y = center_y.saturating_sub(30);
+
+    // 1. Fill nền toàn màn hình màu đen xanh đậm
+    for y in 0..height {
+        for x in 0..width {
+            put_pixel_direct(buffer, width, height, stride, bpp, byte_len, pixel_format, x, y, bg_color);
+        }
+    }
+
+    // 2. Vẽ hình tròn gradient nền (vòng tròn mờ sau hoa)
+    let radius_isize = circle_radius as isize;
+    for dy in -radius_isize..=radius_isize {
+        for dx in -radius_isize..=radius_isize {
+            let dist_sq = dx * dx + dy * dy;
+            let radius_sq = radius_isize * radius_isize;
+            if dist_sq <= radius_sq {
+                let px = (circle_x as isize + dx) as usize;
+                let py = (circle_y as isize + dy) as usize;
+                if px < width && py < height {
+                    // Gradient mờ từ tâm ra ngoài (alpha thấp)
+                    let t = dist_sq as f32 / radius_sq as f32;
+                    // Màu nền của vòng tròn: từ hồng đào đậm đến đen
+                    let base_r = (0xE8u32 as f32 * (1.0 - t) + 0x0Bu32 as f32 * t) as u8;
+                    let base_g = (0x6Cu32 as f32 * (1.0 - t) + 0x1Eu32 as f32 * t) as u8;
+                    let base_b = (0x9Au32 as f32 * (1.0 - t) + 0x3Fu32 as f32 * t) as u8;
+                    // Alpha blend nhẹ (chỉ ~31% opacity)
+                    let base = get_pixel_direct(buffer, width, height, stride, bpp, byte_len, pixel_format, px, py);
+                    let blended = blend(base, (base_r, base_g, base_b), 80);
+                    put_pixel_direct(buffer, width, height, stride, bpp, byte_len, pixel_format, px, py, blended);
+                }
+            }
+        }
+    }
+
+    // 3. Vẽ HOA MAI (4 cánh kiểu Gemini) ở giữa hình tròn - trong suốt ngoài cánh hoa
+    draw_flower(
+        buffer, width, height, stride, bpp, byte_len, pixel_format,
+        circle_x, circle_y,
+    );
+
+    // 4. Vẽ text "Easy OS" dưới hình tròn
+    let text = "Easy OS";
+    let text_y = circle_y + circle_radius + 30;
+    let text_width = text.len() * FONT_WIDTH;
+    let text_x = center_x.saturating_sub(text_width / 2);
+
+    draw_text_on_buffer(
+        buffer,
+        width,
+        height,
+        stride,
+        bpp,
+        byte_len,
+        pixel_format,
+        text_x,
+        text_y,
+        text,
+        text_color,
+    );
+
+    // 5. Vẽ loading indicator (3 chấm tròn lớn hơn + hiệu ứng chuyển động)
+    BOOT_LOADING_STEP.store(0, Ordering::Release);
+    BOOT_LOADING_TICKS.store(0, Ordering::Release);
+    let dots_y = text_y + FONT_HEIGHT + 24;
+    draw_loading_dots(
+        buffer,
+        width,
+        height,
+        stride,
+        bpp,
+        byte_len,
+        pixel_format,
+        center_x,
+        dots_y,
+        0,
+    );
+    flush_rect(
+        center_x.saturating_sub(36),
+        dots_y.saturating_sub(14),
+        72,
+        28,
+    );
+
+    *BOOT_SPLASH_FB.lock() = Some(BootSplashFb {
+        ptr: buffer.as_mut_ptr() as u64,
+        byte_len,
+        info,
+    });
+
+    true
+}
+
+/// Cập nhật trạng thái chuyển động của 3 chấm loading qua `&mut FrameBuffer`.
+pub fn update_boot_loading(fb: &mut bootloader_api::info::FrameBuffer) {
+    let info = fb.info();
+    let buffer = fb.buffer_mut();
+    *BOOT_SPLASH_FB.lock() = Some(BootSplashFb {
+        ptr: buffer.as_mut_ptr() as u64,
+        byte_len: buffer.len(),
+        info,
+    });
+    advance_boot_loading_step();
+}
+
+/// Dừng cập nhật boot splash (gọi trước khi khởi chạy Desktop GUI).
+pub fn stop_boot_loading() {
+    *BOOT_SPLASH_FB.lock() = None;
+}
+
+/// Gọi từ timer IRQ (100 Hz -> tự động nhích mỗi 12 ticks = 120ms) nếu đang ở màn hình boot.
+pub fn tick_boot_loading_from_irq() {
+    let ticks = BOOT_LOADING_TICKS.fetch_add(1, Ordering::Relaxed);
+    if ticks % 12 != 0 {
+        return;
+    }
+    let Some(guard) = BOOT_SPLASH_FB.try_lock() else {
+        return;
+    };
+    let Some(splash) = guard.as_ref() else {
+        return;
+    };
+    let step = BOOT_LOADING_STEP.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+    let buffer = unsafe { core::slice::from_raw_parts_mut(splash.ptr as *mut u8, splash.byte_len) };
+    let info = splash.info;
+    let center_x = info.width / 2;
+    let center_y = info.height / 2;
+    let circle_y = center_y.saturating_sub(30);
+    let text_y = circle_y + 80 + 30;
+    let dots_y = text_y + FONT_HEIGHT + 24;
+
+    draw_loading_dots(
+        buffer,
+        info.width,
+        info.height,
+        info.stride,
+        info.bytes_per_pixel,
+        splash.byte_len,
+        info.pixel_format,
+        center_x,
+        dots_y,
+        step,
+    );
+}
+
+/// Nhích ngay 1 bước animation của 3 chấm loading (gọi giữa các mốc khởi tạo trong kernel_main).
+pub fn advance_boot_loading_step() {
+    let Some(guard) = BOOT_SPLASH_FB.try_lock() else {
+        return;
+    };
+    let Some(splash) = guard.as_ref() else {
+        return;
+    };
+    let step = BOOT_LOADING_STEP.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+    let buffer = unsafe { core::slice::from_raw_parts_mut(splash.ptr as *mut u8, splash.byte_len) };
+    let info = splash.info;
+    let center_x = info.width / 2;
+    let center_y = info.height / 2;
+    let circle_y = center_y.saturating_sub(30);
+    let text_y = circle_y + 80 + 30;
+    let dots_y = text_y + FONT_HEIGHT + 24;
+
+    draw_loading_dots(
+        buffer,
+        info.width,
+        info.height,
+        info.stride,
+        info.bytes_per_pixel,
+        splash.byte_len,
+        info.pixel_format,
+        center_x,
+        dots_y,
+        step,
+    );
+    flush_rect(
+        center_x.saturating_sub(36),
+        dots_y.saturating_sub(14),
+        72,
+        28,
+    );
+}
+
+/// Vẽ 3 chấm tròn loading kích thước lớn (bán kính 5.5px) có hiệu ứng sáng & nảy theo `step`.
+fn draw_loading_dots(
+    buffer: &mut [u8],
+    width: usize,
+    height: usize,
+    stride: usize,
+    bpp: usize,
+    byte_len: usize,
+    pixel_format: PixelFormat,
+    center_x: usize,
+    center_y: usize,
+    step: usize,
+) {
+    let bg_color: (u8, u8, u8) = NEUTRAL_900;
+    let active_dot: (u8, u8, u8) = WHITE;
+    let mid_dot: (u8, u8, u8) = ACCENT_LIGHT;
+    let idle_dot: (u8, u8, u8) = ACCENT;
+
+    let dot_spacing: isize = 24;
+    let max_radius: isize = 6;
+    let bounce_offset: isize = 4;
+
+    // Xóa sạch vùng chữ nhật chứa 3 chấm trước khi vẽ frame mới
+    let clear_half_w = (dot_spacing + max_radius + 4) as usize;
+    let clear_half_h = (max_radius + bounce_offset + 4) as usize;
+    let x0 = center_x.saturating_sub(clear_half_w);
+    let x1 = (center_x + clear_half_w).min(width);
+    let y0 = center_y.saturating_sub(clear_half_h);
+    let y1 = (center_y + clear_half_h).min(height);
+
+    for y in y0..y1 {
+        for x in x0..x1 {
+            put_pixel_direct(buffer, width, height, stride, bpp, byte_len, pixel_format, x, y, bg_color);
+        }
+    }
+
+    // Chu kỳ 4 pha để tạo sóng chuyển động mượt từ trái sang phải
+    let phase = step % 4;
+    for i in 0..3isize {
+        let idx = i as usize;
+        let (dot_color, radius, dy_shift, alpha) = if phase == idx {
+            (active_dot, 5.5f32, -3isize, 255u8)
+        } else if (phase + 3) % 4 == idx {
+            (mid_dot, 4.5f32, -1isize, 200u8)
+        } else {
+            (idle_dot, 4.0f32, 0isize, 120u8)
+        };
+
+        let cx = center_x as isize + (i - 1) * dot_spacing;
+        let cy = center_y as isize + dy_shift;
+        let r_bound = (radius as isize) + 2;
+
+        for dy in -r_bound..=r_bound {
+            for dx in -r_bound..=r_bound {
+                let dist_sq = (dx * dx + dy * dy) as f32;
+                let r_outer = radius + 0.8;
+                if dist_sq <= r_outer * r_outer {
+                    let px = (cx + dx) as usize;
+                    let py = (cy + dy) as usize;
+                    if px < width && py < height {
+                        // Khử răng cưa mượt ở viền chấm tròn
+                        let r_inner = (radius - 0.8).max(0.0);
+                        let edge_alpha = if dist_sq <= r_inner * r_inner {
+                            alpha
+                        } else {
+                            let d = sqrt_approx(dist_sq);
+                            let cov = ((r_outer - d) / 1.6).clamp(0.0, 1.0);
+                            (alpha as f32 * cov) as u8
+                        };
+                        if edge_alpha > 0 {
+                            let base = get_pixel_direct(
+                                buffer, width, height, stride, bpp, byte_len, pixel_format, px, py,
+                            );
+                            let blended = blend(base, dot_color, edge_alpha);
+                            put_pixel_direct(
+                                buffer, width, height, stride, bpp, byte_len, pixel_format, px, py, blended,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[inline]
+fn sqrt_approx(x: f32) -> f32 {
+    if x <= 0.0 {
+        return 0.0;
+    }
+    let mut guess = x * 0.5;
+    for _ in 0..5 {
+        guess = 0.5 * (guess + x / guess);
+    }
+    guess
+}
+
+/// Vẽ hoa mai (apricot blossom) kiểu Gemini tại vị trí (cx, cy) với tỷ lệ scale.
+/// Sử dụng kênh alpha riêng cho từng mẫu 4x4 supersampling để nền ngoài cánh hoa trong suốt hoàn toàn.
+fn draw_flower(
+    buffer: &mut [u8],
+    width: usize,
+    height: usize,
+    stride: usize,
+    bpp: usize,
+    byte_len: usize,
+    pixel_format: PixelFormat,
+    cx: usize,
+    cy: usize,
+) {
+    // Kích thước hoa: scale 4x từ bản gốc 19x19 -> 76x76
+    const SCALE: i32 = 4;
+    const BASE_RADIUS: i32 = 9; // -9..=9 = 19 pixels
+    let radius = BASE_RADIUS * SCALE; // -36..=36 = 73 pixels
+    let draw_radius = radius + 4 * SCALE; // thêm 16px
+
+    for py in -draw_radius..=draw_radius {
+        for px in -draw_radius..=draw_radius {
+            let mut acc_r = 0u32;
+            let mut acc_g = 0u32;
+            let mut acc_b = 0u32;
+            let mut acc_a = 0u32;
+
+            // 4x4 supersampling
+            for sy in 0..4i32 {
+                let y = py * 8 + sy * 2 - 3;
+                let ay = y.unsigned_abs() as i32;
+                for sx in 0..4i32 {
+                    let x = px * 8 + sx * 2 - 3;
+                    let ax = x.unsigned_abs() as i32;
+                    let r2 = ax * ax + ay * ay;
+
+                    let (cr, cg, cb, ca) = if r2 <= (14 * SCALE) * (14 * SCALE) {
+                        // Vòng tròn nhụy vàng tươi ở tâm
+                        if r2 <= (8 * SCALE) * (8 * SCALE) {
+                            (0xFFu32, 0xECu32, 0x70u32, 255u32) // Vàng nhạt giữa nhụy
+                        } else {
+                            (0xFFu32, 0xDFu32, 0x45u32, 255u32) // Vàng đậm vòng nhụy
+                        }
+                    } else if r2 <= (18 * SCALE) * (18 * SCALE) {
+                        // Viền tách trong suốt giữa nhụy và cánh để lộ nền gradient
+                        (0u32, 0u32, 0u32, 0u32)
+                    } else {
+                        // 4 cánh hoa - hình dạng đáy tim (cardioid-like)
+                        let u_i = ax + ay;
+                        let v_i = ax.abs_diff(ay) as i32;
+                        let du = u_i - 57 * SCALE;
+                        let in_petal = du * du + v_i * v_i <= (40 * SCALE) * (40 * SCALE)
+                            || (u_i <= 57 * SCALE && v_i * 57 * SCALE <= u_i * 19 * SCALE);
+                        if in_petal {
+                            // Dải chuyển sắc Gemini: Xanh dương -> Tím -> Hồng cam
+                            let num = (x * 65 - y * 75 + 7200 * SCALE).clamp(0, 14400 * SCALE) as u32;
+                            if num <= (7200 * SCALE) as u32 {
+                                let inv = (7200 * SCALE) as u32 - num;
+                                (
+                                    (0x38 * inv + 0x9B * num) / ((7200 * SCALE) as u32),
+                                    (0x8E * inv + 0x72 * num) / ((7200 * SCALE) as u32),
+                                    (0xFA * inv + 0xCB * num) / ((7200 * SCALE) as u32),
+                                    255u32,
+                                )
+                            } else {
+                                let u2 = num - (7200 * SCALE) as u32;
+                                let inv = (7200 * SCALE) as u32 - u2;
+                                (
+                                    (0x9B * inv + 0xEC * u2) / ((7200 * SCALE) as u32),
+                                    (0x72 * inv + 0x58 * u2) / ((7200 * SCALE) as u32),
+                                    (0xCB * inv + 0x78 * u2) / ((7200 * SCALE) as u32),
+                                    255u32,
+                                )
+                            }
+                        } else {
+                            // Ngoài cánh hoa: hoàn toàn trong suốt
+                            (0u32, 0u32, 0u32, 0u32)
+                        }
+                    };
+
+                    if ca > 0 {
+                        acc_r += cr;
+                        acc_g += cg;
+                        acc_b += cb;
+                        acc_a += ca;
+                    }
+                }
+            }
+
+            // Bỏ qua hoàn toàn nếu tất cả 16 mẫu đều trong suốt
+            if acc_a == 0 {
+                continue;
+            }
+
+            let samples = acc_a / 255;
+            let out_r = ((acc_r + samples / 2) / samples) as u8;
+            let out_g = ((acc_g + samples / 2) / samples) as u8;
+            let out_b = ((acc_b + samples / 2) / samples) as u8;
+            let out_a = ((acc_a + 8) / 16) as u8;
+
+            let scr_x = (cx as i32 + px) as usize;
+            let scr_y = (cy as i32 + py) as usize;
+
+            if scr_x < width && scr_y < height {
+                let base = get_pixel_direct(buffer, width, height, stride, bpp, byte_len, pixel_format, scr_x, scr_y);
+                let blended = blend(base, (out_r, out_g, out_b), out_a);
+                put_pixel_direct(buffer, width, height, stride, bpp, byte_len, pixel_format, scr_x, scr_y, blended);
+            }
+        }
+    }
+}
+
+/// Đặt pixel trực tiếp lên buffer (helper function)
+fn put_pixel_direct(
+    buffer: &mut [u8],
+    width: usize,
+    height: usize,
+    stride: usize,
+    bpp: usize,
+    byte_len: usize,
+    pixel_format: PixelFormat,
+    x: usize,
+    y: usize,
+    color: (u8, u8, u8),
+) {
+    if x >= width || y >= height {
+        return;
+    }
+    let byte_offset = (y * stride + x) * bpp;
+    if byte_offset + 3 >= byte_len {
+        return;
+    }
+    let (r, g, b) = color;
+    match pixel_format {
+        PixelFormat::Rgb => {
+            buffer[byte_offset] = r;
+            buffer[byte_offset + 1] = g;
+            buffer[byte_offset + 2] = b;
+        }
+        _ => {
+            buffer[byte_offset] = b;
+            buffer[byte_offset + 1] = g;
+            buffer[byte_offset + 2] = r;
+        }
+    }
+}
+
+/// Lấy pixel trực tiếp từ buffer (helper function)
+fn get_pixel_direct(
+    buffer: &[u8],
+    width: usize,
+    height: usize,
+    stride: usize,
+    bpp: usize,
+    byte_len: usize,
+    pixel_format: PixelFormat,
+    x: usize,
+    y: usize,
+) -> (u8, u8, u8) {
+    if x >= width || y >= height {
+        return (0, 0, 0);
+    }
+    let byte_offset = (y * stride + x) * bpp;
+    if byte_offset + 3 >= byte_len {
+        return (0, 0, 0);
+    }
+    let b0 = buffer[byte_offset];
+    let b1 = buffer[byte_offset + 1];
+    let b2 = buffer[byte_offset + 2];
+    match pixel_format {
+        PixelFormat::Rgb => (b0, b1, b2),
+        _ => (b2, b1, b0),
+    }
+}
+
+/// Vẽ text trực tiếp lên framebuffer buffer
+fn draw_text_on_buffer(
+    buffer: &mut [u8],
+    width: usize,
+    height: usize,
+    stride: usize,
+    bpp: usize,
+    byte_len: usize,
+    pixel_format: PixelFormat,
+    mut x: usize,
+    y: usize,
+    text: &str,
+    color: (u8, u8, u8),
+) {
+    let char_w = FONT_WIDTH;
+    let _char_h = FONT_HEIGHT;
+
+    for c in cells(text) {
+        let glyph = font_glyph(c).unwrap_or_else(|| font_glyph('?').expect("Font must contain '?'"));
+        if x + char_w > width {
+            break;
+        }
+        for (row_y, row) in glyph.chunks_exact(char_w).enumerate() {
+            let py = y + row_y;
+            if py >= height {
+                break;
+            }
+            let row_base = py * stride * bpp;
+            for (col_x, &intensity) in row.iter().enumerate() {
+                let px = x + col_x;
+                let byte_offset = row_base + px * bpp;
+                if byte_offset + 3 >= byte_len {
+                    continue;
+                }
+                if intensity > 0 {
+                    let alpha = intensity as u16;
+                    let inv = 255 - alpha;
+                    let base_b0 = buffer[byte_offset];
+                    let base_b1 = buffer[byte_offset + 1];
+                    let base_b2 = buffer[byte_offset + 2];
+                    let (base_r, base_g, base_b) = match pixel_format {
+                        PixelFormat::Rgb => (base_b0, base_b1, base_b2),
+                        _ => (base_b2, base_b1, base_b0),
+                    };
+                    let r = ((color.0 as u16 * alpha + base_r as u16 * inv) / 255) as u8;
+                    let g = ((color.1 as u16 * alpha + base_g as u16 * inv) / 255) as u8;
+                    let b = ((color.2 as u16 * alpha + base_b as u16 * inv) / 255) as u8;
+                    match pixel_format {
+                        PixelFormat::Rgb => {
+                            buffer[byte_offset] = r;
+                            buffer[byte_offset + 1] = g;
+                            buffer[byte_offset + 2] = b;
+                        }
+                        _ => {
+                            buffer[byte_offset] = b;
+                            buffer[byte_offset + 1] = g;
+                            buffer[byte_offset + 2] = r;
+                        }
+                    }
+                }
+            }
+        }
+        x += char_w;
+    }
+}
 
 static MAPPED_LEN: AtomicUsize = AtomicUsize::new(0);
 static PENDING_MODE: AtomicU32 = AtomicU32::new(0);

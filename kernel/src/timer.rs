@@ -190,6 +190,7 @@ pub fn verify_irq_registers() {
 #[no_mangle]
 pub extern "C" fn timer_rust_handler(regs: *const u64) -> *mut CpuContext {
     TICKS.fetch_add(1, Ordering::Relaxed);
+    crate::display::tick_boot_loading_from_irq();
     unsafe {
         // Toan bo anh xa luong dang ngat chinh la mot CpuContext (xem layout o context.rs).
         let ctx = core::ptr::read(regs as *const CpuContext);

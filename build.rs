@@ -56,7 +56,10 @@ fn main() {
 
     // Ảnh đĩa UEFI (GPT + FAT ESP chứa \EFI\BOOT\BOOTX64.EFI, kernel và ramdisk) cho ISO
     let iso_uefi_path = out_dir.join("iso_uefi.img");
+    let mut boot_config = bootloader::BootConfig::default();
+    boot_config.frame_buffer_logging = false;
     let mut uefi_boot = bootloader::UefiBoot::new(&kernel);
+    uefi_boot.set_boot_config(&boot_config);
     uefi_boot.set_ramdisk(&ramdisk_path);
     uefi_boot
         .create_disk_image(&iso_uefi_path)

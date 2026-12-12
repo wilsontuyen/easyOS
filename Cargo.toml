@@ -26,8 +26,12 @@ opt-level = 3
 
 # The kernel is an artifact build dependency. Explicit package overrides keep
 # its runtime code optimized instead of using Cargo's opt-level=0 build override.
+# dev profile: strip debug symbols to keep kernel binary small (~5MB vs 15MB with debug)
 [profile.dev.package.kernel]
 opt-level = 2
+debug = false
+strip = true
 
 [profile.release.package.kernel]
 opt-level = 3
+strip = true

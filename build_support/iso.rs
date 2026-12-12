@@ -1502,6 +1502,40 @@ fn write_hybrid_mbr(sector0: &mut [u8], uefi_iso_lba: u32, esp_len: usize) {
 /// - UEFI: El Torito EFI + Hybrid MBR `0xEF` trỏ vào ảnh FAT12/16 ESP nén gọn;
 ///   các file `/EFI/BOOT/BOOTX64.EFI`, kernel, ramdisk trên ISO 9660/Joliet dùng chung trực tiếp
 ///   các block bên trong ESP nên không bị nhân đôi dữ liệu.
+/// Nếu có `uefi_splash.efi`, đổi tên `/EFI/BOOT/BOOTX64.EFI` gốc thành `EASYBOOT.EFI`
+/// và chèn `uefi_splash.efi` làm `BOOTX64.EFI` mới để vẽ logo ngay khi UEFI khởi động.
+fn inject_uefi_splash(nodes: &mut Vec<FatNode>, splash_bytes: Vec<u8>) {
+    for node in nodes.iter_mut() {
+        if let FatNode::Dir { name, children } = node {
+            if name.eq_ignore_ascii_case("EFI") {
+                for sub in children.iter_mut() {
+                    if let FatNode::Dir { name: sub_name, children: boot_files } = sub {
+                        if sub_name.eq_ignore_ascii_case("BOOT") {
+                            let mut renamed = false;
+                            for f in boot_files.iter_mut() {
+                                if let FatNode::File { name: fname, .. } = f {
+                                    if fname.eq_ignore_ascii_case("BOOTX64.EFI") {
+                                        *fname = "EASYBOOT.EFI".to_string();
+                                        renamed = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if renamed {
+                                boot_files.push(FatNode::File {
+                                    name: "BOOTX64.EFI".to_string(),
+                                    data: splash_bytes,
+                                });
+                            }
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 pub fn create_dual_boot(
     bios_image: &Path,
     uefi_image: &Path,
@@ -1517,7 +1551,13 @@ pub fn create_dual_boot(
 
     // Đọc cây file từ ESP gốc (thường là FAT32 ~34 MiB dư nhiều khoảng trống)
     // và đóng gói lại thành ảnh FAT12/FAT16 ESP vừa khít dữ liệu với cluster căn lề 2048B.
-    let parsed_nodes = FatFs::parse(extracted_esp).map(|fs| fs.read_root());
+    let mut parsed_nodes = FatFs::parse(extracted_esp).map(|fs| fs.read_root());
+    let splash_path = assets.join("uefi_splash.efi");
+    if splash_path.is_file() {
+        if let (Some(ref mut nodes), Ok(splash_bytes)) = (&mut parsed_nodes, fs::read(&splash_path)) {
+            inject_uefi_splash(nodes, splash_bytes);
+        }
+    }
     let compact_esp = parsed_nodes
         .as_deref()
         .and_then(build_compact_fat_esp);

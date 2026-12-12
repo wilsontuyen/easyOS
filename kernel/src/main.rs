@@ -184,9 +184,25 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     serial_println!("[DEBUG] Memory init xong");
     log_info("He thong bo nhao ao + Frame Allocator da khoi tao");
     display::init(boot_info, &mut mapper);
+
+    // Hiển thị logo Easy OS khi boot
+    if let Some(fb) = boot_info.framebuffer.as_mut() {
+        display::draw_boot_logo(fb);
+        serial_println!("[OK] Da ve logo Easy OS");
+    }
+    // Bật ngắt CPU sớm để timer IRQ (100 Hz) tự động chạy hiệu ứng 3 chấm loading
+    // trong lúc khởi tạo power/network/ahci/xhci. (timer_rust_handler bỏ qua Ring 0
+    // nên không gây chuyển luồng sớm).
+    unsafe { x86_64::instructions::interrupts::enable(); }
+
     power::init(boot_info);
+    display::advance_boot_loading_step();
+
     network::init(&mut mapper);
+    display::advance_boot_loading_step();
+
     ahci::init(&mut mapper);
+    display::advance_boot_loading_step();
 
     // Lien ket phys_offset_virt truoc khi dung cho xHCI va cac khoi tao sau nay.
     let phys_offset_virt = match phys_mem_offset {
@@ -203,13 +219,18 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     unsafe {
         match crate::xhci::start(&mut mapper, phys_offset_virt) {
             Ok(mut xhci) => {
+                display::advance_boot_loading_step();
                 // Enumerate USB devices (keyboard, mouse) and register HID
                 let count = crate::xhci::enumerate_usb_devices(&mut xhci);
+                display::advance_boot_loading_step();
                 serial_println!("[xHCI] enumerated {} USB device(s)", count);
                 XHCI = Some(xhci);
                 serial_println!("[xHCI] USB stack da khoi tao.");
             }
-            Err(e) => serial_println!("[xHCI] Khoi tao that bai: {} (ban phim/chuot PS/2 van hoat dong)", e),
+            Err(e) => {
+                display::advance_boot_loading_step();
+                serial_println!("[xHCI] Khoi tao that bai: {} (ban phim/chuot PS/2 van hoat dong)", e);
+            }
         }
     }
 
@@ -265,6 +286,8 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
             }
         }
         drop(allocator);
+
+        display::advance_boot_loading_step();
 
         serial_println!(
             "[THREAD] Da copy {} bytes ma user vao Virt 0x{:016X}",
@@ -338,6 +361,8 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
         scheduler::add_thread(thread1);
         log_info("Tao thread 1 'user_sample_thread_1' vao scheduler");
 
+        display::advance_boot_loading_step();
+
         // --- PE TEST: Map file PE vao bo nho va tao thread 2 chay EntryPoint qua scheduler ---
         trace::TRACE_RECORDER.lock().enable();
         match pe_loader::load_pe_binary(pe_loader::SAMPLE_WINDOWS_EXE, &mut mapper, phys_offset_virt) {
@@ -394,6 +419,8 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
                 serial_println!("[PE LOI] Khong the nap file PE: {}", e);
             }
         }
+
+        display::advance_boot_loading_step();
 
         // Lay con tro context cua thread 0 va switch_to_user (lan dau tien, khong co thread cu de luu)
         let ctx_ptr = {
@@ -471,6 +498,9 @@ fn panic(info: &PanicInfo) -> ! {
 /// Chạy Easy Explorer GUI sau khi hết thread (Hướng 2).
 /// Hàm này không bao giờ trả về (vòng lặp PS/2 vô hạn).
 pub fn run_gui(boot_info: &'static mut BootInfo) -> ! {
+    // Bật lại ngắt CPU (vì syscall tắt IF) để 3 chấm loading tiếp tục chạy mượt
+    // trong lúc nạp VFS, quét ổ đĩa cấu hình màn hình và dựng Desktop.
+    unsafe { x86_64::instructions::interrupts::enable(); }
     // Khoi tao VFS va du lieu RAMFS mac dinh.
     init_vfs();
     #[cfg(feature = "log-self-test")]
@@ -540,6 +570,9 @@ pub fn run_gui(boot_info: &'static mut BootInfo) -> ! {
     syscall::init_gui_stack_guard();
     explorer.init(screen_w, screen_h, fs);
     assert!(syscall::gui_stack_intact(), "GUI stack overflow during desktop initialization");
+
+    // Dừng hiệu ứng boot loading ngay trước khi đẩy khung hình Desktop đầu tiên
+    display::stop_boot_loading();
 
     // Ve toan canh Desktop & Window lan dau va day len toan bo VRAM
     explorer.render_scene(&mut canvas, fs);
