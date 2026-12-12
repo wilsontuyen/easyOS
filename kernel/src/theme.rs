@@ -86,6 +86,31 @@ pub const SHADOW_DEEP: Rgb = (0x08, 0x08, 0x08);
 pub const START_BUTTON: Rgb = (0x24, 0x24, 0x24);
 
 // ---------------------------------------------------------------------------
+// Dialog — Windows 11 Fluent Dark surfaces & button tokens
+// ---------------------------------------------------------------------------
+pub const DLG_SURFACE: Rgb = (0x2C, 0x2C, 0x2C);
+pub const DLG_FOOTER: Rgb = (0x20, 0x20, 0x20);
+pub const DLG_BORDER: Rgb = (0x43, 0x43, 0x43);
+pub const DLG_HIGHLIGHT: Rgb = (0x5C, 0x5C, 0x5C);
+pub const DLG_DIVIDER: Rgb = (0x38, 0x38, 0x38);
+pub const DLG_TEXT: Rgb = (0xE4, 0xE4, 0xE7);
+pub const DLG_MUTED: Rgb = (0x8A, 0x8A, 0x8A);
+
+pub const BTN_PRIMARY: Rgb = (0x00, 0x78, 0xD4);
+pub const BTN_PRIMARY_TOP: Rgb = (0x4D, 0xA6, 0xF0);
+pub const BTN_SECONDARY: Rgb = (0x32, 0x32, 0x32);
+pub const BTN_SECONDARY_TOP: Rgb = (0x45, 0x45, 0x45);
+pub const BTN_DANGER: Rgb = (0xC4, 0x2B, 0x1C);
+pub const BTN_DANGER_TOP: Rgb = (0xE4, 0x6C, 0x62);
+
+pub const ICON_INFO_BG: Rgb = (0x1D, 0x32, 0x47);
+pub const ICON_INFO_FG: Rgb = (0x60, 0xCD, 0xFF);
+pub const ICON_WARN_BG: Rgb = (0x3E, 0x33, 0x1D);
+pub const ICON_WARN_FG: Rgb = (0xFC, 0xE1, 0x00);
+pub const ICON_ERR_BG: Rgb = (0x42, 0x20, 0x23);
+pub const ICON_ERR_FG: Rgb = (0xFF, 0x99, 0xA4);
+
+// ---------------------------------------------------------------------------
 // Window chrome (Mica light)
 // ---------------------------------------------------------------------------
 pub const WINDOW_BG: Rgb = (0xF3, 0xF3, 0xF3);

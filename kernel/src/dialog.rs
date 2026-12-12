@@ -19,14 +19,16 @@ const TITLE_CAP: usize = 96;
 const MESSAGE_CAP: usize = 1024;
 const MAX_LINES: usize = 64;
 
-const PAD: usize = 20;
-const HEADER_H: usize = 34;
+const PAD: usize = 24;
+const HEADER_H: usize = 46;
+const FOOTER_H: usize = 60;
 const BTN_H: usize = 32;
-const BTN_GAP: usize = 16;
-const BTN_MIN_W: usize = 104;
+const BTN_GAP: usize = 10;
+const BTN_MIN_W: usize = 96;
 const BTN_MAX_W: usize = 220;
-const LINE_H: usize = text::FONT_HEIGHT + 6;
-const ICON_BADGE: usize = 28;
+const LINE_H: usize = text::FONT_HEIGHT + 7;
+const ICON_BADGE: usize = 36;
+const RADIUS_BTN: usize = 6;
 
 /// Chuỗi UTF-8 cố định, cắt ở ranh giới ký tự nếu quá dài.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -182,6 +184,7 @@ pub struct Dialog {
     selected: usize,
     result: DialogResult,
     help_shown: bool,
+    close_hovered: bool,
     kind: DialogKind, // dùng để lấy tiêu đề mặc định khi đổi ngôn ngữ nóng
 }
 
@@ -247,6 +250,7 @@ impl Dialog {
             selected,
             result: DialogResult::None,
             help_shown: false,
+            close_hovered: false,
             kind,
         }
     }
@@ -266,6 +270,7 @@ impl Dialog {
             selected: 0,
             result: DialogResult::None,
             help_shown: false,
+            close_hovered: false,
             kind,
         }
     }
@@ -521,9 +526,7 @@ impl Dialog {
             .saturating_add(content_h)
             .saturating_add(help_h)
             .saturating_add(12)
-            .saturating_add(16)
-            .saturating_add(10)
-            .saturating_add(BTN_H)
+            .saturating_add(FOOTER_H)
             .saturating_add(8);
         let max_h = screen_h.saturating_sub(2 * PAD);
         let min_h = 150usize.min(max_h);
@@ -532,9 +535,9 @@ impl Dialog {
         let x = screen_w.saturating_sub(w) / 2;
         let y = screen_h.saturating_sub(h) / 2;
         let text_x = x + PAD + if self.icon != DialogIcon::None { ICON_BADGE + 16 } else { 0 };
-        let line_top = y + HEADER_H + 12;
-        let btn_y = y + h.saturating_sub(8).saturating_sub(BTN_H);
-        let hint_y = btn_y.saturating_sub(22);
+        let line_top = y + HEADER_H + 4;
+        let footer_y = y + h.saturating_sub(FOOTER_H);
+        let btn_y = footer_y + FOOTER_H.saturating_sub(BTN_H) / 2;
         let mut row_x = x + w.saturating_sub(PAD).saturating_sub(total_btn);
         let mut btns = [ButtonRect { x: 0, w: 0 }; 3];
         for i in 0..btn_count {
@@ -548,7 +551,7 @@ impl Dialog {
             h,
             text_x,
             line_top,
-            hint_y,
+            hint_y: footer_y,
             btn_y,
             btns,
             btn_count,
@@ -619,8 +622,15 @@ impl Dialog {
             InputEvent::MouseMove(mx, my) | InputEvent::MouseLeftClick(mx, my) => {
                 let layout = Self::layout(self, screen_w, screen_h).0;
                 let (x, y, w, _) = (layout.x, layout.y, layout.w, layout.h);
+                // Nút × ở góc trên phải (vùng draw_win11_dialog_card vẽ).
+                let in_close = (x + w.saturating_sub(40)..x + w.saturating_sub(12)).contains(&mx)
+                    && (y + 10..y + 36).contains(&my);
                 match event {
                     InputEvent::MouseMove(_, _) => {
+                        if in_close != self.close_hovered {
+                            self.close_hovered = in_close;
+                            return (true, None);
+                        }
                         match self.button_hit(mx, my, &layout) {
                             Some(i) if i != self.selected => {
                                 self.selected = i;
@@ -630,12 +640,7 @@ impl Dialog {
                         }
                     }
                     InputEvent::MouseLeftClick(_, _) => {
-                        // Nút X ở góc trên phải (vùng draw_dialog_card vẽ).
-                        let close_left = x.saturating_add(w).saturating_sub(30);
-                        let close_right = x.saturating_add(w).saturating_sub(6);
-                        if (close_left..close_right).contains(&mx)
-                            && (y + 5..y + 29).contains(&my)
-                        {
+                        if in_close {
                             self.result = Self::cancel_result(self.buttons);
                             return (true, Some(self.result));
                         }
@@ -656,8 +661,8 @@ impl Dialog {
     // Vẽ
     // ------------------------------------------------------------------
 
-    /// Vẽ hộp thoại lên trên cảnh hiện tại. Trả về khung hộp thoại
-    /// (dùng để vẽ lại vùng bẩn nếu người điều phối muốn).
+    /// Vẽ hộp thoại lên trên cảnh hiện tại theo phong cách Windows 11 Fluent Dark.
+    /// Trả về khung hộp thoại (dùng để vẽ lại vùng bẩn nếu người điều phối muốn).
     pub fn render(
         &self,
         canvas: &mut GuiCanvas,
@@ -667,116 +672,140 @@ impl Dialog {
         let (layout, lines) = Self::layout(self, screen_w, screen_h);
         let (x, y, w, h) = (layout.x, layout.y, layout.w, layout.h);
 
-        // Tiêu đề: dùng kind.default_title() nếu để trống (hỗ trợ đổi ngôn ngữ nóng).
-        let title = self.title_text();
-
-        canvas.draw_dialog_card(
+        // Khung Win11 Fluent: backdrop, bóng, thân liền tiêu đề, khay đáy, nút ×.
+        canvas.draw_win11_dialog_card(
+            screen_w,
+            screen_h,
             x,
             y,
             w,
             h,
-            theme::FLYOUT_DEEP,
-            theme::WHITE,
-            theme::FLYOUT_BG,
-            theme::NEUTRAL_600,
-            title,
-            true,
+            FOOTER_H,
+            self.title_text(),
+            self.close_hovered,
         );
 
-        // Biểu tượng bên trái nội dung.
+        // Biểu tượng vòng sáng mờ (Soft Halo 36x36, bo tròn r = 18).
         if self.icon != DialogIcon::None {
-            let badge = match self.icon {
-                DialogIcon::Info => theme::ACCENT,
-                DialogIcon::Warning => theme::CAUTION,
-                DialogIcon::Error => theme::CRITICAL,
-                DialogIcon::Question => theme::BLUE_500,
+            let (bg, ring, fg, glyph) = match self.icon {
+                DialogIcon::Info => (
+                    crate::theme::ICON_INFO_BG,
+                    crate::theme::BTN_PRIMARY,
+                    crate::theme::ICON_INFO_FG,
+                    "i",
+                ),
+                DialogIcon::Warning => (
+                    crate::theme::ICON_WARN_BG,
+                    crate::theme::CAUTION,
+                    crate::theme::ICON_WARN_FG,
+                    "!",
+                ),
+                DialogIcon::Error => (
+                    crate::theme::ICON_ERR_BG,
+                    crate::theme::BTN_DANGER,
+                    crate::theme::ICON_ERR_FG,
+                    "x",
+                ),
+                DialogIcon::Question => (
+                    crate::theme::ICON_INFO_BG,
+                    crate::theme::ICON_INFO_FG,
+                    crate::theme::ICON_INFO_FG,
+                    "?",
+                ),
                 DialogIcon::None => unreachable!(),
             };
             let bx = x + PAD;
-            // Căn trên của badge cùng mức với dòng chữ, rồi căn giữa glyph trong badge.
             let by = layout.line_top;
-            canvas.fill_round_rect(bx, by, ICON_BADGE, ICON_BADGE, 4, badge);
-            let glyph = match self.icon {
-                DialogIcon::Info => "i",
-                DialogIcon::Warning => "!",
-                DialogIcon::Error => "x",
-                DialogIcon::Question => "?",
-                DialogIcon::None => unreachable!(),
-            };
+            let r = ICON_BADGE / 2;
+            canvas.fill_round_rect(bx, by, ICON_BADGE, ICON_BADGE, r, bg);
+            canvas.stroke_round_rect(bx, by, ICON_BADGE, ICON_BADGE, r, ring);
             let gw = GuiCanvas::text_width(glyph);
             let gy = by + ICON_BADGE.saturating_sub(text::FONT_HEIGHT) / 2;
-            canvas.draw_text(
+            canvas.draw_text_blend(
                 bx + ICON_BADGE.saturating_sub(gw) / 2,
                 gy,
                 glyph,
-                theme::WHITE,
-                badge,
+                fg,
             );
         }
 
-        // Nội dung (đã gói dòng): dừng trước dòng gợi ý để chữ không đè vào nút.
+        // Nội dung dừng trước mép trên của khay footer (chừa lề 14px).
+        let content_bottom = y + h.saturating_sub(FOOTER_H).saturating_sub(14);
         let mut cy = layout.line_top;
         for i in 0..lines.count {
-            if cy.saturating_add(LINE_H) > layout.hint_y {
+            if cy.saturating_add(LINE_H) > content_bottom {
                 break;
             }
-            canvas.draw_text_blend(layout.text_x, cy, lines.items[i], theme::NEUTRAL_100);
+            canvas.draw_text_blend(layout.text_x, cy, lines.items[i], crate::theme::DLG_TEXT);
             cy += LINE_H;
         }
 
-        // Trợ giúp (bật bằng ?): chỉ vẽ nếu còn chỗ trên dòng gợi ý.
-        if self.help_shown && cy.saturating_add(LINE_H) <= layout.hint_y {
-            canvas.draw_text_blend(
-                layout.text_x,
-                cy,
-                i18n::tr("?: Trợ giúp   •   Enter: xác nhận   •   Esc hoặc X: hủy"),
-                theme::NEUTRAL_400,
-            );
+        // Góc dưới bên trái khay footer: gợi ý cực gọn (thay cho dòng BIOS cũ).
+        let footer_text_y = layout.btn_y + BTN_H.saturating_sub(text::FONT_HEIGHT) / 2;
+        let footer_hint = if self.help_shown {
+            crate::i18n::tr("Tab: chọn  •  Enter: đồng ý  •  Esc: hủy")
+        } else {
+            crate::i18n::tr("?: Trợ giúp")
+        };
+        // Chỉ vẽ nếu không đè vào nút đầu tiên.
+        if layout.btn_count == 0
+            || x + PAD + GuiCanvas::text_width(footer_hint) + 16 < layout.btns[0].x
+        {
+            canvas.draw_text_blend(x + PAD, footer_text_y, footer_hint, crate::theme::DLG_MUTED);
         }
 
-        // Gợi ý phím bấm phía trên các nút.
-        canvas.draw_text_blend(
-            layout.text_x,
-            layout.hint_y,
-            i18n::tr("Trái/Phải hoặc Tab: chọn   Enter: xác nhận   Esc: hủy"),
-            theme::NEUTRAL_400,
-        );
-
-        // Các nút bấm (hàng bên phải, nút focus được tô accent).
+        // Các nút bấm có viền sáng 1px ở cạnh trên tạo độ bóng nổi Fluent.
         let (labels, btn_count) = self.button_labels();
         for i in 0..btn_count {
             let focused = self.selected == i;
             let is_danger = self.danger_button == Some(i);
-            let (bg, stroke) = match (focused, is_danger) {
-                (true, true) => (theme::CRITICAL, theme::WHITE),
-                (false, true) => (theme::FLYOUT_HOVER, theme::CRITICAL),
-                (true, false) => (theme::ACCENT, theme::ACCENT_STRONG),
-                (false, false) => (theme::FLYOUT_HOVER, theme::NEUTRAL_600),
+            let (bg, top_hl, stroke, fg) = match (focused, is_danger) {
+                (true, true) => (
+                    crate::theme::BTN_DANGER,
+                    crate::theme::BTN_DANGER_TOP,
+                    crate::theme::ICON_ERR_FG,
+                    crate::theme::WHITE,
+                ),
+                (false, true) => (
+                    crate::theme::BTN_SECONDARY,
+                    crate::theme::BTN_SECONDARY_TOP,
+                    crate::theme::BTN_DANGER,
+                    crate::theme::ICON_ERR_FG,
+                ),
+                (true, false) => (
+                    crate::theme::BTN_PRIMARY,
+                    crate::theme::BTN_PRIMARY_TOP,
+                    crate::theme::BTN_PRIMARY_TOP,
+                    crate::theme::WHITE,
+                ),
+                (false, false) => (
+                    crate::theme::BTN_SECONDARY,
+                    crate::theme::BTN_SECONDARY_TOP,
+                    crate::theme::DLG_BORDER,
+                    crate::theme::DLG_TEXT,
+                ),
             };
-            canvas.fill_round_rect(
-                layout.btns[i].x,
-                layout.btn_y,
-                layout.btns[i].w,
-                BTN_H,
-                theme::RADIUS_CONTROL,
-                bg,
+
+            let bx = layout.btns[i].x;
+            let bw = layout.btns[i].w;
+            canvas.fill_round_rect(bx, layout.btn_y, bw, BTN_H, RADIUS_BTN, bg);
+            canvas.stroke_round_rect(bx, layout.btn_y, bw, BTN_H, RADIUS_BTN, stroke);
+            // Đường sáng kính 1px bên trong cạnh trên của nút.
+            canvas.fill_rect(
+                bx + RADIUS_BTN,
+                layout.btn_y + 1,
+                bw.saturating_sub(2 * RADIUS_BTN),
+                1,
+                top_hl,
             );
-            canvas.stroke_round_rect(
-                layout.btns[i].x,
-                layout.btn_y,
-                layout.btns[i].w,
-                BTN_H,
-                theme::RADIUS_CONTROL,
-                stroke,
-            );
+
             let label = labels[i];
             let lw = GuiCanvas::text_width(label);
-            canvas.draw_text(
-                layout.btns[i].x + layout.btns[i].w.saturating_sub(lw) / 2,
+            canvas.draw_text_blend(
+                bx + bw.saturating_sub(lw) / 2,
                 layout.btn_y + BTN_H.saturating_sub(text::FONT_HEIGHT) / 2,
                 label,
-                theme::WHITE,
-                bg,
+                fg,
             );
         }
 

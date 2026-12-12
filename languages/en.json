@@ -710,5 +710,7 @@
   "Ổ đĩa đã ngắt kết nối.": "The disk was disconnected.",
   "Ổ đĩa đã được ngắt gắn kết hoặc thay thế.": "The drive was unmounted or replaced.",
   "Ổ đĩa: <{}>   |   Hệ thống tệp: FAT32": "Drive: <{}>   |   Filesystem: FAT32",
-  "Trái/Phải hoặc Tab: chọn   Enter: xác nhận   Esc: hủy": "Left/Right or Tab: select   Enter: confirm   Esc: cancel"
+  "Trái/Phải hoặc Tab: chọn   Enter: xác nhận   Esc: hủy": "Left/Right or Tab: select   Enter: confirm   Esc: cancel",
+  "Tab: chọn  •  Enter: đồng ý  •  Esc: hủy": "Tab: select  •  Enter: confirm   •   Esc: cancel",
+  "?: Trợ giúp": "?: Help"
 }

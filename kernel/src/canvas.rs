@@ -66,6 +66,18 @@ pub struct GuiCanvas {
     pub saved_pos: Option<(usize, usize)>,
 }
 
+/// Pha 1 pixel `fg` lên `bg` với độ đục `alpha` (0..=255), dùng phép dịch bit
+/// thay vì chia để nhanh hơn trên CPU thuần.
+#[inline(always)]
+pub fn blend_rgb(bg: u32, fg: u32, alpha: u8) -> u32 {
+    let a = alpha as u32;
+    let inv = 255 - a;
+    let r = (((bg >> 16) & 0xFF) * inv + ((fg >> 16) & 0xFF) * a) >> 8;
+    let g = (((bg >> 8) & 0xFF) * inv + ((fg >> 8) & 0xFF) * a) >> 8;
+    let b = ((bg & 0xFF) * inv + (fg & 0xFF) * a) >> 8;
+    (r << 16) | (g << 8) | b
+}
+
 impl GuiCanvas {
     pub fn new(vram: &'static mut [u8], back_buf: &'static mut [u8], mut info: FrameBufferInfo) -> Self {
         let active_len = vram.len().min(back_buf.len()).min(info.byte_len);
@@ -550,6 +562,76 @@ impl GuiCanvas {
         }
         self.round_corners(x, y, w, h, &saved);
         self.stroke_round_rect(x, y, w, h, CORNER_R, stroke);
+    }
+
+    /// Vẽ khung hộp thoại kiểu Windows 11 Fluent Dark:
+    /// phủ tối nền + bóng đổ 4 lớp + thân liền tiêu đề + khay đáy + viền kính 1px.
+    pub fn draw_win11_dialog_card(
+        &mut self,
+        screen_w: usize,
+        screen_h: usize,
+        x: usize,
+        y: usize,
+        w: usize,
+        h: usize,
+        footer_h: usize,
+        title: &str,
+        close_hovered: bool,
+    ) {
+        const R: usize = 10;
+
+        // 1. Phủ tối nền sau hộp thoại (backdrop dim ~38%).
+        self.fill_rect_alpha(0, 0, screen_w, screen_h, crate::theme::BLACK, 96);
+
+        // 2. Bóng đổ mềm 4 lớp dịch xuống dưới (không cần blur).
+        for &(pad, dy, alpha) in &[(14, 8, 12u8), (9, 6, 22), (5, 4, 38), (2, 2, 58)] {
+            self.fill_round_rect_alpha(
+                x.saturating_sub(pad),
+                y.saturating_add(dy).saturating_sub(pad / 2),
+                w.saturating_add(pad * 2),
+                h.saturating_add(pad + pad / 2),
+                R.saturating_add(pad / 2),
+                crate::theme::BLACK,
+                alpha,
+            );
+        }
+
+        // 3. Thân chính liền mạch (bo góc 10px).
+        self.fill_round_rect(x, y, w, h, R, crate::theme::DLG_SURFACE);
+
+        // 4. Khay nút bấm ở đáy (tối hơn thân) + đường kẻ mảnh 1px.
+        let footer_y = y + h.saturating_sub(footer_h);
+        self.fill_round_rect(x, footer_y, w, footer_h, R, crate::theme::DLG_FOOTER);
+        self.fill_rect(x, footer_y, w, R.min(footer_h), crate::theme::DLG_FOOTER);
+        self.fill_rect(x + 1, footer_y, w.saturating_sub(2), 1, crate::theme::DLG_DIVIDER);
+
+        // 5. Viền ngoài 1px + đường sáng kính 1px dọc cạnh trên.
+        self.stroke_round_rect(x, y, w, h, R, crate::theme::DLG_BORDER);
+        self.fill_rect(
+            x + R,
+            y + 1,
+            w.saturating_sub(2 * R),
+            1,
+            crate::theme::DLG_HIGHLIGHT,
+        );
+
+        // 6. Tiêu đề đặt trực tiếp trên thân (không kẻ khung header nặng nề).
+        self.draw_text_blend(x + 24, y + 18, title, crate::theme::WHITE);
+
+        // 7. Nút đóng × mảnh ở góc trên phải (hover sáng đỏ kiểu Win11).
+        let cx = x + w.saturating_sub(40);
+        let cy = y + 10;
+        if close_hovered {
+            self.fill_round_rect(cx, cy, 28, 26, 6, crate::theme::BTN_DANGER);
+        }
+        let gx = cx + 28usize.saturating_sub(Self::text_width("x")) / 2;
+        let gy = cy + 26usize.saturating_sub(crate::text::FONT_HEIGHT) / 2;
+        let close_fg = if close_hovered {
+            crate::theme::WHITE
+        } else {
+            crate::theme::DLG_MUTED
+        };
+        self.draw_text_blend(gx, gy, "x", close_fg);
     }
 
     /// Flat rounded card with soft drop shadow and hairline border — same look

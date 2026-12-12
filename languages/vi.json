@@ -710,5 +710,7 @@
   "Ổ đĩa đã ngắt kết nối.": "Ổ đĩa đã ngắt kết nối.",
   "Ổ đĩa đã được ngắt gắn kết hoặc thay thế.": "Ổ đĩa đã được ngắt gắn kết hoặc thay thế.",
   "Ổ đĩa: <{}>   |   Hệ thống tệp: FAT32": "Ổ đĩa: <{}>   |   Hệ thống tệp: FAT32",
-  "Trái/Phải hoặc Tab: chọn   Enter: xác nhận   Esc: hủy": "Trái/Phải hoặc Tab: chọn   Enter: xác nhận   Esc: hủy"
+  "Trái/Phải hoặc Tab: chọn   Enter: xác nhận   Esc: hủy": "Trái/Phải hoặc Tab: chọn   Enter: xác nhận   Esc: hủy",
+  "Tab: chọn  •  Enter: đồng ý  •  Esc: hủy": "Tab: chọn  •  Enter: đồng ý  •  Esc: hủy",
+  "?: Trợ giúp": "?: Trợ giúp"
 }
