@@ -712,5 +712,16 @@
   "Ổ đĩa: <{}>   |   Hệ thống tệp: FAT32": "Drive: <{}>   |   Filesystem: FAT32",
   "Trái/Phải hoặc Tab: chọn   Enter: xác nhận   Esc: hủy": "Left/Right or Tab: select   Enter: confirm   Esc: cancel",
   "Tab: chọn  •  Enter: đồng ý  •  Esc: hủy": "Tab: select  •  Enter: confirm   •   Esc: cancel",
-  "?: Trợ giúp": "?: Help"
+  "?: Trợ giúp": "?: Help",
+  "Đã kết nối signaling": "Signaling connected",
+  "Đã đăng ký ID phiên": "Session ID registered",
+  "Đã sao chép": "Copied",
+  "Đang được điều khiển từ xa": "Being controlled remotely",
+  "Đang kết nối signaling...": "Connecting to signaling...",
+  "Hỗ trợ từ xa": "Remote desktop",
+  "Chưa kết nối signaling": "Not connected to signaling",
+  "Chưa có mạng": "No network",
+  "ID của bạn:": "Your ID:",
+  "IP LAN:": "LAN IP:",
+  "Mật khẩu tạm thời:": "Temporary password:"
 }

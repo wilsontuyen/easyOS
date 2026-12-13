@@ -604,13 +604,32 @@ pub fn run_gui(boot_info: &'static mut BootInfo) -> ! {
         let mut had_event = false;
         while let Some(event) = ps2.poll() {
             had_event = true;
-            explorer.handle_event(
-                event,
-                fs,
-                &mut need_window_redraw,
-                &mut need_input_only_redraw,
-                &mut need_cursor_redraw,
-            );
+            // Tọa độ con trỏ của sự kiện (dùng để quyết định xem cửa sổ "Hỗ
+            // trợ từ xa" có bắt sự kiện này không; sự kiện phím → (MAX, MAX)).
+            let (mx, my) = match event {
+                crate::ps2::InputEvent::MouseMove(m, n)
+                | crate::ps2::InputEvent::MouseLeftClick(m, n)
+                | crate::ps2::InputEvent::MouseLeftUp(m, n)
+                | crate::ps2::InputEvent::MouseRightClick(m, n)
+                | crate::ps2::InputEvent::MouseWheel(m, n, _) => (m, n),
+                _ => (usize::MAX, usize::MAX),
+            };
+            // Nếu con trỏ trên khung cửa sổ "Hỗ trợ từ xa" (đang vẽ trên cùng),
+            // sự kiện chuột được module đó xử lý độc lập, không lan xuống Desktop.
+            let remote_mouse_hit = remote_desktop::is_initialized()
+                && (remote_desktop::is_dragging()
+                    || (remote_desktop::is_visible()
+                        && !remote_desktop::is_minimized()
+                        && remote_desktop::frame_rect().contains(mx, my)));
+            if !remote_mouse_hit {
+                explorer.handle_event(
+                    event,
+                    fs,
+                    &mut need_window_redraw,
+                    &mut need_input_only_redraw,
+                    &mut need_cursor_redraw,
+                );
+            }
             if remote_desktop::is_initialized()
                 && remote_desktop::handle_event(event, screen_w, screen_h)
             {
@@ -637,24 +656,38 @@ pub fn run_gui(boot_info: &'static mut BootInfo) -> ! {
         if let Some(xhci) = unsafe { XHCI.as_mut() } {
             if let Some(event) = unsafe { poll_hid(xhci) } {
                 had_event = true;
-                match event {
-                    crate::ps2::InputEvent::MouseMove(mx, my)
-                    | crate::ps2::InputEvent::MouseLeftClick(mx, my)
-                    | crate::ps2::InputEvent::MouseRightClick(mx, my)
-                    | crate::ps2::InputEvent::MouseLeftUp(mx, my)
-                    | crate::ps2::InputEvent::MouseWheel(mx, my, _) => {
-                        ps2.mouse_x = mx;
-                        ps2.mouse_y = my;
+                // Tọa độ con trỏ của sự kiện (dùng để quyết định xem cửa sổ
+                // "Hỗ trợ từ xa" có bắt sự kiện này không; sự kiện phím →
+                // (MAX, MAX)).
+                let (mx, my) = match event {
+                    crate::ps2::InputEvent::MouseMove(m, n)
+                    | crate::ps2::InputEvent::MouseLeftClick(m, n)
+                    | crate::ps2::InputEvent::MouseRightClick(m, n)
+                    | crate::ps2::InputEvent::MouseLeftUp(m, n)
+                    | crate::ps2::InputEvent::MouseWheel(m, n, _) => {
+                        ps2.mouse_x = m;
+                        ps2.mouse_y = n;
+                        (m, n)
                     }
-                    _ => {}
+                    _ => (usize::MAX, usize::MAX),
+                };
+                // Nếu con trỏ trên khung cửa sổ "Hỗ trợ từ xa" (đang vẽ trên
+                // cùng), sự kiện chuột do module đó xử lý, không lan xuống
+                // Desktop phía sau.
+                let remote_mouse_hit = remote_desktop::is_initialized()
+                    && (remote_desktop::is_dragging()
+                        || (remote_desktop::is_visible()
+                            && !remote_desktop::is_minimized()
+                            && remote_desktop::frame_rect().contains(mx, my)));
+                if !remote_mouse_hit {
+                    explorer.handle_event(
+                        event,
+                        fs,
+                        &mut need_window_redraw,
+                        &mut need_input_only_redraw,
+                        &mut need_cursor_redraw,
+                    );
                 }
-                explorer.handle_event(
-                    event,
-                    fs,
-                    &mut need_window_redraw,
-                    &mut need_input_only_redraw,
-                    &mut need_cursor_redraw,
-                );
                 if remote_desktop::is_initialized()
                     && remote_desktop::handle_event(event, screen_w, screen_h)
                 {
@@ -734,20 +767,23 @@ pub fn run_gui(boot_info: &'static mut BootInfo) -> ! {
                 let (dx, dy, dw, dh) = explorer.render_scene(&mut canvas, fs);
                 let full_scene = (dx, dy, dw, dh) == (0, 0, screen_w, screen_h);
 
-                // Vẽ panel điều khiển từ xa (Easy Remote Desktop — Giai đoạn 2/3)
-                // Chỉ hiển thị sau khi kỹ sư chọn menu "Hỗ trợ từ xa" trong Installer.
+                // Cửa sổ "Hỗ trợ từ xa" (Easy Remote Desktop — Giai đoạn 2/3)
+                // vẽ trên cùng mọi cửa sổ khác, khi cửa sổ đang hiển thị.
                 if remote_desktop::is_initialized() {
-                    let rd_session = remote_desktop::session();
+                    // Căn giữa màn hình lần đầu cửa sổ được hiển thị.
+                    remote_desktop::place_centered(screen_w, screen_h);
+                    let session = remote_desktop::snapshot(); // chụp giá trị, thả lock trước khi vẽ
                     let sig_state = remote_signaling::state();
-                    let (rx, ry) = remote_desktop::panel_position(screen_w, screen_h);
-                    remote_desktop::render_panel(
-                        &mut canvas,
-                        rx,
-                        ry,
-                        320,
-                        &rd_session,
-                        sig_state,
-                    );
+                    let ui = remote_desktop::ui_snapshot();
+                    if ui.visible && !ui.minimized {
+                        remote_desktop::render_panel(
+                            &mut canvas,
+                            ui.frame,
+                            &session,
+                            sig_state,
+                            ui.chrome,
+                        );
+                    }
                 }
                 let clock_rect = (need_clock_redraw && !full_scene)
                     .then(|| explorer.render_clock_only(&mut canvas));

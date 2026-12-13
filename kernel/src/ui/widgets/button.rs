@@ -179,11 +179,19 @@ impl<'a> Button<'a> {
         let txt = i18n::tr(self.label);
         let tw = GuiCanvas::text_width(txt);
         let pad = if tw + 10 <= rect.w { (rect.w - tw) / 2 } else { 6 };
+        // Khi văn bản vừa khung (tw + 10 <= rect.w), `pad` đã để lề đều hai bên,
+        // nên `avail` phải bằng `tw` để vẽ hết chữ. Trước đây `avail` bị trừ thêm 4
+        // px (`rect.w - 2*pad - 4 = tw - 4`), làm `draw_text_clipped` mất một cell
+        // cuối cùng (ví dụ "Sao chép" → "Sao ché") dù khung nút vẫn còn trống.
+        let avail = if tw + 10 <= rect.w {
+            tw
+        } else {
+            rect.w.saturating_sub(pad.saturating_mul(2)).saturating_sub(4)
+        };
         let text_x = rect.x.saturating_add(pad);
         let text_y = rect
             .y
             .saturating_add(rect.h.saturating_sub(text::FONT_HEIGHT) / 2);
-        let avail = rect.w.saturating_sub(pad.saturating_mul(2)).saturating_sub(4);
         canvas.draw_text_clipped(text_x, text_y, txt, text, base, avail);
     }
 }

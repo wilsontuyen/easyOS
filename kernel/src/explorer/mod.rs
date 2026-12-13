@@ -1663,11 +1663,14 @@ impl EasyExplorer {
                             }
                         }
                         KeyEvent::Char('h') | KeyEvent::Char('H') => {
-                            // Khởi tạo module hỗ trợ từ xa (Easy Remote Desktop)
-                            remote_desktop::init();
-                            remote_desktop::set_waiting();
-                            self.status_msg = "Hỗ trợ từ xa: ID và mật khẩu hiển thị góc trên phải màn hình.";
-                            ctx.show_toast("Hỗ trợ từ xa đã khởi tạo", 2);
+                            // Mở (hoặc khôi phục) cửa sổ hỗ trợ từ xa; chỉ khởi tạo
+                            // phiên khi chưa có (không tạo lại ID/mật khẩu).
+                            if !remote_desktop::is_initialized() {
+                                remote_desktop::init();
+                            }
+                            remote_desktop::show();
+                            self.status_msg = "Hỗ trợ từ xa: ID và mật khẩu hiển thị trên cửa sổ.";
+                            ctx.show_toast("Hỗ trợ từ xa đã mở", 2);
                             *need_window_redraw = true;
                         }
                         _ => {}
@@ -1950,11 +1953,14 @@ impl EasyExplorer {
                     self.status_msg = "Đã làm mới danh sách.";
                 }
                 6 => {
-                    // Khởi tạo module hỗ trợ từ xa (Easy Remote Desktop)
-                    remote_desktop::init();
-                    remote_desktop::set_waiting();
-                    self.status_msg = "Hỗ trợ từ xa: ID và mật khẩu hiển thị góc trên phải màn hình.";
-                    ctx.show_toast("Hỗ trợ từ xa đã khởi tạo", 2);
+                    // Mở (hoặc khôi phục) cửa sổ hỗ trợ từ xa; chỉ khởi tạo
+                    // phiên khi chưa có (không tạo lại ID/mật khẩu).
+                    if !remote_desktop::is_initialized() {
+                        remote_desktop::init();
+                    }
+                    remote_desktop::show();
+                    self.status_msg = "Hỗ trợ từ xa: ID và mật khẩu hiển thị trên cửa sổ.";
+                    ctx.show_toast("Hỗ trợ từ xa đã mở", 2);
                 }
                 _ => {}
             }

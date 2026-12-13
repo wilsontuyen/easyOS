@@ -6,15 +6,17 @@ Cho phép kỹ sư từ xa kết nối vào máy cần cài Easy OS (boot từ U
 
 ## 2. Trạng thái
 
-**RUNTIME-VERIFIED (QEMU)** — Giai đoạn 2 (core module), Giai đoạn 3 (mạng & signaling) và Giai đoạn 4 (truyền màn hình & điều khiển ngược) đã triển khai trên desktop Easy OS:
-- `kernel/src/remote_desktop.rs`: tạo ID 12 số + mật khẩu phiên; `render_panel` bằng `crate::ui`, canh giữa màn hình, nút "Sao chép"; status pill hiển thị trạng thái signaling (`Chưa kết nối signaling` / `Đang kết nối...` / `Đã kết nối signaling` / `Đã đăng ký ID phiên`).
-- `kernel/src/remote_signaling.rs` (mới): TCP client state machine (`Disconnected`/`Connecting`/`Connected`/`Registered`), tái dụng `smb::build_tcp_frame`/`parse_tcp_frame`; gửi SYN → SYN-ACK → ACK → REGISTER (`REGISTER <id> <pass>\n`); heartbeat định kỳ; reconnect với backoff.
-  - Giai đoạn 4 — Truyền màn hình: `capture_and_send()` đọc `canvas::BACK_BUFFER`, nén RLE, gởi qua TCP ở ~5 fps chỉ khi màn hình đổi (hash FNV-1a mẫu) và ở trạng thái `Registered`.
-  - Giai đoạn 4 — Điều khiển ngược: `on_tcp_frame` phân tích lệnh text (`MOV x y`, `LCL`, `LUP`, `KDN c`, `KUP c`) vào hàng đợi `InputEvent`; `main.rs` drain hàng đợi vào `explorer.handle_event` mỗi khung hình.
+**RUNTIME-VERIFIED (QEMU)** — Giai đoạn 2 (core module) và Giai đoạn 3 (mạng & signaling, kết nối thực tế) đã triển khai trên desktop Easy OS:
+- `kernel/src/remote_desktop.rs`: tạo ID 12 số + mật khẩu phiên; `render_panel` bằng `crate::ui`, canh giữa màn hình, nút "Sao chép"; status pill hiển thị trạng thái signaling; thêm dòng hiển thị `Server: <IP>:<PORT>` (qua `remote_signaling::server_addr()` / `format_server_addr()`); chiều cao cửa sổ 267px với padding đối xứng 16px.
+- `kernel/src/remote_signaling.rs` (mới): TCP client state machine (`Disconnected`/`Connecting`/`Connected`/`Registered`), tái dụng `smb::build_tcp_frame`/`parse_tcp_frame`.
+  - Handshake đúng: SYN → server trả "ACK"/"SYN-ACK"/"OK" → Connected → gửi `REGISTER <id> <pass>\n` → server trả "REGISTERED"/"OK" → Registered (chỉ set `registered` sau khi nhận xác nhận, không set ngay khi gửi).
+  - Heartbeat định kỳ; reconnect với backoff khi mất IP/link hoặc timeout.
+  - Truyền màn hình: `capture_and_send()` đọc `canvas::BACK_BUFFER`, nén RLE, gửi qua TCP ~5 fps chỉ khi màn hình đổi (hash FNV-1a) và ở trạng thái Registered.
+  - Điều khiển ngược: `on_tcp_frame` buffer payload, `process_incoming` phân tích lệnh text (`MOV x y`, `LCL`, `LUP`, `KDN c`, `KUP c`) vào hàng đợi `InputEvent`; `main.rs` drain vào `explorer.handle_event`.
 - `kernel/src/network.rs`: `TCP_HOOK`/`register_tcp_hook`/`tcp_send`/`active_ip`; gọi hook khi `poll_network` nhận frame TCP đến địa chỉ máy.
-- `kernel/src/main.rs`: `mod remote_signaling`; `set_screen_info(...)` sau khi tạo canvas; gọi `remote_signaling::poll()` mỗi khung hình; drain `poll_input()` vào Explorer.
+- `kernel/src/main.rs`: `mod remote_signaling`; `set_screen_info(...)` sau khi tạo canvas; gọi `remote_signaling::poll()` mỗi khung hình; drain `poll_input()` vào Explorer; truyền `sig_state` vào `render_panel`.
 
-Chưa thực hiện: Giai đoạn 5 (kiểm thử QEMU hai máy + máy thật, cập nhật ADR trạng thái cuối).
+Chưa thực hiện: Giai đoạn 4 (kiểm thử QEMU hai máy + máy thật, cập nhật ADR trạng thái cuối).
 
 Lưu ý cấu hình: `remote_signaling::DEFAULT_SERVER_IP`/`DEFAULT_SERVER_PORT` (mặc định `10.0.2.2:8080` cho QEMU NAT) cần đổi cho môi trường thực. Payload wire là `REGISTER <id> <pass>\n` (text, không alloc) — phải khớp với viewer cũ (Python). Lệnh điều khiển ngược là các dòng text kết thúc `'\n'`.
 

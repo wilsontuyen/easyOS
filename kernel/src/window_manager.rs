@@ -415,8 +415,19 @@ impl WindowManager {
             DesktopIcon::SystemLog => self.open(Kind::Log, None, fs),
             DesktopIcon::InstallSetup => self.open(Kind::Setup, None, fs),
             DesktopIcon::RemoteSupport => {
-                remote_desktop::init();
-                remote_desktop::set_waiting();
+                // Chỉ khởi tạo phiên khi chưa có, hoặc phiên đã Disabled /
+                // Disconnected (không tạo lại ID/mật khẩu khi cửa sổ đang
+                // thu nhỏ hoặc đang mở).
+                let need_init = !remote_desktop::is_initialized()
+                    || matches!(
+                        remote_desktop::state(),
+                        remote_desktop::SessionState::Disabled
+                            | remote_desktop::SessionState::Disconnected
+                    );
+                if need_init {
+                    remote_desktop::init();
+                }
+                remote_desktop::show();
                 self.selected_icon = DesktopIcon::None;
                 self.repaint_all = true;
             }
@@ -869,8 +880,19 @@ impl WindowManager {
         );
     }
 
+    /// Số ô trên taskbar: các cửa sổ đang mở cộng (nếu có) ô "Hỗ trợ từ xa".
+    fn taskbar_slot_count(&self) -> usize {
+        self.windows.iter().flatten().count()
+            + if remote_desktop::is_visible() {
+                1
+            } else {
+                0
+            }
+    }
+
     fn task_width(&self) -> usize {
-        (self.screen_w.saturating_sub(TASK_START + STATUS_WIDTH + TRAY_WIDTH + 6) / self.count.max(1))
+        (self.screen_w.saturating_sub(TASK_START + STATUS_WIDTH + TRAY_WIDTH + 6)
+            / self.taskbar_slot_count().max(1))
             .clamp(1, 144)
     }
 
@@ -1257,16 +1279,25 @@ impl WindowManager {
                     let width = self.task_width();
                     if mx >= TASK_START && mx < self.screen_w.saturating_sub(STATUS_WIDTH + TRAY_WIDTH) {
                         let button = (mx - TASK_START) / width;
+                        let window_count = self.windows.iter().flatten().count();
                         // Buttons use slot order, so taskbar positions remain stable while focusing.
-                        if let Some(slot) = self
-                            .windows
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, w)| w.is_some())
-                            .nth(button)
-                            .map(|(i, _)| i)
-                        {
-                            self.focus(slot);
+                        if button < window_count {
+                            if let Some(slot) = self
+                                .windows
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, w)| w.is_some())
+                                .nth(button)
+                                .map(|(i, _)| i)
+                            {
+                                self.focus(slot);
+                                *full = true;
+                            }
+                        } else if button == window_count && remote_desktop::is_visible() {
+                            // Bấm ô "Hỗ trợ từ xa": khôi phục cửa sổ lên trước
+                            // (bỏ thu nhỏ nếu đang thu nhỏ).
+                            remote_desktop::show();
+                            self.repaint_all = true;
                             *full = true;
                         }
                     }
@@ -1940,6 +1971,38 @@ impl WindowManager {
                     if active { crate::theme::TASKBAR_INDICATOR } else { crate::theme::TASKBAR_INDICATOR_DIM });
                 button += 1;
             }
+        }
+        // Nút "Hỗ trợ từ xa" trên Taskbar: hiện khi cửa sổ hỗ trợ từ xa đang
+        // mở (kể cả khi đang thu nhỏ); bấm để khôi phục cửa sổ lên trước.
+        if remote_desktop::is_visible() {
+            let x = TASK_START + button * width;
+            let remote_active = !remote_desktop::is_minimized();
+            canvas.fill_round_rect_alpha(
+                x,
+                y + 4,
+                width.saturating_sub(4),
+                24,
+                crate::theme::RADIUS_CONTROL,
+                crate::theme::WHITE,
+                if remote_active {
+                    crate::theme::TASKBAR_ITEM_ACTIVE_ALPHA
+                } else {
+                    crate::theme::TASKBAR_ITEM_ALPHA
+                },
+            );
+            let label = crate::i18n::tr("Hỗ trợ từ xa");
+            let end = crate::text::cell_end(label, width.saturating_sub(16) / crate::text::FONT_WIDTH);
+            canvas.draw_text_blend(
+                x + 5,
+                y + 8,
+                &label[..end],
+                if remote_active {
+                    crate::theme::TASKBAR_TEXT
+                } else {
+                    crate::theme::TASKBAR_TEXT_DIM
+                },
+            );
+            button += 1;
         }
         let mut label = Label::new();
         if self.notice.is_empty() {

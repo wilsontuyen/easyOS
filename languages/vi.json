@@ -712,5 +712,16 @@
   "Ổ đĩa: <{}>   |   Hệ thống tệp: FAT32": "Ổ đĩa: <{}>   |   Hệ thống tệp: FAT32",
   "Trái/Phải hoặc Tab: chọn   Enter: xác nhận   Esc: hủy": "Trái/Phải hoặc Tab: chọn   Enter: xác nhận   Esc: hủy",
   "Tab: chọn  •  Enter: đồng ý  •  Esc: hủy": "Tab: chọn  •  Enter: đồng ý  •  Esc: hủy",
-  "?: Trợ giúp": "?: Trợ giúp"
+  "?: Trợ giúp": "?: Trợ giúp",
+  "Đã kết nối signaling": "Đã kết nối signaling",
+  "Đã đăng ký ID phiên": "Đã đăng ký ID phiên",
+  "Đã sao chép": "Đã sao chép",
+  "Đang được điều khiển từ xa": "Đang được điều khiển từ xa",
+  "Đang kết nối signaling...": "Đang kết nối signaling...",
+  "Hỗ trợ từ xa": "Hỗ trợ từ xa",
+  "Chưa kết nối signaling": "Chưa kết nối signaling",
+  "Chưa có mạng": "Chưa có mạng",
+  "ID của bạn:": "ID của bạn:",
+  "IP LAN:": "IP LAN:",
+  "Mật khẩu tạm thời:": "Mật khẩu tạm thời:"
 }

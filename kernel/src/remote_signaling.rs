@@ -71,6 +71,8 @@ pub struct SignalingClient {
     have_incoming: bool,
     error: Option<&'static str>,
     registered: bool,
+    /// Đã gửi REGISTER và đang chờ server xác nhận.
+    register_pending: bool,
 }
 
 static SIGNALING: Mutex<SignalingClient> = Mutex::new(SignalingClient {
@@ -98,6 +100,7 @@ static SIGNALING: Mutex<SignalingClient> = Mutex::new(SignalingClient {
     have_incoming: false,
     error: None,
     registered: false,
+    register_pending: false,
 });
 
 /// Thông tin màn hình để chụp (w, h, stride, bytes_per_pixel). Đặt từ main.rs
@@ -163,6 +166,7 @@ pub fn init() {
     s.state = SignalingState::Disconnected;
     s.error = None;
     s.registered = false;
+    s.register_pending = false;
     s.have_incoming = false;
     let _ = crate::network::register_tcp_hook(on_tcp_frame);
 }
@@ -172,6 +176,12 @@ pub fn set_server(ip: [u8; 4], port: u16) {
     let mut s = SIGNALING.lock();
     s.server_ip = ip;
     s.server_port = port;
+}
+
+/// Trả về địa chỉ máy chủ signaling hiện tại (dùng hiển thị trên panel).
+pub fn server_addr() -> ([u8; 4], u16) {
+    let s = SIGNALING.lock();
+    (s.server_ip, s.server_port)
 }
 
 /// Trả về trạng thái hiện tại để hiển thị trên panel.
@@ -470,9 +480,6 @@ pub fn on_tcp_frame(
     s.incoming_ack = 0;
     s.have_incoming = true;
     s.last_activity_tick = timer::ticks();
-
-    // Phân tích lệnh điều khiển ngược từ kỹ sư (MOV/LCL/LUP/KDN/KUP).
-    parse_input_command(payload);
 }
 
 /// Xây dựng và gởi TCP SYN (hoặc SYN+MSS option).
@@ -567,7 +574,7 @@ fn send_register(s: &mut SignalingClient) -> bool {
     s.our_seq = s.our_seq.wrapping_add(pi as u32);
     let ok = crate::network::tcp_send(&tx[..len]);
     if ok {
-        s.registered = true;
+        s.register_pending = true;
         s.last_activity_tick = timer::ticks();
     }
     ok
@@ -594,34 +601,51 @@ fn send_heartbeat(s: &mut SignalingClient) -> bool {
     crate::network::tcp_send(&tx[..len])
 }
 
-/// Xử lý một frame đến đã buffer (gọi ngoài lock STATE nếu có thể, nhưng ở đây
-/// chúng ta đang trong lock vì `poll` điều khiển; frame chỉ được đọc, không gởi).
+/// Xử lý một frame đến đã buffer (gọi trong lock STATE từ `poll`; frame chỉ
+/// được đọc, không gởi từ đây). Phân tích phản hồi text từ signaling server
+/// để tiến trình handshake và nhận lệnh điều khiển ngược.
 fn process_incoming(s: &mut SignalingClient) {
     if !s.have_incoming {
         return;
     }
     s.have_incoming = false;
 
-    // SUY LUẬN flags từ nội dung: SYN-ACK bắt đầu bằng "SYN-ACK" không — chúng ta
-    // không có flags từ hook. Thay vào đó, dùng heuristic:
-    //  - Nếu incoming_len == 0 và state == Connecting → coi là SYN-ACK.
-    //  - Nếu có payload và state >= Connected → coi là data từ server.
-    if s.state == SignalingState::Connecting && s.incoming_len == 0 {
-        // SYN-ACK nhận được.
-        s.srv_seq = s.incoming_seq; // seq của server (sẽ dùng làm ack nếu cần)
-        s.state = SignalingState::Connected;
-        let _ = send_ack(s);
-        let _ = send_register(s);
-        return;
-    }
+    let text = core::str::from_utf8(&s.incoming_payload[..s.incoming_len]).unwrap_or("");
 
-    if s.incoming_len > 0 && matches!(s.state, SignalingState::Connected | SignalingState::Registered)
-    {
-        // Dữ liệu từ server (kỹ sư gọi, v.v.). Gởi ACK xác nhận.
-        let _ = send_ack(s);
-        s.incoming_seq = s.incoming_seq.wrapping_add(s.incoming_len as u32);
-        s.last_activity_tick = timer::ticks();
-        // TODO Giai đoạn 4: giải mã lệnh điều khiển từ payload.
+    // Xác định hành động từ text trước khi gọi send_ack (cần mutable borrow s).
+    let is_syn_ack = s.state == SignalingState::Connecting
+        && (s.incoming_len == 0
+            || text == "ACK"
+            || text == "SYN-ACK"
+            || text == "OK");
+    let is_registered_ack = s.state == SignalingState::Connected
+        && s.register_pending
+        && (text == "REGISTERED" || text == "OK");
+    let is_control_cmd = s.state == SignalingState::Registered
+        && !text.is_empty()
+        && !text.starts_with("ACK")
+        && !text.starts_with("PONG")
+        && !text.starts_with("OK");
+
+    drop(text);
+
+    // Gởi ACK xác nhận đã nhận được mọi gói hợp lệ từ server.
+    let _ = send_ack(s);
+    s.incoming_seq = s.incoming_seq.wrapping_add(s.incoming_len as u32);
+    s.last_activity_tick = timer::ticks();
+
+    if is_syn_ack {
+        s.state = SignalingState::Connected;
+        // Nếu đã từng gửi REGISTER trước đó (re-connect nhanh), gửi lại ngay.
+        if s.register_pending {
+            let _ = send_register(s);
+        }
+    } else if is_registered_ack {
+        s.registered = true;
+        s.register_pending = false;
+    } else if is_control_cmd {
+        // Lệnh điều khiển ngược từ kỹ sư (MOV/LCL/LUP/KDN/KUP).
+        parse_input_command(&s.incoming_payload[..s.incoming_len]);
     }
 }
 
@@ -730,4 +754,59 @@ pub fn poll() -> bool {
 
     s.last_tick = now;
     changed
+}
+
+/// Format "IP:PORT" (ví dụ "10.0.2.2:8080") vào buffer trên stack, không alloc.
+pub fn format_server_addr(ip: [u8; 4], port: u16) -> ([u8; 40], usize) {
+    let mut buf = [0u8; 40];
+    let mut n = 0;
+    for (i, &octet) in ip.iter().enumerate() {
+        if i > 0 && n < buf.len() {
+            buf[n] = b'.';
+            n += 1;
+        }
+        let mut tmp = octet;
+        let mut digits = [0u8; 3];
+        let mut d = 0;
+        if tmp == 0 {
+            digits[0] = b'0';
+            d = 1;
+        } else {
+            while tmp > 0 {
+                digits[d] = b'0' + (tmp % 10) as u8;
+                tmp /= 10;
+                d += 1;
+            }
+        }
+        for k in (0..d).rev() {
+            if n < buf.len() {
+                buf[n] = digits[k];
+                n += 1;
+            }
+        }
+    }
+    if n < buf.len() {
+        buf[n] = b':';
+        n += 1;
+    }
+    let mut tmp = port;
+    let mut digits = [0u8; 5];
+    let mut d = 0;
+    if tmp == 0 {
+        digits[0] = b'0';
+        d = 1;
+    } else {
+        while tmp > 0 {
+            digits[d] = b'0' + (tmp % 10) as u8;
+            tmp /= 10;
+            d += 1;
+        }
+    }
+    for k in (0..d).rev() {
+        if n < buf.len() {
+            buf[n] = digits[k];
+            n += 1;
+        }
+    }
+    (buf, n)
 }

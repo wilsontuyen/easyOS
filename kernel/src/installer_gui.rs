@@ -1646,9 +1646,13 @@ impl DiskSetup {
             MenuAction::WipeAll => self.confirm_wipe(WipeTarget::WholeDisk),
             MenuAction::Install => self.begin_confirm_install(),
             MenuAction::RemoteDesktop => {
-                remote_desktop::init();
-                remote_desktop::set_waiting();
-                self.status = "Hỗ trợ từ xa: ID và mật khẩu hiển thị ở góc trên phải màn hình.";
+                // Chỉ khởi tạo phiên khi chưa có (không tạo lại ID/mật khẩu
+                // khi cửa sổ đang thu nhỏ hoặc đang mở).
+                if !remote_desktop::is_initialized() {
+                    remote_desktop::init();
+                }
+                remote_desktop::show();
+                self.status = "Hỗ trợ từ xa: ID và mật khẩu hiển thị trên cửa sổ.";
             }
         }
     }

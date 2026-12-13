@@ -10,56 +10,141 @@ ROOT = Path(__file__).resolve().parents[1]
 PACKS = ROOT / 'languages'
 GENERATED = ROOT / 'kernel/src/language_data.rs'
 
+COMMENT_OR_STR = re.compile(r'"(?:\\.|[^"\\])*"|//[^\n]*|/\*[\s\S]*?\*/')
+RUST_ESCAPE = re.compile(r'\\(u\{[0-9a-fA-F]+\}|x[0-9a-fA-F]{2}|[nrt0\\"\'])')
+TR_LITERAL = re.compile(r'(?:i18n::|\b)tr\(\s*("(?:\\.|[^"\\])*")\s*\)')
+TR_WRITE_LITERAL = re.compile(r'\btr_write!\s*\([^,()]+,\s*("(?:\\.|[^"\\])*")')
+
+
+def fail(condition, message):
+    if not condition:
+        raise SystemExit(f'Error: {message}')
+
 
 def rust(value):
-    return json.dumps(value, ensure_ascii=False).replace('\\u0000', '\\0')
+    out = ['"']
+    for ch in value:
+        if ch == '\\':
+            out.append('\\\\')
+        elif ch == '"':
+            out.append('\\"')
+        elif ch == '\n':
+            out.append('\\n')
+        elif ch == '\r':
+            out.append('\\r')
+        elif ch == '\t':
+            out.append('\\t')
+        elif ch == '\0':
+            out.append('\\0')
+        elif ord(ch) < 0x20 or ord(ch) == 0x7F:
+            out.append(f'\\u{{{ord(ch):04x}}}')
+        else:
+            out.append(ch)
+    out.append('"')
+    return ''.join(out)
+
+
+def parse_rust_str(token):
+    def repl(match):
+        esc = match.group(1)
+        if esc == 'n':
+            return '\n'
+        if esc == 'r':
+            return '\r'
+        if esc == 't':
+            return '\t'
+        if esc == '0':
+            return '\0'
+        if esc in ('\\', '"', "'"):
+            return esc
+        if esc.startswith('x'):
+            return chr(int(esc[1:], 16))
+        if esc.startswith('u{'):
+            return chr(int(esc[2:-1], 16))
+        raise SystemExit(f'Error: Unsupported Rust escape \\{esc}')
+
+    return RUST_ESCAPE.sub(repl, token[1:-1])
+
+
+def strip_comments(source_text):
+    return COMMENT_OR_STR.sub(
+        lambda m: m.group(0) if m.group(0).startswith('"') else ' ',
+        source_text,
+    )
 
 
 def placeholders(value):
-    return [(field, spec, conversion) for _, field, spec, conversion in string.Formatter().parse(value) if field is not None]
+    return [
+        (field, spec, conversion)
+        for _, field, spec, conversion in string.Formatter().parse(value)
+        if field is not None
+    ]
 
 
 def generate(check=False, export=None):
     vi = json.loads((PACKS / 'vi.json').read_text(encoding='utf-8'))
     en = json.loads((PACKS / 'en.json').read_text(encoding='utf-8'))
-    assert vi.keys() == en.keys(), 'Language packs must contain identical keys'
+    fail(vi.keys() == en.keys(), 'Language packs must contain identical keys')
+
     rows = []
     formats = []
+    format_keys = set()
+
     for key in sorted(vi):
-        assert key == vi[key], 'The Vietnamese source text is the stable message key'
-        assert en[key].strip(), 'Missing English translation: ' + key
-        assert placeholders(key) == placeholders(en[key]), 'Changed format placeholders: ' + key
-        rows.append('    (' + rust(key) + ', ' + rust(en[key]) + '),')
+        fail(isinstance(vi[key], str) and key == vi[key], f'Vietnamese key/value mismatch: {key}')
+        fail(isinstance(en[key], str) and en[key].strip(), f'Missing English translation: {key}')
+        fail(placeholders(key) == placeholders(en[key]), f'Changed format placeholders: {key}')
+        rows.append(f'    ({rust(key)}, {rust(en[key])}),')
         if placeholders(key):
-            formats.append('    ($out:expr, ' + rust(key) + ' $(, $args:expr)* $(,)?) => {\n'
+            format_keys.add(key)
+            formats.append(
+                '    ($out:expr, ' + rust(key) + ' $(, $args:expr)* $(,)?) => {\n'
                 '        match $crate::i18n::language() {\n'
                 '            $crate::i18n::Language::Vietnamese => core::write!($out, ' + rust(key) + ' $(, $args)*),\n'
                 '            $crate::i18n::Language::English => core::write!($out, ' + rust(en[key]) + ' $(, $args)*),\n'
-                '        }\n    };')
-    # Fail on new UI lookups missing from the exported packs.
-    literal = re.compile(r'i18n::tr\(\s*("(?:\\.|[^"\\])*")\s*\)')
-    for source in (ROOT / 'kernel/src').glob('*.rs'):
-        if source.name == 'language_data.rs':
+                '        }\n    };'
+            )
+
+    # Quét đệ quy toàn bộ kernel/src và bỏ qua comment.
+    for source in (ROOT / 'kernel/src').rglob('*.rs'):
+        if source.resolve() == GENERATED.resolve():
             continue
-        for match in literal.finditer(source.read_text(encoding='utf-8')):
-            value = json.loads(match[1])
-            assert value in vi, f'Missing resource in {source.name}: {value}'
+        cleaned = strip_comments(source.read_text(encoding='utf-8'))
+        rel = source.relative_to(ROOT)
+
+        for match in TR_LITERAL.finditer(cleaned):
+            value = parse_rust_str(match.group(1))
+            fail(value in vi, f'Missing i18n::tr resource in {rel}: {value}')
+
+        for match in TR_WRITE_LITERAL.finditer(cleaned):
+            value = parse_rust_str(match.group(1))
+            fail(value in vi, f'Missing tr_write! resource in {rel}: {value}')
+            fail(value in format_keys, f'tr_write! without placeholder in {rel} (use i18n::tr instead): {value}')
+
     output = '// Generated by tools/generate_languages.py. Edit languages/*.json instead.\n'
     output += 'pub static ENGLISH: &[(&str, &str)] = &[\n' + '\n'.join(rows) + '\n];\n\n'
     output += '#[macro_export]\nmacro_rules! tr_write {\n' + '\n'.join(formats)
     output += '\n    ($out:expr, $format:literal $(, $args:expr)* $(,)?) => { core::write!($out, $format $(, $args)*) };\n}\n'
+
     if check:
-        assert GENERATED.read_text(encoding='utf-8') == output, 'Regenerate language_data.rs'
+        fail(GENERATED.exists() and GENERATED.read_text(encoding='utf-8') == output, 'Regenerate language_data.rs')
     else:
         with GENERATED.open('w', encoding='utf-8', newline='\n') as f:
             f.write(output)
+
     if export:
         export = Path(export)
         export.parent.mkdir(parents=True, exist_ok=True)
         with zipfile.ZipFile(export, 'w', zipfile.ZIP_DEFLATED) as archive:
             for name in ('vi.json', 'en.json', 'README.txt'):
-                archive.write(PACKS / name, name)
-    print(f'Validated {len(vi)} messages, {len(formats)} format templates' + (f'; exported {export}' if export else ''))
+                path = PACKS / name
+                fail(path.exists(), f'Missing export file: {path}')
+                archive.write(path, name)
+
+    print(
+        f'Validated {len(vi)} messages, {len(formats)} format templates'
+        + (f'; exported {export}' if export else '')
+    )
 
 
 if __name__ == '__main__':

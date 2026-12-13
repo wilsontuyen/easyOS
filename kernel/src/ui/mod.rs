@@ -10,6 +10,9 @@
 //! - `fixed_str`: chuỗi UTF-8 cố định (không heap).
 //! - `widgets`: Button, ListView, TextInput, Checkbox, ToggleSwitch, Dropdown.
 //! - `dialogs`: InputDialog, Toast, ProgressDialog.
+//! - `window_frame`: khung cửa sổ chuẩn dùng chung (thanh tiêu đề + nút
+//!   Đóng/Thu nhỏ/Phóng to + vùng kéo thả).
+//! - `menu`: menu bật lên (popup / context menu) dùng chung.
 //! - `app`: App trait + AppContext.
 
 #![allow(dead_code)]
@@ -19,6 +22,8 @@ pub mod fixed_str;
 pub mod input;
 pub mod widgets;
 pub mod dialogs;
+pub mod window_frame;
+pub mod menu;
 pub mod app;
 
 pub use fixed_str::FixedStr;
@@ -27,6 +32,14 @@ pub use geom::{Point, Rect};
 pub use widgets::{Button, ButtonEvent, ButtonKind, ButtonState, ListView, ListViewEvent, NavDir, TextInput, TextInputEvent, Checkbox, ToggleSwitch, ToggleEvent, Dropdown, DropdownEvent, draw_panel, draw_status_pill, draw_readonly_field};
 pub use dialogs::{InputDialog, InputDialogResult, Toast, ProgressDialog};
 pub use app::{App, AppContext};
+pub use window_frame::{
+    TITLE_BAR_H, WindowChromeButton, WindowChromeFlags, WindowFrame, WindowFrameEvent,
+    WindowFrameLayout, WindowFrameState,
+};
+pub use menu::{
+    MenuBar, MenuBarEntry, MenuBarEvent, MenuBarResult, MenuBarState, MenuItem, MENU_BAR_H,
+    PopupMenu, PopupMenuEvent, PopupMenuResult, PopupMenuState,
+};
 
 /// Kết quả chuẩn hóa của mọi widget khi xử lý một sự kiện đầu vào.
 /// - `redraw`: caller cần vẽ lại màn hình/cửa sổ sau sự kiện này.

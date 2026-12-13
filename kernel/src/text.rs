@@ -93,3 +93,57 @@ pub fn cell_end(text: &str, count: usize) -> usize {
     }
     text.len() - iter.remaining.len()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cells_count_ignores_utf8_bytes() {
+        // "Sao chép": 8 ký tự (cells), nhưng 9 byte vì 'é' là 2 byte UTF-8.
+        assert_eq!(cells("Sao chép").count(), 8);
+        assert_eq!("Sao chép".len(), 9);
+    }
+
+    #[test]
+    fn cell_end_all_cells_returns_full_len() {
+        // cell_end với count >= số cells phải trả về độ dài toàn bộ chuỗi (byte),
+        // không cắt bớt ký tự cuối.
+        let text = "Sao chép";
+        assert_eq!(cell_end(text, 8), text.len());
+        assert_eq!(cell_end(text, 100), text.len());
+    }
+
+    #[test]
+    fn cell_end_clips_to_requested_cells() {
+        let text = "Sao chép";
+        // 7 cells → cắt trước ký tự cuối ('p'), byte offset < text.len(),
+        // và phải dừng ranh giới ký tự (không cắt giữa byte UTF-8 của 'é').
+        let end7 = cell_end(text, 7);
+        assert!(end7 < text.len());
+        assert!(text.is_char_boundary(end7));
+        // 8 cells → toàn bộ.
+        assert_eq!(cell_end(text, 8), text.len());
+    }
+
+    #[test]
+    fn cell_end_ascii_still_works() {
+        assert_eq!(cell_end("Copy", 2), "Co".len());
+        assert_eq!(cell_end("Copy", 100), "Copy".len());
+    }
+
+    #[test]
+    fn button_avail_fits_vietnamese_label() {
+        // Mô phỏng logic Button::render: với nút rộng 78 px và nhãn "Sao chép"
+        // (8 cells × FONT_WIDTH), khi vừa khung thì avail phải bằng tw (không
+        // trừ thêm 4px) để draw_text_clipped không cắt ký tự cuối.
+        let font_w = FONT_WIDTH;
+        let label = "Sao chép";
+        let tw = cells(label).count() * font_w;
+        let rect_w: usize = 78;
+        let pad = if tw + 10 <= rect_w { (rect_w - tw) / 2 } else { 6 };
+        let avail = if tw + 10 <= rect_w { tw } else { rect_w - 2 * pad - 4 };
+        let cells_fit = avail / font_w;
+        assert_eq!(cells_fit, cells(label).count(), "avail phải vẽ đủ toàn bộ nhãn tiếng Việt");
+    }
+}
