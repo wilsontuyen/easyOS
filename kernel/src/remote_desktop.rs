@@ -13,13 +13,17 @@ use crate::canvas::GuiCanvas;
 use crate::clipboard;
 use crate::i18n;
 use crate::network;
-use crate::ps2::InputEvent;
+use crate::ps2::{InputEvent, KeyEvent};
+use crate::text;
 use crate::theme;
 use crate::timer;
 use crate::ui::{
-    Button, ButtonKind, ButtonState, Rect, SurfaceTone, TITLE_BAR_H, WindowChromeButton,
-    WindowChromeFlags, WindowFrame, WindowFrameEvent, WindowFrameLayout, WindowFrameState,
-    draw_readonly_field, draw_status_pill,
+    Button, ButtonKind, ButtonState, Rect, SurfaceTone, TITLE_BAR_H, WindowChromeFlags,
+    WindowFrame, WindowFrameEvent, WindowFrameLayout, WindowFrameState, draw_readonly_field,
+    draw_status_pill,
+};
+use crate::ui::menu::{
+    MenuBar, MenuBarEntry, MenuBarEvent, MenuBarState, MenuItem, MENU_BAR_H, PopupMenuState,
 };
 use spin::Mutex;
 
@@ -108,18 +112,83 @@ static REMOTE_UI: Mutex<RemoteDesktopUi> = Mutex::new(RemoteDesktopUi {
 /// `None` nếu không kéo.
 static REMOTE_DRAG: Mutex<Option<(usize, usize)>> = Mutex::new(None);
 
+/// Trạng thái menu bar (dùng chung bởi `render_panel` và `handle_event`).
+static REMOTE_MENU: Mutex<MenuBarState> = Mutex::new(MenuBarState {
+    hovered: None,
+    open_menu: None,
+    popup: PopupMenuState {
+        open: false,
+        anchor_x: 0,
+        anchor_y: 0,
+        hovered: None,
+    },
+});
+
+/// Trạng thái dialog nổi (Copy, không giữ lock khi vẽ UI).
+/// `kind`: 1 = cài đặt máy chủ, 2 = giới thiệu.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct DlgState {
+    open: bool,
+    kind: u32,
+    /// Văn bản nhập (máy chủ signaling, ASCII).
+    buf: [u8; 128],
+    buf_len: usize,
+    /// Con trỏ trong buf (byte offset, ASCII only).
+    cursor: usize,
+    /// 0 = OK / Đồng ý, 1 = Hủy.
+    selected: usize,
+    confirmed: bool,
+    cancelled: bool,
+}
+
+static REMOTE_DLG: Mutex<DlgState> = Mutex::new(DlgState {
+    open: false,
+    kind: 0,
+    buf: [0; 128],
+    buf_len: 0,
+    cursor: 0,
+    selected: 0,
+    confirmed: false,
+    cancelled: false,
+});
+
+/// ID mục menu.
+const MENU_ID_SERVER_SETTINGS: u32 = 100;
+const MENU_ID_ABOUT: u32 = 200;
+
+/// Các mục trong popup "Tùy chọn".
+const TUY_CHON_ITEMS: [MenuItem; 1] = [MenuItem::action(MENU_ID_SERVER_SETTINGS, "Cài đặt máy chủ")];
+
+/// Các mục trong popup "Giúp".
+const GIUP_ITEMS: [MenuItem; 1] = [MenuItem::action(MENU_ID_ABOUT, "Giới thiệu")];
+
+/// Các mục trên menu bar.
+const MENU_ENTRIES: [MenuBarEntry; 2] = [
+    MenuBarEntry {
+        label: "Tùy chọn",
+        items: &TUY_CHON_ITEMS,
+    },
+    MenuBarEntry {
+        label: "Giúp",
+        items: &GIUP_ITEMS,
+    },
+];
+
 /// Kích thước cửa sổ hỗ trợ từ xa: vừa khít nội dung + `TITLE_BAR_H`, padding
 /// đối xứng `CONTENT_PAD` trên/trái/phải/dưới, không dư khoảng trống lớn ở đáy.
 const WIN_W: usize = 360;
 const BTN_W: usize = 92;
+/// Ch rộng cột nhãn (IP LAN:, Server:) để cả hai hàng giá trị nằm ngang nhau.
+const LABEL_W: usize = 70;
 /// Lề padding đối xứng (trái / phải / trên / dưới) trong vùng nội dung cửa sổ.
 const CONTENT_PAD: usize = 16;
 // Tổng chiều cao các hàng + khoảng cách trong nội dung (không kể padding trên/dưới):
 // 18(label ID) + 30(hàng ID) + 8 + 18(label MK) + 30(hàng MK) + 8 + 1(đường phân cách)
-// + 16(label IP) + 20(gía trị IP) + 16(label Server) + 6 + 28(thanh trạng thái) = 199.
-const CONTENT_ROWS_H: usize = 199;
-/// Chiều cao cửa sổ = thanh tiêu đề + 2 viền + padding trên/dưới + các hàng nội dung.
-const WIN_H: usize = TITLE_BAR_H + 2 + 2 * CONTENT_PAD + CONTENT_ROWS_H; // 34 + 2 + 32 + 199 = 267
+// + 20(hàng IP: nhãn+giá trị ngang hàng) + 20(hàng Server: nhãn+giá trị ngang hàng)
+// + 6(khoảng cách) + 28(status đáy) = 187.
+const CONTENT_ROWS_H: usize = 187;
+/// Chiều cao cửa sổ = thanh tiêu đề + 2 viền + padding trên/dưới + các hàng nội dung + menu bar.
+const WIN_H: usize = TITLE_BAR_H + 2 + 2 * CONTENT_PAD + CONTENT_ROWS_H + MENU_BAR_H; // 34 + 2 + 32 + 187 + 24 = 279
 
 /// Xorshift64* PRNG đơn giản, không phụ thuộc crate ngoài.
 struct XorShift64 {
@@ -321,6 +390,10 @@ pub fn show() {
 /// Ẩn cửa sổ khỏi màn hình và Taskbar; phiên signaling vẫn chạy nền (đóng
 /// hoàn toàn gọi `disconnect()` từ bên ngoài khi cần).
 pub fn hide() {
+    // Đóng menu bar và dialog khi ẩn cửa sổ, tránh popup/dialog còn dính trên màn hình.
+    REMOTE_MENU.lock().close();
+    REMOTE_DLG.lock().open = false;
+
     // Reset trạng thái nút điều khiển và hủy kéo khi ẩn cửa sổ,
     // tránh nút bị kẹt Hover / Pressed và con trỏ vẫn dính kéo.
     *REMOTE_DRAG.lock() = None;
@@ -395,11 +468,24 @@ fn split_copy_row(row: Rect) -> (Rect, Rect) {
     (field_area, btn)
 }
 
+/// Vùng nội dung bên dưới menu bar (đã trừ padding). Dùng chung bởi
+/// `render_panel` (vẽ các trường) và `copy_button_rects` (hit-test nút).
+/// Trả về vùng menu bar (tràn ngang ngay dưới thanh tiêu đề, KHÔNG inset).
+fn menu_bar_rect(layout: &WindowFrameLayout) -> Rect {
+    let (bar, _) = layout.content.split_top(MENU_BAR_H);
+    bar
+}
+
+/// Trả về vùng nội dung nằm bên dưới menu bar, đã inset đối xứng.
+fn content_below_menu(layout: &WindowFrameLayout) -> Rect {
+    let (_, body) = layout.content.split_top(MENU_BAR_H); // bỏ qua menu bar
+    body.inset(CONTENT_PAD)
+}
+
 /// Tính toán vị trí hai nút "Sao chép" trong vùng nội dung (deterministic, dùng
 /// chung bởi `render_panel` và `handle_event`).
-fn copy_button_rects(content: Rect) -> (Rect, Rect) {
-    let pad = 16;
-    let mut c = content.inset(pad);
+fn copy_button_rects(layout: &WindowFrameLayout) -> (Rect, Rect) {
+    let mut c = content_below_menu(layout);
     let (_, rest) = c.split_top(18);
     c = rest; // nhãn ID
     let (id_row, rest) = c.split_top(30);
@@ -409,10 +495,266 @@ fn copy_button_rects(content: Rect) -> (Rect, Rect) {
     c = rest; // khoảng trống giữa hai hàng
     let (_, rest) = c.split_top(18);
     c = rest; // nhãn mật khẩu (phải khớp 100% với render_panel)
-    let (pw_row, rest) = c.split_top(30);
-    c = rest; // hàng mật khẩu
+    let (pw_row, _rest) = c.split_top(30);
     let (_, pw_btn) = split_copy_row(pw_row);
     (id_btn, pw_btn)
+}
+
+/// Khung dialog nổi (canh giữa màn hình).
+fn dlg_layout(screen_w: usize, screen_h: usize) -> Rect {
+    let w = 520usize.min(screen_w.saturating_sub(32));
+    let h = 220usize.min(screen_h.saturating_sub(32));
+    Rect::new(
+        screen_w.saturating_sub(w) / 2,
+        screen_h.saturating_sub(h) / 2,
+        w,
+        h,
+    )
+}
+
+/// Tính toán vị trí nút OK / Hủy của dialog. Trả (ok_rect, cancel_rect_opt)
+/// dùng chung cho `dlg_buttons()` (vẽ) và `dlg_handle_event()` (hit-test).
+/// `show_cancel = false` chỉ có nút OK sát phải (dùng cho dialog Giới thiệu).
+fn dlg_button_rects(rect: Rect, show_cancel: bool) -> (Rect, Option<Rect>) {
+    let btn_w = 96usize;
+    let btn_h = 32usize;
+    let gap = 10usize;
+    let total_w = if show_cancel { btn_w * 2 + gap } else { btn_w };
+    let start_x = rect.x + rect.w.saturating_sub(24).saturating_sub(total_w);
+    let btn_y = rect.y + rect.h.saturating_sub(24).saturating_sub(btn_h);
+    let ok_rect = Rect::new(start_x, btn_y, btn_w, btn_h);
+    let cancel_rect = if show_cancel {
+        Some(Rect::new(start_x + btn_w + gap, btn_y, btn_w, btn_h))
+    } else {
+        None
+    };
+    (ok_rect, cancel_rect)
+}
+
+/// Vẽ nút OK / Hủy của dialog. Trả (ok_rect, cancel_rect_opt) dùng cho hit-test.
+/// `show_cancel` = false chỉ vẽ nút OK (dùng cho dialog Giới thiệu).
+fn dlg_buttons(
+    canvas: &mut GuiCanvas,
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+    selected: usize,
+    show_cancel: bool,
+) -> (Rect, Option<Rect>) {
+    let rect = Rect::new(x, y, w, h);
+    let (ok_rect, cancel_rect) = dlg_button_rects(rect, show_cancel);
+    let buttons: &[(Rect, &str, bool)] = if show_cancel {
+        &[
+            (ok_rect, i18n::tr("OK"), selected == 0),
+            (cancel_rect.unwrap(), i18n::tr("Hủy"), selected == 1),
+        ]
+    } else {
+        &[(ok_rect, i18n::tr("OK"), selected == 0)]
+    };
+    for (rect, label, focused) in buttons.iter() {
+        let bg = if *focused { theme::BTN_PRIMARY } else { theme::BTN_SECONDARY };
+        let fg = if *focused { theme::WHITE } else { theme::DLG_TEXT };
+        canvas.fill_round_rect(rect.x, rect.y, rect.w, rect.h, theme::RADIUS_CONTROL, bg);
+        canvas.stroke_round_rect(rect.x, rect.y, rect.w, rect.h, theme::RADIUS_CONTROL, theme::NEUTRAL_600);
+        let tw = GuiCanvas::text_width(label);
+        canvas.draw_text(
+            rect.x + (rect.w.saturating_sub(tw)) / 2,
+            rect.y + (rect.h.saturating_sub(text::FONT_HEIGHT)) / 2,
+            label,
+            fg,
+            bg,
+        );
+    }
+    (ok_rect, cancel_rect)
+}
+
+/// Xử lý sự kiện cho dialog nổi. Trả `(consumed, redraw)`: consumed = sự kiện
+/// đã bị chặn (không lọt xuống cửa sổ nền), redraw = cần vẽ lại giao diện.
+/// Khi dialog mở, `MouseMove` trả `(true, false)` để chặn chuột nhưng không
+/// gây vẽ lại thừa mỗi pixel.
+fn dlg_handle_event(event: InputEvent, screen_w: usize, screen_h: usize) -> (bool, bool) {
+    let mut dlg = REMOTE_DLG.lock();
+    if !dlg.open {
+        return (false, false);
+    }
+    let mut redraw = false;
+
+    match event {
+        InputEvent::Key(KeyEvent::Esc) => {
+            dlg.cancelled = true;
+            dlg.open = false;
+            redraw = true;
+        }
+        InputEvent::Key(KeyEvent::Enter) => {
+            if dlg.selected == 0 {
+                dlg.confirmed = true;
+            }
+            dlg.open = false;
+            redraw = true;
+        }
+        InputEvent::Key(KeyEvent::Char('\t')) => {
+            if dlg.kind != 2 {
+                dlg.selected = 1 - dlg.selected;
+            }
+            redraw = true;
+        }
+        InputEvent::Key(KeyEvent::Left) => {
+            if dlg.cursor > 0 {
+                dlg.cursor -= 1;
+            }
+            redraw = true;
+        }
+        InputEvent::Key(KeyEvent::Right) => {
+            if dlg.cursor < dlg.buf_len {
+                dlg.cursor += 1;
+            }
+            redraw = true;
+        }
+        InputEvent::Key(KeyEvent::Backspace) => {
+            if dlg.cursor > 0 && dlg.buf_len > 0 {
+                let cursor = dlg.cursor;
+                let cut = cursor - 1;
+                let n = dlg.buf_len - cursor;
+                for i in 0..n {
+                    let src = dlg.buf[cursor + i];
+                    dlg.buf[cut + i] = src;
+                }
+                dlg.buf_len -= 1;
+                dlg.cursor = cut;
+            }
+            redraw = true;
+        }
+        InputEvent::Key(KeyEvent::Delete) => {
+            if dlg.cursor < dlg.buf_len {
+                let n = dlg.buf_len - dlg.cursor - 1;
+                for i in 0..n {
+                    let cursor = dlg.cursor;
+                    let src = dlg.buf[cursor + 1 + i];
+                    dlg.buf[cursor + i] = src;
+                }
+                dlg.buf_len -= 1;
+            }
+            redraw = true;
+        }
+        InputEvent::Key(KeyEvent::Char(c)) => {
+            if dlg.kind == 1 && c.is_ascii() && !c.is_control() && dlg.buf_len < 128 {
+                let b = c as u8;
+                if b >= 0x20 && b <= 0x7E {
+                    let buf_len = dlg.buf_len;
+                    let cursor = dlg.cursor;
+                    for i in (cursor..buf_len).rev() {
+                        dlg.buf[i + 1] = dlg.buf[i];
+                    }
+                    dlg.buf[cursor] = b;
+                    dlg.buf_len = buf_len + 1;
+                    dlg.cursor = cursor + 1;
+                }
+            }
+            redraw = true;
+        }
+        InputEvent::MouseLeftClick(mx, my) => {
+            let dlg_rect = dlg_layout(screen_w, screen_h);
+            if !dlg_rect.contains(mx, my) {
+                dlg.cancelled = true;
+                dlg.open = false;
+                redraw = true;
+                return (true, redraw);
+            }
+            let (_ok_rect, cancel_rect) = dlg_button_rects(dlg_rect, dlg.kind == 1);
+            if let Some(cancel_r) = cancel_rect {
+                if cancel_r.contains(mx, my) {
+                    dlg.cancelled = true;
+                    dlg.open = false;
+                    redraw = true;
+                    return (true, redraw);
+                }
+            }
+            // OK button is always the first/only button; check its rect.
+            let ok_rect = dlg_button_rects(dlg_rect, dlg.kind == 1).0;
+            if ok_rect.contains(mx, my) {
+                dlg.confirmed = true;
+                dlg.open = false;
+                redraw = true;
+            }
+            return (true, redraw);
+        }
+        InputEvent::MouseMove(_, _) => {
+            // Modal: consume chuột khi dialog mở, nhưng không cần vẽ lại.
+            return (true, false);
+        }
+        _ => {
+            // Dialog modal: consume mọi sự kiện không nhận diện để chặn cửa sổ phía sau.
+            redraw = true;
+        }
+    }
+
+    // `dlg` là `MutexGuard`, việc thay đổi qua `dlg` đã ghi lại vào static.
+    // Không cần gán lại.
+    (true, redraw)
+}
+
+/// Vẽ dialog nổi lên giữa màn hình. Caller chụp snapshot `DlgState` trước khi gọi
+/// để không giữ spin::Mutex trong suốt vẽ UI.
+fn dlg_render(canvas: &mut GuiCanvas, dlg: DlgState, screen_w: usize, screen_h: usize) {
+    if !dlg.open {
+        return;
+    }
+    let rect = dlg_layout(screen_w, screen_h);
+    let (x, y, w, h) = (rect.x, rect.y, rect.w, rect.h);
+
+    canvas.fill_rect(x, y, w, h, theme::DLG_SURFACE);
+    canvas.draw_border(x, y, w, h, theme::DLG_BORDER);
+    canvas.fill_rect(x, y, w, 46, theme::DLG_FOOTER);
+
+    if dlg.kind == 1 {
+        // ---------- Cài đặt máy chủ ----------
+        canvas.draw_text_clipped(x + 24, y + 12, i18n::tr("Cài đặt máy chủ"), theme::DLG_TEXT, theme::DLG_FOOTER, w.saturating_sub(48));
+        canvas.draw_text_clipped(
+            x + 24,
+            y + 72,
+            i18n::tr("Nhập máy chủ signaling (cách nhau bằng dấu phẩy):"),
+            theme::DLG_MUTED,
+            theme::DLG_SURFACE,
+            w.saturating_sub(48),
+        );
+        // Ô nhập văn bản.
+        let box_y = y + 108;
+        let box_h = 30;
+        let box_w = w.saturating_sub(48);
+        canvas.fill_rect(x + 24, box_y, box_w, box_h, theme::NEUTRAL_100);
+        canvas.draw_border(x + 24, box_y, box_w, box_h, theme::CONTROL_STROKE);
+        let text = core::str::from_utf8(&dlg.buf[..dlg.buf_len]).unwrap_or("");
+        canvas.draw_text_clipped(x + 32, box_y + 7, text, theme::NEUTRAL_900, theme::NEUTRAL_100, box_w.saturating_sub(16));
+        // Con trỏ nháy (ASCII-only).
+        let cursor_x = x + 32 + GuiCanvas::text_width(&text[..dlg.cursor.min(text.len())]);
+        if cursor_x < x + 24 + box_w - 4 {
+            canvas.fill_rect(cursor_x, box_y + 6, 1, 18, theme::ACCENT);
+        }
+        // Nút OK / Hủy.
+        dlg_buttons(canvas, x, y, w, h, dlg.selected, true);
+    } else {
+        // ---------- Giới thiệu ----------
+        canvas.draw_text_clipped(x + 24, y + 12, i18n::tr("Giới thiệu"), theme::DLG_TEXT, theme::DLG_FOOTER, w.saturating_sub(48));
+        canvas.draw_text_clipped(
+            x + 24,
+            y + 72,
+            i18n::tr("Easy Remote Desktop — Hỗ trợ từ xa"),
+            theme::DLG_TEXT,
+            theme::DLG_SURFACE,
+            w.saturating_sub(48),
+        );
+        canvas.draw_text_clipped(
+            x + 24,
+            y + 100,
+            i18n::tr("Liên hệ: Mr. Tuyền - 0941 261 771"),
+            theme::DLG_MUTED,
+            theme::DLG_SURFACE,
+            w.saturating_sub(48),
+        );
+        // Nút OK duy nhất (dùng selected=0).
+        dlg_buttons(canvas, x, y, w, h, 0, false);
+    }
 }
 
 /// Sao chép giá trị của nút `button_id` (1 = ID, 2 = mật khẩu) vào clipboard
@@ -437,7 +779,7 @@ fn handle_copy(button_id: u32) {
 /// Xử lý nhấn hai nút "Sao chép" trong vùng nội dung. Trả `true` nếu một nút
 /// được kích hoạt.
 fn handle_copy_click(event: InputEvent, layout: &WindowFrameLayout) -> bool {
-    let (id_btn, pw_btn) = copy_button_rects(layout.content);
+    let (id_btn, pw_btn) = copy_button_rects(layout);
     let mut handled = false;
     let mut btn = Button::new(1, "", ButtonKind::Secondary);
     btn.set_state(*COPY_ID_STATE.lock());
@@ -461,7 +803,7 @@ fn handle_copy_click(event: InputEvent, layout: &WindowFrameLayout) -> bool {
 /// Cập nhật trạng thái hover của hai nút "Sao chép" theo sự kiện chuột;
 /// trả `true` nếu trạng thái nút thay đổi (cần vẽ lại).
 fn update_copy_button_hover(event: InputEvent, layout: &WindowFrameLayout) -> bool {
-    let (id_btn, pw_btn) = copy_button_rects(layout.content);
+    let (id_btn, pw_btn) = copy_button_rects(layout);
     let mut changed = false;
     let mut btn = Button::new(1, "", ButtonKind::Secondary);
     btn.set_state(*COPY_ID_STATE.lock());
@@ -478,7 +820,7 @@ fn update_copy_button_hover(event: InputEvent, layout: &WindowFrameLayout) -> bo
 
 /// Thả trạng thái nhấn của hai nút "Sao chép" sau sự kiện `MouseLeftUp`.
 fn release_copy_buttons(mx: usize, my: usize, layout: &WindowFrameLayout) -> bool {
-    let (id_btn, pw_btn) = copy_button_rects(layout.content);
+    let (id_btn, pw_btn) = copy_button_rects(layout);
     let mut changed = false;
     let mut btn = Button::new(1, "", ButtonKind::Secondary);
     btn.set_state(*COPY_ID_STATE.lock());
@@ -493,7 +835,54 @@ fn release_copy_buttons(mx: usize, my: usize, layout: &WindowFrameLayout) -> boo
     changed
 }
 
-/// Ghi trạng thái giao diện cửa sổ (khung, thu nhỏ, nút) về static.
+/// Xử lý sự kiện khi một mục menu bar được kích hoạt: mở dialog tương ứng.
+fn handle_menu_triggered(
+    id: u32,
+    frame: Rect,
+    minimized: bool,
+    chrome: WindowFrameState,
+    visible: bool,
+    placed: bool,
+) -> bool {
+    match id {
+        MENU_ID_SERVER_SETTINGS => {
+            // Mở dialog cài đặt máy chủ với giá trị hiện tại.
+            let (srv_buf, srv_len) = crate::remote_signaling::servers_raw();
+            let text = core::str::from_utf8(&srv_buf[..srv_len]).unwrap_or("");
+            let mut dlg = REMOTE_DLG.lock();
+            dlg.open = true;
+            dlg.kind = 1;
+            dlg.confirmed = false;
+            dlg.cancelled = false;
+            dlg.selected = 0;
+            let bytes = text.as_bytes();
+            let n = bytes.len().min(128);
+            dlg.buf[..n].copy_from_slice(&bytes[..n]);
+            dlg.buf_len = n;
+            dlg.cursor = n;
+            drop(dlg);
+            commit_ui(frame, minimized, chrome, visible, placed);
+            true
+        }
+        MENU_ID_ABOUT => {
+            let mut dlg = REMOTE_DLG.lock();
+            dlg.open = true;
+            dlg.kind = 2;
+            dlg.confirmed = false;
+            dlg.cancelled = false;
+            dlg.selected = 0;
+            dlg.buf_len = 0;
+            dlg.cursor = 0;
+            drop(dlg);
+            commit_ui(frame, minimized, chrome, visible, placed);
+            true
+        }
+        _ => {
+            commit_ui(frame, minimized, chrome, visible, placed);
+            false
+        }
+    }
+}
 fn commit_ui(frame: Rect, minimized: bool, chrome: WindowFrameState, visible: bool, placed: bool) {
     let mut ui = REMOTE_UI.lock();
     ui.frame = frame;
@@ -515,7 +904,7 @@ pub fn handle_event(event: InputEvent, screen_w: usize, screen_h: usize) -> bool
 
     // Chụp snapshot trạng thái cửa sổ; lock thả ngay để không giữ xuyên
     // gọi `WindowFrame` (pure) hay module khác.
-    let (mut frame, mut visible, mut minimized, mut chrome, mut placed) = {
+    let (mut frame, visible, mut minimized, mut chrome, mut placed) = {
         let ui = REMOTE_UI.lock();
         (
             ui.frame,
@@ -527,6 +916,25 @@ pub fn handle_event(event: InputEvent, screen_w: usize, screen_h: usize) -> bool
     };
     if !visible {
         return false;
+    }
+
+    // Nếu dialog đang mở, ưu tiên xử lý sự kiện cho dialog (chặn cả cửa sổ).
+    {
+        let (dlg_consumed, dlg_redraw) = dlg_handle_event(event, screen_w, screen_h);
+        if dlg_consumed {
+            // Áp dụng kết quả dialog sau khi thoát khóa (tránh nested lock).
+            let dlg = *REMOTE_DLG.lock();
+            if dlg.confirmed && dlg.kind == 1 {
+                // Áp dụng danh sách máy chủ mới vào signaling client.
+                let text = core::str::from_utf8(&dlg.buf[..dlg.buf_len]).unwrap_or("");
+                crate::remote_signaling::set_servers(text);
+            }
+            if dlg_redraw {
+                // Dialog không vẽ lại cửa sổ cha; chỉ cần trả true để caller
+                // biết đã xử lý sự kiện.
+            }
+            return true;
+        }
     }
 
     // Lần đầu hiển thị: canh giữa màn hình.
@@ -546,14 +954,13 @@ pub fn handle_event(event: InputEvent, screen_w: usize, screen_h: usize) -> bool
         InputEvent::MouseMove(mx, my) => {
             // Đang kéo cửa sổ: dịch theo con trỏ, clamp trong màn hình.
             {
-                let mut drag = REMOTE_DRAG.lock();
+                let drag = REMOTE_DRAG.lock();
                 if let Some((ox, oy)) = drag.as_ref() {
                     let offset = (*ox, *oy); // copy ra, rồi thả lock REMOTE_DRAG
                     drop(drag);
                     let mut ui = REMOTE_UI.lock();
                     ui.frame.x = mx.saturating_sub(offset.0).min(screen_w.saturating_sub(frame.w));
                     ui.frame.y = my.saturating_sub(offset.1).min(screen_h.saturating_sub(frame.h));
-                    frame = ui.frame;
                     drop(ui);
                     return true;
                 }
@@ -562,6 +969,31 @@ pub fn handle_event(event: InputEvent, screen_w: usize, screen_h: usize) -> bool
             if !minimized {
                 let mut changed = false;
                 let layout = WindowFrame::layout(frame, flags);
+                // Menu bar nằm ngay dưới thanh tiêu đề.
+                let menu_bar_rect = menu_bar_rect(&layout);
+
+                let mut menu_state = *REMOTE_MENU.lock();
+                let res = MenuBar::on_event(
+                    event,
+                    menu_bar_rect,
+                    &MENU_ENTRIES,
+                    &mut menu_state,
+                    screen_w,
+                    screen_h,
+                );
+                *REMOTE_MENU.lock() = menu_state;
+                match res.event {
+                    MenuBarEvent::Triggered(id) => {
+                        commit_ui(frame, minimized, chrome, visible, placed);
+                        return handle_menu_triggered(id, frame, minimized, chrome, visible, placed);
+                    }
+                    _ => {}
+                }
+                if res.consumed || res.redraw {
+                    commit_ui(frame, minimized, chrome, visible, placed);
+                    return true;
+                }
+
                 // Dùng WindowFrame::on_event để cập nhật hover nút điều khiển
                 // thanh tiêu đề (không tự viết lại hit-test).
                 let (_chrome_event, chrome_redraw) =
@@ -580,6 +1012,31 @@ pub fn handle_event(event: InputEvent, screen_w: usize, screen_h: usize) -> bool
         InputEvent::MouseLeftClick(mx, my) => {
             if !minimized {
                 let layout = WindowFrame::layout(frame, flags);
+                // Menu bar nằm ngay dưới thanh tiêu đề.
+                let menu_bar_rect = menu_bar_rect(&layout);
+
+                let mut menu_state = *REMOTE_MENU.lock();
+                let res = MenuBar::on_event(
+                    event,
+                    menu_bar_rect,
+                    &MENU_ENTRIES,
+                    &mut menu_state,
+                    screen_w,
+                    screen_h,
+                );
+                *REMOTE_MENU.lock() = menu_state;
+                match res.event {
+                    MenuBarEvent::Triggered(id) => {
+                        commit_ui(frame, minimized, chrome, visible, placed);
+                        return handle_menu_triggered(id, frame, minimized, chrome, visible, placed);
+                    }
+                    _ => {}
+                }
+                if res.consumed || res.redraw {
+                    commit_ui(frame, minimized, chrome, visible, placed);
+                    return true;
+                }
+
                 // Ưu tiên thanh tiêu đề: nút điều khiển / vùng kéo.
                 let (chrome_event, _redraw) =
                     WindowFrame::on_event(event, frame, flags, &mut chrome);
@@ -641,8 +1098,49 @@ pub fn handle_event(event: InputEvent, screen_w: usize, screen_h: usize) -> bool
             }
             false
         }
+        InputEvent::Key(_key) => {
+            // Nếu dialog đang mở, dlg_handle_event đã xử lý ở trên và cửa sổ
+            // đã bị return true. Vậy Key đến đây có nghĩa dialog đã đóng
+            // hoặc chưa mở — chỉ xử lý menu bar.
+            if !minimized {
+                let layout = WindowFrame::layout(frame, flags);
+                let menu_bar_rect = menu_bar_rect(&layout);
+
+                let mut menu_state = *REMOTE_MENU.lock();
+                let res = MenuBar::on_event(
+                    event,
+                    menu_bar_rect,
+                    &MENU_ENTRIES,
+                    &mut menu_state,
+                    screen_w,
+                    screen_h,
+                );
+                *REMOTE_MENU.lock() = menu_state;
+                match res.event {
+                    MenuBarEvent::Triggered(id) => {
+                        commit_ui(frame, minimized, chrome, visible, placed);
+                        return handle_menu_triggered(id, frame, minimized, chrome, visible, placed);
+                    }
+                    _ => {}
+                }
+                if res.consumed || res.redraw {
+                    commit_ui(frame, minimized, chrome, visible, placed);
+                    return true;
+                }
+            }
+            false
+            }
         _ => false,
+        }
     }
+
+/// Vẽ một hàng `[label][giá trị]` song song: nhãn bên trái rộng `LABEL_W`,
+/// giá trị bên phải chiếm phần còn lại. Cả hai hàng dùng cùng `LABEL_W` nên
+/// các giá trị nằm ngang hàng nhau (căn thẳng cột).
+fn draw_label_value_row(canvas: &mut GuiCanvas, row: Rect, label: &str, value: &str) {
+    let (label_rect, value_rect) = row.split_left(LABEL_W);
+    canvas.draw_text_blend(label_rect.x, label_rect.y, label, theme::DLG_MUTED);
+    canvas.draw_text_clipped(value_rect.x, value_rect.y, value, theme::DLG_TEXT, theme::DLG_SURFACE, value_rect.w);
 }
 
 /// Vẽ cửa sổ điều khiển từ xa bằng `crate::ui` dùng chung. `frame` phải là
@@ -667,8 +1165,16 @@ pub fn render_panel(
         true, // cửa sổ overlay luôn vẽ ở trạng thái "active" (trên cùng)
     );
 
-    let pad = CONTENT_PAD;
-    let mut c = layout.content.inset(pad);
+    // ---------- Menu bar (dưới thanh tiêu đề) ----------
+    // Dùng cùng hệ tọa độ như content_below_menu để hit-test khớp vẽ.
+    let menu_bar_rect = menu_bar_rect(&layout);
+    {
+        let menu_state = *REMOTE_MENU.lock();
+        MenuBar::render_bar(canvas, menu_bar_rect, &MENU_ENTRIES, &menu_state, SurfaceTone::Dark);
+    }
+
+    // Các trường nội dung nằm bên dưới menu bar.
+    let mut c = content_below_menu(&layout);
 
     // ---------- ID của bạn ----------
     let (id_label, rest) = c.split_top(18);
@@ -713,32 +1219,22 @@ pub fn render_panel(
     canvas.fill_rect(div.x, div.y, div.w, 1, theme::DLG_DIVIDER);
 
     // ---------- IP LAN ----------
-    let (ip_label, rest) = c.split_top(16);
-    c = rest;
-    canvas.draw_text_blend(ip_label.x, ip_label.y, i18n::tr("IP LAN:"), theme::DLG_MUTED);
-
-    // FIX: lấy đủ 20px cho giá trị IP và giữ phần dư `c` (code cũ bỏ phần dư
-    // làm lệch toàn bộ các hàng dưới).
-    let (ip_value, rest) = c.split_top(20);
+    let (ip_row, rest) = c.split_top(20);
     c = rest;
     if session.ip_valid {
         let (ip_buf, ip_len) = format_ip(&session.ip);
         let ip_str = core::str::from_utf8(&ip_buf[..ip_len]).unwrap_or("0.0.0.0");
-        canvas.draw_text_blend(ip_value.x, ip_value.y, ip_str, theme::DLG_TEXT);
+        draw_label_value_row(canvas, ip_row, i18n::tr("IP LAN:"), ip_str);
     } else {
-        canvas.draw_text_blend(ip_value.x, ip_value.y, i18n::tr("Chưa có mạng"), theme::DLG_TEXT);
+        draw_label_value_row(canvas, ip_row, i18n::tr("IP LAN:"), i18n::tr("Chưa có mạng"));
     }
 
     // ---------- Server signaling ----------
-    let (srv_label, rest) = c.split_top(16);
+    let (srv_row, rest) = c.split_top(20);
     c = rest;
-    canvas.draw_text_blend(srv_label.x, srv_label.y, i18n::tr("Server:"), theme::DLG_MUTED);
-    let (srv_addr, rest) = c.split_top(16);
-    c = rest;
-    let (ip, port) = crate::remote_signaling::server_addr();
-    let (srv_buf, srv_len) = crate::remote_signaling::format_server_addr(ip, port);
-    let srv_str = core::str::from_utf8(&srv_buf[..srv_len]).unwrap_or("?");
-    canvas.draw_text_blend(srv_addr.x, srv_addr.y, srv_str, theme::DLG_TEXT);
+    let (srv_buf, srv_len) = crate::remote_signaling::servers_raw();
+    let srv_str = core::str::from_utf8(&srv_buf[..srv_len]).unwrap_or("homed.auavn.com");
+    draw_label_value_row(canvas, srv_row, i18n::tr("Server:"), srv_str);
 
     // Khoảng cách 6px trước thanh trạng thái.
     let (_, rest) = c.split_top(6);
@@ -769,33 +1265,48 @@ pub fn render_panel(
         )
     } else {
         match sig_state {
-            crate::remote_signaling::SignalingState::Disconnected => (
-                i18n::tr("Chưa kết nối signaling"),
-                theme::DLG_FOOTER,
-                theme::DLG_BORDER,
-                theme::DLG_MUTED,
-            ),
             crate::remote_signaling::SignalingState::Connecting => (
-                i18n::tr("Đang kết nối signaling..."),
+                crate::remote_signaling::status_detail_label(),
                 theme::ICON_WARN_BG,
                 theme::DLG_BORDER,
                 theme::ICON_WARN_FG,
             ),
-            crate::remote_signaling::SignalingState::Connected => (
-                i18n::tr("Đã kết nối signaling"),
+            crate::remote_signaling::SignalingState::Connected
+            | crate::remote_signaling::SignalingState::Registered => (
+                crate::remote_signaling::status_detail_label(),
                 theme::SUCCESS_PALE,
                 theme::SUCCESS,
                 theme::SUCCESS,
             ),
-            crate::remote_signaling::SignalingState::Registered => (
-                i18n::tr("Đã đăng ký ID phiên"),
-                theme::SUCCESS_PALE,
-                theme::SUCCESS,
-                theme::SUCCESS,
+            _ => (
+                crate::remote_signaling::status_detail_label(),
+                theme::DLG_FOOTER,
+                theme::DLG_BORDER,
+                theme::DLG_MUTED,
             ),
         }
     };
     draw_status_pill(canvas, status, sig_text, sig_bg, sig_border, sig_fg);
+
+    // ---------- Popup menu (nổi lên trên toàn bộ nội dung cửa sổ) ----------
+    {
+        let menu_state = *REMOTE_MENU.lock();
+        if menu_state.is_open() {
+            MenuBar::render_popup(
+                canvas,
+                menu_bar_rect,
+                &MENU_ENTRIES,
+                &menu_state,
+                SurfaceTone::Dark,
+                canvas.info.width,
+                canvas.info.height,
+            );
+        }
+    }
+
+    // ---------- Dialog nội (nếu có) ----------
+    let dlg = *REMOTE_DLG.lock();
+    dlg_render(canvas, dlg, canvas.info.width, canvas.info.height);
 
     layout
 }

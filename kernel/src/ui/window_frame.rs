@@ -148,7 +148,6 @@ impl WindowFrame {
         };
         let btn_minimize = if flags.minimizable {
             let x = next_x.saturating_sub(CAPTION_BTN);
-            next_x = x.saturating_sub(CAPTION_BTN_GAP);
             Some(Rect::new(x, btn_y, CAPTION_BTN, CAPTION_BTN))
         } else {
             None
@@ -398,7 +397,7 @@ impl WindowFrame {
         rect: Option<Rect>,
         kind: WindowChromeButton,
         state: &WindowFrameState,
-        title_bg: theme::Rgb,
+        _title_bg: theme::Rgb,
         title_fg: theme::Rgb,
     ) {
         let Some(rect) = rect else {

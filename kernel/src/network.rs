@@ -39,21 +39,47 @@ static SMB: Mutex<crate::smb::SmbClient> = Mutex::new(crate::smb::SmbClient::new
 /// Hook nhận frame TCP đến địa chỉ của chúng ta, dùng bởi module signaling
 /// (Giai đoạn 3). Đăng ký qua `register_tcp_hook`. Hook phải không chặn và
 /// không gọi lại `network::poll` (tránh khóa lại STATE).
+///
+/// Tham số: `src_mac`, `src_ip`, `dst_ip`, `src_port`, `dst_port`,
+/// `tcp_seq`, `tcp_ack`, `tcp_flags`, `payload`.
 static TCP_HOOK: Mutex<
-    Option<fn([u8; 6], [u8; 4], [u8; 4], u16, u16, &[u8])>,
+    Option<fn([u8; 6], [u8; 4], [u8; 4], u16, u16, u32, u32, u8, &[u8])>,
 > = Mutex::new(None);
 
 /// Đăng ký callback nhận frame TCP. Chỉ một hook cùng lúc.
-/// Tham số: `src_mac`, `src_ip`, `dst_ip`, `src_port`, `dst_port`, `payload`.
+/// Tham số: `src_mac`, `src_ip`, `dst_ip`, `src_port`, `dst_port`,
+/// `tcp_seq`, `tcp_ack`, `tcp_flags`, `payload`.
 pub fn register_tcp_hook(
-    f: fn([u8; 6], [u8; 4], [u8; 4], u16, u16, &[u8]),
+    f: fn([u8; 6], [u8; 4], [u8; 4], u16, u16, u32, u32, u8, &[u8]),
 ) {
     *TCP_HOOK.lock() = Some(f);
+}
+
+/// Hook nhận frame UDP đến cổng của chúng ta (dùng bởi DNS client).
+/// Tham số: `src_mac`, `src_ip`, `dst_ip`, `src_port`, `dst_port`, `payload`.
+static UDP_HOOK: Mutex<
+    Option<fn([u8; 6], [u8; 4], [u8; 4], u16, u16, &[u8])>,
+> = Mutex::new(None);
+
+/// Đăng ký callback nhận frame UDP.
+pub fn register_udp_hook(f: fn([u8; 6], [u8; 4], [u8; 4], u16, u16, &[u8])) {
+    *UDP_HOOK.lock() = Some(f);
 }
 
 /// Gửi một khung Ethernet TCP thô đã xây dựng (dùng bởi `remote_signaling`).
 /// Chỉ được gọi NGOÀI `network::poll` (không giữ lock STATE).
 pub fn tcp_send(frame: &[u8]) -> bool {
+    let mut state = STATE.lock();
+    let Some(backend) = state.card.as_mut() else {
+        return false;
+    };
+    let dev = backend.as_dev_mut();
+    dev.transmit(frame).is_ok()
+}
+
+/// Gửi một khung Ethernet UDP thô đã xây dựng (dùng bởi DNS client).
+/// Chỉ được gọi NGOÀI `network::poll` (không giữ lock STATE).
+pub fn udp_send(frame: &[u8]) -> bool {
     let mut state = STATE.lock();
     let Some(backend) = state.card.as_mut() else {
         return false;
@@ -213,6 +239,10 @@ struct State {
     discovery_id: u32,
     mask: [u8; 4],
     router: [u8; 4],
+    dns_ip: [u8; 4],
+    /// Bảng ARP tối giản: (IP, MAC, tick lần cập nhật gần nhất).
+    arp_table: [([u8; 4], [u8; 6], u64); 32],
+    arp_count: usize,
     scan_cursor: u16,
     scan_poll_div: u8,
     last_second: Option<u32>,
@@ -238,6 +268,9 @@ static STATE: Mutex<State> = Mutex::new(State {
     discovery_id: 0,
     mask: [0; 4],
     router: [0; 4],
+    dns_ip: [0; 4],
+    arp_table: [([0; 4], [0; 6], 0); 32],
+    arp_count: 0,
     scan_cursor: 0,
     scan_poll_div: 0,
     last_second: None,
@@ -608,6 +641,316 @@ pub fn status_detail() -> Option<([u8; 6], Option<([u8; 4], [u8; 4])>, usize, bo
     Some((dev.mac_address(), ip_mask, state.peer_count, scanning))
 }
 
+/// Trả về subnet mask hiện tại (từ DHCP hoặc fallback).
+pub fn subnet_mask() -> Option<[u8; 4]> {
+    let state = STATE.lock();
+    let Some(dev) = state.card.as_ref().map(|b| b.as_dev()) else {
+        return None;
+    };
+    if state.bound.is_some() {
+        Some(state.mask)
+    } else if dev.is_link_up() {
+        Some(STATIC_FALLBACK_MASK)
+    } else {
+        None
+    }
+}
+
+/// Trả về default gateway (từ DHCP option 3 hoặc fallback).
+pub fn gateway_ip() -> Option<[u8; 4]> {
+    let state = STATE.lock();
+    let Some(dev) = state.card.as_ref().map(|b| b.as_dev()) else {
+        return None;
+    };
+    if state.bound.is_some() && state.router != [0; 4] {
+        Some(state.router)
+    } else if dev.is_link_up() {
+        Some(STATIC_FALLBACK_GW)
+    } else {
+        None
+    }
+}
+
+/// Trả về DNS server (từ DHCP option 6, fallback 8.8.8.8 / 1.1.1.1).
+pub fn dns_ip() -> Option<[u8; 4]> {
+    let state = STATE.lock();
+    let Some(dev) = state.card.as_ref().map(|b| b.as_dev()) else {
+        return None;
+    };
+    if state.bound.is_some() && state.dns_ip != [0; 4] {
+        Some(state.dns_ip)
+    } else if dev.is_link_up() {
+        Some([8, 8, 8, 8])
+    } else {
+        None
+    }
+}
+
+/// Tra bảng ARP: trả về MAC đã biết cho `ip`, hoặc `None` nếu chưa có.
+pub fn arp_lookup(ip: [u8; 4]) -> Option<[u8; 6]> {
+    let state = STATE.lock();
+    for i in 0..state.arp_count {
+        if state.arp_table[i].0 == ip {
+            return Some(state.arp_table[i].1);
+        }
+    }
+    None
+}
+
+/// Chèn / cập nhật một mục vào bảng ARP (thuần: KHÔNG khóa `STATE.lock()`).
+/// Trả về `true` nếu bảng thay đổi (mục mới hoặc MAC đổi) — caller dùng để log.
+fn arp_table_insert(
+    table: &mut [([u8; 4], [u8; 6], u64)],
+    count: &mut usize,
+    ip: [u8; 4],
+    mac: [u8; 6],
+    tick: u64,
+) -> bool {
+    if ip == [0; 4] || mac == [0; 6] {
+        return false;
+    }
+    // Cập nhật nếu IP đã có.
+    for i in 0..*count {
+        if table[i].0 == ip {
+            if table[i].1 != mac {
+                table[i] = (ip, mac, tick);
+                return true; // đổi MAC -> cần log
+            }
+            table[i].2 = tick; // cùng MAC: refresh tick, không cần log
+            return false;
+        }
+    }
+    // Chèn mới nếu còn chỗ.
+    if *count < table.len() {
+        table[*count] = (ip, mac, tick);
+        *count += 1;
+        return true;
+    }
+    // Đã đầy 32 mục: ghi đè mục cũ nhất (tick nhỏ nhất).
+    let mut oldest = 0usize;
+    for i in 1..*count {
+        if table[i].2 < table[oldest].2 {
+            oldest = i;
+        }
+    }
+    table[oldest] = (ip, mac, tick);
+    true
+}
+
+/// Tra MAC next-hop cho `dst_ip`:
+/// - Cùng subnet: tra ARP bảng theo `dst_ip`.
+/// - Khác subnet: tra ARP bảng theo `gateway_ip`.
+/// Trả về `None` nếu chưa biết MAC (caller cần gửi ARP Request trước).
+pub fn resolve_next_hop(
+    dst_ip: [u8; 4],
+    our_ip: [u8; 4],
+    mask: [u8; 4],
+    gateway: [u8; 4],
+) -> Option<[u8; 6]> {
+    let dst = u32::from_be_bytes(dst_ip);
+    let me = u32::from_be_bytes(our_ip);
+    let m = u32::from_be_bytes(mask);
+    let target = if dst & m == me & m {
+        dst_ip // Cùng LAN -> tra ARP theo dst_ip
+    } else {
+        gateway // Khác LAN -> tra ARP theo gateway
+    };
+    if target == [0; 4] {
+        return None; // Chưa có next-hop hợp lệ
+    }
+    arp_lookup(target)
+}
+
+/// Gửi ARP Request broadcast cho `target_ip` (khóa `STATE.lock()` một lần duy nhất;
+/// không cấp phát bộ đệm TX thêm trên stack).
+pub fn arp_send_request(target_ip: [u8; 4]) -> bool {
+    let mut state = STATE.lock();
+    // Lấy MAC của card (không giữ `dev` xuyên suốt, tránh vay chồng `state.card` với các trường khác).
+    let src_mac = {
+        let Some(backend) = state.card.as_ref() else {
+            return false;
+        };
+        backend.as_dev().mac_address()
+    };
+    let src_ip = state.bound.unwrap_or(STATIC_FALLBACK_IP);
+    // Xây dựng khung ARP vào `state.tx` — không cấp phát mảng FRAME_SIZE bổ sung trên stack.
+    let n = crate::discovery::arp_request(&mut state.tx, src_mac, src_ip, target_ip);
+    let len = n.max(60); // Ethernet frame tối thiểu 60 byte
+    // Sao chép khung vào mảng stack nhỏ (tối đa 60 byte) để `dev.transmit` không
+    // cần vay đồng thời `state.card` (qua `dev`) và `state.tx`.
+    let mut buf = [0u8; 60];
+    buf[..len].copy_from_slice(&state.tx[..len]);
+    let result = {
+        let Some(backend) = state.card.as_mut() else {
+            return false;
+        };
+        let dev = backend.as_dev_mut();
+        dev.transmit(&buf[..len]).is_ok()
+    };
+    result
+}
+
+// ============================================================================
+// DNS client tối giản (chỉ query bản ghi A qua UDP port 53)
+// ============================================================================
+
+const DNS_PORT: u16 = 53;
+
+/// Mã hóa một DNS Standard Query cho `hostname` vào `out`.
+/// Trả về độ dài gói DNS (không tính Ethernet/IP/UDP header).
+/// Ví dụ: `"homed.auavn.com"` -> `\x05homed\x05auavn\x03com\x00` + type A + class IN.
+pub fn dns_encode_query(hostname: &str, tx_id: u16, out: &mut [u8]) -> usize {
+    if out.len() < 12 {
+        return 0;
+    }
+    let mut n = 0;
+    // Transaction ID
+    out[0..2].copy_from_slice(&tx_id.to_be_bytes());
+    n += 2;
+    // Flags: 0x0100 (standard query, recursion desired)
+    out[2..4].copy_from_slice(&0x0100u16.to_be_bytes());
+    n += 2;
+    // Questions = 1, Answer/Authority/Additional = 0
+    out[4..6].copy_from_slice(&1u16.to_be_bytes());
+    n += 2;
+    out[6..12].fill(0);
+    n += 6;
+    // Query name: labels separated by '.', each label = length byte + chars, ends with 0x00
+    for label in hostname.split('.') {
+        let bytes = label.as_bytes();
+        if bytes.len() > 63 {
+            return 0;
+        }
+        if n + 1 + bytes.len() > out.len() {
+            return 0;
+        }
+        out[n] = bytes.len() as u8;
+        n += 1;
+        out[n..n + bytes.len()].copy_from_slice(bytes);
+        n += bytes.len();
+    }
+    if n + 1 > out.len() {
+        return 0;
+    }
+    out[n] = 0;
+    n += 1;
+    // Query type = A (1)
+    if n + 2 > out.len() {
+        return 0;
+    }
+    out[n..n + 2].copy_from_slice(&1u16.to_be_bytes());
+    n += 2;
+    // Query class = IN (1)
+    if n + 2 > out.len() {
+        return 0;
+    }
+    out[n..n + 2].copy_from_slice(&1u16.to_be_bytes());
+    n += 2;
+    n
+}
+
+/// Xác định xem một byte có phải là con trỏ nén DNS (0xC0xx) không.
+fn is_dns_pointer(b: u8) -> bool {
+    b & 0xc0 == 0xc0
+}
+
+/// Bỏ qua một tên DNS (có hỗ trợ con trỏ nén) bắt đầu tại `i`, trả về chỉ số sau tên.
+fn dns_skip_name(response: &[u8], mut i: usize) -> Option<usize> {
+    for _ in 0..128 {
+        let b = *response.get(i)?;
+        i += 1;
+        if b == 0 {
+            return Some(i);
+        }
+        if is_dns_pointer(b) {
+            // Con trỏ nén: 2 byte (b|0x40) + next byte = offset.
+            response.get(i)?;
+            return Some(i + 1);
+        }
+        if b > 63 {
+            return None;
+        }
+        response.get(i..i + b as usize)?;
+        i += b as usize;
+    }
+    None
+}
+
+/// Trích xuất địa chỉ IPv4 đầu tiên từ bản ghi TYPE=A, CLASS=IN trong DNS Response.
+/// Trả về `None` nếu không có bản ghi A hợp lệ.
+pub fn dns_parse_a_record(response: &[u8]) -> Option<[u8; 4]> {
+    if response.len() < 12 {
+        return None;
+    }
+    let qdcount = u16::from_be_bytes([response[4], response[5]]) as usize;
+    let answer_count = u16::from_be_bytes([response[6], response[7]]) as usize;
+    if answer_count == 0 {
+        return None;
+    }
+
+    // Bỏ qua phần Question (tên + type + class của mỗi câu hỏi).
+    let mut i = 12;
+    for _ in 0..qdcount {
+        i = dns_skip_name(response, i)?;
+        i += 4; // type (2) + class (2)
+        if i > response.len() {
+            return None;
+        }
+    }
+
+    // Duyệt các Answer RR.
+    for _ in 0..answer_count {
+        i = dns_skip_name(response, i)?; // name (có thể là con trỏ)
+        if i + 10 > response.len() {
+            return None;
+        }
+        let rtype = u16::from_be_bytes([response[i], response[i + 1]]);
+        let _rclass = u16::from_be_bytes([response[i + 2], response[i + 3]]);
+        let _ttl = u32::from_be_bytes([response[i + 4], response[i + 5], response[i + 6], response[i + 7]]);
+        let rdlength = u16::from_be_bytes([response[i + 8], response[i + 9]]) as usize;
+        i += 10;
+        if rtype == 1 && _rclass == 1 && rdlength == 4 {
+            if let Some(bytes) = response.get(i..i + 4) {
+                return Some([bytes[0], bytes[1], bytes[2], bytes[3]]);
+            }
+        }
+        i += rdlength;
+        if i > response.len() {
+            return None;
+        }
+    }
+    None
+}
+
+/// Xây dựng khung Ethernet/IP/UDP chứa DNS query vào `out`.
+/// Trả về độ dài khung (dùng để gọi `network::udp_send`).
+pub fn dns_build_frame(
+    out: &mut [u8; crate::netwire::FRAME_SIZE],
+    src_mac: [u8; 6],
+    src_ip: [u8; 4],
+    dst_mac: [u8; 6],
+    dst_ip: [u8; 4],
+    src_port: u16,
+    dns_id: u16,
+    hostname: &str,
+) -> usize {
+    let mut dns_buf = [0u8; 512];
+    let dns_len = dns_encode_query(hostname, dns_id, &mut dns_buf);
+    if dns_len == 0 {
+        return 0;
+    }
+    crate::discovery::packet(
+        out,
+        src_mac,
+        src_ip,
+        dst_mac,
+        dst_ip,
+        src_port,
+        DNS_PORT,
+        &dns_buf[..dns_len],
+    )
+}
+
 pub fn refresh_discovery() {
     let mut state = STATE.lock();
     state.discovery_ticks = 30;
@@ -805,10 +1148,13 @@ fn poll_network(
     discovery_id: &mut u32,
     mask: &mut [u8; 4],
     router: &mut [u8; 4],
+    dns_ip: &mut [u8; 4],
     scan_cursor: &mut u16,
     scan_poll_div: &mut u8,
     peers: &mut [([u8; 32], [u8; 4]); MAX_PEERS],
     peer_count: &mut usize,
+    arp_table: &mut [([u8; 4], [u8; 6], u64); 32],
+    arp_count: &mut usize,
     arp_probe_sent: &mut bool,
     raw_rx_logged: &mut u8,
     last_link_up: &mut bool,
@@ -868,6 +1214,72 @@ fn poll_network(
         // Bước 4: IP hoạt động cho ARP / ICMP Ping / SMB2: ưu tiên IP DHCP, dự phòng tĩnh 10.0.2.15!
         let active_ip = (*bound).or_else(|| link_up.then_some(STATIC_FALLBACK_IP));
 
+        // --- Học ARP ngay đầu dòng (trước arp_neighbor, trước mọi `continue`) ---
+        let ethertype = u16::from_be_bytes([rx[12], rx[13]]);
+        let src_mac: [u8; 6] =
+            rx.get(6..12).and_then(|s| s.try_into().ok()).unwrap_or([0; 6]);
+
+        if ethertype == 0x0806 && n >= 42 {
+            // ARP qua IPv4: HTYPE=1, PTYPE=0x0800, HLEN=6, PLEN=4, OPER=1 (Request) || 2 (Reply).
+            if u16::from_be_bytes([rx[14], rx[15]]) == 1
+                && u16::from_be_bytes([rx[16], rx[17]]) == 0x0800
+                && rx.get(18).copied() == Some(6)
+                && rx.get(19).copied() == Some(4)
+            {
+                let oper = u16::from_be_bytes([rx[20], rx[21]]);
+                if oper == 1 || oper == 2 {
+                    let sender_mac: [u8; 6] =
+                        rx.get(22..28).and_then(|s| s.try_into().ok()).unwrap_or([0; 6]);
+                    let sender_ip: [u8; 4] =
+                        rx.get(28..32).and_then(|s| s.try_into().ok()).unwrap_or([0; 4]);
+                    if arp_table_insert(arp_table, arp_count, sender_ip, sender_mac, now_tick) {
+                        crate::serial_println!(
+                            "[ARP] Learned {}.{}.{}.{} -> {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+                            sender_ip[0],
+                            sender_ip[1],
+                            sender_ip[2],
+                            sender_ip[3],
+                            sender_mac[0],
+                            sender_mac[1],
+                            sender_mac[2],
+                            sender_mac[3],
+                            sender_mac[4],
+                            sender_mac[5]
+                        );
+                    }
+                }
+            }
+        } else if ethertype == 0x0800 && n >= 34 {
+            // Học thụ động MAC từ gói IPv4 (DHCP ACK và lưu lượng LAN bình thường).
+            let src_ip: [u8; 4] =
+                rx.get(26..30).and_then(|s| s.try_into().ok()).unwrap_or([0; 4]);
+            if src_ip != [0; 4] && src_mac != card_mac {
+                let same_router = src_ip == *router;
+                let same_lan = active_ip.is_some_and(|my_ip| {
+                    let m = if bound.is_some() { *mask } else { STATIC_FALLBACK_MASK };
+                    u32::from_be_bytes(src_ip) & u32::from_be_bytes(m)
+                        == u32::from_be_bytes(my_ip) & u32::from_be_bytes(m)
+                });
+                if same_router || same_lan {
+                    if arp_table_insert(arp_table, arp_count, src_ip, src_mac, now_tick) {
+                        crate::serial_println!(
+                            "[ARP] Learned {}.{}.{}.{} -> {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+                            src_ip[0],
+                            src_ip[1],
+                            src_ip[2],
+                            src_ip[3],
+                            src_mac[0],
+                            src_mac[1],
+                            src_mac[2],
+                            src_mac[3],
+                            src_mac[4],
+                            src_mac[5]
+                        );
+                    }
+                }
+            }
+        }
+
         if let Some(ip) = active_ip {
             // Giai đoạn 3: giao frame TCP đến chúng ta với signaling hook.
             // `ip` là [u8;4] địa chỉ của chúng ta; protocol byte của IP header
@@ -883,8 +1295,30 @@ fn poll_network(
                             ip,
                             parsed.src_port,
                             parsed.dst_port,
+                            parsed.seq,
+                            parsed.ack,
+                            parsed.flags,
                             parsed.payload,
                         );
+                    }
+                }
+            }
+
+            // Giai đoạn 3: giao frame UDP đến chúng ta với hook (DNS v.v.).
+            if u16::from_be_bytes([rx[12], rx[13]]) == 0x0800
+                && rx.get(23).copied() == Some(17)
+            {
+                if let Some((src_ip, src_port, dst_port, payload)) =
+                    crate::discovery::udp(&rx[..n])
+                {
+                    // Destination IP nằm tại rx[30..34] (sau Ethernet 14 + IP header).
+                    let dst_ip: [u8; 4] = rx.get(30..34).and_then(|s| s.try_into().ok()).unwrap_or([0; 4]);
+                    if dst_ip == ip {
+                        let src_mac: [u8; 6] =
+                            rx.get(6..12).and_then(|s| s.try_into().ok()).unwrap_or([0; 6]);
+                        if let Some(f) = *UDP_HOOK.lock() {
+                            f(src_mac, src_ip, dst_ip, src_port, dst_port, payload);
+                        }
                     }
                 }
             }
@@ -920,6 +1354,7 @@ fn poll_network(
                 *lease = reply.lease.min(86400);
                 *mask = reply.mask;
                 *router = reply.router;
+                *dns_ip = reply.dns;
                 *scan_cursor = 0;
                 *discovery_ticks = 30;
                 changed = true;
@@ -1104,11 +1539,14 @@ pub fn poll(now: Option<crate::rtc::DateTime>) -> bool {
         discovery_id,
         mask,
         router,
+        dns_ip,
         scan_cursor,
         scan_poll_div,
         last_second,
         peers,
         peer_count,
+        arp_table,
+        arp_count,
         arp_probe_sent,
         raw_rx_logged,
         last_link_up,
@@ -1165,10 +1603,13 @@ pub fn poll(now: Option<crate::rtc::DateTime>) -> bool {
         discovery_id,
         mask,
         router,
+        dns_ip,
         scan_cursor,
         scan_poll_div,
         peers,
         peer_count,
+        arp_table,
+        arp_count,
         arp_probe_sent,
         raw_rx_logged,
         last_link_up,

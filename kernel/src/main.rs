@@ -67,6 +67,7 @@ mod installer_lang;
 mod installer_gui;
 mod remote_desktop;
 mod remote_signaling;
+mod remote_crypto;
 pub mod memory;
 pub mod gdt;
 pub mod interrupts;

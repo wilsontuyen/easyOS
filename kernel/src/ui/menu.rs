@@ -602,7 +602,7 @@ impl MenuBar {
     }
 
     /// Chỉ số mục trên bar nằm dưới con trỏ `(mx, my)`, hoặc `None`.
-    fn item_at(bar: Rect, entries: &[MenuBarEntry], mx: usize, my: usize) -> Option<usize> {
+    pub fn item_at(bar: Rect, entries: &[MenuBarEntry], mx: usize, my: usize) -> Option<usize> {
         if my < bar.y || my >= bar.y.saturating_add(bar.h) {
             return None;
         }

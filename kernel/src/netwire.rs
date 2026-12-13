@@ -74,6 +74,7 @@ pub struct Reply {
     pub lease: u32,
     pub mask: [u8; 4],
     pub router: [u8; 4],
+    pub dns: [u8; 4],
 }
 pub fn dhcp_reply(frame: &[u8], mac: [u8; 6], xid: u32) -> Option<Reply> {
     if frame.len() < 14 + 20 + 8 + 240
@@ -122,6 +123,7 @@ pub fn dhcp_reply(frame: &[u8], mac: [u8; 6], xid: u32) -> Option<Reply> {
         lease: 0,
         mask: [0; 4],
         router: [0; 4],
+        dns: [0; 4],
     };
     let mut i = 240;
     let mut ended = false;
@@ -145,6 +147,7 @@ pub fn dhcp_reply(frame: &[u8], mac: [u8; 6], xid: u32) -> Option<Reply> {
             (51, 4) => result.lease = u32::from_be_bytes(v.try_into().ok()?),
             (1, 4) => result.mask.copy_from_slice(v),
             (3, n) if n >= 4 => result.router.copy_from_slice(&v[..4]),
+            (6, n) if n >= 4 => result.dns.copy_from_slice(&v[..4]),
             _ => {}
         }
     }
