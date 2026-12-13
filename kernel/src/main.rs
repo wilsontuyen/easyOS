@@ -66,6 +66,7 @@ mod install_disk;
 mod installer_lang;
 mod installer_gui;
 mod remote_desktop;
+mod remote_signaling;
 pub mod memory;
 pub mod gdt;
 pub mod interrupts;
@@ -535,6 +536,15 @@ pub fn run_gui(boot_info: &'static mut BootInfo) -> ! {
     let mut canvas = GuiCanvas::new(vram, back_buf, info);
     // Đường khẩn (panic/exception) in trực tiếp lên framebuffer từ giờ.
     display::arm_emergency_screen(vram_ptr, info);
+
+    // Cung cấp thông tin màn hình cho module truyền màn hình remote desktop.
+    remote_signaling::set_screen_info(
+        canvas.info.width,
+        canvas.info.height,
+        canvas.info.stride,
+        canvas.info.bytes_per_pixel,
+    );
+
     let fs = vfs();
 
     if let Some((saved_w, saved_h)) = display::load_saved_mode() {
@@ -601,6 +611,11 @@ pub fn run_gui(boot_info: &'static mut BootInfo) -> ! {
                 &mut need_input_only_redraw,
                 &mut need_cursor_redraw,
             );
+            if remote_desktop::is_initialized()
+                && remote_desktop::handle_event(event, screen_w, screen_h)
+            {
+                need_window_redraw = true;
+            }
             if let Some((width, height)) = explorer.take_display_request() {
                 canvas.restore_cursor_bg();
                 let result = display::set_mode(&mut canvas, width, height);
@@ -640,6 +655,11 @@ pub fn run_gui(boot_info: &'static mut BootInfo) -> ! {
                     &mut need_input_only_redraw,
                     &mut need_cursor_redraw,
                 );
+                if remote_desktop::is_initialized()
+                    && remote_desktop::handle_event(event, screen_w, screen_h)
+                {
+                    need_window_redraw = true;
+                }
                 if let Some((width, height)) = explorer.take_display_request() {
                     canvas.restore_cursor_bg();
                     let result = display::set_mode(&mut canvas, width, height);
@@ -661,7 +681,18 @@ pub fn run_gui(boot_info: &'static mut BootInfo) -> ! {
         let clock_changed = explorer.poll_clock();
         let net_changed = network::poll(clock_changed.then(|| explorer.clock()));
         let tray_changed = explorer.poll_net_tray();
-        if explorer.poll_background(ps2.mouse_x, ps2.mouse_y, fs) || net_changed {
+        let sig_changed = remote_signaling::poll();
+        // Đrain sự kiện điều khiển ngược từ kỹ sư (MOV/LCL/LUP/KDN/KUP).
+        while let Some(ev) = remote_signaling::poll_input() {
+            explorer.handle_event(
+                ev,
+                fs,
+                &mut need_window_redraw,
+                &mut need_input_only_redraw,
+                &mut need_cursor_redraw,
+            );
+        }
+        if explorer.poll_background(ps2.mouse_x, ps2.mouse_y, fs) || net_changed || sig_changed {
             need_window_redraw = true;
         }
         if clock_changed {
@@ -703,16 +734,19 @@ pub fn run_gui(boot_info: &'static mut BootInfo) -> ! {
                 let (dx, dy, dw, dh) = explorer.render_scene(&mut canvas, fs);
                 let full_scene = (dx, dy, dw, dh) == (0, 0, screen_w, screen_h);
 
-                // Vẽ panel điều khiển từ xa (Easy Remote Desktop — Giai đoạn 2)
+                // Vẽ panel điều khiển từ xa (Easy Remote Desktop — Giai đoạn 2/3)
                 // Chỉ hiển thị sau khi kỹ sư chọn menu "Hỗ trợ từ xa" trong Installer.
                 if remote_desktop::is_initialized() {
                     let rd_session = remote_desktop::session();
+                    let sig_state = remote_signaling::state();
+                    let (rx, ry) = remote_desktop::panel_position(screen_w, screen_h);
                     remote_desktop::render_panel(
                         &mut canvas,
-                        screen_w.saturating_sub(340),
-                        120,
+                        rx,
+                        ry,
                         320,
                         &rd_session,
+                        sig_state,
                     );
                 }
                 let clock_rect = (need_clock_redraw && !full_scene)

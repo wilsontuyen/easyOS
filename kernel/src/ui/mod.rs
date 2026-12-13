@@ -24,7 +24,7 @@ pub mod app;
 pub use fixed_str::FixedStr;
 pub use ui_core::geom;
 pub use geom::{Point, Rect};
-pub use widgets::{Button, ButtonEvent, ButtonKind, ButtonState, ListView, ListViewEvent, NavDir, TextInput, TextInputEvent, Checkbox, ToggleSwitch, ToggleEvent, Dropdown, DropdownEvent};
+pub use widgets::{Button, ButtonEvent, ButtonKind, ButtonState, ListView, ListViewEvent, NavDir, TextInput, TextInputEvent, Checkbox, ToggleSwitch, ToggleEvent, Dropdown, DropdownEvent, draw_panel, draw_status_pill, draw_readonly_field};
 pub use dialogs::{InputDialog, InputDialogResult, Toast, ProgressDialog};
 pub use app::{App, AppContext};
 

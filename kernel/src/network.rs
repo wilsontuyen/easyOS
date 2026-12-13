@@ -36,6 +36,42 @@ static HAS_ADAPTER: AtomicBool = AtomicBool::new(false);
 static IS_BOUND: AtomicBool = AtomicBool::new(false);
 static SMB: Mutex<crate::smb::SmbClient> = Mutex::new(crate::smb::SmbClient::new());
 
+/// Hook nhận frame TCP đến địa chỉ của chúng ta, dùng bởi module signaling
+/// (Giai đoạn 3). Đăng ký qua `register_tcp_hook`. Hook phải không chặn và
+/// không gọi lại `network::poll` (tránh khóa lại STATE).
+static TCP_HOOK: Mutex<
+    Option<fn([u8; 6], [u8; 4], [u8; 4], u16, u16, &[u8])>,
+> = Mutex::new(None);
+
+/// Đăng ký callback nhận frame TCP. Chỉ một hook cùng lúc.
+/// Tham số: `src_mac`, `src_ip`, `dst_ip`, `src_port`, `dst_port`, `payload`.
+pub fn register_tcp_hook(
+    f: fn([u8; 6], [u8; 4], [u8; 4], u16, u16, &[u8]),
+) {
+    *TCP_HOOK.lock() = Some(f);
+}
+
+/// Gửi một khung Ethernet TCP thô đã xây dựng (dùng bởi `remote_signaling`).
+/// Chỉ được gọi NGOÀI `network::poll` (không giữ lock STATE).
+pub fn tcp_send(frame: &[u8]) -> bool {
+    let mut state = STATE.lock();
+    let Some(backend) = state.card.as_mut() else {
+        return false;
+    };
+    let dev = backend.as_dev_mut();
+    dev.transmit(frame).is_ok()
+}
+
+/// Trả về địa chỉ IP đang hoạt động (DHCP-bound hoặc fallback tĩnh) và MAC.
+pub fn active_ip() -> Option<[u8; 4]> {
+    let state = STATE.lock();
+    let dev = state.card.as_ref()?.as_dev();
+    if !dev.is_link_up() {
+        return None;
+    }
+    state.bound.or_else(|| Some(STATIC_FALLBACK_IP))
+}
+
 pub fn smb_request_shares(ip: [u8; 4]) {
     SMB.lock().request_shares(ip, crate::timer::ticks());
     bump_generation();
@@ -833,6 +869,26 @@ fn poll_network(
         let active_ip = (*bound).or_else(|| link_up.then_some(STATIC_FALLBACK_IP));
 
         if let Some(ip) = active_ip {
+            // Giai đoạn 3: giao frame TCP đến chúng ta với signaling hook.
+            // `ip` là [u8;4] địa chỉ của chúng ta; protocol byte của IP header
+            // nằm ở rx[23] (IP header bắt đầu tại rx[14], protocol là byte thứ 9).
+            if u16::from_be_bytes([rx[12], rx[13]]) == 0x0800
+                && rx.get(23).copied() == Some(6)
+            {
+                if let Some(parsed) = crate::smb::parse_tcp_frame(&rx[..n], ip) {
+                    if let Some(f) = *TCP_HOOK.lock() {
+                        f(
+                            parsed.src_mac,
+                            parsed.src_ip,
+                            ip,
+                            parsed.src_port,
+                            parsed.dst_port,
+                            parsed.payload,
+                        );
+                    }
+                }
+            }
+
             let mut smb = SMB.lock();
             if smb.is_busy() {
                 let (smb_tx, smb_changed) = smb.on_frame(&rx[..n], card_mac, ip, tx, now_tick);

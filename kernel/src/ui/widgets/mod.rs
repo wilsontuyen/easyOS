@@ -9,9 +9,11 @@ pub mod list_view;
 pub mod text_input;
 pub mod checkbox;
 pub mod dropdown;
+pub mod panel;
 
 pub use button::{Button, ButtonEvent, ButtonKind, ButtonState};
 pub use list_view::{ListView, ListViewEvent, NavDir};
 pub use text_input::{TextInput, TextInputEvent};
 pub use checkbox::{Checkbox, ToggleSwitch, ToggleEvent};
 pub use dropdown::{Dropdown, DropdownEvent};
+pub use panel::{draw_panel, draw_status_pill, draw_readonly_field};

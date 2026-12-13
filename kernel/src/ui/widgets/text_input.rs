@@ -9,6 +9,7 @@ use crate::theme;
 use crate::ui::fixed_str::FixedStr;
 use crate::ui::geom::Rect;
 use crate::ui::EventOutcome;
+use crate::ui::SurfaceTone;
 use crate::ui::input::{InputEvent, KeyEvent};
 
 /// Sự kiện từ TextInput.
@@ -28,6 +29,8 @@ pub struct TextInput<const N: usize = 64> {
     placeholder: &'static str,
     /// Có focus không.
     focused: bool,
+    /// Giai bề mặt: Dark dùng nền dialog tối, chữ DLG_TEXT; Light giữ neutrale.
+    tone: SurfaceTone,
 }
 
 impl<const N: usize> TextInput<N> {
@@ -37,12 +40,19 @@ impl<const N: usize> TextInput<N> {
             cursor: 0,
             placeholder: "",
             focused: false,
+            tone: SurfaceTone::Light,
         }
     }
 
     /// Đặt placeholder (hiện khi ô chưa nhập).
     pub const fn with_placeholder(mut self, placeholder: &'static str) -> Self {
         self.placeholder = placeholder;
+        self
+    }
+
+    /// Đặt giai bề mặt (Light / Dark) để phù hợp với cửa sổ hoặc hộp thoại chứa.
+    pub const fn with_tone(mut self, tone: SurfaceTone) -> Self {
+        self.tone = tone;
         self
     }
 
@@ -164,19 +174,36 @@ impl<const N: usize> TextInput<N> {
 
     /// Vẽ ô nhập. `rect` là toàn bộ vùng (viền + nền).
     pub fn render(&self, canvas: &mut GuiCanvas, rect: Rect) {
-        let bg = if self.focused {
-            theme::NEUTRAL_100
-        } else {
-            theme::NEUTRAL_200
-        };
-        let stroke = if self.focused {
-            theme::ACCENT
-        } else {
-            theme::CONTROL_STROKE
+        let (bg, stroke, fg) = match self.tone {
+            SurfaceTone::Dark => {
+                let bg = theme::DLG_FOOTER;
+                let stroke = if self.focused {
+                    theme::ACCENT
+                } else {
+                    theme::DLG_BORDER
+                };
+                let fg = theme::DLG_TEXT;
+                (bg, stroke, fg)
+            }
+            SurfaceTone::Light => {
+                let bg = if self.focused {
+                    theme::NEUTRAL_100
+                } else {
+                    theme::NEUTRAL_200
+                };
+                let stroke = if self.focused {
+                    theme::ACCENT
+                } else {
+                    theme::CONTROL_STROKE
+                };
+                let fg = theme::NEUTRAL_900;
+                (bg, stroke, fg)
+            }
         };
 
-        canvas.fill_rect(rect.x, rect.y, rect.w, rect.h, bg);
-        canvas.draw_border(rect.x, rect.y, rect.w, rect.h, stroke);
+        let r = theme::RADIUS_CONTROL;
+        canvas.fill_round_rect(rect.x, rect.y, rect.w, rect.h, r, bg);
+        canvas.stroke_round_rect(rect.x, rect.y, rect.w, rect.h, r, stroke);
 
         let text = self.buf.text();
         let display = if text.is_empty() && !self.focused {
@@ -187,7 +214,7 @@ impl<const N: usize> TextInput<N> {
         let fg = if text.is_empty() && !self.focused {
             theme::NEUTRAL_500
         } else {
-            theme::NEUTRAL_900
+            fg
         };
 
         let pad = 6;
