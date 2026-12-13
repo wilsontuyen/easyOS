@@ -14,6 +14,7 @@ use crate::clipboard;
 use crate::i18n;
 use crate::network;
 use crate::ps2::{InputEvent, KeyEvent};
+use crate::remote_session;
 use crate::text;
 use crate::theme;
 use crate::timer;
@@ -253,14 +254,15 @@ fn fnv1a_64(data: &[u8]) -> u64 {
     hash
 }
 
-/// Tạo ID 12 số từ phần cứng (MAC + CPU brand + tick).
-fn generate_hardware_id(mac: &[u8; 6], cpu_brand: Option<[u8; 48]>, tick: u64) -> [u8; 12] {
+/// Tạo ID 12 số từ phần cứng (MAC + CPU brand).
+/// Không đưa tick vào hash, nên ID ổn định trên cùng 1 máy giữa các lần reboot.
+fn generate_hardware_id(mac: &[u8; 6], cpu_brand: Option<[u8; 48]>) -> [u8; 12] {
     let mut data = [0u8; 64];
     data[..6].copy_from_slice(mac);
     if let Some(brand) = cpu_brand {
         data[6..54].copy_from_slice(&brand);
     }
-    data[54..62].copy_from_slice(&tick.to_le_bytes());
+    // data[54..62] để toàn 0 — không còn dùng tick vào hash ID.
     let hash = fnv1a_64(&data);
     let mut val = (hash % 900_000_000_000) + 100_000_000_000;
     let mut id = [b'0'; 12];
@@ -297,8 +299,8 @@ pub fn init() {
     };
 
     let brand = cpu_brand(); // Đã dùng để vào hash ID
-    let tick = timer::ticks();
-    let id = generate_hardware_id(&mac, brand, tick);
+    let tick = timer::ticks(); // Giữ lại cho PRNG seed và last_tick, không vào hash ID.
+    let id = generate_hardware_id(&mac, brand);
 
     // Trộn đủ 6 byte MAC vào seed PRNG (không chỉ 2 byte đầu).
     let mut rng = XorShift64::new(tick.wrapping_add(u64::from_le_bytes([
@@ -327,6 +329,9 @@ pub fn init() {
     // Khởi tạo client signaling (Giai đoạn 3) — idempotent, chạy lần đầu tiên.
     // Không được gọi khi đang giữ lock REMOTE_DESKTOP (tránh deadlock Ring 0).
     crate::remote_signaling::init();
+
+    // Khởi tạo module kênh TCP Relay (Giai đoạn 4A) — idempotent.
+    crate::remote_session::init();
 
     let session = REMOTE_DESKTOP.lock();
     crate::serial_println!(
@@ -1254,6 +1259,14 @@ pub fn render_panel(
             theme::SUCCESS_PALE,
             theme::SUCCESS,
             theme::SUCCESS,
+        )
+    } else if remote_session::is_authenticated() {
+        // Kỹ sư đã kết nối qua kênh relay (Giai đoạn 4).
+        (
+            i18n::tr("Đang có kỹ sư kết nối!"),
+            theme::BLUE_300,
+            theme::BLUE_500,
+            theme::WHITE,
         )
     } else if session.state == SessionState::Active {
         // Ưu tiên: kỹ sư đang điều khiển từ xa, bất kể trạng thái signaling.

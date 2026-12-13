@@ -37,22 +37,33 @@ static IS_BOUND: AtomicBool = AtomicBool::new(false);
 static SMB: Mutex<crate::smb::SmbClient> = Mutex::new(crate::smb::SmbClient::new());
 
 /// Hook nhận frame TCP đến địa chỉ của chúng ta, dùng bởi module signaling
-/// (Giai đoạn 3). Đăng ký qua `register_tcp_hook`. Hook phải không chặn và
-/// không gọi lại `network::poll` (tránh khóa lại STATE).
+/// (Giai đoạn 3) và module phiên relay (Giai đoạn 4). Đăng ký qua
+/// `register_tcp_hook`. Mỗi hook phải không chặn và không gọi lại
+/// `network::poll` (tránh khóa lại STATE).
 ///
+/// Giới hạn tối đa 4 hook cùng lúc (không alloc).
 /// Tham số: `src_mac`, `src_ip`, `dst_ip`, `src_port`, `dst_port`,
 /// `tcp_seq`, `tcp_ack`, `tcp_flags`, `payload`.
-static TCP_HOOK: Mutex<
-    Option<fn([u8; 6], [u8; 4], [u8; 4], u16, u16, u32, u32, u8, &[u8])>,
-> = Mutex::new(None);
+const MAX_TCP_HOOKS: usize = 4;
+static TCP_HOOKS: Mutex<[Option<
+    fn([u8; 6], [u8; 4], [u8; 4], u16, u16, u32, u32, u8, &[u8]),
+>; MAX_TCP_HOOKS]> = Mutex::new([None; MAX_TCP_HOOKS]);
 
-/// Đăng ký callback nhận frame TCP. Chỉ một hook cùng lúc.
+/// Đăng ký callback nhận frame TCP. Thêm vào slot trống đầu tiên.
+/// Trả về `true` nếu đăng ký thành công, `false` nếu đã đầy MAX_TCP_HOOKS.
 /// Tham số: `src_mac`, `src_ip`, `dst_ip`, `src_port`, `dst_port`,
 /// `tcp_seq`, `tcp_ack`, `tcp_flags`, `payload`.
 pub fn register_tcp_hook(
     f: fn([u8; 6], [u8; 4], [u8; 4], u16, u16, u32, u32, u8, &[u8]),
-) {
-    *TCP_HOOK.lock() = Some(f);
+) -> bool {
+    let mut hooks = TCP_HOOKS.lock();
+    for slot in hooks.iter_mut() {
+        if slot.is_none() {
+            *slot = Some(f);
+            return true;
+        }
+    }
+    false
 }
 
 /// Hook nhận frame UDP đến cổng của chúng ta (dùng bởi DNS client).
@@ -1316,19 +1327,23 @@ fn poll_network(
                 && rx.get(23).copied() == Some(6)
             {
                 if let Some(parsed) = crate::smb::parse_tcp_frame(&rx[..n], ip) {
-                    if let Some(f) = *TCP_HOOK.lock() {
-                        f(
-                            parsed.src_mac,
-                            parsed.src_ip,
-                            ip,
-                            parsed.src_port,
-                            parsed.dst_port,
-                            parsed.seq,
-                            parsed.ack,
-                            parsed.flags,
-                            parsed.payload,
-                        );
+                    let hooks = TCP_HOOKS.lock();
+                    for hook in hooks.iter() {
+                        if let Some(f) = hook {
+                            f(
+                                parsed.src_mac,
+                                parsed.src_ip,
+                                ip,
+                                parsed.src_port,
+                                parsed.dst_port,
+                                parsed.seq,
+                                parsed.ack,
+                                parsed.flags,
+                                parsed.payload,
+                            );
+                        }
                     }
+                    drop(hooks);
                 }
             }
 

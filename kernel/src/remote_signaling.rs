@@ -981,12 +981,36 @@ pub fn poll_input() -> Option<InputEvent> {
 // Xử lý frame đến (trong lock STATE từ poll)
 // ============================================================================
 
-#[derive(Default)]
 struct PendingFrames {
     ack: bool,
     syn: bool,
     reg: bool,
     ping: bool,
+    connect_accept: bool,
+    connect_accept_target: [u8; 64],
+    connect_accept_target_len: usize,
+    relay_start: bool,
+    relay_session_id: [u8; 64],
+    relay_session_id_len: usize,
+    relay_port: u16,
+}
+
+impl Default for PendingFrames {
+    fn default() -> Self {
+        PendingFrames {
+            ack: false,
+            syn: false,
+            reg: false,
+            ping: false,
+            connect_accept: false,
+            connect_accept_target: [0; 64],
+            connect_accept_target_len: 0,
+            relay_start: false,
+            relay_session_id: [0; 64],
+            relay_session_id_len: 0,
+            relay_port: 0,
+        }
+    }
 }
 
 /// Xử lý stream RX buffer: tách khung 4-byte framing, giải mã, xử lý JSON.
@@ -1064,6 +1088,27 @@ fn process_incoming(s: &mut SignalingClient, now: u64) -> PendingFrames {
                         from,
                         port
                     );
+                    if action == Some("incoming_request") {
+                        // Gửi connect_accept về cho Viewer.
+                        pending.connect_accept = true;
+                        let from_bytes = from.as_bytes();
+                        let n = from_bytes.len().min(64);
+                        pending.connect_accept_target[..n].copy_from_slice(&from_bytes[..n]);
+                        pending.connect_accept_target_len = n;
+                    } else if action == Some("relay_request") {
+                        // Bắt đầu kết nối relay session.
+                        let session_id = json_get_str(json, "session_id")
+                            .or_else(|| json_get_str(json, "relay_session_id"))
+                            .unwrap_or("");
+                        let relay_port = json_get_u16(json, "relay_port")
+                            .unwrap_or(s.server_port);
+                        pending.relay_start = true;
+                        let sid_bytes = session_id.as_bytes();
+                        let n = sid_bytes.len().min(64);
+                        pending.relay_session_id[..n].copy_from_slice(&sid_bytes[..n]);
+                        pending.relay_session_id_len = n;
+                        pending.relay_port = relay_port;
+                    }
                 }
                 _ => {}
             }
@@ -1214,6 +1259,13 @@ pub fn poll() -> bool {
     let mut dns_hostname_len = 0;
     let mut dns_tx_id: u16 = 0;
     let mut dns_retry_for_query: u8 = 0;
+    let mut connect_accept = false;
+    let mut connect_accept_target = [0u8; 64];
+    let mut connect_accept_target_len = 0;
+    let mut relay_start = false;
+    let mut relay_session_id = [0u8; 64];
+    let mut relay_session_id_len = 0;
+    let mut relay_port: u16 = 0;
 
     {
         let mut s = SIGNALING.lock();
@@ -1270,13 +1322,20 @@ pub fn poll() -> bool {
 
         if proceed {
             let rx_pending = process_incoming(&mut s, now);
-            if rx_pending.ack || rx_pending.syn || rx_pending.reg || rx_pending.ping {
+            if rx_pending.ack || rx_pending.syn || rx_pending.reg || rx_pending.ping || rx_pending.connect_accept || rx_pending.relay_start {
                 changed = true;
             }
             ack = rx_pending.ack || s.need_ack;
             if s.need_ack {
                 s.need_ack = false; // Tiêu thụ cờ
             }
+            connect_accept = rx_pending.connect_accept;
+            connect_accept_target = rx_pending.connect_accept_target;
+            connect_accept_target_len = rx_pending.connect_accept_target_len;
+            relay_start = rx_pending.relay_start;
+            relay_session_id = rx_pending.relay_session_id;
+            relay_session_id_len = rx_pending.relay_session_id_len;
+            relay_port = rx_pending.relay_port;
 
             changed |= handle_timeouts(&mut s, now);
 
@@ -1407,6 +1466,43 @@ pub fn poll() -> bool {
         if len > 0 {
             let _ = crate::network::tcp_send(&tx[..len]);
         }
+    }
+
+    // ---- Phase 2b: gửi connect_accept / start relay (ngoài lock SIGNALING) ----
+    if connect_accept {
+        let target_str = core::str::from_utf8(&connect_accept_target[..connect_accept_target_len]).unwrap_or("?");
+        // Xây dựng JSON connect_accept vào buffer tĩnh.
+        let mut json_buf = [0u8; 256];
+        let prefix = b"{\"action\":\"connect_accept\",\"target\":\"";
+        let mut n = 0;
+        json_buf[..prefix.len()].copy_from_slice(prefix);
+        n += prefix.len();
+        let target_bytes = target_str.as_bytes();
+        let copy_len = target_bytes.len().min(json_buf.len() - n - 10);
+        json_buf[n..n + copy_len].copy_from_slice(&target_bytes[..copy_len]);
+        n += copy_len;
+        let suffix = b"\",\"port\":12345,\"local_ip\":\"0.0.0.0\",\"local_port\":12345}";
+        json_buf[n..n + suffix.len()].copy_from_slice(suffix);
+        n += suffix.len();
+        let json_str = core::str::from_utf8(&json_buf[..n]).unwrap_or("");
+        let mut s = SIGNALING.lock();
+        let len = build_json_frame(&mut s, &mut tx, json_str);
+        drop(s);
+        if len > 0 {
+            remote_log!("[REMOTE] TX connect_accept -> {}", target_str);
+            let _ = crate::network::tcp_send(&tx[..len]);
+        }
+    }
+    if relay_start {
+        let sid_str = core::str::from_utf8(&relay_session_id[..relay_session_id_len]).unwrap_or("?");
+        // Lấy server IP và cổng relay từ trạng thái signaling hiện tại (khóa rồi thả).
+        let (srv_ip, srv_port) = {
+            let s = SIGNALING.lock();
+            (s.server_ip, relay_port)
+        }; // ← thả SIGNALING.lock() tại đây
+        // Gọi start_relay ngoài lock SIGNALING (sẽ lock SESSION).
+        crate::remote_session::start_relay(srv_ip, srv_port, sid_str);
+        remote_log!("[REMOTE] RX relay_request session={}", sid_str);
     }
 
     // ---- Phase 3: gửi DNS query (ngoài lock SIGNALING) ----

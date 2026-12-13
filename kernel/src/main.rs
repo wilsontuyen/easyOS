@@ -66,6 +66,7 @@ mod install_disk;
 mod installer_lang;
 mod installer_gui;
 mod remote_desktop;
+mod remote_session;
 mod remote_signaling;
 mod remote_crypto;
 pub mod memory;
@@ -716,6 +717,10 @@ pub fn run_gui(boot_info: &'static mut BootInfo) -> ! {
         let net_changed = network::poll(clock_changed.then(|| explorer.clock()));
         let tray_changed = explorer.poll_net_tray();
         let sig_changed = remote_signaling::poll();
+        let sess_changed = remote_session::poll(timer::ticks());
+        if explorer.poll_background(ps2.mouse_x, ps2.mouse_y, fs) || net_changed || sig_changed || sess_changed {
+            need_window_redraw = true;
+        }
         // Đrain sự kiện điều khiển ngược từ kỹ sư (MOV/LCL/LUP/KDN/KUP).
         while let Some(ev) = remote_signaling::poll_input() {
             explorer.handle_event(
