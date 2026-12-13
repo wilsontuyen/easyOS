@@ -104,6 +104,8 @@ pub static ENGLISH: &[(&str, &str)] = &[
     ("Hệ thống đang chạy từ ổ cứng. Hãy khởi động từ ISO để cài đặt.", "Running from disk. Boot from the ISO to install."),
     ("Hủy", "Cancel [Esc]"),
     ("Hủy bỏ [Esc]", "Cancel [Esc]"),
+    ("Hỗ trợ từ xa", "Remote support"),
+    ("Hỗ trợ từ xa [H]", "Remote support [H]"),
     ("ISO CÀI ĐẶT: SẴN SÀNG", "INSTALL ISO: READY"),
     ("Khác", "Other"),
     ("Không phát hiện ổ cứng IDE/SATA. Nhấn [S] để quét lại.", "No IDE/SATA disk detected. Press [S] to rescan."),

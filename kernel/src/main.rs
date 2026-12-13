@@ -65,6 +65,7 @@ mod ahci_identify;
 mod install_disk;
 mod installer_lang;
 mod installer_gui;
+mod remote_desktop;
 pub mod memory;
 pub mod gdt;
 pub mod interrupts;
@@ -701,6 +702,19 @@ pub fn run_gui(boot_info: &'static mut BootInfo) -> ! {
                 let old_cur = canvas.restore_cursor_bg();
                 let (dx, dy, dw, dh) = explorer.render_scene(&mut canvas, fs);
                 let full_scene = (dx, dy, dw, dh) == (0, 0, screen_w, screen_h);
+
+                // Vẽ panel điều khiển từ xa (Easy Remote Desktop — Giai đoạn 2)
+                // Chỉ hiển thị sau khi kỹ sư chọn menu "Hỗ trợ từ xa" trong Installer.
+                if remote_desktop::is_initialized() {
+                    let rd_session = remote_desktop::session();
+                    remote_desktop::render_panel(
+                        &mut canvas,
+                        screen_w.saturating_sub(340),
+                        120,
+                        320,
+                        &rd_session,
+                    );
+                }
                 let clock_rect = (need_clock_redraw && !full_scene)
                     .then(|| explorer.render_clock_only(&mut canvas));
                 let tray_rect = (need_net_tray_redraw && !full_scene)

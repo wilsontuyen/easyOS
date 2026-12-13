@@ -6,6 +6,7 @@ use spin::Mutex;
 use crate::ahci::DiskSource;
 use crate::block::BlockDevice;
 use crate::canvas::GuiCanvas;
+use crate::remote_desktop;
 use crate::install_disk::{
     Job, PartitionPlan, Phase, RowKind, UserPartition, WipeTarget, DEFAULT_BOOT_SECTORS,
     DISPLAY_LABEL_CAP, MAX_ROWS, MIN_FAT32_MIB, SECTORS_PER_MIB, wipe_mbr, wipe_whole_disk,
@@ -246,10 +247,12 @@ enum MenuAction {
     WipeQuick,
     WipeAll,
     Install,
+    /// Hỗ trợ từ xa (Easy Remote Desktop) — khởi tạo ID + mật khẩu phiên.
+    RemoteDesktop,
 }
 
 /// Bố cục menu: None = vạch kẻ ngăn cách các nhóm thao tác.
-const MENU_ACTIONS: [Option<MenuAction>; 12] = [
+const MENU_ACTIONS: [Option<MenuAction>; 14] = [
     Some(MenuAction::New),
     Some(MenuAction::Delete),
     Some(MenuAction::Format),
@@ -262,6 +265,8 @@ const MENU_ACTIONS: [Option<MenuAction>; 12] = [
     Some(MenuAction::WipeAll),
     None,
     Some(MenuAction::Install),
+    None,
+    Some(MenuAction::RemoteDesktop),
 ];
 
 const MENU_W: usize = 252;
@@ -288,6 +293,7 @@ fn menu_label(action: MenuAction) -> &'static str {
         MenuAction::WipeQuick => "Xóa nhanh [Q]",
         MenuAction::WipeAll => "Xóa toàn bộ ổ [X]",
         MenuAction::Install => "Cài đặt Easy OS [Enter]",
+        MenuAction::RemoteDesktop => "Hỗ trợ từ xa [H]",
     }
 }
 
@@ -1624,6 +1630,7 @@ impl DiskSetup {
                         || matches!(sel, Some(RowKind::Partition { index })
                             if self.plan.partitions[index].start >= u64::from(self.plan.boot_sectors)))
             }
+            MenuAction::RemoteDesktop => self.current_disk().is_some(),
         }
     }
 
@@ -1638,6 +1645,11 @@ impl DiskSetup {
             MenuAction::WipeQuick => self.confirm_wipe(WipeTarget::Quick),
             MenuAction::WipeAll => self.confirm_wipe(WipeTarget::WholeDisk),
             MenuAction::Install => self.begin_confirm_install(),
+            MenuAction::RemoteDesktop => {
+                remote_desktop::init();
+                remote_desktop::set_waiting();
+                self.status = "Hỗ trợ từ xa: ID và mật khẩu hiển thị ở góc trên phải màn hình.";
+            }
         }
     }
 

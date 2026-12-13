@@ -256,6 +256,7 @@ impl DesktopContextMenu {
             DesktopIcon::EasyNote => crate::i18n::tr("Ghi chú"),
             DesktopIcon::SystemLog => crate::i18n::tr("Nhật ký hệ thống"),
             DesktopIcon::InstallSetup => crate::i18n::tr("Cài đặt"),
+            DesktopIcon::RemoteSupport => crate::i18n::tr("Hỗ trợ từ xa"),
             DesktopIcon::None => crate::i18n::tr("Màn hình nền"),
         }
     }
@@ -386,6 +387,12 @@ impl DesktopContextMenu {
                     canvas.draw_text(px + 18, py + 76, crate::i18n::tr("Định dạng hỗ trợ: MBR / EBR + FAT32 (LBA28)"), sub, card);
                     canvas.draw_text(px + 18, py + 104, crate::i18n::tr("Tính năng: Tạo mới [N], Xóa [D], Định dạng [F]"), sub, card);
                     canvas.draw_text(px + 18, py + 132, crate::i18n::tr("Ghi chú: Tự động gỡ bỏ sau khi cài lên ổ đĩa"), sub, card);
+                }
+                DesktopIcon::RemoteSupport => {
+                    canvas.draw_text(px + 18, py + 48, crate::i18n::tr("Loại: Dịch vụ điều khiển từ xa"), ink, card);
+                    canvas.draw_text(px + 18, py + 76, crate::i18n::tr("Vị trí: Bảng điều khiển góc trên phải màn hình"), sub, card);
+                    canvas.draw_text(px + 18, py + 104, crate::i18n::tr("Bắt đầu: Biểu tượng Màn hình nền hoặc menu Installer [H]"), sub, card);
+                    canvas.draw_text(px + 18, py + 132, crate::i18n::tr("Xem thêm: ID phiên và mật khẩu kết nối"), sub, card);
                 }
                 DesktopIcon::None => {}
             }

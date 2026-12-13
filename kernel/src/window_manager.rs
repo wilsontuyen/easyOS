@@ -12,6 +12,7 @@ use crate::power::Action;
 use crate::ps2::{InputEvent, KeyEvent};
 use crate::system_log::SystemLog;
 use crate::installer_gui;
+use crate::remote_desktop;
 use crate::ui::app::AppContext;
 use crate::ui::dialogs::{InputDialog, InputDialogResult, Toast, ProgressDialog};
 use core::fmt::{self, Write};
@@ -413,16 +414,24 @@ impl WindowManager {
             DesktopIcon::EasyNote => self.open(Kind::Notepad, None, fs),
             DesktopIcon::SystemLog => self.open(Kind::Log, None, fs),
             DesktopIcon::InstallSetup => self.open(Kind::Setup, None, fs),
+            DesktopIcon::RemoteSupport => {
+                remote_desktop::init();
+                remote_desktop::set_waiting();
+                self.selected_icon = DesktopIcon::None;
+                self.repaint_all = true;
+            }
             DesktopIcon::None => {}
         }
     }
 
     /// Chuyển chọn icon Desktop bằng phím mũi tên (khi không có cửa sổ focus).
-    /// Lưới dọc 1 cột: Máy tính -> Cài đặt (nếu boot từ ISO), rồi vòng lại.
+    /// Lưới dọc 1 cột: Máy tính -> Cài đặt (nếu boot từ ISO) -> Hỗ trợ từ xa, rồi vòng lại.
     fn cycle_desktop_icon(&mut self) {
         self.selected_icon = match self.selected_icon {
-            DesktopIcon::None | DesktopIcon::InstallSetup => DesktopIcon::MySystem,
+            DesktopIcon::None => DesktopIcon::MySystem,
             DesktopIcon::MySystem if installer_gui::is_setup_available() => DesktopIcon::InstallSetup,
+            DesktopIcon::InstallSetup => DesktopIcon::RemoteSupport,
+            DesktopIcon::RemoteSupport => DesktopIcon::MySystem,
             _ => DesktopIcon::MySystem,
         };
         self.repaint_all = true;
@@ -869,7 +878,9 @@ impl WindowManager {
         if (20..=116).contains(&mx) {
             match my {
                 20..=104 => DesktopIcon::MySystem,
-                116..=200 | 302..=386 if installer_gui::is_setup_available() => DesktopIcon::InstallSetup,
+                y if installer_gui::is_setup_available() && (116..=200).contains(&y) => DesktopIcon::InstallSetup,
+                y if installer_gui::is_setup_available() && (212..=296).contains(&y) => DesktopIcon::RemoteSupport,
+                y if !installer_gui::is_setup_available() && (116..=200).contains(&y) => DesktopIcon::RemoteSupport,
                 _ => DesktopIcon::None,
             }
         } else {
