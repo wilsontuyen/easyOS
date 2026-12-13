@@ -861,15 +861,15 @@ pub fn on_udp_frame(
     _src_ip: [u8; 4],
     _dst_ip: [u8; 4],
     src_port: u16,
-    _dst_port: u16,
+    dst_port: u16,
     payload: &[u8],
 ) {
     let mut s = SIGNALING.lock();
     if !s.initialized {
         return;
     }
-    // Chỉ quan tâm DNS response từ server DNS trên port 53.
-    if src_port != DNS_PORT {
+    // Chỉ quan tâm DNS response từ server DNS (src_port=53) trả về cổng nguồn của chúng ta.
+    if src_port != DNS_PORT || dst_port != our_port_dns() {
         return;
     }
     if s.wstate != WorkerState::DnsResolving {
@@ -881,8 +881,26 @@ pub fn on_udp_frame(
     // Bỏ qua các response lỗi thời (transaction ID không khớp query gần nhất).
     let resp_id = u16::from_be_bytes([payload[0], payload[1]]);
     if resp_id != s.dns_id {
+        remote_log!(
+            "[REMOTE] DNS RX id mismatch got={} exp={}",
+            resp_id,
+            s.dns_id
+        );
         return;
     }
+    let rcode = (payload[3] & 0x0f) as u32;
+    // Lấy hostname của target hiện tại để log (stack buffer, không alloc).
+    let mut host_buf = [0u8; 64];
+    let host_len = if s.target_idx < s.targets_len {
+        let t = s.targets[s.target_idx];
+        let n = t.hostname_len.min(host_buf.len());
+        host_buf[..n].copy_from_slice(&t.hostname[..n]);
+        n
+    } else {
+        0
+    };
+    let host_str = core::str::from_utf8(&host_buf[..host_len]).unwrap_or("?");
+
     if let Some(resolved_ip) = crate::network::dns_parse_a_record(payload) {
         // Lưu IP đã phân giải vào target hiện tại.
         if s.target_idx < s.targets_len {
@@ -902,9 +920,21 @@ pub fn on_udp_frame(
         s.connect_tick = now;
         s.reconnect_tick = now;
         s.need_syn = true;
-        remote_log!("[REMOTE] DNS OK -> {}.{}.{}.{}", resolved_ip[0], resolved_ip[1], resolved_ip[2], resolved_ip[3]);
+        remote_log!(
+            "[REMOTE] DNS OK {} -> {}.{}.{}.{}",
+            host_str,
+            resolved_ip[0],
+            resolved_ip[1],
+            resolved_ip[2],
+            resolved_ip[3]
+        );
     } else {
         // Không có bản ghi A, thử lại sau.
+        remote_log!(
+            "[REMOTE] DNS RX no A record len={} rcode={}",
+            payload.len(),
+            rcode
+        );
         s.dns_retries = s.dns_retries.saturating_add(1);
         if s.dns_retries >= 3 {
             s.wstate = WorkerState::Idle;
@@ -1183,6 +1213,7 @@ pub fn poll() -> bool {
     let mut dns_hostname = [0u8; 64];
     let mut dns_hostname_len = 0;
     let mut dns_tx_id: u16 = 0;
+    let mut dns_retry_for_query: u8 = 0;
 
     {
         let mut s = SIGNALING.lock();
@@ -1260,6 +1291,7 @@ pub fn poll() -> bool {
                             dns_hostname_len = t.hostname_len;
                             dns_hostname[..dns_hostname_len].copy_from_slice(&t.hostname[..dns_hostname_len]);
                         }
+                        dns_retry_for_query = s.dns_retries;
                         s.dns_tick = now;
                         // dns_retries chỉ được tăng sau khi udp_send thành công (Phase 3).
                     }
@@ -1380,56 +1412,72 @@ pub fn poll() -> bool {
     // ---- Phase 3: gửi DNS query (ngoài lock SIGNALING) ----
     if need_dns_query && dns_hostname_len > 0 {
         let hostname_str = core::str::from_utf8(&dns_hostname[..dns_hostname_len]).unwrap_or("");
-        if let Some(dns_server) = crate::network::dns_ip() {
-            remote_log!(
-                "[REMOTE] Start DNS {} via {}.{}.{}.{}",
-                hostname_str,
-                dns_server[0], dns_server[1], dns_server[2], dns_server[3]
-            );
-            // Tra MAC next-hop cho DNS server (cùng subnet → ARP DNS; khác subnet → gateway).
-            if let Some((our_mac, ip_mask, _, _)) = crate::network::status_detail() {
-                if let Some((our_ip, mask)) = ip_mask {
-                    let gateway = crate::network::gateway_ip().unwrap_or([0; 4]);
-                    if let Some(dst_mac) =
-                        crate::network::resolve_next_hop(dns_server, our_ip, mask, gateway)
-                    {
-                        let len = crate::network::dns_build_frame(
-                            &mut tx,
-                            our_mac,
-                            our_ip,
-                            dst_mac,
-                            dns_server,
-                            our_port_dns(),
-                            dns_tx_id,
-                            hostname_str,
-                        );
-                        if len > 0 {
-                            let sent = crate::network::udp_send(&tx[..len]);
-                            if sent {
-                                // Chỉ tăng dns_retries khi UDP send thành công.
-                                let mut s = SIGNALING.lock();
-                                s.dns_retries = s.dns_retries.saturating_add(1);
-                                drop(s);
-                            }
+        // Xoay DNS server theo số lần thử:
+        //   retry=0 -> DNS từ DHCP (hoặc gateway, hoặc 8.8.8.8)
+        //   retry=1 -> gateway (nếu khác lần 1), hoặc 8.8.8.8
+        //   retry>=2 -> 1.1.1.1 (hoặc 8.8.8.8)
+        let Some(dns_server) = pick_dns_server(dns_retry_for_query) else {
+            // Không có DNS server khả dụng: bỏ qua vòng này.
+            return changed;
+        };
+        remote_log!(
+            "[REMOTE] Start DNS {} via {}.{}.{}.{} (retry={})",
+            hostname_str,
+            dns_server[0],
+            dns_server[1],
+            dns_server[2],
+            dns_server[3],
+            dns_retry_for_query
+        );
+        // Tra MAC next-hop cho DNS server (cùng subnet → ARP DNS; khác subnet → gateway).
+        if let Some((our_mac, ip_mask, _, _)) = crate::network::status_detail() {
+            if let Some((our_ip, mask)) = ip_mask {
+                let gateway = crate::network::gateway_ip().unwrap_or([0; 4]);
+                if let Some(dst_mac) =
+                    crate::network::resolve_next_hop(dns_server, our_ip, mask, gateway)
+                {
+                    let len = crate::network::dns_build_frame(
+                        &mut tx,
+                        our_mac,
+                        our_ip,
+                        dst_mac,
+                        dns_server,
+                        our_port_dns(),
+                        dns_tx_id,
+                        hostname_str,
+                    );
+                    if len > 0 {
+                        let sent = crate::network::udp_send(&tx[..len]);
+                        if sent {
+                            // Chỉ tăng dns_retries khi UDP send thành công.
+                            let mut s = SIGNALING.lock();
+                            s.dns_retries = s.dns_retries.saturating_add(1);
+                            drop(s);
                         }
-                    } else {
-                        // Chưa biết MAC next-hop: gửi ARP, đặt chờ ngắn, thử lại vòng sau.
-                        let same_subnet =
-                            u32::from_be_bytes(dns_server) & u32::from_be_bytes(mask)
-                                == u32::from_be_bytes(our_ip) & u32::from_be_bytes(mask);
-                        let arp_target = if same_subnet { dns_server } else { gateway };
-                        remote_log!(
-                            "[REMOTE] ARP wait for {}.{}.{}.{} (gw={}.{}.{}.{})",
-                            arp_target[0], arp_target[1], arp_target[2], arp_target[3],
-                            gateway[0], gateway[1], gateway[2], gateway[3]
-                        );
-                        let _ = crate::network::arp_send_request(arp_target);
-                        let mut s = SIGNALING.lock();
-                        s.arp_wait_tick = now + 30; // ~0.3s trước khi tra lại ARP
-                        s.dns_tick = 0; // thử DNS lại ngay sau khi hết chờ
-                        drop(s);
-                        changed = true;
                     }
+                } else {
+                    // Chưa biết MAC next-hop: gửi ARP, đặt chờ ngắn, thử lại vòng sau.
+                    let same_subnet =
+                        u32::from_be_bytes(dns_server) & u32::from_be_bytes(mask)
+                            == u32::from_be_bytes(our_ip) & u32::from_be_bytes(mask);
+                    let arp_target = if same_subnet { dns_server } else { gateway };
+                    remote_log!(
+                        "[REMOTE] ARP wait for {}.{}.{}.{} (gw={}.{}.{}.{})",
+                        arp_target[0],
+                        arp_target[1],
+                        arp_target[2],
+                        arp_target[3],
+                        gateway[0],
+                        gateway[1],
+                        gateway[2],
+                        gateway[3]
+                    );
+                    let _ = crate::network::arp_send_request(arp_target);
+                    let mut s = SIGNALING.lock();
+                    s.arp_wait_tick = now + 30; // ~0.3s trước khi tra lại ARP
+                    s.dns_tick = 0; // thử DNS lại ngay sau khi hết chờ
+                    drop(s);
+                    changed = true;
                 }
             }
         }
@@ -1443,6 +1491,35 @@ pub fn poll() -> bool {
 /// Cổng nguồn UDP cho DNS query (dùng our_port để response quay về đúng nơi).
 fn our_port_dns() -> u16 {
     49153
+}
+
+/// Chọn DNS server theo số lần thử đã gửi (`dns_retries`).
+/// - retry=0: DNS từ DHCP (nếu có), hoặc gateway, hoặc 8.8.8.8.
+/// - retry=1: gateway (nếu khác lần 1), hoặc 8.8.8.8.
+/// - retry>=2: 1.1.1.1 (hoặc 8.8.8.8).
+fn pick_dns_server(retry: u8) -> Option<[u8; 4]> {
+    let dhcp_dns = crate::network::dns_ip().unwrap_or([0; 4]);
+    let gateway = crate::network::gateway_ip().unwrap_or([0; 4]);
+    match retry {
+        0 => {
+            if dhcp_dns != [0; 4] {
+                Some(dhcp_dns)
+            } else if gateway != [0; 4] {
+                Some(gateway)
+            } else {
+                Some([8, 8, 8, 8])
+            }
+        }
+        1 => {
+            let first = if dhcp_dns != [0; 4] { dhcp_dns } else { gateway };
+            if gateway != [0; 4] && gateway != first {
+                Some(gateway)
+            } else {
+                Some([8, 8, 8, 8])
+            }
+        }
+        _ => Some([1, 1, 1, 1]),
+    }
 }
 
 /// Format "IP:PORT" (ví dụ "10.0.2.2:8765") vào buffer trên stack, không alloc.
@@ -1837,6 +1914,106 @@ mod tests {
             0x00, 0x01, // type A
             0x00, 0x01, // class IN
         ];
+        assert_eq!(crate::network::dns_parse_a_record(&resp), None);
+    }
+
+    #[test]
+    fn dns_build_frame_ttl_and_checksum() {
+        let mut out = [0u8; crate::netwire::FRAME_SIZE];
+        let len = crate::network::dns_build_frame(
+            &mut out,
+            [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff],
+            [10, 0, 2, 15],
+            [0xff; 6],
+            [8, 8, 8, 8],
+            49153,
+            0x1234,
+            "homed.auavn.com",
+        );
+        // Đủ khung Ethernet tối thiểu 60 byte.
+        assert!(len >= 60, "frame len={}", len);
+        // Ethernet type = IPv4.
+        assert_eq!(&out[12..14], &[0x08, 0x00]);
+        // IPv4: version_ihl = 0x45, TTL = 64, protocol = UDP (17).
+        assert_eq!(out[14], 0x45);
+        assert_eq!(out[22], 64);
+        assert_eq!(out[23], 17);
+        // UDP dst_port = 53.
+        assert_eq!(&out[36..38], &[0x00, 0x35]);
+        // IPv4 header checksum verify lại phải == 0.
+        let c = crate::netwire::checksum(&out[14..34]);
+        assert_eq!(c, 0, "IPv4 header checksum should verify to 0, got {}", c);
+        // Total length = 20 (IP) + 8 (UDP) + 33 (DNS query).
+        let total = u16::from_be_bytes([out[16], out[17]]) as usize;
+        assert_eq!(total, 20 + 8 + 33);
+        assert_eq!(len, total.max(60));
+    }
+
+    #[test]
+    fn dns_parse_a_record_cname_then_a() {
+        // Response: header + question (homed.auavn.com) + CNAME answer + A answer.
+        let mut resp = [0u8; 120];
+        resp[0..2].copy_from_slice(&0x0001u16.to_be_bytes()); // id
+        resp[2..4].copy_from_slice(&0x8180u16.to_be_bytes()); // flags QR=1, RD
+        resp[4..6].copy_from_slice(&0x0001u16.to_be_bytes()); // qdcount = 1
+        resp[6..8].copy_from_slice(&0x0002u16.to_be_bytes()); // ancount = 2
+        resp[8..12].copy_from_slice(&[0, 0, 0, 0]);
+        // Question: homed.auavn.com (bắt đầu offset 12)
+        let q = b"\x05homed\x05auavn\x03com\x00\x00\x01\x00\x01";
+        resp[12..12 + q.len()].copy_from_slice(q);
+        let mut i = 12 + q.len(); // = 33
+        // Answer 1: CNAME, tên = con trỏ 0xC0 0x0C (offset 12)
+        resp[i] = 0xC0;
+        resp[i + 1] = 0x0C;
+        i += 2;
+        resp[i..i + 2].copy_from_slice(&0x0005u16.to_be_bytes()); // type CNAME
+        i += 2;
+        resp[i..i + 2].copy_from_slice(&0x0001u16.to_be_bytes()); // class IN
+        i += 2;
+        resp[i..i + 4].copy_from_slice(&0u32.to_be_bytes()); // ttl = 0
+        i += 4;
+        let cname = b"\x05alias\x05auavn\x03com\x00"; // 17 byte
+        resp[i..i + 2].copy_from_slice(&17u16.to_be_bytes()); // rdlength
+        i += 2;
+        resp[i..i + 17].copy_from_slice(cname);
+        i += 17;
+        // Answer 2: A record -> 14.161.24.163, tên = con trỏ 0xC0 0x0C
+        resp[i] = 0xC0;
+        resp[i + 1] = 0x0C;
+        i += 2;
+        resp[i..i + 2].copy_from_slice(&0x0001u16.to_be_bytes()); // type A
+        i += 2;
+        resp[i..i + 2].copy_from_slice(&0x0001u16.to_be_bytes()); // class IN
+        i += 2;
+        resp[i..i + 4].copy_from_slice(&0u32.to_be_bytes()); // ttl = 0
+        i += 4;
+        resp[i..i + 2].copy_from_slice(&0x0004u16.to_be_bytes()); // rdlength = 4
+        i += 2;
+        resp[i..i + 4].copy_from_slice(&[14, 161, 24, 163]); // rdata
+        i += 4;
+        let ip = crate::network::dns_parse_a_record(&resp[..i]);
+        assert_eq!(ip, Some([14, 161, 24, 163]));
+    }
+
+    #[test]
+    fn dns_parse_a_record_not_response() {
+        // Query (không phải response): QR=0 -> phải bị chặn.
+        let mut resp = [0u8; 12];
+        resp[0..2].copy_from_slice(&0x0001u16.to_be_bytes()); // id
+        resp[2..4].copy_from_slice(&0x0100u16.to_be_bytes()); // flags QR=0
+        resp[4..6].copy_from_slice(&0x0001u16.to_be_bytes()); // qdcount = 1
+        resp[6..8].copy_from_slice(&0x0000u16.to_be_bytes()); // ancount = 0
+        assert_eq!(crate::network::dns_parse_a_record(&resp), None);
+    }
+
+    #[test]
+    fn dns_parse_a_record_rcode_error() {
+        // Response với RCODE=3 (NXDomain) -> phải bị chặn.
+        let mut resp = [0u8; 12];
+        resp[0..2].copy_from_slice(&0x0001u16.to_be_bytes()); // id
+        resp[2..4].copy_from_slice(&0x8183u16.to_be_bytes()); // flags QR=1, RCODE=3
+        resp[4..6].copy_from_slice(&0x0001u16.to_be_bytes()); // qdcount = 1
+        resp[6..8].copy_from_slice(&0x0000u16.to_be_bytes()); // ancount = 0
         assert_eq!(crate::network::dns_parse_a_record(&resp), None);
     }
 }

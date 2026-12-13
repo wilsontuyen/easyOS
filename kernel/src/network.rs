@@ -882,9 +882,13 @@ pub fn dns_parse_a_record(response: &[u8]) -> Option<[u8; 4]> {
     if response.len() < 12 {
         return None;
     }
+    // Phải là response (QR=1) và không có lỗi (RCODE=0).
+    if response[2] & 0x80 == 0 || response[3] & 0x0f != 0 {
+        return None;
+    }
     let qdcount = u16::from_be_bytes([response[4], response[5]]) as usize;
-    let answer_count = u16::from_be_bytes([response[6], response[7]]) as usize;
-    if answer_count == 0 {
+    let ancount = u16::from_be_bytes([response[6], response[7]]) as usize;
+    if ancount == 0 {
         return None;
     }
 
@@ -898,8 +902,8 @@ pub fn dns_parse_a_record(response: &[u8]) -> Option<[u8; 4]> {
         }
     }
 
-    // Duyệt các Answer RR.
-    for _ in 0..answer_count {
+    // Duyệt các Answer RR (bỏ qua các bản ghi khác, như CNAME rtype=5).
+    for _ in 0..ancount {
         i = dns_skip_name(response, i)?; // name (có thể là con trỏ)
         if i + 10 > response.len() {
             return None;
@@ -922,7 +926,7 @@ pub fn dns_parse_a_record(response: &[u8]) -> Option<[u8; 4]> {
     None
 }
 
-/// Xây dựng khung Ethernet/IP/UDP chứa DNS query vào `out`.
+/// Xây dựng khung Ethernet/IP/UDP chứa DNS query vào `out` (KHÔNG gọi `crate::discovery::packet`).
 /// Trả về độ dài khung (dùng để gọi `network::udp_send`).
 pub fn dns_build_frame(
     out: &mut [u8; crate::netwire::FRAME_SIZE],
@@ -934,21 +938,45 @@ pub fn dns_build_frame(
     dns_id: u16,
     hostname: &str,
 ) -> usize {
-    let mut dns_buf = [0u8; 512];
+    let mut dns_buf = [0u8; 128];
     let dns_len = dns_encode_query(hostname, dns_id, &mut dns_buf);
     if dns_len == 0 {
         return 0;
     }
-    crate::discovery::packet(
-        out,
-        src_mac,
-        src_ip,
-        dst_mac,
-        dst_ip,
-        src_port,
-        DNS_PORT,
-        &dns_buf[..dns_len],
-    )
+    let total = 42 + dns_len;
+    let frame_len = total.max(60);
+    if frame_len > out.len() {
+        return 0;
+    }
+    // Ethernet (14B).
+    out[0..6].copy_from_slice(&dst_mac);
+    out[6..12].copy_from_slice(&src_mac);
+    out[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
+    // IPv4 (20B).
+    out[14] = 0x45; // version_ihl
+    out[15] = 0; // dscp_ecn
+    out[16..18].copy_from_slice(&((20 + 8 + dns_len) as u16).to_be_bytes()); // total_len
+    out[18..20].copy_from_slice(&dns_id.to_be_bytes()); // ident
+    out[20..22].copy_from_slice(&0x4000u16.to_be_bytes()); // flags_frag (don't fragment)
+    out[22] = 64; // ttl
+    out[23] = 17; // protocol = UDP
+    out[24..26].fill(0); // checksum placeholder
+    out[26..30].copy_from_slice(&src_ip);
+    out[30..34].copy_from_slice(&dst_ip);
+    let c = crate::netwire::checksum(&out[14..34]);
+    out[24..26].copy_from_slice(&c.to_be_bytes());
+    // UDP (8B).
+    out[34..36].copy_from_slice(&src_port.to_be_bytes());
+    out[36..38].copy_from_slice(&DNS_PORT.to_be_bytes());
+    out[38..40].copy_from_slice(&((8 + dns_len) as u16).to_be_bytes());
+    out[40..42].fill(0); // udp_checksum = 0 (hợp lệ theo RFC 768 cho IPv4)
+    // Payload DNS.
+    out[42..42 + dns_len].copy_from_slice(&dns_buf[..dns_len]);
+    // Pad lên khung Ethernet tối thiểu 60 byte.
+    if total < 60 {
+        out[total..60].fill(0);
+    }
+    frame_len
 }
 
 pub fn refresh_discovery() {
@@ -1305,19 +1333,29 @@ fn poll_network(
             }
 
             // Giai đoạn 3: giao frame UDP đến chúng ta với hook (DNS v.v.).
+            // Parse trực tiếp IPv4/UDP (KHÔNG gọi crate::discovery::udp).
             if u16::from_be_bytes([rx[12], rx[13]]) == 0x0800
+                && n >= 42
                 && rx.get(23).copied() == Some(17)
             {
-                if let Some((src_ip, src_port, dst_port, payload)) =
-                    crate::discovery::udp(&rx[..n])
-                {
-                    // Destination IP nằm tại rx[30..34] (sau Ethernet 14 + IP header).
-                    let dst_ip: [u8; 4] = rx.get(30..34).and_then(|s| s.try_into().ok()).unwrap_or([0; 4]);
+                let ihl = ((rx[14] & 0x0f) as usize) * 4;
+                if ihl >= 20 && 14 + ihl + 8 <= n {
+                    let src_ip: [u8; 4] =
+                        rx.get(26..30).and_then(|s| s.try_into().ok()).unwrap_or([0; 4]);
+                    let dst_ip: [u8; 4] =
+                        rx.get(30..34).and_then(|s| s.try_into().ok()).unwrap_or([0; 4]);
                     if dst_ip == ip {
-                        let src_mac: [u8; 6] =
-                            rx.get(6..12).and_then(|s| s.try_into().ok()).unwrap_or([0; 6]);
-                        if let Some(f) = *UDP_HOOK.lock() {
-                            f(src_mac, src_ip, dst_ip, src_port, dst_port, payload);
+                        let udp_off = 14 + ihl;
+                        let src_port = u16::from_be_bytes([rx[udp_off], rx[udp_off + 1]]);
+                        let dst_port = u16::from_be_bytes([rx[udp_off + 2], rx[udp_off + 3]]);
+                        let udp_len = u16::from_be_bytes([rx[udp_off + 4], rx[udp_off + 5]]) as usize;
+                        if udp_len >= 8 && udp_off + udp_len <= n {
+                            let src_mac: [u8; 6] =
+                                rx.get(6..12).and_then(|s| s.try_into().ok()).unwrap_or([0; 6]);
+                            let payload = &rx[udp_off + 8..udp_off + udp_len];
+                            if let Some(f) = *UDP_HOOK.lock() {
+                                f(src_mac, src_ip, dst_ip, src_port, dst_port, payload);
+                            }
                         }
                     }
                 }
