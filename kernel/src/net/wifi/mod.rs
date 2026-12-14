@@ -10,6 +10,9 @@
 
 #![allow(dead_code)]
 
+pub mod ar9485_initvals;
+#[cfg(not(test))]
+pub mod ath9k;
 pub mod bundled_fw;
 pub mod firmware;
 pub mod frame;
@@ -554,20 +557,25 @@ impl<P: WifiPhy> WifiNetAdapter<P> {
                         self.state = WifiState::Idle;
                     }
                 } else if now_tick >= self.scan_next_tick {
-                    if self.scan_chan_idx >= DUAL_BAND_SCAN_CHANNELS.len() {
-                        self.state = WifiState::Idle;
-                        return;
+                    let mut tuned_ch: Option<u8> = None;
+                    while self.scan_chan_idx < DUAL_BAND_SCAN_CHANNELS.len() {
+                        let ch = DUAL_BAND_SCAN_CHANNELS[self.scan_chan_idx];
+                        self.scan_chan_idx += 1;
+                        if self.phy.set_channel(ch).is_ok() {
+                            tuned_ch = Some(ch);
+                            break;
+                        }
                     }
-                    let ch = DUAL_BAND_SCAN_CHANNELS[self.scan_chan_idx];
-                    self.scan_chan_idx += 1;
-                    self.scan_next_tick = now_tick.wrapping_add(7); // ~70 ms mỗi kênh
-                    if self.phy.set_channel(ch).is_ok() {
+                    if let Some(ch) = tuned_ch {
                         self.current_channel = ch;
+                        self.scan_next_tick = now_tick.wrapping_add(9); // ~90 ms mỗi kênh hỗ trợ
                         let mac = self.phy.mac_address();
                         let seq = self.next_seq();
                         if let Some(n) = build_probe_request(mac, None, seq, &mut self.dot11_tx) {
                             let _ = self.phy.transmit_80211(&self.dot11_tx[..n]);
                         }
+                    } else {
+                        self.state = WifiState::Idle;
                     }
                 }
             }
@@ -932,5 +940,256 @@ impl<P: WifiPhy> NetDevice for WifiNetAdapter<P> {
 
     fn tx_packets(&self) -> u64 {
         self.tx_ok
+    }
+}
+
+/// Tính checksum 16-bit bắt buộc cho 10 từ DMA đầu của `struct ar9003_txc` (`ar9003_calc_ptr_chksum`).
+pub const fn ar9003_ptr_checksum_words(words: &[u32; 10]) -> u16 {
+    let mut sum = 0u32;
+    let mut i = 0;
+    while i < 10 {
+        sum = sum.wrapping_add(words[i]);
+        i += 1;
+    }
+    (((sum & 0xFFFF) + (sum >> 16)) & 0xFFFF) as u16
+}
+
+/// Tính hệ số tổng hợp tần số `channelSel` 2.4 GHz (40 MHz refclk, `div = 120`) của Qualcomm AR9485.
+pub const fn ar9485_channel_sel_2g(freq_mhz: u32) -> u32 {
+    let div = 120u32;
+    let chan_int = (freq_mhz * 4) / div;
+    let chan_frac = (((freq_mhz * 4) % div) * 0x20000) / div;
+    (chan_int << 17) | chan_frac
+}
+
+/// Bộ điều hợp phần cứng Wi-Fi PCIe đa hãng (Intel `iwlwifi` + Qualcomm Atheros `ath9k`).
+#[cfg(not(test))]
+pub enum AnyWifiCard {
+    Intel(iwlwifi::IwlWifiCard),
+    Atheros(ath9k::Ath9kCard),
+}
+
+#[cfg(not(test))]
+impl AnyWifiCard {
+    pub fn pci_dev(&self) -> PciHandle {
+        match self {
+            Self::Intel(c) => c.pci_dev,
+            Self::Atheros(c) => c.pci_dev,
+        }
+    }
+
+    pub fn vendor_id(&self) -> u16 {
+        match self {
+            Self::Intel(c) => c.vendor_id,
+            Self::Atheros(c) => c.vendor_id,
+        }
+    }
+
+    pub fn device_id(&self) -> u16 {
+        match self {
+            Self::Intel(c) => c.device_id,
+            Self::Atheros(c) => c.device_id,
+        }
+    }
+
+    pub fn hw_rev(&self) -> u32 {
+        match self {
+            Self::Intel(c) => c.hw_rev,
+            Self::Atheros(c) => c.srev,
+        }
+    }
+
+    pub fn model_label(&self) -> &'static str {
+        match self {
+            Self::Intel(c) => c.family.label(),
+            Self::Atheros(c) => c.model_label(),
+        }
+    }
+
+    pub fn bringup_stage(&self) -> iwlwifi::IwlBringupStage {
+        match self {
+            Self::Intel(c) => c.stage,
+            Self::Atheros(c) => match c.stage {
+                ath9k::AthBringupStage::RadioReady => iwlwifi::IwlBringupStage::DirectHardwareReady,
+                ath9k::AthBringupStage::RfKillBlocked => iwlwifi::IwlBringupStage::RfKillBlocked,
+                ath9k::AthBringupStage::UnsupportedGeneration(msg)
+                | ath9k::AthBringupStage::HardwareInitFailed(msg) => {
+                    iwlwifi::IwlBringupStage::FirmwareLoadFailed(msg)
+                }
+            },
+        }
+    }
+
+    pub fn loaded_fw_file(&self) -> &'static str {
+        match self {
+            Self::Intel(c) => c.loaded_fw_name,
+            Self::Atheros(_) => "",
+        }
+    }
+
+    pub fn expected_fw_file(&self) -> &'static str {
+        match self {
+            Self::Intel(c) => c
+                .family
+                .firmware_candidates()
+                .first()
+                .copied()
+                .unwrap_or(""),
+            Self::Atheros(_) => "",
+        }
+    }
+
+    pub fn needs_vfs_firmware_scan(&self) -> bool {
+        matches!(
+            self,
+            Self::Intel(c)
+                if c.stage == iwlwifi::IwlBringupStage::AwaitingFirmware && c.loaded_fw_name.is_empty()
+        )
+    }
+
+    pub fn load_and_boot_from_vfs(
+        &mut self,
+        vfs: &mut crate::vfs::Vfs,
+    ) -> Result<&'static str, &'static str> {
+        match self {
+            Self::Intel(c) => c.load_and_boot_from_vfs(vfs),
+            Self::Atheros(c) => match c.stage {
+                ath9k::AthBringupStage::RadioReady => Ok("ath9k"),
+                ath9k::AthBringupStage::RfKillBlocked => {
+                    Err("Công tắc phần cứng RF-Kill đang khóa Wi-Fi Qualcomm.")
+                }
+                ath9k::AthBringupStage::UnsupportedGeneration(msg)
+                | ath9k::AthBringupStage::HardwareInitFailed(msg) => Err(msg),
+            },
+        }
+    }
+}
+
+#[cfg(not(test))]
+impl WifiPhy for AnyWifiCard {
+    fn driver_name(&self) -> &'static str {
+        match self {
+            Self::Intel(c) => c.driver_name(),
+            Self::Atheros(c) => c.driver_name(),
+        }
+    }
+
+    fn mac_address(&self) -> [u8; 6] {
+        match self {
+            Self::Intel(c) => c.mac_address(),
+            Self::Atheros(c) => c.mac_address(),
+        }
+    }
+
+    fn needs_firmware(&self) -> bool {
+        match self {
+            Self::Intel(c) => c.needs_firmware(),
+            Self::Atheros(c) => c.needs_firmware(),
+        }
+    }
+
+    fn firmware_candidates(&self) -> &'static [&'static str] {
+        match self {
+            Self::Intel(c) => c.firmware_candidates(),
+            Self::Atheros(c) => c.firmware_candidates(),
+        }
+    }
+
+    fn load_firmware(&mut self, image: &[u8]) -> Result<(), NetError> {
+        match self {
+            Self::Intel(c) => c.load_firmware(image),
+            Self::Atheros(c) => c.load_firmware(image),
+        }
+    }
+
+    fn start_scan(&mut self) -> Result<(), NetError> {
+        match self {
+            Self::Intel(c) => c.start_scan(),
+            Self::Atheros(c) => c.start_scan(),
+        }
+    }
+
+    fn poll_scanned_network(&mut self) -> Option<ScannedNetwork> {
+        match self {
+            Self::Intel(c) => c.poll_scanned_network(),
+            Self::Atheros(c) => c.poll_scanned_network(),
+        }
+    }
+
+    fn set_channel(&mut self, channel: u8) -> Result<(), NetError> {
+        match self {
+            Self::Intel(c) => c.set_channel(channel),
+            Self::Atheros(c) => c.set_channel(channel),
+        }
+    }
+
+    fn transmit_80211(&mut self, dot11_frame: &[u8]) -> Result<(), NetError> {
+        match self {
+            Self::Intel(c) => c.transmit_80211(dot11_frame),
+            Self::Atheros(c) => c.transmit_80211(dot11_frame),
+        }
+    }
+
+    fn receive_80211(&mut self, buf: &mut [u8]) -> Result<usize, NetError> {
+        match self {
+            Self::Intel(c) => c.receive_80211(buf),
+            Self::Atheros(c) => c.receive_80211(buf),
+        }
+    }
+
+    fn stop_hw(&mut self, dev: PciHandle) {
+        match self {
+            Self::Intel(c) => c.stop_hw(dev),
+            Self::Atheros(c) => c.stop_hw(dev),
+        }
+    }
+
+    fn last_rx_rssi_dbm(&self) -> i8 {
+        match self {
+            Self::Intel(c) => c.last_rx_rssi_dbm(),
+            Self::Atheros(c) => c.last_rx_rssi_dbm(),
+        }
+    }
+
+    fn last_rx_channel(&self) -> u8 {
+        match self {
+            Self::Intel(c) => c.last_rx_channel(),
+            Self::Atheros(c) => c.last_rx_channel(),
+        }
+    }
+
+    fn uses_firmware_scan(&self) -> bool {
+        match self {
+            Self::Intel(c) => c.uses_firmware_scan(),
+            Self::Atheros(c) => c.uses_firmware_scan(),
+        }
+    }
+
+    fn is_firmware_scan_active(&self) -> bool {
+        match self {
+            Self::Intel(c) => c.is_firmware_scan_active(),
+            Self::Atheros(c) => c.is_firmware_scan_active(),
+        }
+    }
+
+    fn uses_hw_ccmp(&self) -> bool {
+        match self {
+            Self::Intel(c) => c.uses_hw_ccmp(),
+            Self::Atheros(c) => c.uses_hw_ccmp(),
+        }
+    }
+
+    fn prepare_station_context(&mut self, bssid: [u8; 6], channel: u8) -> Result<(), NetError> {
+        match self {
+            Self::Intel(c) => c.prepare_station_context(bssid, channel),
+            Self::Atheros(c) => c.prepare_station_context(bssid, channel),
+        }
+    }
+
+    fn on_associated(&mut self, bssid: [u8; 6], aid: u16) {
+        match self {
+            Self::Intel(c) => c.on_associated(bssid, aid),
+            Self::Atheros(c) => c.on_associated(bssid, aid),
+        }
     }
 }

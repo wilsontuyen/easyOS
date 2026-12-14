@@ -356,6 +356,7 @@ pub enum IwlBringupStage {
     Gen2TfhPending,
     FirmwareLoadFailed(&'static str),
     FirmwareAlive,
+    DirectHardwareReady,
 }
 
 pub struct IwlWifiCard {

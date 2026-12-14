@@ -287,6 +287,13 @@ impl NetworkSettings {
             Some(IwlBringupStage::FirmwareAlive) => {
                 let _ = write!(line, "ALIVE ({})", d.wifi_fw_file);
             }
+            Some(IwlBringupStage::DirectHardwareReady) => {
+                let _ = write!(
+                    line,
+                    "{}",
+                    crate::i18n::tr("Sẵn sàng (Phần cứng gốc)")
+                );
+            }
             Some(IwlBringupStage::AwaitingFirmware) => {
                 let _ = crate::tr_write!(line, "Chờ nạp ({})", d.wifi_expected_fw);
             }
