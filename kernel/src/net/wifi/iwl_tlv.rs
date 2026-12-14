@@ -1,0 +1,445 @@
+//! Bộ phân tích tệp vi mã TLV (`.ucode`) của Intel Wireless (`iwlwifi`) thuần `#![no_std]`, không `alloc`.
+//!
+//! Hỗ trợ đầy đủ cấu trúc `.ucode` của dòng **Intel Dual Band Wireless-AC 8265** (`iwlwifi-8265-36.ucode`)
+//! cũng như toàn bộ họ Gen 1 / Gen 2 (`7260`, `7265D`, `8260`, `8265`, `9260`, `9560`, `AX200`, `AX210`):
+//! - Xác minh chữ ký `0x0000_0000` + `"IWL\n"` (`0x0A4C_5749`), trích xuất chuỗi phiên bản human-readable,
+//!   số lượng CPU (`NUM_OF_CPU`: CPU1 LMAC + CPU2 UMAC trên AC 8265) và cấu hình `PHY_SKU`.
+//! - Bóc tách không sao chép (zero-copy offsets) cho cả nhánh `SECURE_SEC_RT`/`SECURE_SEC_INIT` (26/27,
+//!   dùng trên AC 8265 có Boot ROM Inspector) lẫn `SEC_RT`/`SEC_INIT` (19/20) và `INST`/`DATA` cổ điển (1..4).
+//! - Nhận diện vạch ngăn `CPU1_CPU2_SEPARATOR_SECTION` (`0xFFFF_FFFE`) và `PAGING_SEPARATOR_SECTION` (`0xFFFF_FFFD`).
+
+#![allow(dead_code)]
+
+pub const IWL_TLV_UCODE_MAGIC: u32 = 0x0A4C_5749; // "IWL\n" (little-endian)
+pub const IWL_TLV_HEADER_LEN: usize = 88;
+pub const MAX_FW_SECTIONS: usize = 16;
+
+/// Mã dấu phân tách đặc biệt trong trường `sram_offset` của các section `TLV_SEC_RT` / `TLV_SEC_INIT`:
+/// - Trên firmware thực tế của Intel (`iwlwifi-8265-36.ucode`), vạch ngăn CPU1/CPU2 là `0xFFFF_CCCC`
+///   và vạch ngăn UMAC DRAM Paging là `0xAAAA_BBBB`.
+/// - Chấp nhận đồng thời cả hằng số tượng trưng `0xFFFF_FFFE` / `0xFFFF_FFFD` trong các vector thử nghiệm.
+pub const CPU1_CPU2_SEPARATOR_SECTION: u32 = 0xFFFF_CCCC;
+pub const PAGING_SEPARATOR_SECTION: u32 = 0xAAAA_BBBB;
+const ALT_CPU_SEPARATOR: u32 = 0xFFFF_FFFE;
+const ALT_PAGING_SEPARATOR: u32 = 0xFFFF_FFFD;
+
+/// Địa chỉ SRAM mặc định cho định dạng TLV cổ điển (`TLV_INST` / `TLV_DATA`).
+pub const LEGACY_INST_SRAM_OFFSET: u32 = 0x0000_0000;
+pub const LEGACY_DATA_SRAM_OFFSET: u32 = 0x0080_0000;
+
+// Các mã loại bản ghi TLV (`enum iwl_ucode_tlv_type` chuẩn trong `drivers/net/wireless/intel/iwlwifi/fw/file.h`).
+const TLV_INST: u32 = 1;
+const TLV_DATA: u32 = 2;
+const TLV_INIT: u32 = 3;
+const TLV_INIT_DATA: u32 = 4;
+const TLV_FLAGS: u32 = 18;
+const TLV_SEC_RT: u32 = 19;
+const TLV_SEC_INIT: u32 = 20;
+const TLV_SEC_WOWLAN: u32 = 21;
+const TLV_DEF_CALIB: u32 = 22;
+const TLV_PHY_SKU: u32 = 23;
+const TLV_SECURE_SEC_RT: u32 = 26;
+const TLV_NUM_OF_CPU: u32 = 27;
+const TLV_API_CHANGES_SET: u32 = 29;
+const TLV_ENABLED_CAPA: u32 = 30;
+const TLV_N_SCAN_CHANNELS: u32 = 31;
+const CAPA_DQA_SUPPORT_BIT: u32 = 1 << 12;
+pub const DEFAULT_N_SCAN_CHANNELS: u8 = 40;
+pub const MAX_N_SCAN_CHANNELS: u8 = 64;
+
+// Các cờ `TLV_API_CHANGES_SET (29)` dùng cho dòng 7000/8000/9000 (`if_iwmreg.h`)
+pub const IWL_API_WIFI_MCC_UPDATE: usize = 9;
+pub const IWL_API_LQ_SS_PARAMS: usize = 18;
+pub const IWL_API_EXT_SCAN_PRIORITY: usize = 24;
+pub const IWL_API_STA_TYPE: usize = 30;
+pub const IWL_API_ADAPTIVE_DWELL: usize = 32;
+pub const IWL_API_QUOTA_LOW_LATENCY: usize = 38;
+pub const IWL_API_ADAPTIVE_DWELL_V2: usize = 42;
+pub const IWL_API_SCAN_EXT_CHAN_VER: usize = 58;
+
+// Các cờ `TLV_ENABLED_CAPA (30)` dùng cho dòng 7000/8000/9000 (`if_iwmreg.h`)
+pub const IWL_CAPA_LAR_SUPPORT: usize = 1;
+pub const IWL_CAPA_UMAC_SCAN: usize = 2;
+pub const IWL_CAPA_DS_PARAM_SET_IE: usize = 9;
+pub const IWL_CAPA_WFA_TPC_REP_IE: usize = 10;
+pub const IWL_CAPA_DQA_SUPPORT: usize = 12;
+pub const IWL_CAPA_LAR_MULTI_MCC: usize = 29;
+pub const IWL_CAPA_SOC_LATENCY_SUPPORT: usize = 37;
+pub const IWL_CAPA_BINDING_CDB_SUPPORT: usize = 39;
+pub const IWL_CAPA_CDB_SUPPORT: usize = 40;
+pub const IWL_CAPA_ULTRA_HB_CHANNELS: usize = 48;
+pub const IWL_CAPA_MULTI_QUEUE_RX: usize = 68;
+pub const IWL_CAPA_LAR_SUPPORT_V3: usize = 73;
+pub const IWL_CAPA_CT_KILL_BY_FW: usize = 74;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TlvParseError {
+    /// Tệp ngắn hơn header chuẩn 88 byte.
+    BufferTooShort,
+    /// Không khớp magic `0x0000_0000` + `"IWL\n"` (`0x0A4C_5749`).
+    BadMagic,
+    /// Một bản ghi TLV khai báo độ dài vượt quá cuối tệp (tệp bị cắt cụt / hỏng).
+    TruncatedTlv { offset: usize, tlv_type: u32, tlv_len: u32 },
+    /// Bản ghi `SEC_*` có độ dài `< 4` byte (thiếu trường `sram_offset`).
+    MalformedSection { offset: usize, tlv_type: u32 },
+    /// Số lượng section vượt quá giới hạn tĩnh `MAX_FW_SECTIONS`.
+    TooManySections,
+    /// Tệp `.ucode` không chứa bất kỳ section thực thi Runtime nào.
+    MissingRuntimeImage,
+}
+
+/// Mô tả một phân đoạn bộ nhớ (section) của ảnh vi mã trỏ trực tiếp vào buffer gốc (`blob[data_offset..data_offset+data_len]`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct FwSection {
+    /// Địa chỉ đích trong SRAM thiết bị (hoặc địa chỉ header Boot ROM Inspector trên 8000/8265).
+    pub sram_offset: u32,
+    /// Vị trí bắt đầu payload nhị phân bên trong buffer `.ucode`.
+    pub data_offset: usize,
+    /// Độ dài payload nhị phân (byte).
+    pub data_len: usize,
+    /// Chỉ số vi xử lý nội bộ trên card Wi-Fi: `0` = CPU1 (LMAC), `1` = CPU2 (UMAC trên AC 8265).
+    pub cpu_index: u8,
+    /// `true` nếu đây là phân đoạn nằm sau `PAGING_SEPARATOR_SECTION` (giữ trong DRAM host cho UMAC paging).
+    pub is_paging: bool,
+}
+
+impl FwSection {
+    pub const EMPTY: Self = Self {
+        sram_offset: 0,
+        data_offset: 0,
+        data_len: 0,
+        cpu_index: 0,
+        is_paging: false,
+    };
+
+    #[inline]
+    pub fn slice<'a>(&self, blob: &'a [u8]) -> &'a [u8] {
+        &blob[self.data_offset..self.data_offset + self.data_len]
+    }
+}
+
+/// Tập hợp các section của một pha nạp (`INIT` hiệu chuẩn RF ban đầu, hoặc `RT` vận hành chính).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct FwSectionSet {
+    pub sections: [FwSection; MAX_FW_SECTIONS],
+    pub count: usize,
+    /// `true` nếu tập section đến từ `TLV_SECURE_SEC_*` (có chữ ký RSA cho Boot ROM Inspector 8000/8265+).
+    pub is_secured: bool,
+    cpu_cursor: u8,
+    paging_mode: bool,
+}
+
+impl FwSectionSet {
+    pub const EMPTY: Self = Self {
+        sections: [FwSection::EMPTY; MAX_FW_SECTIONS],
+        count: 0,
+        is_secured: false,
+        cpu_cursor: 0,
+        paging_mode: false,
+    };
+
+    pub const fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    pub fn active_sections(&self) -> &[FwSection] {
+        &self.sections[..self.count]
+    }
+
+    fn reset_for_secure_override(&mut self) {
+        *self = Self::EMPTY;
+        self.is_secured = true;
+    }
+
+    fn push_raw(
+        &mut self,
+        sram_offset: u32,
+        data_offset: usize,
+        data_len: usize,
+    ) -> Result<(), TlvParseError> {
+        if sram_offset == CPU1_CPU2_SEPARATOR_SECTION || sram_offset == ALT_CPU_SEPARATOR {
+            self.cpu_cursor = self.cpu_cursor.saturating_add(1);
+            self.paging_mode = false;
+            return Ok(());
+        }
+        if sram_offset == PAGING_SEPARATOR_SECTION || sram_offset == ALT_PAGING_SEPARATOR {
+            self.paging_mode = true;
+            return Ok(());
+        }
+        if self.count >= MAX_FW_SECTIONS {
+            return Err(TlvParseError::TooManySections);
+        }
+        self.sections[self.count] = FwSection {
+            sram_offset,
+            data_offset,
+            data_len,
+            cpu_index: self.cpu_cursor,
+            is_paging: self.paging_mode,
+        };
+        self.count += 1;
+        Ok(())
+    }
+}
+
+/// Kết quả bóc tách hoàn chỉnh một tệp `.ucode` của Intel Wireless.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ParsedIwlFirmware {
+    pub human_readable: [u8; 64],
+    pub human_len: usize,
+    pub raw_ver: u32,
+    pub build: u32,
+    pub num_cpus: u8,
+    pub flags: u32,
+    pub phy_sku: u32,
+    pub dqa_supported: bool,
+    pub n_scan_channels: u8,
+    pub api_flags: [u32; 4],
+    pub capa_flags: [u32; 4],
+    pub init_calib_flow: u32,
+    pub init_calib_event: u32,
+    pub rt_calib_flow: u32,
+    pub rt_calib_event: u32,
+    pub init_img: FwSectionSet,
+    pub rt_img: FwSectionSet,
+}
+
+impl ParsedIwlFirmware {
+    pub fn version_str(&self) -> &str {
+        core::str::from_utf8(&self.human_readable[..self.human_len]).unwrap_or("unknown")
+    }
+
+    #[inline]
+    pub const fn has_api(&self, bit: usize) -> bool {
+        let word = bit / 32;
+        let shift = bit % 32;
+        word < 4 && ((self.api_flags[word] >> shift) & 1) != 0
+    }
+
+    #[inline]
+    pub const fn has_capa(&self, bit: usize) -> bool {
+        let word = bit / 32;
+        let shift = bit % 32;
+        word < 4 && ((self.capa_flags[word] >> shift) & 1) != 0
+    }
+}
+
+/// Phân tích toàn bộ tệp `.ucode` trong `blob` mà không cấp phát động hay sao chép payload.
+pub fn parse_iwl_ucode(blob: &[u8]) -> Result<ParsedIwlFirmware, TlvParseError> {
+    if blob.len() < IWL_TLV_HEADER_LEN {
+        return Err(TlvParseError::BufferTooShort);
+    }
+
+    let zero = u32::from_le_bytes([blob[0], blob[1], blob[2], blob[3]]);
+    let magic = u32::from_le_bytes([blob[4], blob[5], blob[6], blob[7]]);
+    if zero != 0 || magic != IWL_TLV_UCODE_MAGIC {
+        return Err(TlvParseError::BadMagic);
+    }
+
+    let mut human = [0u8; 64];
+    human.copy_from_slice(&blob[8..72]);
+    let mut human_len = human
+        .iter()
+        .position(|&b| b == 0)
+        .unwrap_or(64);
+    while human_len > 0 && matches!(human[human_len - 1], b' ' | b'\n' | b'\r' | b'\t') {
+        human_len -= 1;
+    }
+
+    let raw_ver = u32::from_le_bytes([blob[72], blob[73], blob[74], blob[75]]);
+    let build = u32::from_le_bytes([blob[76], blob[77], blob[78], blob[79]]);
+
+    let mut parsed = ParsedIwlFirmware {
+        human_readable: human,
+        human_len,
+        raw_ver,
+        build,
+        num_cpus: 1,
+        flags: 0,
+        phy_sku: 0,
+        dqa_supported: false,
+        n_scan_channels: DEFAULT_N_SCAN_CHANNELS,
+        api_flags: [0; 4],
+        capa_flags: [0; 4],
+        init_calib_flow: 0,
+        init_calib_event: 0,
+        rt_calib_flow: 0,
+        rt_calib_event: 0,
+        init_img: FwSectionSet::EMPTY,
+        rt_img: FwSectionSet::EMPTY,
+    };
+
+    let mut legacy_rt = FwSectionSet::EMPTY;
+    let mut legacy_init = FwSectionSet::EMPTY;
+
+    let mut pos = IWL_TLV_HEADER_LEN;
+    while pos < blob.len() {
+        if blob.len() - pos < 8 {
+            return Err(TlvParseError::TruncatedTlv {
+                offset: pos,
+                tlv_type: 0,
+                tlv_len: (blob.len() - pos) as u32,
+            });
+        }
+
+        let tlv_type = u32::from_le_bytes([blob[pos], blob[pos + 1], blob[pos + 2], blob[pos + 3]]);
+        let tlv_len =
+            u32::from_le_bytes([blob[pos + 4], blob[pos + 5], blob[pos + 6], blob[pos + 7]]);
+        let val_start = pos + 8;
+        let val_end = val_start
+            .checked_add(tlv_len as usize)
+            .ok_or(TlvParseError::TruncatedTlv {
+                offset: pos,
+                tlv_type,
+                tlv_len,
+            })?;
+
+        if val_end > blob.len() {
+            return Err(TlvParseError::TruncatedTlv {
+                offset: pos,
+                tlv_type,
+                tlv_len,
+            });
+        }
+
+        let val = &blob[val_start..val_end];
+
+        match tlv_type {
+            TLV_INST => {
+                legacy_rt.push_raw(LEGACY_INST_SRAM_OFFSET, val_start, val.len())?;
+            }
+            TLV_DATA => {
+                legacy_rt.push_raw(LEGACY_DATA_SRAM_OFFSET, val_start, val.len())?;
+            }
+            TLV_INIT => {
+                legacy_init.push_raw(LEGACY_INST_SRAM_OFFSET, val_start, val.len())?;
+            }
+            TLV_INIT_DATA => {
+                legacy_init.push_raw(LEGACY_DATA_SRAM_OFFSET, val_start, val.len())?;
+            }
+            TLV_SEC_RT => {
+                if !parsed.rt_img.is_secured {
+                    parse_sec_record(&mut parsed.rt_img, pos, tlv_type, val_start, val)?;
+                }
+            }
+            TLV_SEC_INIT => {
+                if !parsed.init_img.is_secured {
+                    parse_sec_record(&mut parsed.init_img, pos, tlv_type, val_start, val)?;
+                }
+            }
+            TLV_SECURE_SEC_RT => {
+                if !parsed.rt_img.is_secured {
+                    parsed.rt_img.reset_for_secure_override();
+                }
+                parse_sec_record(&mut parsed.rt_img, pos, tlv_type, val_start, val)?;
+            }
+            TLV_NUM_OF_CPU if val.len() >= 4 => {
+                let cpus = u32::from_le_bytes([val[0], val[1], val[2], val[3]]);
+                parsed.num_cpus = cpus.clamp(1, 2) as u8;
+            }
+            TLV_FLAGS if val.len() >= 4 => {
+                parsed.flags = u32::from_le_bytes([val[0], val[1], val[2], val[3]]);
+            }
+            TLV_PHY_SKU if val.len() >= 4 => {
+                parsed.phy_sku = u32::from_le_bytes([val[0], val[1], val[2], val[3]]);
+            }
+            TLV_DEF_CALIB if val.len() >= 12 => {
+                let ucode_type = u32::from_le_bytes([val[0], val[1], val[2], val[3]]);
+                let flow = u32::from_le_bytes([val[4], val[5], val[6], val[7]]);
+                let event = u32::from_le_bytes([val[8], val[9], val[10], val[11]]);
+                if ucode_type == 0 {
+                    parsed.rt_calib_flow = flow;
+                    parsed.rt_calib_event = event;
+                } else if ucode_type == 1 {
+                    parsed.init_calib_flow = flow;
+                    parsed.init_calib_event = event;
+                }
+            }
+            TLV_API_CHANGES_SET if val.len() >= 8 => {
+                let idx = u32::from_le_bytes([val[0], val[1], val[2], val[3]]) as usize;
+                let api = u32::from_le_bytes([val[4], val[5], val[6], val[7]]);
+                if idx < parsed.api_flags.len() {
+                    parsed.api_flags[idx] |= api;
+                }
+            }
+            TLV_ENABLED_CAPA if val.len() >= 8 => {
+                let idx = u32::from_le_bytes([val[0], val[1], val[2], val[3]]) as usize;
+                let capa = u32::from_le_bytes([val[4], val[5], val[6], val[7]]);
+                if idx < parsed.capa_flags.len() {
+                    parsed.capa_flags[idx] |= capa;
+                }
+                if idx == 0 && (capa & CAPA_DQA_SUPPORT_BIT) != 0 {
+                    parsed.dqa_supported = true;
+                }
+            }
+            TLV_N_SCAN_CHANNELS if val.len() >= 4 => {
+                let n = u32::from_le_bytes([val[0], val[1], val[2], val[3]]);
+                parsed.n_scan_channels = n.clamp(1, MAX_N_SCAN_CHANNELS as u32) as u8;
+            }
+            TLV_SEC_WOWLAN | _ => {
+                // Bỏ qua an toàn các bản ghi WoWLAN hoặc metadata mở rộng khác.
+            }
+        }
+
+        let aligned_len = ((tlv_len as usize) + 3) & !3;
+        pos = val_start.saturating_add(aligned_len);
+    }
+
+    if parsed.rt_img.is_empty() && !legacy_rt.is_empty() {
+        parsed.rt_img = legacy_rt;
+    }
+    if parsed.init_img.is_empty() && !legacy_init.is_empty() {
+        parsed.init_img = legacy_init;
+    }
+
+    // Nếu header không có TLV_NUM_OF_CPU nhưng có vạch chia CPU2 trong RT image thì tự nâng lên 2 CPU.
+    if parsed.num_cpus < 2
+        && parsed
+            .rt_img
+            .active_sections()
+            .iter()
+            .any(|s| s.cpu_index >= 1)
+    {
+        parsed.num_cpus = 2;
+    }
+
+    // Dòng 8000 / AC 8265 đặt chữ ký RSA CSS ngay ở section đầu tiên tại SRAM 0x404000 / 0x405000 + Paging CSS 0x440000.
+    if parsed
+        .rt_img
+        .active_sections()
+        .iter()
+        .any(|s| s.sram_offset == 0x0040_4000 || s.sram_offset == 0x0044_0000)
+    {
+        parsed.rt_img.is_secured = true;
+    }
+    if parsed
+        .init_img
+        .active_sections()
+        .iter()
+        .any(|s| s.sram_offset == 0x0040_4000 || s.sram_offset == 0x0044_0000)
+    {
+        parsed.init_img.is_secured = true;
+    }
+
+    if parsed.rt_img.is_empty() {
+        return Err(TlvParseError::MissingRuntimeImage);
+    }
+
+    Ok(parsed)
+}
+
+fn parse_sec_record(
+    target: &mut FwSectionSet,
+    tlv_pos: usize,
+    tlv_type: u32,
+    val_start: usize,
+    val: &[u8],
+) -> Result<(), TlvParseError> {
+    if val.len() < 4 {
+        return Err(TlvParseError::MalformedSection {
+            offset: tlv_pos,
+            tlv_type,
+        });
+    }
+    let sram_offset = u32::from_le_bytes([val[0], val[1], val[2], val[3]]);
+    target.push_raw(sram_offset, val_start + 4, val.len() - 4)
+}

@@ -27,6 +27,7 @@ mod realtek;
 mod netwire;
 mod network;
 mod network_settings;
+mod wifi_dialog;
 mod address_bar;
 mod clipboard;
 mod canvas;

@@ -93,7 +93,48 @@ pub fn wait_link_up_ms(dev: &dyn NetDevice, max_ms: u32) -> bool {
     dev.is_link_up()
 }
 
-/// Thông tin một thiết bị PCI thuộc lớp mạng (`Class = 0x02`).
+/// Phân loại mờ (fuzzy) họ hãng sản xuất chip Wi-Fi PCIe trên laptop theo PCI Vendor ID.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum WifiVendorFamily {
+    /// Intel Wireless (`0x8086` — họ `iwlwifi`: AC 7260/7265/8265/9260/9560, Wi-Fi 6/6E AX200/AX201/AX210/AX211).
+    Intel,
+    /// Realtek Wireless (`0x10EC` — họ `rtw88` / `rtw89`: RTL8821CE, RTL8822CE, RTL8852AE/BE/CE).
+    Realtek,
+    /// MediaTek / Ralink (`0x14C3`, `0x1814` — họ `mt76`: MT7921, MT7922, MT7630E).
+    MediaTek,
+    /// Qualcomm Atheros (`0x168C`, `0x17CB` — họ `ath9k` / `ath10k` / `ath11k`: QCA9377, QCA6174, QCNFA765).
+    QualcommAtheros,
+    /// Broadcom Wireless (`0x14E4` — họ `brcmfmac` / `wl`: BCM4352, BCM4360).
+    Broadcom,
+    /// Hãng Wi-Fi PCIe khác.
+    Other(u16),
+}
+
+impl WifiVendorFamily {
+    pub const fn from_vendor(vendor_id: u16) -> Self {
+        match vendor_id {
+            0x8086 => Self::Intel,
+            0x10EC => Self::Realtek,
+            0x14C3 | 0x1814 => Self::MediaTek,
+            0x168C | 0x17CB => Self::QualcommAtheros,
+            0x14E4 => Self::Broadcom,
+            other => Self::Other(other),
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Intel => "Intel Wireless (iwlwifi)",
+            Self::Realtek => "Realtek Wireless (rtw88/89)",
+            Self::MediaTek => "MediaTek Wireless (mt76)",
+            Self::QualcommAtheros => "Qualcomm Atheros Wireless",
+            Self::Broadcom => "Broadcom Wireless",
+            Self::Other(_) => "Generic PCIe Wireless",
+        }
+    }
+}
+
+/// Thông tin một thiết bị PCI thuộc lớp mạng (`Class = 0x02` hoặc Wireless `0x0D`).
 #[derive(Clone, Copy, Debug)]
 pub struct PciNetInfo {
     pub dev: pci::Device,
@@ -132,6 +173,20 @@ impl PciNetInfo {
 
     pub fn is_ethernet(&self) -> bool {
         self.class_code == 0x02 && self.subclass == 0x00
+    }
+
+    /// Kiểm tra thiết bị có phải bộ điều khiển mạng không dây (Wi-Fi / 802.11) hay không:
+    /// - `Class = 0x02, Subclass = 0x80` (chuẩn PCIe WLAN trên Intel `iwlwifi`, Realtek `rtw88/89`, MediaTek, Atheros, Broadcom)
+    /// - `Class = 0x0D, Subclass = 0x20 | 0x21 | 0x80` (PCI Wireless Controller 802.11a/b/other)
+    pub fn is_wifi(&self) -> bool {
+        (self.class_code == 0x02 && self.subclass == 0x80)
+            || (self.class_code == 0x0D && matches!(self.subclass, 0x20 | 0x21 | 0x80))
+    }
+
+    /// Trả về họ phần cứng Wi-Fi (nếu thiết bị là bộ điều khiển Wi-Fi).
+    pub fn wifi_vendor_family(&self) -> Option<WifiVendorFamily> {
+        self.is_wifi()
+            .then(|| WifiVendorFamily::from_vendor(self.vendor_id))
     }
 }
 
@@ -236,10 +291,13 @@ pub fn pci_scan_network(out: &mut [PciNetInfo]) -> usize {
                 }
                 let class_reg = dev.read(0x08);
                 let class_code = (class_reg >> 24) as u8;
-                if class_code != 0x02 {
+                let subclass = (class_reg >> 16) as u8;
+                let is_net_class = class_code == 0x02;
+                let is_wlan_class =
+                    class_code == 0x0D && matches!(subclass, 0x20 | 0x21 | 0x80);
+                if !is_net_class && !is_wlan_class {
                     continue;
                 }
-                let subclass = (class_reg >> 16) as u8;
                 let prog_if = (class_reg >> 8) as u8;
                 let revision = (class_reg & 0xFF) as u8;
                 let bar0 = dev.read(0x10);

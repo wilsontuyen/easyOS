@@ -14,6 +14,10 @@ use crate::{
             MAX_PCI_NET_DEVICES,
         },
         intel::IntelCard,
+        wifi::{
+            iwlwifi::{IwlBringupStage, IwlWifiCard},
+            ScannedNetwork, Ssid, WifiNetAdapter, WifiSecurity, WifiState,
+        },
     },
     netwire::{self, FRAME_SIZE},
     pcnet::Card,
@@ -27,6 +31,7 @@ use spin::Mutex;
 use x86_64::structures::paging::OffsetPageTable;
 
 pub const MAX_PEERS: usize = 32;
+pub const MAX_WIFI_CANDIDATES: usize = 4;
 pub const STATIC_FALLBACK_IP: [u8; 4] = [10, 0, 2, 15];
 pub const STATIC_FALLBACK_MASK: [u8; 4] = [255, 255, 255, 0];
 pub const STATIC_FALLBACK_GW: [u8; 4] = [10, 0, 2, 2];
@@ -81,10 +86,9 @@ pub fn register_udp_hook(f: fn([u8; 6], [u8; 4], [u8; 4], u16, u16, &[u8])) {
 /// Chỉ được gọi NGOÀI `network::poll` (không giữ lock STATE).
 pub fn tcp_send(frame: &[u8]) -> bool {
     let mut state = STATE.lock();
-    let Some(backend) = state.card.as_mut() else {
+    let Some(dev) = state.active_dev_mut() else {
         return false;
     };
-    let dev = backend.as_dev_mut();
     dev.transmit(frame).is_ok()
 }
 
@@ -92,17 +96,16 @@ pub fn tcp_send(frame: &[u8]) -> bool {
 /// Chỉ được gọi NGOÀI `network::poll` (không giữ lock STATE).
 pub fn udp_send(frame: &[u8]) -> bool {
     let mut state = STATE.lock();
-    let Some(backend) = state.card.as_mut() else {
+    let Some(dev) = state.active_dev_mut() else {
         return false;
     };
-    let dev = backend.as_dev_mut();
     dev.transmit(frame).is_ok()
 }
 
 /// Trả về địa chỉ IP đang hoạt động (DHCP-bound hoặc fallback tĩnh) và MAC.
 pub fn active_ip() -> Option<[u8; 4]> {
     let state = STATE.lock();
-    let dev = state.card.as_ref()?.as_dev();
+    let dev = state.active_dev()?;
     if !dev.is_link_up() {
         return None;
     }
@@ -239,6 +242,10 @@ struct State {
     card: Option<NicBackend>,
     pci_slot: Option<(u8, u8, u8)>,
     pci_ids: Option<(u16, u16)>,
+    wifi_candidates: [PciNetInfo; MAX_WIFI_CANDIDATES],
+    wifi_candidate_count: usize,
+    iwl_wifi: Option<WifiNetAdapter<IwlWifiCard>>,
+    wifi_selected: bool,
     rx: [u8; FRAME_SIZE],
     tx: [u8; FRAME_SIZE],
     xid: u32,
@@ -268,6 +275,10 @@ static STATE: Mutex<State> = Mutex::new(State {
     card: None,
     pci_slot: None,
     pci_ids: None,
+    wifi_candidates: [PciNetInfo::empty(); MAX_WIFI_CANDIDATES],
+    wifi_candidate_count: 0,
+    iwl_wifi: None,
+    wifi_selected: false,
     rx: [0; FRAME_SIZE],
     tx: [0; FRAME_SIZE],
     xid: 0,
@@ -291,6 +302,33 @@ static STATE: Mutex<State> = Mutex::new(State {
     raw_rx_logged: 0,
     last_link_up: false,
 });
+
+impl State {
+    fn active_dev(&self) -> Option<&dyn NetDevice> {
+        if self.wifi_selected {
+            if let Some(w) = self.iwl_wifi.as_ref() {
+                return Some(w);
+            }
+        }
+        self.card
+            .as_ref()
+            .map(|c| c.as_dev())
+            .or_else(|| self.iwl_wifi.as_ref().map(|w| w as &dyn NetDevice))
+    }
+
+    fn active_dev_mut(&mut self) -> Option<&mut dyn NetDevice> {
+        if self.wifi_selected {
+            if let Some(w) = self.iwl_wifi.as_mut() {
+                return Some(w);
+            }
+        }
+        if let Some(c) = self.card.as_mut() {
+            Some(c.as_dev_mut())
+        } else {
+            self.iwl_wifi.as_mut().map(|w| w as &mut dyn NetDevice)
+        }
+    }
+}
 
 struct Text {
     bytes: [u8; 96],
@@ -455,10 +493,29 @@ pub fn init(mapper: &mut OffsetPageTable<'_>) {
     }
 
     let mut eth_total = 0usize;
+    let mut wifi_found = [PciNetInfo::empty(); MAX_WIFI_CANDIDATES];
+    let mut wifi_total = 0usize;
     for i in 0..count {
         let item = &found[i];
         if item.is_ethernet() {
             eth_total += 1;
+        } else if let Some(family) = item.wifi_vendor_family() {
+            if wifi_total < MAX_WIFI_CANDIDATES {
+                wifi_found[wifi_total] = *item;
+                wifi_total += 1;
+            }
+            crate::serial_println!(
+                "[PCI WIFI] {:02x}:{:02x}.{} family=\"{}\" vid:did={:04x}:{:04x} rev={:02x} mmio={:?} irq={}",
+                item.dev.bus,
+                item.dev.slot,
+                item.dev.function,
+                family.label(),
+                item.vendor_id,
+                item.device_id,
+                item.revision,
+                item.mmio_base,
+                item.irq
+            );
         }
         crate::serial_println!(
             "[PCI NET] {:02x}:{:02x}.{} class={:02x}:{:02x} vid:did={:04x}:{:04x} rev={:02x} bar0=0x{:08x} mmio={:?} io={:?} irq={}",
@@ -486,6 +543,43 @@ pub fn init(mapper: &mut OffsetPageTable<'_>) {
             item.device_id,
             item.irq
         );
+    }
+
+    let mut probed_iwl: Option<WifiNetAdapter<IwlWifiCard>> = None;
+    for i in 0..wifi_total {
+        let witem = &wifi_found[i];
+        if witem.vendor_id == 0x8086 && probed_iwl.is_none() {
+            match IwlWifiCard::probe_fuzzy(witem, mapper) {
+                Ok(Some(iwl)) => {
+                    let mut adapter = WifiNetAdapter::new(iwl);
+                    adapter.sync_state_after_fw_boot();
+                    probed_iwl = Some(adapter);
+                }
+                Ok(None) => {}
+                Err(err) => crate::serial_println!("[IWLWIFI] Probe error: {}", err),
+            }
+        }
+    }
+
+    {
+        let mut state = STATE.lock();
+        state.wifi_candidates = wifi_found;
+        state.wifi_candidate_count = wifi_total;
+        state.iwl_wifi = probed_iwl;
+        if eth_total == 0 {
+            let wifi_pci = state.iwl_wifi.as_ref().map(|w| {
+                (
+                    (w.phy.pci_dev.bus, w.phy.pci_dev.slot, w.phy.pci_dev.function),
+                    (w.phy.vendor_id, w.phy.device_id),
+                )
+            });
+            if let Some((slot, ids)) = wifi_pci {
+                state.wifi_selected = true;
+                state.pci_slot = Some(slot);
+                state.pci_ids = Some(ids);
+                HAS_ADAPTER.store(true, Ordering::Relaxed);
+            }
+        }
     }
 
     let mut fallback_idx: Option<usize> = None;
@@ -588,7 +682,7 @@ pub fn init(mapper: &mut OffsetPageTable<'_>) {
 
 pub fn summary(out: &mut [u8; 48]) -> Option<(&str, bool)> {
     let state = STATE.lock();
-    let dev = state.card.as_ref()?.as_dev();
+    let dev = state.active_dev()?;
     let mac = dev.mac_address();
     let driver = dev.driver_name();
     let mut text = Text {
@@ -638,9 +732,17 @@ pub fn peers(out: &mut [([u8; 32], [u8; 4])]) -> usize {
     n
 }
 
+/// Trả về danh sách các bộ điều khiển Wi-Fi PCIe đã phát hiện được khi quét bus PCI.
+pub fn detected_wifi_controllers(out: &mut [PciNetInfo]) -> usize {
+    let state = STATE.lock();
+    let n = state.wifi_candidate_count.min(out.len());
+    out[..n].copy_from_slice(&state.wifi_candidates[..n]);
+    n
+}
+
 pub fn status_detail() -> Option<([u8; 6], Option<([u8; 4], [u8; 4])>, usize, bool)> {
     let state = STATE.lock();
-    let dev = state.card.as_ref()?.as_dev();
+    let dev = state.active_dev()?;
     let ip_mask = if let Some(ip) = state.bound {
         Some((ip, state.mask))
     } else if dev.is_link_up() {
@@ -655,7 +757,7 @@ pub fn status_detail() -> Option<([u8; 6], Option<([u8; 4], [u8; 4])>, usize, bo
 /// Trả về subnet mask hiện tại (từ DHCP hoặc fallback).
 pub fn subnet_mask() -> Option<[u8; 4]> {
     let state = STATE.lock();
-    let Some(dev) = state.card.as_ref().map(|b| b.as_dev()) else {
+    let Some(dev) = state.active_dev() else {
         return None;
     };
     if state.bound.is_some() {
@@ -670,7 +772,7 @@ pub fn subnet_mask() -> Option<[u8; 4]> {
 /// Trả về default gateway (từ DHCP option 3 hoặc fallback).
 pub fn gateway_ip() -> Option<[u8; 4]> {
     let state = STATE.lock();
-    let Some(dev) = state.card.as_ref().map(|b| b.as_dev()) else {
+    let Some(dev) = state.active_dev() else {
         return None;
     };
     if state.bound.is_some() && state.router != [0; 4] {
@@ -685,7 +787,7 @@ pub fn gateway_ip() -> Option<[u8; 4]> {
 /// Trả về DNS server (từ DHCP option 6, fallback 8.8.8.8 / 1.1.1.1).
 pub fn dns_ip() -> Option<[u8; 4]> {
     let state = STATE.lock();
-    let Some(dev) = state.card.as_ref().map(|b| b.as_dev()) else {
+    let Some(dev) = state.active_dev() else {
         return None;
     };
     if state.bound.is_some() && state.dns_ip != [0; 4] {
@@ -776,29 +878,21 @@ pub fn resolve_next_hop(
 /// không cấp phát bộ đệm TX thêm trên stack).
 pub fn arp_send_request(target_ip: [u8; 4]) -> bool {
     let mut state = STATE.lock();
-    // Lấy MAC của card (không giữ `dev` xuyên suốt, tránh vay chồng `state.card` với các trường khác).
     let src_mac = {
-        let Some(backend) = state.card.as_ref() else {
+        let Some(dev) = state.active_dev() else {
             return false;
         };
-        backend.as_dev().mac_address()
+        dev.mac_address()
     };
     let src_ip = state.bound.unwrap_or(STATIC_FALLBACK_IP);
-    // Xây dựng khung ARP vào `state.tx` — không cấp phát mảng FRAME_SIZE bổ sung trên stack.
     let n = crate::discovery::arp_request(&mut state.tx, src_mac, src_ip, target_ip);
-    let len = n.max(60); // Ethernet frame tối thiểu 60 byte
-    // Sao chép khung vào mảng stack nhỏ (tối đa 60 byte) để `dev.transmit` không
-    // cần vay đồng thời `state.card` (qua `dev`) và `state.tx`.
+    let len = n.max(60);
     let mut buf = [0u8; 60];
     buf[..len].copy_from_slice(&state.tx[..len]);
-    let result = {
-        let Some(backend) = state.card.as_mut() else {
-            return false;
-        };
-        let dev = backend.as_dev_mut();
-        dev.transmit(&buf[..len]).is_ok()
+    let Some(dev) = state.active_dev_mut() else {
+        return false;
     };
-    result
+    dev.transmit(&buf[..len]).is_ok()
 }
 
 // ============================================================================
@@ -1025,11 +1119,305 @@ pub struct NetworkDiagnostics {
     pub rx_packets: u64,
     pub peer_count: usize,
     pub scanning: bool,
+    pub wifi_present: bool,
+    pub wifi_model: &'static str,
+    pub wifi_pci_slot: Option<(u8, u8, u8)>,
+    pub wifi_pci_ids: Option<(u16, u16)>,
+    pub wifi_hw_rev: Option<u32>,
+    pub wifi_mac: Option<[u8; 6]>,
+    pub wifi_stage: Option<IwlBringupStage>,
+    pub wifi_fw_file: &'static str,
+    pub wifi_expected_fw: &'static str,
+}
+
+fn fill_wifi_diagnostics(state: &State) -> (
+    bool,
+    &'static str,
+    Option<(u8, u8, u8)>,
+    Option<(u16, u16)>,
+    Option<u32>,
+    Option<[u8; 6]>,
+    Option<IwlBringupStage>,
+    &'static str,
+    &'static str,
+) {
+    if let Some(w) = state.iwl_wifi.as_ref() {
+        use crate::net::wifi::WifiPhy;
+        let iwl = &w.phy;
+        let expected = iwl
+            .family
+            .firmware_candidates()
+            .first()
+            .copied()
+            .unwrap_or("");
+        return (
+            true,
+            iwl.family.label(),
+            Some((iwl.pci_dev.bus, iwl.pci_dev.slot, iwl.pci_dev.function)),
+            Some((iwl.vendor_id, iwl.device_id)),
+            Some(iwl.hw_rev),
+            Some(iwl.mac_address()),
+            Some(iwl.stage),
+            iwl.loaded_fw_name,
+            expected,
+        );
+    }
+    if state.wifi_candidate_count > 0 {
+        let w = &state.wifi_candidates[0];
+        let label = w
+            .wifi_vendor_family()
+            .map(|f| f.label())
+            .unwrap_or("Generic PCIe Wireless");
+        return (
+            true,
+            label,
+            Some((w.dev.bus, w.dev.slot, w.dev.function)),
+            Some((w.vendor_id, w.device_id)),
+            None,
+            None,
+            None,
+            "",
+            "",
+        );
+    }
+    (false, "", None, None, None, None, None, "", "")
+}
+
+/// Tự động gắn các phân vùng FAT32 đã quét vào `Vfs` (nếu chưa gắn) rồi nạp `.ucode` cho card Intel Wi-Fi.
+pub fn try_load_wifi_firmware(fs: &mut crate::vfs::Vfs) -> Result<&'static str, &'static str> {
+    crate::drive_manager::ensure_scan();
+    for _ in 0..64 {
+        if !crate::drive_manager::scan_step() {
+            break;
+        }
+    }
+    let mut drives = [None; crate::drive_manager::DRIVE_CACHE_LEN];
+    let drive_count = crate::drive_manager::scan_drives_snapshot(&mut drives);
+    for slot in &drives[..drive_count] {
+        let Some(d) = slot else { continue };
+        if d.fs == crate::drive_manager::DriveFs::Fat32 {
+            let mut label = [0u8; crate::partitions::CODE_LEN + 2];
+            let len = d.code.label(&mut label);
+            if let Ok(prefix) = core::str::from_utf8(&label[..len]) {
+                let _ = fs.mount_fat32(d.disk, d.partition.start, d.partition.sectors, prefix);
+            }
+        }
+    }
+
+    let res = {
+        let mut state = STATE.lock();
+        if let Some(w) = state.iwl_wifi.as_mut() {
+            let r = w.phy.load_and_boot_from_vfs(fs);
+            w.sync_state_after_fw_boot();
+            r
+        } else if state.wifi_candidate_count > 0 {
+            Err("Card Wi-Fi PCIe không phải họ Intel iwlwifi.")
+        } else {
+            Err("Không tìm thấy card Wi-Fi PCIe trên máy.")
+        }
+    };
+    bump_generation();
+    res
+}
+
+/// Ảnh chụp trạng thái giao diện quản lý Wi-Fi (không cấp phát động).
+#[derive(Clone, Copy)]
+pub struct WifiStatusSnapshot {
+    pub present: bool,
+    pub model: &'static str,
+    pub stage: Option<IwlBringupStage>,
+    pub state: WifiState,
+    pub current_ssid: Ssid,
+    pub current_bssid: [u8; 6],
+    pub current_channel: u8,
+    pub current_security: WifiSecurity,
+    pub scanned_count: usize,
+    pub active_as_primary: bool,
+    pub ipv4: Option<[u8; 4]>,
+}
+
+pub fn wifi_status_snapshot() -> WifiStatusSnapshot {
+    let state = STATE.lock();
+    if let Some(w) = state.iwl_wifi.as_ref() {
+        let ip = if state.wifi_selected && w.is_link_up() {
+            state.bound.or(Some(STATIC_FALLBACK_IP))
+        } else {
+            None
+        };
+        WifiStatusSnapshot {
+            present: true,
+            model: w.phy.family.label(),
+            stage: Some(w.phy.stage),
+            state: w.state(),
+            current_ssid: *w.current_ssid(),
+            current_bssid: w.current_bssid(),
+            current_channel: w.current_channel(),
+            current_security: w.current_security(),
+            scanned_count: w.scanned_networks().len(),
+            active_as_primary: state.wifi_selected,
+            ipv4: ip,
+        }
+    } else if state.wifi_candidate_count > 0 {
+        let label = state.wifi_candidates[0]
+            .wifi_vendor_family()
+            .map(|f| f.label())
+            .unwrap_or("Generic PCIe Wireless");
+        WifiStatusSnapshot {
+            present: true,
+            model: label,
+            stage: None,
+            state: WifiState::Uninitialized,
+            current_ssid: Ssid::EMPTY,
+            current_bssid: [0; 6],
+            current_channel: 0,
+            current_security: WifiSecurity::Open,
+            scanned_count: 0,
+            active_as_primary: false,
+            ipv4: None,
+        }
+    } else {
+        WifiStatusSnapshot {
+            present: false,
+            model: "",
+            stage: None,
+            state: WifiState::Uninitialized,
+            current_ssid: Ssid::EMPTY,
+            current_bssid: [0; 6],
+            current_channel: 0,
+            current_security: WifiSecurity::Open,
+            scanned_count: 0,
+            active_as_primary: false,
+            ipv4: None,
+        }
+    }
+}
+
+pub fn wifi_scanned_networks(out: &mut [ScannedNetwork]) -> usize {
+    let state = STATE.lock();
+    let Some(w) = state.iwl_wifi.as_ref() else {
+        return 0;
+    };
+    let list = w.scanned_networks();
+    let n = list.len().min(out.len());
+    out[..n].copy_from_slice(&list[..n]);
+    n
+}
+
+pub fn wifi_start_scan() -> Result<(), &'static str> {
+    {
+        let mut state = STATE.lock();
+        let Some(w) = state.iwl_wifi.as_mut() else {
+            return Err("Không tìm thấy card Wi-Fi Intel hỗ trợ quét sóng.");
+        };
+        w.trigger_scan().map_err(|e| match e {
+            crate::net::device::NetError::Hardware(m) => m,
+            _ => "Chưa nạp firmware Wi-Fi (ALIVE) hoặc radio đang bận.",
+        })?;
+    }
+    bump_generation();
+    Ok(())
+}
+
+/// Khi mở cửa sổ **Mạng Wi-Fi**: giữ nguyên danh sách mạng đã quét ở nền lúc khởi động, chỉ tự phát lệnh quét nếu danh sách đang trống và chưa quét.
+pub fn wifi_ensure_scan_on_open() -> Result<bool, &'static str> {
+    let started = {
+        let mut state = STATE.lock();
+        let Some(w) = state.iwl_wifi.as_mut() else {
+            return Err("Không tìm thấy card Wi-Fi Intel hỗ trợ quét sóng.");
+        };
+        if !w.scanned_networks().is_empty()
+            || matches!(
+                w.state(),
+                WifiState::Scanning
+                    | WifiState::Authenticating
+                    | WifiState::Associating
+                    | WifiState::HandshakingWpa2
+                    | WifiState::Connected
+            )
+        {
+            false
+        } else {
+            w.trigger_scan().map_err(|e| match e {
+                crate::net::device::NetError::Hardware(m) => m,
+                _ => "Chưa nạp firmware Wi-Fi (ALIVE) hoặc radio đang bận.",
+            })?;
+            true
+        }
+    };
+    bump_generation();
+    Ok(started)
+}
+
+pub fn wifi_connect(target: ScannedNetwork, passphrase: &str) -> Result<(), &'static str> {
+    let now_tick = crate::timer::ticks();
+    {
+        let mut state = STATE.lock();
+        let Some(w) = state.iwl_wifi.as_mut() else {
+            return Err("Không tìm thấy card Wi-Fi Intel hỗ trợ kết nối.");
+        };
+        w.begin_connect(target, passphrase, now_tick)?;
+        let mac = w.mac_address();
+        let pci_dev = w.phy.pci_dev;
+        let vid = w.phy.vendor_id;
+        let did = w.phy.device_id;
+
+        if !state.wifi_selected {
+            state.wifi_selected = true;
+            state.bound = None;
+            state.offered = None;
+            state.lease = 0;
+            state.ticks = 4;
+            state.arp_count = 0;
+            state.peer_count = 0;
+            state.arp_probe_sent = false;
+            state.last_link_up = false;
+            state.pci_slot = Some((pci_dev.bus, pci_dev.slot, pci_dev.function));
+            state.pci_ids = Some((vid, did));
+            state.xid = u32::from_be_bytes([mac[2], mac[3], mac[4], mac[5]]) ^ 0x5749_4649;
+            HAS_ADAPTER.store(true, Ordering::Relaxed);
+        }
+    }
+    bump_generation();
+    Ok(())
+}
+
+pub fn wifi_disconnect() {
+    {
+        let mut state = STATE.lock();
+        if let Some(w) = state.iwl_wifi.as_mut() {
+            w.disconnect();
+        }
+        if state.wifi_selected {
+            state.bound = None;
+            state.offered = None;
+            state.lease = 0;
+            state.ticks = 4;
+            state.arp_probe_sent = false;
+            state.last_link_up = false;
+            if state.card.is_some() {
+                state.wifi_selected = false;
+            } else {
+                IS_BOUND.store(false, Ordering::Relaxed);
+            }
+        }
+    }
+    bump_generation();
 }
 
 pub fn diagnostics() -> NetworkDiagnostics {
     let state = STATE.lock();
-    let Some(backend) = state.card.as_ref() else {
+    let (
+        wifi_present,
+        wifi_model,
+        wifi_pci_slot,
+        wifi_pci_ids,
+        wifi_hw_rev,
+        wifi_mac,
+        wifi_stage,
+        wifi_fw_file,
+        wifi_expected_fw,
+    ) = fill_wifi_diagnostics(&state);
+    let Some(dev) = state.active_dev() else {
         return NetworkDiagnostics {
             has_adapter: false,
             driver: "",
@@ -1047,9 +1435,17 @@ pub fn diagnostics() -> NetworkDiagnostics {
             rx_packets: 0,
             peer_count: 0,
             scanning: false,
+            wifi_present,
+            wifi_model,
+            wifi_pci_slot,
+            wifi_pci_ids,
+            wifi_hw_rev,
+            wifi_mac,
+            wifi_stage,
+            wifi_fw_file,
+            wifi_expected_fw,
         };
     };
-    let dev = backend.as_dev();
     let link_up = dev.is_link_up();
     let (mode, ip, mask, gateway, dhcp_server, lease_secs) = if !link_up {
         (IpMode::LinkDown, None, None, None, None, 0)
@@ -1090,6 +1486,15 @@ pub fn diagnostics() -> NetworkDiagnostics {
         rx_packets: dev.rx_packets(),
         peer_count: state.peer_count,
         scanning: state.bound.is_some() && state.scan_cursor < 254,
+        wifi_present,
+        wifi_model,
+        wifi_pci_slot,
+        wifi_pci_ids,
+        wifi_hw_rev,
+        wifi_mac,
+        wifi_stage,
+        wifi_fw_file,
+        wifi_expected_fw,
     }
 }
 
@@ -1098,6 +1503,8 @@ pub fn renew_dhcp() -> Result<(), &'static str> {
         let mut state = STATE.lock();
         let State {
             card,
+            iwl_wifi,
+            wifi_selected,
             tx,
             xid,
             offered,
@@ -1110,10 +1517,18 @@ pub fn renew_dhcp() -> Result<(), &'static str> {
             peer_count,
             ..
         } = &mut *state;
-        let Some(backend) = card.as_mut() else {
+        let dev: &mut dyn NetDevice = if *wifi_selected {
+            let Some(w) = iwl_wifi.as_mut() else {
+                return Err("Không tìm thấy card mạng PCI.");
+            };
+            w
+        } else if let Some(backend) = card.as_mut() {
+            backend.as_dev_mut()
+        } else if let Some(w) = iwl_wifi.as_mut() {
+            w
+        } else {
             return Err("Không tìm thấy card mạng PCI.");
         };
-        let dev = backend.as_dev_mut();
         if !dev.is_link_up() {
             return Err("Cáp mạng chưa kết nối (Link DOWN).");
         }
@@ -1143,6 +1558,8 @@ pub fn request_lan_scan() -> Result<(), &'static str> {
         let mut state = STATE.lock();
         let State {
             card,
+            iwl_wifi,
+            wifi_selected,
             tx,
             bound,
             ticks,
@@ -1151,10 +1568,18 @@ pub fn request_lan_scan() -> Result<(), &'static str> {
             scan_poll_div,
             ..
         } = &mut *state;
-        let Some(backend) = card.as_mut() else {
+        let dev: &mut dyn NetDevice = if *wifi_selected {
+            let Some(w) = iwl_wifi.as_mut() else {
+                return Err("Không tìm thấy card mạng PCI.");
+            };
+            w
+        } else if let Some(backend) = card.as_mut() {
+            backend.as_dev_mut()
+        } else if let Some(w) = iwl_wifi.as_mut() {
+            w
+        } else {
             return Err("Không tìm thấy card mạng PCI.");
         };
-        let dev = backend.as_dev_mut();
         if !dev.is_link_up() {
             return Err("Cáp mạng chưa kết nối (Link DOWN).");
         }
@@ -1579,8 +2004,13 @@ fn poll_network(
 
 pub fn poll(now: Option<crate::rtc::DateTime>) -> bool {
     let mut state = STATE.lock();
+    let now_tick = crate::timer::ticks();
+    let mut wifi_mlme_changed = false;
+
     let State {
         card,
+        iwl_wifi,
+        wifi_selected,
         rx,
         tx,
         xid,
@@ -1605,20 +2035,54 @@ pub fn poll(now: Option<crate::rtc::DateTime>) -> bool {
         last_link_up,
         ..
     } = &mut *state;
-    let Some(backend) = card else {
-        let mut smb = SMB.lock();
-        if smb.is_busy() {
-            let (_, smb_changed) =
-                smb.poll_tx([0; 6], None, [0; 4], [0; 4], tx, crate::timer::ticks());
-            if smb_changed {
+
+    // Luôn tiến hành quét kênh MLME và nhận Beacon / Auth / Assoc / EAPOL nền cho Wi-Fi nếu có.
+    let wifi_before = iwl_wifi.as_ref().map(|w| (w.state(), w.scan_revision()));
+    if let Some(w) = iwl_wifi.as_mut() {
+        w.poll_mlme(now_tick);
+        if !*wifi_selected || !w.is_link_up() {
+            for _ in 0..4 {
+                if w.receive(rx).is_err() {
+                    break;
+                }
+            }
+        }
+        if Some((w.state(), w.scan_revision())) != wifi_before {
+            wifi_mlme_changed = true;
+        }
+    }
+
+    let dev: &mut dyn NetDevice = if *wifi_selected {
+        if let Some(w) = iwl_wifi.as_mut() {
+            w
+        } else if let Some(backend) = card.as_mut() {
+            *wifi_selected = false;
+            backend.as_dev_mut()
+        } else {
+            if wifi_mlme_changed {
                 bump_generation();
             }
-            return smb_changed;
+            return wifi_mlme_changed;
         }
-        return false;
+    } else if let Some(backend) = card.as_mut() {
+        backend.as_dev_mut()
+    } else if let Some(w) = iwl_wifi.as_mut() {
+        w
+    } else {
+        let mut smb = SMB.lock();
+        if smb.is_busy() {
+            let (_, smb_changed) = smb.poll_tx([0; 6], None, [0; 4], [0; 4], tx, now_tick);
+            if smb_changed || wifi_mlme_changed {
+                bump_generation();
+            }
+            return smb_changed || wifi_mlme_changed;
+        }
+        if wifi_mlme_changed {
+            bump_generation();
+        }
+        return wifi_mlme_changed;
     };
 
-    let now_tick = crate::timer::ticks();
     let mut expired_change = false;
     if let Some(t) = now {
         let second = t.hour as u32 * 3600 + t.minute as u32 * 60 + t.second as u32;
@@ -1643,8 +2107,8 @@ pub fn poll(now: Option<crate::rtc::DateTime>) -> bool {
         }
     }
 
-    let changed = poll_network(
-        backend.as_dev_mut(),
+    let mut changed = poll_network(
+        dev,
         rx,
         tx,
         xid,
@@ -1668,7 +2132,14 @@ pub fn poll(now: Option<crate::rtc::DateTime>) -> bool {
         last_link_up,
         now,
         now_tick,
-    ) || expired_change;
+    ) || expired_change
+        || wifi_mlme_changed;
+
+    if let Some(w) = state.iwl_wifi.as_ref() {
+        if Some((w.state(), w.scan_revision())) != wifi_before {
+            changed = true;
+        }
+    }
 
     if changed {
         bump_generation();

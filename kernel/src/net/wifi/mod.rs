@@ -1,0 +1,936 @@
+//! Tầng trừu tượng mạng không dây IEEE 802.11 (`crate::net::wifi`) cho laptop trên Easy OS.
+//!
+//! Kiến trúc đầy đủ thuần `#![no_std]`, không dùng `alloc` (xem `docs/ADR-008-wifi-architecture.md`):
+//! 1. `frame`: Chuyển đổi khung truyền hai chiều `IEEE 802.11 Data (LLC/SNAP)` <-> `Ethernet II (802.3)`.
+//! 2. `firmware` & `iwl_tlv`: Phân họ silicon mờ (`HW_REV`) và nạp tệp `.ucode`/`.bin` từ `Vfs`.
+//! 3. `mlme`: Phân tích `Beacon`/`Probe Response`, dựng `ProbeReq`/`Auth`/`AssocReq`/`Deauth`.
+//! 4. `wpa2`: Mật mã `PBKDF2-SHA1`, `EAPOL 4-Way Handshake` và mã hóa/giải mã gói tin `AES-CCMP`.
+//! 5. `WifiPhy` & `WifiNetAdapter<P>`: Bọc phần cứng Wi-Fi bất kỳ (Intel AC 8265 `iwlwifi`, Realtek,
+//!    hoặc `MockWifiPhy`) thành một `trait NetDevice` chuẩn cho `kernel/src/network.rs`.
+
+#![allow(dead_code)]
+
+pub mod bundled_fw;
+pub mod firmware;
+pub mod frame;
+pub mod iwl_tlv;
+#[cfg(not(test))]
+pub mod iwlwifi;
+pub mod mlme;
+pub mod wpa2;
+
+use self::{
+    frame::{
+        classify_dot11, dot11_to_ether, ether_to_dot11, Dot11FrameKind, FrameConvertError,
+        ETH_MAX_FRAME_LEN, ETH_P_PAE, MAX_DOT11_FRAME_LEN,
+    },
+    mlme::{
+        build_assoc_request, build_auth_open_seq1, build_deauth, build_probe_request,
+        parse_assoc_response, parse_auth_seq2, parse_beacon_or_probe_resp, DUAL_BAND_SCAN_CHANNELS,
+        MGMT_SUBTYPE_ASSOC_RESP, MGMT_SUBTYPE_AUTH, MGMT_SUBTYPE_BEACON, MGMT_SUBTYPE_DEAUTH,
+        MGMT_SUBTYPE_DISASSOC, MGMT_SUBTYPE_PROBE_RESP,
+    },
+    wpa2::{
+        ccmp_decrypt_dot11, ccmp_encrypt_dot11, pbkdf2_wpa2_pmk, EapolStepResult, Wpa2Handshake,
+        Wpa2SessionKeys,
+    },
+};
+
+#[cfg(not(test))]
+use crate::net::device::{NetDevice, NetError};
+#[cfg(not(test))]
+pub type PciHandle = crate::pci::Device;
+
+#[cfg(test)]
+pub use self::test_shim::{NetDevice, NetError, PciHandle};
+
+#[cfg(test)]
+mod test_shim {
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub struct PciHandle {
+        pub bus: u8,
+        pub slot: u8,
+        pub function: u8,
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub enum NetError {
+        WouldBlock,
+        TxBusy,
+        LinkDown,
+        InvalidFrame,
+        Hardware(&'static str),
+    }
+
+    pub trait NetDevice {
+        fn driver_name(&self) -> &'static str;
+        fn mac_address(&self) -> [u8; 6];
+        fn is_link_up(&self) -> bool;
+        fn stop(&mut self, dev: PciHandle);
+        fn transmit(&mut self, frame: &[u8]) -> Result<(), NetError>;
+        fn receive(&mut self, buf: &mut [u8]) -> Result<usize, NetError>;
+        fn rx_packets(&self) -> u64;
+        fn tx_packets(&self) -> u64;
+    }
+}
+
+pub const MAX_SSID_LEN: usize = 32;
+pub const MAX_SCANNED_NETWORKS: usize = 24;
+
+/// Tên mạng không dây (SSID, tối đa 32 octets theo chuẩn IEEE 802.11).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Ssid {
+    bytes: [u8; MAX_SSID_LEN],
+    len: u8,
+}
+
+impl Ssid {
+    pub const EMPTY: Self = Self {
+        bytes: [0; MAX_SSID_LEN],
+        len: 0,
+    };
+
+    pub fn from_bytes(raw: &[u8]) -> Self {
+        let copy_len = raw.len().min(MAX_SSID_LEN);
+        let mut bytes = [0u8; MAX_SSID_LEN];
+        bytes[..copy_len].copy_from_slice(&raw[..copy_len]);
+        Self {
+            bytes,
+            len: copy_len as u8,
+        }
+    }
+
+    pub fn from_str(s: &str) -> Self {
+        Self::from_bytes(s.as_bytes())
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bytes[..self.len as usize]
+    }
+
+    pub fn as_str(&self) -> &str {
+        core::str::from_utf8(self.as_bytes()).unwrap_or("<SSID nhị phân>")
+    }
+
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+
+/// Chuẩn bảo mật của điểm phát sóng (Access Point).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum WifiSecurity {
+    Open,
+    Wep,
+    WpaPsk,
+    Wpa2Psk,
+    Wpa3Sae,
+}
+
+impl WifiSecurity {
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::Open => "Open",
+            Self::Wep => "WEP",
+            Self::WpaPsk => "WPA",
+            Self::Wpa2Psk => "WPA2",
+            Self::Wpa3Sae => "WPA3",
+        }
+    }
+
+    pub const fn requires_password(self) -> bool {
+        !matches!(self, Self::Open)
+    }
+}
+
+/// Thông tin một mạng Wi-Fi thu được trong quá trình quét (Beacon / Probe Response).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ScannedNetwork {
+    pub ssid: Ssid,
+    pub bssid: [u8; 6],
+    pub channel: u8,
+    pub rssi_dbm: i8,
+    pub security: WifiSecurity,
+}
+
+impl ScannedNetwork {
+    pub const EMPTY: Self = Self {
+        ssid: Ssid::EMPTY,
+        bssid: [0; 6],
+        channel: 0,
+        rssi_dbm: -127,
+        security: WifiSecurity::Open,
+    };
+}
+
+/// Máy trạng thái kết nối Wi-Fi (802.11 MLME + WPA2).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum WifiState {
+    /// Phần cứng vừa dò thấy trên PCIe, chưa nạp firmware.
+    Uninitialized,
+    /// Thiếu tệp firmware trên các ổ đĩa `Vfs`.
+    FirmwareMissing,
+    /// Đã nạp firmware, radio sẵn sàng quét hoặc kết nối.
+    Idle,
+    /// Đang quét các kênh tần số 2.4 GHz / 5 GHz.
+    Scanning,
+    /// Đang gửi/chờ 802.11 Authentication.
+    Authenticating,
+    /// Đang gửi/chờ 802.11 Association.
+    Associating,
+    /// Đã Associated, đang thực hiện EAPOL 4-Way Handshake (WPA2-PSK).
+    HandshakingWpa2,
+    /// Đã kết nối hoàn tất (Open hoặc đã cài khóa PTK/GTK WPA2) — `NetDevice::is_link_up() == true`.
+    Connected,
+    /// Gặp lỗi phần cứng hoặc xác thực thất bại.
+    Failed(&'static str),
+}
+
+/// Giao diện phần cứng Wi-Fi cấp thấp chung cho mọi hãng (Intel `iwlwifi`, Realtek `rtw88`, ...).
+pub trait WifiPhy {
+    fn driver_name(&self) -> &'static str;
+    fn mac_address(&self) -> [u8; 6];
+    fn needs_firmware(&self) -> bool;
+    fn firmware_candidates(&self) -> &'static [&'static str];
+    fn load_firmware(&mut self, image: &[u8]) -> Result<(), NetError>;
+    fn start_scan(&mut self) -> Result<(), NetError>;
+    fn poll_scanned_network(&mut self) -> Option<ScannedNetwork>;
+    fn set_channel(&mut self, channel: u8) -> Result<(), NetError>;
+    fn transmit_80211(&mut self, dot11_frame: &[u8]) -> Result<(), NetError>;
+    fn receive_80211(&mut self, buf: &mut [u8]) -> Result<usize, NetError>;
+    fn stop_hw(&mut self, dev: PciHandle);
+
+    /// Cường độ tín hiệu (dBm) của khung 802.11 vừa nhận gần nhất (mặc định `-60 dBm` nếu PHY không báo riêng).
+    fn last_rx_rssi_dbm(&self) -> i8 {
+        -60
+    }
+
+    /// Kênh tần số phần cứng ghi nhận trên khung 802.11 vừa nhận gần nhất (`0` nếu PHY không báo riêng).
+    fn last_rx_channel(&self) -> u8 {
+        0
+    }
+
+    /// `true` nếu phần cứng tự quét toàn bộ kênh 2.4/5 GHz bằng vi mã (như UMAC Scan trên Intel 8000/8265+).
+    fn uses_firmware_scan(&self) -> bool {
+        false
+    }
+
+    /// `true` khi bộ quét vi mã UMAC vẫn đang chạy trên phần cứng.
+    fn is_firmware_scan_active(&self) -> bool {
+        false
+    }
+
+    /// `true` nếu phần cứng tự chèn/gỡ CCMP ở tầng silicon; `false` (mặc định) để `WifiNetAdapter` chạy AES-CCMP phần mềm.
+    fn uses_hw_ccmp(&self) -> bool {
+        false
+    }
+
+    /// Hook thông báo cho phần cứng chuẩn bị MAC/PHY/Station context trước khi gửi Auth/Assoc tới `bssid`.
+    fn prepare_station_context(&mut self, _bssid: [u8; 6], _channel: u8) -> Result<(), NetError> {
+        Ok(())
+    }
+
+    /// Hook thông báo đã nhận `Association Response` thành công với `aid`.
+    fn on_associated(&mut self, _bssid: [u8; 6], _aid: u16) {}
+}
+
+/// Bộ điều hợp bọc `WifiPhy` thành `trait NetDevice` chuẩn (`802.3` Ethernet II).
+pub struct WifiNetAdapter<P: WifiPhy> {
+    pub phy: P,
+    state: WifiState,
+    current_ssid: Ssid,
+    current_bssid: [u8; 6],
+    current_channel: u8,
+    current_security: WifiSecurity,
+    qos_tid: Option<u8>,
+    tx_seq: u16,
+    // Trạng thái quét kênh chủ động
+    scan_chan_idx: usize,
+    scan_next_tick: u64,
+    scanned: [ScannedNetwork; MAX_SCANNED_NETWORKS],
+    scanned_count: usize,
+    scan_revision: u64,
+    // Trạng thái MLME & bảo mật WPA2-PSK
+    pmk: [u8; 32],
+    wpa2_hs: Option<Wpa2Handshake>,
+    wpa2_keys: Option<Wpa2SessionKeys>,
+    ccmp_tx_pn: u64,
+    mlme_deadline_tick: u64,
+    mlme_retries_left: u8,
+    // Các bộ đệm khung tĩnh (không cấp phát trên stack khi poll)
+    dot11_tx: [u8; MAX_DOT11_FRAME_LEN],
+    dot11_tx_ccmp: [u8; MAX_DOT11_FRAME_LEN],
+    dot11_rx: [u8; MAX_DOT11_FRAME_LEN],
+    dot11_rx_clear: [u8; MAX_DOT11_FRAME_LEN],
+    rx_eth_scratch: [u8; ETH_MAX_FRAME_LEN],
+    eapol_rx_eth: [u8; 512],
+    eapol_tx_eth: [u8; 512],
+    rx_ok: u64,
+    tx_ok: u64,
+    mgmt_rx_count: u64,
+}
+
+impl<P: WifiPhy> WifiNetAdapter<P> {
+    pub fn new(phy: P) -> Self {
+        let initial_state = if phy.needs_firmware() {
+            WifiState::Uninitialized
+        } else {
+            WifiState::Idle
+        };
+        Self {
+            phy,
+            state: initial_state,
+            current_ssid: Ssid::EMPTY,
+            current_bssid: [0; 6],
+            current_channel: 0,
+            current_security: WifiSecurity::Open,
+            qos_tid: None,
+            tx_seq: 0,
+            scan_chan_idx: 0,
+            scan_next_tick: 0,
+            scanned: [ScannedNetwork::EMPTY; MAX_SCANNED_NETWORKS],
+            scanned_count: 0,
+            scan_revision: 0,
+            pmk: [0; 32],
+            wpa2_hs: None,
+            wpa2_keys: None,
+            ccmp_tx_pn: 1,
+            mlme_deadline_tick: 0,
+            mlme_retries_left: 0,
+            dot11_tx: [0; MAX_DOT11_FRAME_LEN],
+            dot11_tx_ccmp: [0; MAX_DOT11_FRAME_LEN],
+            dot11_rx: [0; MAX_DOT11_FRAME_LEN],
+            dot11_rx_clear: [0; MAX_DOT11_FRAME_LEN],
+            rx_eth_scratch: [0; ETH_MAX_FRAME_LEN],
+            eapol_rx_eth: [0; 512],
+            eapol_tx_eth: [0; 512],
+            rx_ok: 0,
+            tx_ok: 0,
+            mgmt_rx_count: 0,
+        }
+    }
+
+    pub const fn state(&self) -> WifiState {
+        self.state
+    }
+
+    pub const fn current_bssid(&self) -> [u8; 6] {
+        self.current_bssid
+    }
+
+    pub const fn current_ssid(&self) -> &Ssid {
+        &self.current_ssid
+    }
+
+    pub const fn current_channel(&self) -> u8 {
+        self.current_channel
+    }
+
+    pub const fn current_security(&self) -> WifiSecurity {
+        self.current_security
+    }
+
+    pub const fn mgmt_frames_seen(&self) -> u64 {
+        self.mgmt_rx_count
+    }
+
+    pub fn scanned_networks(&self) -> &[ScannedNetwork] {
+        &self.scanned[..self.scanned_count]
+    }
+
+    pub const fn scan_revision(&self) -> u64 {
+        self.scan_revision
+    }
+
+    pub fn sync_state_after_fw_boot(&mut self) {
+        if !self.phy.needs_firmware()
+            && matches!(self.state, WifiState::Uninitialized | WifiState::FirmwareMissing)
+        {
+            self.state = if self.phy.uses_firmware_scan() && self.phy.is_firmware_scan_active() {
+                WifiState::Scanning
+            } else {
+                WifiState::Idle
+            };
+        }
+    }
+
+    fn next_seq(&mut self) -> u16 {
+        let s = self.tx_seq;
+        self.tx_seq = (s + 1) & 0x0FFF;
+        s
+    }
+
+    /// Nạp firmware cho chip từ nguồn tệp (`Vfs` hoặc nguồn giả lập) bằng danh sách ứng viên mờ (`HW_REV`).
+    pub fn load_firmware_from<S: firmware::FirmwareBlobSource>(
+        &mut self,
+        source: &mut S,
+        staging_buf: &mut [u8],
+    ) -> Result<usize, firmware::FirmwareError> {
+        if !self.phy.needs_firmware() {
+            self.sync_state_after_fw_boot();
+            return Ok(0);
+        }
+
+        let candidates = self.phy.firmware_candidates();
+        match firmware::load_first_matching_firmware(source, candidates, staging_buf) {
+            Ok((len, _idx)) => {
+                if let Err(_e) = self.phy.load_firmware(&staging_buf[..len]) {
+                    self.state = WifiState::Failed("Nạp firmware vào chip Wi-Fi thất bại.");
+                    return Err(firmware::FirmwareError::IoError(
+                        "Thiết bị từ chối firmware.",
+                    ));
+                }
+                self.state = WifiState::Idle;
+                Ok(len)
+            }
+            Err(err) => {
+                if err == firmware::FirmwareError::NotFound {
+                    self.state = WifiState::FirmwareMissing;
+                }
+                Err(err)
+            }
+        }
+    }
+
+    /// Bắt đầu quét danh sách mạng Wi-Fi xung quanh (2.4 GHz + 5 GHz).
+    pub fn trigger_scan(&mut self) -> Result<(), NetError> {
+        if self.phy.needs_firmware() {
+            return Err(NetError::Hardware("Chưa nạp firmware Wi-Fi."));
+        }
+        self.disconnect();
+        self.scanned_count = 0;
+        self.scan_chan_idx = 0;
+        self.scan_next_tick = 0;
+        self.scan_revision = self.scan_revision.wrapping_add(1);
+        self.phy.start_scan()?;
+        self.state = WifiState::Scanning;
+        Ok(())
+    }
+
+    /// Thu thập kết quả quét mới từ hàng đợi `WifiPhy` vào bảng `scanned`.
+    pub fn drain_scan_results(&mut self) -> usize {
+        let mut added_or_updated = 0usize;
+        while let Some(net) = self.phy.poll_scanned_network() {
+            self.upsert_scanned(net);
+            added_or_updated += 1;
+        }
+        if self.state == WifiState::Scanning && added_or_updated > 0 && self.scan_chan_idx == 0 {
+            self.state = WifiState::Idle;
+        }
+        added_or_updated
+    }
+
+    fn upsert_scanned(&mut self, net: ScannedNetwork) {
+        for slot in &mut self.scanned[..self.scanned_count] {
+            if slot.bssid == net.bssid {
+                if net.rssi_dbm >= slot.rssi_dbm || slot.ssid.is_empty() {
+                    if *slot != net {
+                        *slot = net;
+                        self.scan_revision = self.scan_revision.wrapping_add(1);
+                    }
+                }
+                return;
+            }
+        }
+        if self.scanned_count < MAX_SCANNED_NETWORKS {
+            self.scanned[self.scanned_count] = net;
+            self.scanned_count += 1;
+            self.scan_revision = self.scan_revision.wrapping_add(1);
+        } else {
+            let mut weakest_idx = 0usize;
+            for i in 1..MAX_SCANNED_NETWORKS {
+                if self.scanned[i].rssi_dbm < self.scanned[weakest_idx].rssi_dbm {
+                    weakest_idx = i;
+                }
+            }
+            if net.rssi_dbm > self.scanned[weakest_idx].rssi_dbm {
+                self.scanned[weakest_idx] = net;
+                self.scan_revision = self.scan_revision.wrapping_add(1);
+            }
+        }
+        // Sắp xếp giảm dần theo cường độ sóng RSSI để mạng mạnh nhất luôn đứng đầu danh sách.
+        for i in 1..self.scanned_count {
+            let mut j = i;
+            while j > 0 && self.scanned[j].rssi_dbm > self.scanned[j - 1].rssi_dbm {
+                self.scanned.swap(j, j - 1);
+                j -= 1;
+            }
+        }
+    }
+
+    /// Khởi tạo quy trình kết nối tới mạng `target` (Open hoặc WPA2-PSK).
+    pub fn begin_connect(
+        &mut self,
+        target: ScannedNetwork,
+        passphrase: &str,
+        now_tick: u64,
+    ) -> Result<(), &'static str> {
+        if self.phy.needs_firmware() {
+            return Err("Chưa nạp firmware cho card Wi-Fi.");
+        }
+        let effective_sec = match target.security {
+            WifiSecurity::Open => WifiSecurity::Open,
+            WifiSecurity::Wpa2Psk | WifiSecurity::WpaPsk => {
+                if passphrase.len() < 8 || passphrase.len() > 63 {
+                    return Err("Mật khẩu Wi-Fi WPA2 phải từ 8 đến 63 ký tự.");
+                }
+                self.pmk = pbkdf2_wpa2_pmk(passphrase.as_bytes(), target.ssid.as_bytes());
+                WifiSecurity::Wpa2Psk
+            }
+            WifiSecurity::Wpa3Sae => {
+                return Err("Mạng chỉ bật WPA3-SAE thuần (hãy bật chế độ WPA2/WPA3 trên Router).");
+            }
+            WifiSecurity::Wep => {
+                return Err("Chuẩn WEP cổ không còn được hỗ trợ.");
+            }
+        };
+
+        self.wpa2_hs = None;
+        self.wpa2_keys = None;
+        self.ccmp_tx_pn = 1;
+        self.current_ssid = target.ssid;
+        self.current_bssid = target.bssid;
+        self.current_channel = target.channel.max(1);
+        self.current_security = effective_sec;
+        self.qos_tid = None;
+
+        self.phy
+            .set_channel(self.current_channel)
+            .map_err(|_| "Không thể chuyển kênh tần số trên card Wi-Fi.")?;
+        self.phy
+            .prepare_station_context(self.current_bssid, self.current_channel)
+            .map_err(|_| "Không thể cấu hình ngữ cảnh trạm (Station Context) trên card Wi-Fi.")?;
+
+        self.send_auth_seq1()?;
+        self.state = WifiState::Authenticating;
+        self.mlme_retries_left = 3;
+        self.mlme_deadline_tick = now_tick.wrapping_add(80); // ~800 ms mỗi lần thử ở PIT 100 Hz
+        Ok(())
+    }
+
+    fn send_auth_seq1(&mut self) -> Result<(), &'static str> {
+        let mac = self.phy.mac_address();
+        let seq = self.next_seq();
+        let len = build_auth_open_seq1(mac, self.current_bssid, seq, &mut self.dot11_tx)
+            .ok_or("Lỗi tạo khung 802.11 Auth.")?;
+        self.phy
+            .transmit_80211(&self.dot11_tx[..len])
+            .map_err(|_| "Card Wi-Fi đang bận, không gửi được 802.11 Auth.")
+    }
+
+    fn send_assoc_req(&mut self) -> Result<(), &'static str> {
+        let mac = self.phy.mac_address();
+        let seq = self.next_seq();
+        let mut ssid_copy = [0u8; MAX_SSID_LEN];
+        let s_len = self.current_ssid.as_bytes().len();
+        ssid_copy[..s_len].copy_from_slice(self.current_ssid.as_bytes());
+
+        let len = build_assoc_request(
+            mac,
+            self.current_bssid,
+            &ssid_copy[..s_len],
+            self.current_security,
+            seq,
+            &mut self.dot11_tx,
+        )
+        .ok_or("Lỗi tạo khung 802.11 Association Request.")?;
+        self.phy
+            .transmit_80211(&self.dot11_tx[..len])
+            .map_err(|_| "Card Wi-Fi không gửi được 802.11 Assoc Request.")
+    }
+
+    /// Tiến trình nền gọi ở mỗi chu kỳ `network::poll` để nhảy kênh quét sóng và xử lý timeout Auth/Assoc/WPA2.
+    pub fn poll_mlme(&mut self, now_tick: u64) {
+        let _ = self.drain_scan_results();
+
+        match self.state {
+            WifiState::Scanning => {
+                if self.phy.uses_firmware_scan() {
+                    if self.scan_next_tick == 0 {
+                        // Giới hạn an toàn ~7.5 giây (750 tick PIT 100 Hz) cho một lượt quét UMAC 2.4G + 5G.
+                        self.scan_next_tick = now_tick.wrapping_add(750);
+                    }
+                    if !self.phy.is_firmware_scan_active() || now_tick >= self.scan_next_tick {
+                        self.state = WifiState::Idle;
+                    }
+                } else if now_tick >= self.scan_next_tick {
+                    if self.scan_chan_idx >= DUAL_BAND_SCAN_CHANNELS.len() {
+                        self.state = WifiState::Idle;
+                        return;
+                    }
+                    let ch = DUAL_BAND_SCAN_CHANNELS[self.scan_chan_idx];
+                    self.scan_chan_idx += 1;
+                    self.scan_next_tick = now_tick.wrapping_add(7); // ~70 ms mỗi kênh
+                    if self.phy.set_channel(ch).is_ok() {
+                        self.current_channel = ch;
+                        let mac = self.phy.mac_address();
+                        let seq = self.next_seq();
+                        if let Some(n) = build_probe_request(mac, None, seq, &mut self.dot11_tx) {
+                            let _ = self.phy.transmit_80211(&self.dot11_tx[..n]);
+                        }
+                    }
+                }
+            }
+            WifiState::Authenticating => {
+                if self.mlme_deadline_tick != 0 && now_tick >= self.mlme_deadline_tick {
+                    if self.mlme_retries_left > 0 {
+                        self.mlme_retries_left -= 1;
+                        let _ = self.send_auth_seq1();
+                        self.mlme_deadline_tick = now_tick.wrapping_add(80);
+                    } else {
+                        self.state = WifiState::Failed("Quá thời gian chờ phản hồi 802.11 Auth.");
+                    }
+                }
+            }
+            WifiState::Associating => {
+                if self.mlme_deadline_tick != 0 && now_tick >= self.mlme_deadline_tick {
+                    if self.mlme_retries_left > 0 {
+                        self.mlme_retries_left -= 1;
+                        let _ = self.send_assoc_req();
+                        self.mlme_deadline_tick = now_tick.wrapping_add(80);
+                    } else {
+                        self.state =
+                            WifiState::Failed("Quá thời gian chờ phản hồi 802.11 Association.");
+                    }
+                }
+            }
+            WifiState::HandshakingWpa2 => {
+                if self.mlme_deadline_tick != 0 && now_tick >= self.mlme_deadline_tick {
+                    self.state =
+                        WifiState::Failed("Quá thời gian bắt tay mật khẩu WPA2 (4-Way Handshake).");
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_rx_management(&mut self, subtype: u8, len: usize, now_tick: u64) {
+        self.mgmt_rx_count += 1;
+        let rssi = self.phy.last_rx_rssi_dbm();
+
+        match subtype {
+            MGMT_SUBTYPE_BEACON | MGMT_SUBTYPE_PROBE_RESP => {
+                let phy_ch = self.phy.last_rx_channel();
+                let fallback_ch = if phy_ch != 0 {
+                    phy_ch
+                } else {
+                    self.current_channel
+                };
+                if let Some(net) =
+                    parse_beacon_or_probe_resp(&self.dot11_rx[..len], fallback_ch, rssi)
+                {
+                    self.upsert_scanned(net);
+                }
+            }
+            MGMT_SUBTYPE_AUTH if self.state == WifiState::Authenticating => {
+                if let Some(status) = parse_auth_seq2(&self.dot11_rx[..len], self.current_bssid) {
+                    if status == 0 {
+                        if self.send_assoc_req().is_ok() {
+                            self.state = WifiState::Associating;
+                            self.mlme_retries_left = 3;
+                            self.mlme_deadline_tick = now_tick.wrapping_add(80);
+                        } else {
+                            self.state = WifiState::Failed("Không gửi được 802.11 Assoc Request.");
+                        }
+                    } else {
+                        self.state = WifiState::Failed("Access Point từ chối 802.11 Auth.");
+                    }
+                }
+            }
+            MGMT_SUBTYPE_ASSOC_RESP if self.state == WifiState::Associating => {
+                if let Some((status, aid)) =
+                    parse_assoc_response(&self.dot11_rx[..len], self.current_bssid)
+                {
+                    if status == 0 {
+                        self.phy.on_associated(self.current_bssid, aid);
+                        if self.current_security == WifiSecurity::Open {
+                            self.state = WifiState::Connected;
+                        } else {
+                            let sta_mac = self.phy.mac_address();
+                            self.wpa2_hs = Some(Wpa2Handshake::new(
+                                self.pmk,
+                                sta_mac,
+                                self.current_bssid,
+                                now_tick ^ ((self.tx_seq as u64) << 16) ^ 0x8265_CAFE,
+                            ));
+                            self.state = WifiState::HandshakingWpa2;
+                            self.mlme_deadline_tick = now_tick.wrapping_add(500);
+                        }
+                    } else {
+                        self.state = WifiState::Failed("Access Point từ chối 802.11 Association.");
+                    }
+                }
+            }
+            MGMT_SUBTYPE_DEAUTH | MGMT_SUBTYPE_DISASSOC => {
+                if matches!(
+                    self.state,
+                    WifiState::Associating | WifiState::HandshakingWpa2 | WifiState::Connected
+                ) && len >= 16
+                    && self.dot11_rx[10..16] == self.current_bssid
+                {
+                    self.wpa2_hs = None;
+                    self.wpa2_keys = None;
+                    self.state = WifiState::Failed("Access Point đã ngắt kết nối (Deauth).");
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_eapol_frame(&mut self, eth_len: usize) -> bool {
+        if eth_len < 18 {
+            return false;
+        }
+        let ethertype = u16::from_be_bytes([self.eapol_rx_eth[12], self.eapol_rx_eth[13]]);
+        if ethertype != ETH_P_PAE {
+            return false;
+        }
+        let Some(mut hs) = self.wpa2_hs else {
+            return true; // Tiêu thụ khung EAPOL lẻ khi chưa ở pha handshake
+        };
+
+        let step = hs.process_eapol_ether(&self.eapol_rx_eth[..eth_len], &mut self.eapol_tx_eth);
+        self.wpa2_hs = Some(hs);
+
+        match step {
+            EapolStepResult::Ignored => {}
+            EapolStepResult::SentMessage2 { reply_eth_len } => {
+                let seq = self.next_seq();
+                if let Ok(dlen) = ether_to_dot11(
+                    &self.eapol_tx_eth[..reply_eth_len],
+                    self.current_bssid,
+                    seq,
+                    self.qos_tid,
+                    &mut self.dot11_tx,
+                ) {
+                    let _ = self.phy.transmit_80211(&self.dot11_tx[..dlen]);
+                }
+            }
+            EapolStepResult::Completed {
+                reply_eth_len,
+                keys,
+            } => {
+                // Theo chuẩn IEEE 802.11i, EAPOL Msg 4/4 lần đầu phải phát không mã hóa trước khi bật khóa PTK!
+                let seq = self.next_seq();
+                if let Ok(dlen) = ether_to_dot11(
+                    &self.eapol_tx_eth[..reply_eth_len],
+                    self.current_bssid,
+                    seq,
+                    self.qos_tid,
+                    &mut self.dot11_tx,
+                ) {
+                    let _ = self.phy.transmit_80211(&self.dot11_tx[..dlen]);
+                }
+                self.wpa2_keys = Some(keys);
+                self.ccmp_tx_pn = 1;
+                self.state = WifiState::Connected;
+            }
+            EapolStepResult::Failed(reason) => {
+                self.wpa2_hs = None;
+                self.wpa2_keys = None;
+                self.state = WifiState::Failed(reason);
+            }
+        }
+        true
+    }
+
+    /// Thiết lập trực tiếp trạng thái đã kết nối tới một AP Open (hoặc phục vụ kiểm thử nhanh).
+    pub fn mark_connected(
+        &mut self,
+        ssid: Ssid,
+        bssid: [u8; 6],
+        channel: u8,
+        qos_tid: Option<u8>,
+    ) -> Result<(), NetError> {
+        if self.phy.needs_firmware() {
+            return Err(NetError::Hardware("Chưa nạp firmware Wi-Fi."));
+        }
+        self.phy.set_channel(channel)?;
+        self.current_ssid = ssid;
+        self.current_bssid = bssid;
+        self.current_channel = channel;
+        self.current_security = WifiSecurity::Open;
+        self.qos_tid = qos_tid;
+        self.wpa2_hs = None;
+        self.wpa2_keys = None;
+        self.state = WifiState::Connected;
+        Ok(())
+    }
+
+    /// Ngắt kết nối khỏi Access Point hiện tại (phát khung Deauth lịch sự nếu đang kết nối).
+    pub fn disconnect(&mut self) {
+        if matches!(
+            self.state,
+            WifiState::Connected | WifiState::HandshakingWpa2 | WifiState::Associating
+        ) && self.current_bssid != [0; 6]
+        {
+            let mac = self.phy.mac_address();
+            let seq = self.next_seq();
+            if let Some(n) = build_deauth(mac, self.current_bssid, 3, seq, &mut self.dot11_tx) {
+                let _ = self.phy.transmit_80211(&self.dot11_tx[..n]);
+            }
+        }
+        self.current_bssid = [0; 6];
+        self.current_ssid = Ssid::EMPTY;
+        self.current_channel = 0;
+        self.qos_tid = None;
+        self.wpa2_hs = None;
+        self.wpa2_keys = None;
+        if !self.phy.needs_firmware() {
+            self.state = WifiState::Idle;
+        }
+    }
+}
+
+impl<P: WifiPhy> NetDevice for WifiNetAdapter<P> {
+    fn driver_name(&self) -> &'static str {
+        self.phy.driver_name()
+    }
+
+    fn mac_address(&self) -> [u8; 6] {
+        self.phy.mac_address()
+    }
+
+    fn is_link_up(&self) -> bool {
+        self.state == WifiState::Connected
+    }
+
+    fn stop(&mut self, dev: PciHandle) {
+        self.disconnect();
+        self.phy.stop_hw(dev);
+    }
+
+    fn transmit(&mut self, eth_frame: &[u8]) -> Result<(), NetError> {
+        if self.state != WifiState::Connected {
+            return Err(NetError::LinkDown);
+        }
+        let seq = self.next_seq();
+        let dot11_len = ether_to_dot11(
+            eth_frame,
+            self.current_bssid,
+            seq,
+            self.qos_tid,
+            &mut self.dot11_tx,
+        )
+        .map_err(|_| NetError::InvalidFrame)?;
+
+        if let (Some(keys), false) = (self.wpa2_keys.as_ref(), self.phy.uses_hw_ccmp()) {
+            let pn = self.ccmp_tx_pn;
+            let enc_len = ccmp_encrypt_dot11(
+                &keys.ptk.tk,
+                pn,
+                0,
+                &self.dot11_tx[..dot11_len],
+                &mut self.dot11_tx_ccmp,
+            )
+            .map_err(|_| NetError::InvalidFrame)?;
+            self.phy.transmit_80211(&self.dot11_tx_ccmp[..enc_len])?;
+            self.ccmp_tx_pn = pn.wrapping_add(1);
+        } else {
+            self.phy.transmit_80211(&self.dot11_tx[..dot11_len])?;
+        }
+
+        self.tx_ok += 1;
+        Ok(())
+    }
+
+    fn receive(&mut self, eth_out: &mut [u8]) -> Result<usize, NetError> {
+        #[cfg(not(test))]
+        let now_tick = crate::timer::ticks();
+        #[cfg(test)]
+        let now_tick = 100u64;
+
+        for _ in 0..8 {
+            let dot11_len = self.phy.receive_80211(&mut self.dot11_rx)?;
+            let kind = classify_dot11(&self.dot11_rx[..dot11_len]);
+
+            match kind {
+                Dot11FrameKind::Management { subtype } => {
+                    self.handle_rx_management(subtype, dot11_len, now_tick);
+                    continue;
+                }
+                Dot11FrameKind::Control { .. } | Dot11FrameKind::Invalid => {
+                    continue;
+                }
+                Dot11FrameKind::Data { protected, .. } => {
+                    if self.state != WifiState::Connected
+                        && self.state != WifiState::HandshakingWpa2
+                    {
+                        continue;
+                    }
+
+                    let clear_slice: &[u8] = if protected {
+                        let Some(keys) = self.wpa2_keys.as_ref() else {
+                            continue;
+                        };
+                        let is_group = (self.dot11_rx[4] & 1) != 0;
+                        let key = if is_group && keys.has_gtk {
+                            &keys.gtk
+                        } else {
+                            &keys.ptk.tk
+                        };
+                        let Ok((clear_len, _pn)) = ccmp_decrypt_dot11(
+                            key,
+                            &self.dot11_rx[..dot11_len],
+                            &mut self.dot11_rx_clear,
+                        ) else {
+                            continue;
+                        };
+                        &self.dot11_rx_clear[..clear_len]
+                    } else {
+                        // Khi đã kết nối mạng WPA2, chỉ chấp nhận khung không mã hóa nếu là EAPOL (0x888E).
+                        &self.dot11_rx[..dot11_len]
+                    };
+
+                    let expected_bssid =
+                        (self.current_bssid != [0; 6]).then_some(self.current_bssid);
+
+                    // Bóc thử ra khung Ethernet tạm (trong struct, 0 byte stack) để kiểm tra EAPOL (0x888E).
+                    match dot11_to_ether(clear_slice, expected_bssid, &mut self.rx_eth_scratch) {
+                        Ok(eth_len) => {
+                            let ethertype = u16::from_be_bytes([
+                                self.rx_eth_scratch[12],
+                                self.rx_eth_scratch[13],
+                            ]);
+                            if ethertype == ETH_P_PAE && eth_len <= self.eapol_rx_eth.len() {
+                                self.eapol_rx_eth[..eth_len]
+                                    .copy_from_slice(&self.rx_eth_scratch[..eth_len]);
+                                let _ = self.handle_eapol_frame(eth_len);
+                                continue;
+                            }
+                            if self.current_security == WifiSecurity::Wpa2Psk
+                                && !protected
+                                && !self.phy.uses_hw_ccmp()
+                            {
+                                // Chặn gói dữ liệu giả mạo không mã hóa trên kết nối WPA2.
+                                continue;
+                            }
+                            if self.state != WifiState::Connected {
+                                continue;
+                            }
+                            if eth_out.len() < eth_len {
+                                return Err(NetError::InvalidFrame);
+                            }
+                            eth_out[..eth_len].copy_from_slice(&self.rx_eth_scratch[..eth_len]);
+                            self.rx_ok += 1;
+                            return Ok(eth_len);
+                        }
+                        Err(FrameConvertError::NullDataFrame | FrameConvertError::BssidMismatch) => {
+                            continue;
+                        }
+                        Err(_) => return Err(NetError::InvalidFrame),
+                    }
+                }
+            }
+        }
+        Err(NetError::WouldBlock)
+    }
+
+    fn rx_packets(&self) -> u64 {
+        self.rx_ok
+    }
+
+    fn tx_packets(&self) -> u64 {
+        self.tx_ok
+    }
+}

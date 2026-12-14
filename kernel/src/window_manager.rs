@@ -1029,6 +1029,33 @@ impl WindowManager {
                     self.network_settings = None;
                     self.open_network(fs);
                 },
+                crate::network_settings::Action::OpenWifi => {
+                    let msg = match crate::network::try_load_wifi_firmware(fs) {
+                        Ok(_fw) => match crate::network::wifi_ensure_scan_on_open() {
+                            Ok(true) => "Đang quét các mạng Wi-Fi 2.4 GHz & 5 GHz...",
+                            Ok(false) => "",
+                            Err(err) => err,
+                        },
+                        Err(err) => err,
+                    };
+                    if let Some(d) = self.network_settings.as_mut() {
+                        d.enter_wifi_view();
+                        d.set_notice(msg);
+                    }
+                },
+                crate::network_settings::Action::RescanWifi => {
+                    let msg = match crate::network::try_load_wifi_firmware(fs) {
+                        Ok(_fw) => match crate::network::wifi_start_scan() {
+                            Ok(()) => "Đang quét các mạng Wi-Fi 2.4 GHz & 5 GHz...",
+                            Err(err) => err,
+                        },
+                        Err(err) => err,
+                    };
+                    if let Some(d) = self.network_settings.as_mut() {
+                        d.enter_wifi_view();
+                        d.set_notice(msg);
+                    }
+                },
             }
             return;
         }
@@ -1164,7 +1191,17 @@ impl WindowManager {
             match command {
                 Some(Command::Computer) => self.open(Kind::Explorer, None, fs),
                 Some(Command::NetworkSettings) => {
-                    self.network_settings = Some(crate::network_settings::NetworkSettings::new(was_rescue));
+                    let mut dlg = crate::network_settings::NetworkSettings::new(was_rescue);
+                    if crate::network::diagnostics().wifi_stage
+                        == Some(crate::net::wifi::iwlwifi::IwlBringupStage::AwaitingFirmware)
+                    {
+                        let msg = match crate::network::try_load_wifi_firmware(fs) {
+                            Ok(_fw) => "Đã nạp firmware Wi-Fi thành công (ALIVE).",
+                            Err(err) => err,
+                        };
+                        dlg.set_notice(msg);
+                    }
+                    self.network_settings = Some(dlg);
                 },
                 Some(Command::Notepad) => self.open(Kind::Notepad, None, fs),
                 Some(Command::Logs) => self.open(Kind::Log, None, fs),
@@ -1464,6 +1501,12 @@ impl WindowManager {
         if self.toast.tick() {
             dirty = true;
             self.repaint_all = true;
+        }
+        if let Some(net_dlg) = self.network_settings.as_mut() {
+            if net_dlg.poll_live_updates() {
+                dirty = true;
+                self.repaint_all = true;
+            }
         }
         let mut pending_note_from = None;
         let menus_open = self.menu.visible() || self.ctx_menu.visible();

@@ -189,7 +189,7 @@ struct Dialog {
 /// visit + dò md/LVM/Btrfs) là hàng nghìn lần đọc sector ngẫu nhiên — chỉ
 /// chạy khi khởi động, bấm [S] Quét lại, hoặc epoch phân vùng đổi. Click,
 /// chuyển trang, tìm mã ổ chỉ đọc từ cache, không chạm đĩa vật lý.
-const DRIVE_CACHE_LEN: usize = 64;
+pub const DRIVE_CACHE_LEN: usize = 64;
 
 pub struct DriveManager {
     devices: [Option<DiskSource>; 4],

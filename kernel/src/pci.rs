@@ -41,6 +41,13 @@ impl Device {
         }
     }
 
+    pub fn write32(self, offset: u8, value: u32) {
+        x86_64::instructions::interrupts::without_interrupts(|| unsafe {
+            Port::<u32>::new(0xcf8).write(self.address(offset));
+            Port::<u32>::new(0xcfc).write(value);
+        });
+    }
+
     /// Base Address Register (BAR) o vi tri `offset` (phai la 0x10, 0x14, ...).
     pub fn read_bar(self, offset: u8) -> u32 {
         self.read(offset)
@@ -192,4 +199,50 @@ pub fn find_all_by_class_prog_if(
         }
     }
     count
+}
+
+/// Bật Memory Space + Bus Master trên mọi PCI-to-PCI bridge / Root Port nằm phía trên `dev`.
+/// BIOS thường để Bus Master = 0 trên cổng không dùng để boot, khiến DMA upstream bị chặn.
+pub fn enable_upstream_bus_master(dev: Device) {
+    for bus in 0..dev.bus {
+        for slot in 0..32u8 {
+            for function in 0..8u8 {
+                let b = Device { bus, slot, function };
+                if b.read(0) as u16 == 0xffff {
+                    if function == 0 {
+                        break;
+                    }
+                    continue;
+                }
+                if (b.read(0x0C) >> 16) as u8 & 0x7f == 1 {
+                    let nums = b.read(0x18);
+                    let secondary = (nums >> 8) as u8;
+                    let subordinate = (nums >> 16) as u8;
+                    if secondary != 0 && secondary <= dev.bus && dev.bus <= subordinate {
+                        b.enable_mmio_bus_master();
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Tắt MSI / MSI-X của thiết bị để dùng thanh ghi ngắt cũ (INTx / CSR_INT).
+pub fn disable_msi_msix(dev: Device) {
+    if (dev.read(0x04) >> 16) & 0x0010 == 0 {
+        return;
+    }
+    let mut cap = (dev.read(0x34) & 0xFC) as u8;
+    for _ in 0..32 {
+        if cap < 0x40 {
+            break;
+        }
+        let header = dev.read(cap);
+        match header as u8 {
+            0x05 => dev.write32(cap, header & !(1 << 16)),
+            0x11 => dev.write32(cap, header & !(1 << 31)),
+            _ => {}
+        }
+        cap = ((header >> 8) & 0xFC) as u8;
+    }
 }

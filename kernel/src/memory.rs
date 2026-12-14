@@ -146,6 +146,50 @@ impl BitmapFrameAllocator {
             self.total_usable_frames.saturating_sub(self.allocated_frames),
         )
     }
+
+    /// Cấp phát `count` khung trang vật lý 4 KiB **liên tục nhau** nằm hoàn toàn trong không gian
+    /// địa chỉ vật lý 32-bit (`< 4 GiB`, tức `frame_idx < 1_048_576`) phục vụ bộ đệm DMA lớn
+    /// (ví dụ: vòng RX/TX và staging firmware `.ucode` của card Wi-Fi Intel `iwlwifi`).
+    pub fn alloc_contiguous_32bit(&mut self, count: usize) -> Option<PhysAddr> {
+        if count == 0 {
+            return None;
+        }
+        const MAX_32BIT_FRAMES: usize = 1_048_576; // 4 GiB / 4 KiB
+        let limit = MAX_FRAMES.min(MAX_32BIT_FRAMES);
+        if count > limit {
+            return None;
+        }
+
+        let mut run_start = 1usize; // Bỏ qua frame 0
+        let mut run_len = 0usize;
+        let mut idx = 1usize;
+
+        while idx < limit {
+            // Bỏ qua nhanh cả khối 64 trang nếu tất cả đều đã cấp phát.
+            if run_len == 0 && (idx & 63) == 0 && self.bitmap[idx / 64] == u64::MAX {
+                idx += 64;
+                run_start = idx;
+                continue;
+            }
+            if !self.is_allocated(idx) {
+                if run_len == 0 {
+                    run_start = idx;
+                }
+                run_len += 1;
+                if run_len == count {
+                    for f in run_start..run_start + count {
+                        self.mark_allocated(f);
+                    }
+                    self.allocated_frames += count;
+                    return Some(PhysAddr::new((run_start as u64) * 4096));
+                }
+            } else {
+                run_len = 0;
+            }
+            idx += 1;
+        }
+        None
+    }
 }
 
 // Cài đặt trait FrameAllocator của crate x86_64

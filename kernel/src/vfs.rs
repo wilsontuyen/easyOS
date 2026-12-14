@@ -902,4 +902,22 @@ impl Vfs {
     pub fn cached_objects(&self) -> usize {
         self.ram.used_nodes()
     }
+
+    /// Liệt kê các `NodeId` thư mục gốc của mọi điểm gắn kết đang hoạt động
+    /// (RAMFS ở slot 0 và các phân vùng FAT32/NTFS/EXT/BTRFS/HFS đã mount).
+    pub fn active_mount_roots(&self, out: &mut [NodeId]) -> usize {
+        let mut count = 0;
+        for (slot, mount) in self.mounts.iter().enumerate() {
+            if !mount.active {
+                continue;
+            }
+            if let Ok(backend) = self.backend(slot) {
+                if count < out.len() {
+                    out[count] = self.id(slot, backend.root());
+                    count += 1;
+                }
+            }
+        }
+        count
+    }
 }
