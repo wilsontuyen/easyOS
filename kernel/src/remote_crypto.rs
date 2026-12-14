@@ -366,6 +366,10 @@ fn poly1305(key: &[u8; 32], msg: &[u8], out: &mut [u8; 16]) {
 // ChaCha20-Poly1305 AEAD (RFC 8439 Section 2.8)
 // ============================================================================
 
+/// Buffer tĩnh cho Poly1305 message construction, hỗ trợ payload lớn (~192 KiB)
+/// mà không cấp phát trên stack.
+static mut POLY_MSG_BUF: [u8; crate::remote_jpeg::JPEG_OUT_MAX + 256] = [0; crate::remote_jpeg::JPEG_OUT_MAX + 256];
+
 fn aead_seal(
     key: &[u8; 32],
     nonce: &[u8; 12],
@@ -390,15 +394,19 @@ fn aead_seal(
     let aad_pad = (16 - aad.len() % 16) % 16;
     let ct_pad = (16 - ct_len % 16) % 16;
     let poly_msg_len = aad.len() + aad_pad + ct_len + ct_pad + 8 + 8;
-    let mut poly_msg = [0u8; 1024];
+    let poly_msg = unsafe { &mut *core::ptr::addr_of_mut!(POLY_MSG_BUF) };
     if poly_msg_len > poly_msg.len() {
         return None;
     }
     let mut ppos = 0;
     poly_msg[ppos..ppos + aad.len()].copy_from_slice(aad);
-    ppos += aad.len() + aad_pad;
+    ppos += aad.len();
+    poly_msg[ppos..ppos + aad_pad].fill(0);
+    ppos += aad_pad;
     poly_msg[ppos..ppos + ct_len].copy_from_slice(&ct_out[..ct_len]);
-    ppos += ct_len + ct_pad;
+    ppos += ct_len;
+    poly_msg[ppos..ppos + ct_pad].fill(0);
+    ppos += ct_pad;
     poly_msg[ppos..ppos + 8].copy_from_slice(&(aad.len() as u64).to_le_bytes());
     ppos += 8;
     poly_msg[ppos..ppos + 8].copy_from_slice(&(ct_len as u64).to_le_bytes());
@@ -429,15 +437,19 @@ fn aead_open(
     let aad_pad = (16 - aad.len() % 16) % 16;
     let ct_pad = (16 - ct_len % 16) % 16;
     let poly_msg_len = aad.len() + aad_pad + ct_len + ct_pad + 8 + 8;
-    let mut poly_msg = [0u8; 1024];
+    let poly_msg = unsafe { &mut *core::ptr::addr_of_mut!(POLY_MSG_BUF) };
     if poly_msg_len > poly_msg.len() {
         return None;
     }
     let mut ppos = 0;
     poly_msg[ppos..ppos + aad.len()].copy_from_slice(aad);
-    ppos += aad.len() + aad_pad;
+    ppos += aad.len();
+    poly_msg[ppos..ppos + aad_pad].fill(0);
+    ppos += aad_pad;
     poly_msg[ppos..ppos + ct_len].copy_from_slice(ct);
-    ppos += ct_len + ct_pad;
+    ppos += ct_len;
+    poly_msg[ppos..ppos + ct_pad].fill(0);
+    ppos += ct_pad;
     poly_msg[ppos..ppos + 8].copy_from_slice(&(aad.len() as u64).to_le_bytes());
     ppos += 8;
     poly_msg[ppos..ppos + 8].copy_from_slice(&(ct_len as u64).to_le_bytes());
@@ -464,6 +476,7 @@ fn aead_open(
 
 /// Mã hóa payload khớp `core/crypto.py`:
 /// `[nonce:12 (counter BE u64 || 0u32)][ciphertext][tag:16]`.
+#[inline(never)]
 pub fn encrypt_payload(plain: &[u8], key: &[u8; 32], counter: u64, out: &mut [u8]) -> Option<usize> {
     let needed = 12 + plain.len() + 16;
     if out.len() < needed {
@@ -483,6 +496,7 @@ pub fn encrypt_payload(plain: &[u8], key: &[u8; 32], counter: u64, out: &mut [u8
 
 /// Giải mã payload khớp `core/crypto.py`:
 /// `[nonce:12][ciphertext][tag:16]`.
+#[inline(never)]
 pub fn decrypt_payload(encrypted: &[u8], key: &[u8; 32], out: &mut [u8]) -> Option<usize> {
     if encrypted.len() < 28 {
         return None;

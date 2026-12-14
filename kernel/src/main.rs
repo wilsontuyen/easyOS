@@ -67,6 +67,7 @@ mod installer_lang;
 mod installer_gui;
 mod remote_desktop;
 mod remote_session;
+mod remote_jpeg;
 mod remote_signaling;
 mod remote_crypto;
 pub mod memory;
@@ -541,6 +542,14 @@ pub fn run_gui(boot_info: &'static mut BootInfo) -> ! {
 
     // Cung cấp thông tin màn hình cho module truyền màn hình remote desktop.
     remote_signaling::set_screen_info(
+        canvas.info.width,
+        canvas.info.height,
+        canvas.info.stride,
+        canvas.info.bytes_per_pixel,
+    );
+    // Cung cấp con trỏ framebuffer cho module truyền khung hình JPEG (Remote Desktop).
+    remote_session::set_framebuffer_info(
+        fb_ptr,
         canvas.info.width,
         canvas.info.height,
         canvas.info.stride,
