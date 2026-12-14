@@ -1761,9 +1761,10 @@ impl DiskSetup {
                 mib
             );
         } else {
-            let _ = crate::tr_write!(
+            let _ = core::write!(
                 line,
-                "Chưa phát hiện ổ cứng IDE/SATA (hỗ trợ ATA PIO và SATA/AHCI)."
+                "{}",
+                crate::i18n::tr("Chưa phát hiện ổ cứng IDE/SATA (hỗ trợ ATA PIO và SATA/AHCI).")
             );
         }
         canvas.draw_text(x + 14, y + 73, line.text(), ink, crate::theme::NEUTRAL_200);

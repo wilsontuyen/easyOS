@@ -131,11 +131,18 @@ static REMOTE_MENU: Mutex<MenuBarState> = Mutex::new(MenuBarState {
 struct DlgState {
     open: bool,
     kind: u32,
+    /// Ô nhập đang focus trong dialog Cài đặt máy chủ: 0 = Máy chủ, 1 = Cổng.
+    active_field: u8,
     /// Văn bản nhập (máy chủ signaling, ASCII).
     buf: [u8; 128],
     buf_len: usize,
     /// Con trỏ trong buf (byte offset, ASCII only).
     cursor: usize,
+    /// Văn bản nhập cổng signaling (chữ số ASCII, tối đa 5 chữ số: 1..=65535).
+    port_buf: [u8; 8],
+    port_len: usize,
+    /// Con trỏ trong port_buf.
+    port_cursor: usize,
     /// 0 = OK / Đồng ý, 1 = Hủy.
     selected: usize,
     confirmed: bool,
@@ -145,9 +152,13 @@ struct DlgState {
 static REMOTE_DLG: Mutex<DlgState> = Mutex::new(DlgState {
     open: false,
     kind: 0,
+    active_field: 0,
     buf: [0; 128],
     buf_len: 0,
     cursor: 0,
+    port_buf: [0; 8],
+    port_len: 0,
+    port_cursor: 0,
     selected: 0,
     confirmed: false,
     cancelled: false,
@@ -505,16 +516,95 @@ fn copy_button_rects(layout: &WindowFrameLayout) -> (Rect, Rect) {
     (id_btn, pw_btn)
 }
 
-/// Khung dialog nổi (canh giữa màn hình).
-fn dlg_layout(screen_w: usize, screen_h: usize) -> Rect {
+/// Khung dialog nổi (canh giữa màn hình; dialog Cài đặt máy chủ cao hơn để chứa thêm ô Cổng).
+fn dlg_layout(kind: u32, screen_w: usize, screen_h: usize) -> Rect {
     let w = 520usize.min(screen_w.saturating_sub(32));
-    let h = 220usize.min(screen_h.saturating_sub(32));
+    let target_h = if kind == 1 { 290usize } else { 220usize };
+    let h = target_h.min(screen_h.saturating_sub(32));
     Rect::new(
         screen_w.saturating_sub(w) / 2,
         screen_h.saturating_sub(h) / 2,
         w,
         h,
     )
+}
+
+/// Tọa độ 2 ô nhập (Máy chủ, Cổng) trong dialog `kind == 1`, dùng chung cho vẽ và hit-test chuột.
+fn dlg_input_rects(dlg_rect: Rect) -> (Rect, Rect) {
+    let box_h = 30usize;
+    let server_w = dlg_rect.w.saturating_sub(48);
+    let port_w = 140usize.min(server_w);
+    let server_rect = Rect::new(dlg_rect.x + 24, dlg_rect.y + 94, server_w, box_h);
+    let port_rect = Rect::new(dlg_rect.x + 24, dlg_rect.y + 170, port_w, box_h);
+    (server_rect, port_rect)
+}
+
+/// Tìm vị trí con trỏ ASCII gần tọa độ click `mx` nhất bên trong ô nhập bắt đầu chữ tại `text_x`.
+fn hit_test_ascii_cursor(bytes: &[u8], text_x: usize, mx: usize) -> usize {
+    let Ok(s) = core::str::from_utf8(bytes) else {
+        return bytes.len();
+    };
+    if mx <= text_x {
+        return 0;
+    }
+    let rel = mx - text_x;
+    let mut best_idx = 0usize;
+    let mut best_dist = rel;
+    for i in 1..=s.len() {
+        let w = GuiCanvas::text_width(&s[..i]);
+        let dist = if rel >= w { rel - w } else { w - rel };
+        if dist <= best_dist {
+            best_dist = dist;
+            best_idx = i;
+        }
+    }
+    best_idx
+}
+
+/// Chuyển cổng `u16` sang chuỗi thập phân ASCII vào mảng 8 byte.
+fn format_u16_ascii(mut val: u16, out: &mut [u8; 8]) -> usize {
+    if val == 0 {
+        out[0] = b'0';
+        return 1;
+    }
+    let mut tmp = [0u8; 5];
+    let mut n = 0usize;
+    while val > 0 {
+        tmp[n] = b'0' + (val % 10) as u8;
+        val /= 10;
+        n += 1;
+    }
+    for i in 0..n {
+        out[i] = tmp[n - 1 - i];
+    }
+    n
+}
+
+/// Đọc số cổng hợp lệ `1..=65535` từ chuỗi ASCII; trả `None` nếu trống hoặc ngoài phạm vi.
+fn parse_port_ascii(bytes: &[u8]) -> Option<u16> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut acc: u32 = 0;
+    let mut any = false;
+    for &b in bytes {
+        if b == b' ' {
+            continue;
+        }
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        acc = acc.saturating_mul(10).saturating_add((b - b'0') as u32);
+        if acc > 65535 {
+            return None;
+        }
+        any = true;
+    }
+    if any && acc >= 1 {
+        Some(acc as u16)
+    } else {
+        None
+    }
 }
 
 /// Tính toán vị trí nút OK / Hủy của dialog. Trả (ok_rect, cancel_rect_opt)
@@ -599,72 +689,167 @@ fn dlg_handle_event(event: InputEvent, screen_w: usize, screen_h: usize) -> (boo
             redraw = true;
         }
         InputEvent::Key(KeyEvent::Char('\t')) => {
-            if dlg.kind != 2 {
-                dlg.selected = 1 - dlg.selected;
+            if dlg.kind == 1 {
+                // Chuyển qua lại giữa ô Máy chủ (0) và ô Cổng (1).
+                dlg.active_field = 1 - dlg.active_field;
+                dlg.selected = 0;
+            }
+            redraw = true;
+        }
+        InputEvent::Key(KeyEvent::Up) | InputEvent::Key(KeyEvent::Down) => {
+            if dlg.kind == 1 {
+                dlg.active_field = 1 - dlg.active_field;
+                dlg.selected = 0;
+            }
+            redraw = true;
+        }
+        InputEvent::Key(KeyEvent::Home) => {
+            if dlg.kind == 1 {
+                if dlg.active_field == 0 {
+                    dlg.cursor = 0;
+                } else {
+                    dlg.port_cursor = 0;
+                }
+            }
+            redraw = true;
+        }
+        InputEvent::Key(KeyEvent::End) => {
+            if dlg.kind == 1 {
+                if dlg.active_field == 0 {
+                    dlg.cursor = dlg.buf_len;
+                } else {
+                    dlg.port_cursor = dlg.port_len;
+                }
             }
             redraw = true;
         }
         InputEvent::Key(KeyEvent::Left) => {
-            if dlg.cursor > 0 {
-                dlg.cursor -= 1;
+            if dlg.kind == 1 {
+                if dlg.active_field == 0 {
+                    if dlg.cursor > 0 {
+                        dlg.cursor -= 1;
+                    }
+                } else if dlg.port_cursor > 0 {
+                    dlg.port_cursor -= 1;
+                }
             }
             redraw = true;
         }
         InputEvent::Key(KeyEvent::Right) => {
-            if dlg.cursor < dlg.buf_len {
-                dlg.cursor += 1;
+            if dlg.kind == 1 {
+                if dlg.active_field == 0 {
+                    if dlg.cursor < dlg.buf_len {
+                        dlg.cursor += 1;
+                    }
+                } else if dlg.port_cursor < dlg.port_len {
+                    dlg.port_cursor += 1;
+                }
             }
             redraw = true;
         }
         InputEvent::Key(KeyEvent::Backspace) => {
-            if dlg.cursor > 0 && dlg.buf_len > 0 {
-                let cursor = dlg.cursor;
-                let cut = cursor - 1;
-                let n = dlg.buf_len - cursor;
-                for i in 0..n {
-                    let src = dlg.buf[cursor + i];
-                    dlg.buf[cut + i] = src;
+            if dlg.kind == 1 {
+                if dlg.active_field == 0 {
+                    if dlg.cursor > 0 && dlg.buf_len > 0 {
+                        let cursor = dlg.cursor;
+                        let cut = cursor - 1;
+                        let n = dlg.buf_len - cursor;
+                        for i in 0..n {
+                            let src = dlg.buf[cursor + i];
+                            dlg.buf[cut + i] = src;
+                        }
+                        dlg.buf_len -= 1;
+                        dlg.cursor = cut;
+                    }
+                } else if dlg.port_cursor > 0 && dlg.port_len > 0 {
+                    let cursor = dlg.port_cursor;
+                    let cut = cursor - 1;
+                    let n = dlg.port_len - cursor;
+                    for i in 0..n {
+                        let src = dlg.port_buf[cursor + i];
+                        dlg.port_buf[cut + i] = src;
+                    }
+                    dlg.port_len -= 1;
+                    dlg.port_cursor = cut;
                 }
-                dlg.buf_len -= 1;
-                dlg.cursor = cut;
             }
             redraw = true;
         }
         InputEvent::Key(KeyEvent::Delete) => {
-            if dlg.cursor < dlg.buf_len {
-                let n = dlg.buf_len - dlg.cursor - 1;
-                for i in 0..n {
-                    let cursor = dlg.cursor;
-                    let src = dlg.buf[cursor + 1 + i];
-                    dlg.buf[cursor + i] = src;
+            if dlg.kind == 1 {
+                if dlg.active_field == 0 {
+                    if dlg.cursor < dlg.buf_len {
+                        let cursor = dlg.cursor;
+                        let n = dlg.buf_len - cursor - 1;
+                        for i in 0..n {
+                            let src = dlg.buf[cursor + 1 + i];
+                            dlg.buf[cursor + i] = src;
+                        }
+                        dlg.buf_len -= 1;
+                    }
+                } else if dlg.port_cursor < dlg.port_len {
+                    let cursor = dlg.port_cursor;
+                    let n = dlg.port_len - cursor - 1;
+                    for i in 0..n {
+                        let src = dlg.port_buf[cursor + 1 + i];
+                        dlg.port_buf[cursor + i] = src;
+                    }
+                    dlg.port_len -= 1;
                 }
-                dlg.buf_len -= 1;
             }
             redraw = true;
         }
         InputEvent::Key(KeyEvent::Char(c)) => {
-            if dlg.kind == 1 && c.is_ascii() && !c.is_control() && dlg.buf_len < 128 {
+            if dlg.kind == 1 && c.is_ascii() && !c.is_control() {
                 let b = c as u8;
-                if b >= 0x20 && b <= 0x7E {
-                    let buf_len = dlg.buf_len;
-                    let cursor = dlg.cursor;
-                    for i in (cursor..buf_len).rev() {
-                        dlg.buf[i + 1] = dlg.buf[i];
+                if dlg.active_field == 0 {
+                    if (0x20..=0x7E).contains(&b) && dlg.buf_len < 128 {
+                        let buf_len = dlg.buf_len;
+                        let cursor = dlg.cursor;
+                        for i in (cursor..buf_len).rev() {
+                            dlg.buf[i + 1] = dlg.buf[i];
+                        }
+                        dlg.buf[cursor] = b;
+                        dlg.buf_len = buf_len + 1;
+                        dlg.cursor = cursor + 1;
                     }
-                    dlg.buf[cursor] = b;
-                    dlg.buf_len = buf_len + 1;
-                    dlg.cursor = cursor + 1;
+                } else if b.is_ascii_digit() && dlg.port_len < 5 {
+                    let port_len = dlg.port_len;
+                    let cursor = dlg.port_cursor;
+                    for i in (cursor..port_len).rev() {
+                        dlg.port_buf[i + 1] = dlg.port_buf[i];
+                    }
+                    dlg.port_buf[cursor] = b;
+                    dlg.port_len = port_len + 1;
+                    dlg.port_cursor = cursor + 1;
                 }
             }
             redraw = true;
         }
         InputEvent::MouseLeftClick(mx, my) => {
-            let dlg_rect = dlg_layout(screen_w, screen_h);
+            let dlg_rect = dlg_layout(dlg.kind, screen_w, screen_h);
             if !dlg_rect.contains(mx, my) {
                 dlg.cancelled = true;
                 dlg.open = false;
                 redraw = true;
                 return (true, redraw);
+            }
+            if dlg.kind == 1 {
+                let (server_rect, port_rect) = dlg_input_rects(dlg_rect);
+                if server_rect.contains(mx, my) {
+                    dlg.active_field = 0;
+                    dlg.selected = 0;
+                    let len = dlg.buf_len;
+                    dlg.cursor = hit_test_ascii_cursor(&dlg.buf[..len], server_rect.x + 8, mx);
+                    return (true, true);
+                }
+                if port_rect.contains(mx, my) {
+                    dlg.active_field = 1;
+                    dlg.selected = 0;
+                    let len = dlg.port_len;
+                    dlg.port_cursor = hit_test_ascii_cursor(&dlg.port_buf[..len], port_rect.x + 8, mx);
+                    return (true, true);
+                }
             }
             let (_ok_rect, cancel_rect) = dlg_button_rects(dlg_rect, dlg.kind == 1);
             if let Some(cancel_r) = cancel_rect {
@@ -705,7 +890,7 @@ fn dlg_render(canvas: &mut GuiCanvas, dlg: DlgState, screen_w: usize, screen_h: 
     if !dlg.open {
         return;
     }
-    let rect = dlg_layout(screen_w, screen_h);
+    let rect = dlg_layout(dlg.kind, screen_w, screen_h);
     let (x, y, w, h) = (rect.x, rect.y, rect.w, rect.h);
 
     canvas.fill_rect(x, y, w, h, theme::DLG_SURFACE);
@@ -715,27 +900,73 @@ fn dlg_render(canvas: &mut GuiCanvas, dlg: DlgState, screen_w: usize, screen_h: 
     if dlg.kind == 1 {
         // ---------- Cài đặt máy chủ ----------
         canvas.draw_text_clipped(x + 24, y + 12, i18n::tr("Cài đặt máy chủ"), theme::DLG_TEXT, theme::DLG_FOOTER, w.saturating_sub(48));
+        let (server_rect, port_rect) = dlg_input_rects(rect);
+
+        // 1. Ô nhập Máy chủ signaling
         canvas.draw_text_clipped(
             x + 24,
-            y + 72,
+            y + 66,
             i18n::tr("Nhập máy chủ signaling (cách nhau bằng dấu phẩy):"),
             theme::DLG_MUTED,
             theme::DLG_SURFACE,
             w.saturating_sub(48),
         );
-        // Ô nhập văn bản.
-        let box_y = y + 108;
-        let box_h = 30;
-        let box_w = w.saturating_sub(48);
-        canvas.fill_rect(x + 24, box_y, box_w, box_h, theme::NEUTRAL_100);
-        canvas.draw_border(x + 24, box_y, box_w, box_h, theme::CONTROL_STROKE);
+        let srv_stroke = if dlg.active_field == 0 {
+            theme::ACCENT
+        } else {
+            theme::CONTROL_STROKE
+        };
+        canvas.fill_rect(server_rect.x, server_rect.y, server_rect.w, server_rect.h, theme::NEUTRAL_100);
+        canvas.draw_border(server_rect.x, server_rect.y, server_rect.w, server_rect.h, srv_stroke);
         let text = core::str::from_utf8(&dlg.buf[..dlg.buf_len]).unwrap_or("");
-        canvas.draw_text_clipped(x + 32, box_y + 7, text, theme::NEUTRAL_900, theme::NEUTRAL_100, box_w.saturating_sub(16));
-        // Con trỏ nháy (ASCII-only).
-        let cursor_x = x + 32 + GuiCanvas::text_width(&text[..dlg.cursor.min(text.len())]);
-        if cursor_x < x + 24 + box_w - 4 {
-            canvas.fill_rect(cursor_x, box_y + 6, 1, 18, theme::ACCENT);
+        canvas.draw_text_clipped(
+            server_rect.x + 8,
+            server_rect.y + 7,
+            text,
+            theme::NEUTRAL_900,
+            theme::NEUTRAL_100,
+            server_rect.w.saturating_sub(16),
+        );
+        if dlg.active_field == 0 {
+            let cursor_x = server_rect.x + 8 + GuiCanvas::text_width(&text[..dlg.cursor.min(text.len())]);
+            if cursor_x < server_rect.x + server_rect.w - 4 {
+                canvas.fill_rect(cursor_x, server_rect.y + 6, 1, 18, theme::ACCENT);
+            }
         }
+
+        // 2. Ô nhập Cổng
+        canvas.draw_text_clipped(
+            x + 24,
+            y + 142,
+            i18n::tr("Cổng:"),
+            theme::DLG_MUTED,
+            theme::DLG_SURFACE,
+            w.saturating_sub(48),
+        );
+        let port_stroke = if dlg.active_field == 1 {
+            theme::ACCENT
+        } else {
+            theme::CONTROL_STROKE
+        };
+        canvas.fill_rect(port_rect.x, port_rect.y, port_rect.w, port_rect.h, theme::NEUTRAL_100);
+        canvas.draw_border(port_rect.x, port_rect.y, port_rect.w, port_rect.h, port_stroke);
+        let port_text = core::str::from_utf8(&dlg.port_buf[..dlg.port_len]).unwrap_or("");
+        canvas.draw_text_clipped(
+            port_rect.x + 8,
+            port_rect.y + 7,
+            port_text,
+            theme::NEUTRAL_900,
+            theme::NEUTRAL_100,
+            port_rect.w.saturating_sub(16),
+        );
+        if dlg.active_field == 1 {
+            let pcursor_x =
+                port_rect.x + 8 + GuiCanvas::text_width(&port_text[..dlg.port_cursor.min(port_text.len())]);
+            if pcursor_x < port_rect.x + port_rect.w - 4 {
+                canvas.fill_rect(pcursor_x, port_rect.y + 6, 1, 18, theme::ACCENT);
+            }
+        }
+
         // Nút OK / Hủy.
         dlg_buttons(canvas, x, y, w, h, dlg.selected, true);
     } else {
@@ -851,12 +1082,14 @@ fn handle_menu_triggered(
 ) -> bool {
     match id {
         MENU_ID_SERVER_SETTINGS => {
-            // Mở dialog cài đặt máy chủ với giá trị hiện tại.
+            // Mở dialog cài đặt máy chủ với giá trị máy chủ và biến cổng SERVER_PORT hiện tại.
             let (srv_buf, srv_len) = crate::remote_signaling::servers_raw();
+            let cur_port = crate::remote_signaling::configured_port();
             let text = core::str::from_utf8(&srv_buf[..srv_len]).unwrap_or("");
             let mut dlg = REMOTE_DLG.lock();
             dlg.open = true;
             dlg.kind = 1;
+            dlg.active_field = 0;
             dlg.confirmed = false;
             dlg.cancelled = false;
             dlg.selected = 0;
@@ -865,6 +1098,9 @@ fn handle_menu_triggered(
             dlg.buf[..n].copy_from_slice(&bytes[..n]);
             dlg.buf_len = n;
             dlg.cursor = n;
+            let pn = format_u16_ascii(cur_port, &mut dlg.port_buf);
+            dlg.port_len = pn;
+            dlg.port_cursor = pn;
             drop(dlg);
             commit_ui(frame, minimized, chrome, visible, placed);
             true
@@ -930,9 +1166,11 @@ pub fn handle_event(event: InputEvent, screen_w: usize, screen_h: usize) -> bool
             // Áp dụng kết quả dialog sau khi thoát khóa (tránh nested lock).
             let dlg = *REMOTE_DLG.lock();
             if dlg.confirmed && dlg.kind == 1 {
-                // Áp dụng danh sách máy chủ mới vào signaling client.
+                // Áp dụng danh sách máy chủ mới và gán cổng vào biến SERVER_PORT trong remote_signaling.
                 let text = core::str::from_utf8(&dlg.buf[..dlg.buf_len]).unwrap_or("");
-                crate::remote_signaling::set_servers(text);
+                let new_port = parse_port_ascii(&dlg.port_buf[..dlg.port_len])
+                    .unwrap_or_else(crate::remote_signaling::configured_port);
+                crate::remote_signaling::set_servers_and_port(text, new_port);
             }
             if dlg_redraw {
                 // Dialog không vẽ lại cửa sổ cha; chỉ cần trả true để caller
@@ -1239,7 +1477,20 @@ pub fn render_panel(
     c = rest;
     let (srv_buf, srv_len) = crate::remote_signaling::servers_raw();
     let srv_str = core::str::from_utf8(&srv_buf[..srv_len]).unwrap_or("homed.auavn.com");
-    draw_label_value_row(canvas, srv_row, i18n::tr("Server:"), srv_str);
+    let cur_port = crate::remote_signaling::configured_port();
+    let mut disp_buf = [0u8; 136];
+    let disp_str = if !srv_str.is_empty() && !srv_str.contains(':') && srv_str.len() + 6 <= disp_buf.len() {
+        let sb = srv_str.as_bytes();
+        disp_buf[..sb.len()].copy_from_slice(sb);
+        disp_buf[sb.len()] = b':';
+        let mut pbuf = [0u8; 8];
+        let plen = format_u16_ascii(cur_port, &mut pbuf);
+        disp_buf[sb.len() + 1..sb.len() + 1 + plen].copy_from_slice(&pbuf[..plen]);
+        core::str::from_utf8(&disp_buf[..sb.len() + 1 + plen]).unwrap_or(srv_str)
+    } else {
+        srv_str
+    };
+    draw_label_value_row(canvas, srv_row, i18n::tr("Server:"), disp_str);
 
     // Khoảng cách 6px trước thanh trạng thái.
     let (_, rest) = c.split_top(6);
@@ -1279,20 +1530,20 @@ pub fn render_panel(
     } else {
         match sig_state {
             crate::remote_signaling::SignalingState::Connecting => (
-                crate::remote_signaling::status_detail_label(),
+                i18n::tr(crate::remote_signaling::status_detail_label()),
                 theme::ICON_WARN_BG,
                 theme::DLG_BORDER,
                 theme::ICON_WARN_FG,
             ),
             crate::remote_signaling::SignalingState::Connected
             | crate::remote_signaling::SignalingState::Registered => (
-                crate::remote_signaling::status_detail_label(),
+                i18n::tr(crate::remote_signaling::status_detail_label()),
                 theme::SUCCESS_PALE,
                 theme::SUCCESS,
                 theme::SUCCESS,
             ),
             _ => (
-                crate::remote_signaling::status_detail_label(),
+                i18n::tr(crate::remote_signaling::status_detail_label()),
                 theme::DLG_FOOTER,
                 theme::DLG_BORDER,
                 theme::DLG_MUTED,

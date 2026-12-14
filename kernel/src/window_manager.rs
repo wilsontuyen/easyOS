@@ -705,9 +705,13 @@ impl WindowManager {
         canvas.stroke_round_rect(x + 242, btn_y, 220, btn_h, crate::theme::RADIUS_CONTROL, crate::theme::NEUTRAL_600);
         canvas.draw_text(x + 242 + 220usize.saturating_sub(GuiCanvas::text_width(cancel_label)) / 2, btn_y + 8, cancel_label, white, crate::theme::FLYOUT_HOVER);
 
-        let mut help = Label::new();
-        let _ = crate::tr_write!(help, "Lên/Xuống: chọn   Enter: Áp dụng & Lưu   Esc: Hủy");
-        canvas.draw_text(x + 18, y + 298, help.text(), muted, panel);
+        canvas.draw_text(
+            x + 18,
+            y + 298,
+            crate::i18n::tr("Lên/Xuống: chọn   Enter: Áp dụng & Lưu   Esc: Hủy"),
+            muted,
+            panel,
+        );
     }
 
     fn power_dialog_rect(screen_w: usize, screen_h: usize) -> (usize, usize, usize, usize) {

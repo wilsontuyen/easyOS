@@ -1,4 +1,4 @@
-//! Module mã hóa Baseline JPEG (SOF0, YCbCr 4:2:0, MCU 16x16) cho truyền khung hình
+//! Module mã hóa Baseline JPEG (SOF0, YCbCr 4:4:4, MCU 8x8, Quality ~85) cho truyền khung hình
 //! từ Easy OS lên Windows Viewer qua kênh TCP Relay.
 //!
 //! `#![no_std]`, không alloc/heap, an toàn stack 16 KiB. Tất cả buffer lớn nằm trong
@@ -21,34 +21,35 @@ const MARKER_EOI: u8 = 0xD9;
 
 const MARKER_PREFIX: u8 = 0xFF;
 
-/// Số byte tối đa tiêu thụ trên output buffer cho 1024x768 downscale=1.
+/// Số byte tối đa tiêu thụ trên output buffer cho khung hình độ phân giải gốc (downscale=1).
 /// Caller phải cấp `out` ít nhất lớn bằng này (dùng trong `static` của caller).
-pub const JPEG_OUT_MAX: usize = 64 * 1024; // 64 KiB, đủ cho ảnh scale=2 (~30 KiB)
+pub const JPEG_OUT_MAX: usize = 256 * 1024; // 256 KiB, đủ cho ảnh scale=1 sắc nét (Quality ~85)
 
 // ============================================================================
-// Standard Quantization Tables (quality 50, Annex K)
+// Quantization Tables (IJG Quality 85, scale 30% từ chuẩn Annex K)
+// Giữ nét chữ bitmap 1px sắc rõ, triệt tiêu quầng nhiễu (ringing/mosquito noise).
 // ============================================================================
 
 const QTABLE_LUMA: [u16; 64] = [
-    16, 11, 10, 16, 24, 40, 51, 61,
-    12, 12, 14, 19, 26, 58, 60, 55,
-    14, 13, 16, 24, 40, 57, 69, 56,
-    14, 17, 22, 29, 51, 87, 80, 62,
-    18, 22, 37, 56, 68, 109, 103, 77,
-    24, 35, 55, 64, 81, 104, 113, 92,
-    49, 64, 78, 87, 103, 121, 120, 101,
-    72, 92, 95, 98, 112, 100, 103, 99,
+    5,  3,  3,  5,  7, 12, 15, 18,
+    4,  4,  4,  6,  8, 17, 18, 17,
+    4,  4,  5,  7, 12, 17, 21, 17,
+    4,  5,  7,  9, 15, 26, 24, 19,
+    5,  7, 11, 17, 20, 33, 31, 23,
+    7, 11, 17, 19, 24, 31, 34, 28,
+   15, 19, 23, 26, 31, 36, 36, 30,
+   22, 28, 29, 29, 34, 30, 31, 30,
 ];
 
 const QTABLE_CHROMA: [u16; 64] = [
-    17, 18, 24, 47, 99, 99, 99, 99,
-    18, 21, 26, 66, 99, 99, 99, 99,
-    24, 26, 56, 99, 99, 99, 99, 99,
-    47, 66, 99, 99, 99, 99, 99, 99,
-    99, 99, 99, 99, 99, 99, 99, 99,
-    99, 99, 99, 99, 99, 99, 99, 99,
-    99, 99, 99, 99, 99, 99, 99, 99,
-    99, 99, 99, 99, 99, 99, 99, 99,
+    5,  5,  7, 14, 30, 30, 30, 30,
+    5,  6,  8, 20, 30, 30, 30, 30,
+    7,  8, 17, 30, 30, 30, 30, 30,
+   14, 20, 30, 30, 30, 30, 30, 30,
+   30, 30, 30, 30, 30, 30, 30, 30,
+   30, 30, 30, 30, 30, 30, 30, 30,
+   30, 30, 30, 30, 30, 30, 30, 30,
+   30, 30, 30, 30, 30, 30, 30, 30,
 ];
 
 // ============================================================================
@@ -179,8 +180,8 @@ fn build_huffman(bits: &[u8], vals: &[u8]) -> HuffmanCodes {
 // ============================================================================
 
 struct JpegWork {
-    // YCbCr planar buffers cho một MCU 16x16 (Y: 16x16, Cb/Cr: 8x8)
-    y_buf: [[i16; 16]; 16],
+    // YCbCr planar buffers cho một MCU 8x8 (4:4:4 không giảm mẫu màu, giữ nét chữ màu)
+    y_buf: [[i16; 8]; 8],
     cb_buf: [[i16; 8]; 8],
     cr_buf: [[i16; 8]; 8],
     // DCT workspace (một block 8x8 mỗi lần)
@@ -198,7 +199,7 @@ struct JpegWork {
 }
 
 static JPEG_WORK: Mutex<JpegWork> = Mutex::new(JpegWork {
-    y_buf: [[0; 16]; 16],
+    y_buf: [[0; 8]; 8],
     cb_buf: [[0; 8]; 8],
     cr_buf: [[0; 8]; 8],
     dct_block: [[0; 8]; 8],
@@ -442,7 +443,7 @@ fn rgb_to_ycbcr(r: u8, g: u8, b: u8, is_bgr: bool) -> (i16, i16, i16) {
 // Main encode function
 // ============================================================================
 
-/// Mã hóa khung hình framebuffer sang Baseline JPEG (YCbCr 4:2:0, MCU 16x16).
+/// Mã hóa khung hình framebuffer sang Baseline JPEG (YCbCr 4:4:4, MCU 8x8, Quality ~85).
 ///
 /// Tham số:
 ///   `fb_ptr`        - con trỏ tới framebuffer (mỗi pixel 4 byte: RGBX/BGRX/RGBA/BGRA)
@@ -537,8 +538,8 @@ pub fn encode_rgbx_to_jpeg(
     if !bw.write_byte(3) {
         return None; // 3 components
     }
-    // Y: id=1, H/V samp=2x2, quant=0
-    if !bw.write_byte(1) || !bw.write_byte(0x22) || !bw.write_byte(0) {
+    // Y: id=1, H/V samp=1x1 (4:4:4), quant=0
+    if !bw.write_byte(1) || !bw.write_byte(0x11) || !bw.write_byte(0) {
         return None;
     }
     // Cb: id=2, H/V samp=1x1, quant=1
@@ -606,90 +607,84 @@ pub fn encode_rgbx_to_jpeg(
         return None; // spectral selection 0-63, successive approx 0
     }
 
-    // --- Entropy-coded scan data ---
-    // Xử lý từng MCU 16x16 (hoặc nhỏ hơn ở biên)
-    let mcu_w = 16;
-    let mcu_h = 16;
+    // --- Entropy-coded scan data (YCbCr 4:4:4, MCU 8x8) ---
+    let mcu_w = 8usize;
+    let mcu_h = 8usize;
 
     let mcu_cols = (out_w + mcu_w - 1) / mcu_w;
     let mcu_rows = (out_h + mcu_h - 1) / mcu_h;
+    let fb_total_bytes = fb_stride_bytes.saturating_mul(fb_h);
 
     for mcu_y in 0..mcu_rows {
         for mcu_x in 0..mcu_cols {
             let mx0 = mcu_x * mcu_w;
             let my0 = mcu_y * mcu_h;
-            let mw = mcu_w.min(out_w - mx0);
-            let mh = mcu_h.min(out_h - my0);
 
-            // --- Mẫu YCbCr cho toàn bộ MCU ---
-            // Lấy mẫu Y (mỗi pixel), Cb/Cr (mỗi 2x2)
-            // Điền đủ y_buf 16x16 với tọa độ kẹp biên.
-            for by in 0..mh {
-                let fy = my0 + by;
-                for bx in 0..mw {
-                    let fx = mx0 + bx;
-                    // Đọc pixel từ framebuffer (kẹp biên nếu vượt ngoài ảnh).
-                    let fx_clamped = fx.min(out_w - 1);
-                    let fy_clamped = fy.min(out_h - 1);
-                    let byte_offset = fy_clamped * scale * fb_stride_bytes + fx_clamped * scale * bpp;
-                    if byte_offset + bpp - 1 >= fb_stride_bytes * fb_h {
-                        continue;
-                    }
-                    unsafe {
-                        let b0 = *fb_ptr.add(byte_offset);
-                        let b1 = *fb_ptr.add(byte_offset + 1);
-                        let b2 = *fb_ptr.add(byte_offset + 2);
-                        let (r, g, b) = if is_bgr { (b2, b1, b0) } else { (b0, b1, b2) };
-                        let (y, cb, cr) = rgb_to_ycbcr(r, g, b, false);
-                        work.y_buf[by][bx] = y;
-                        // Cb/Cr: lưu 1 điểm đại diện của mỗi ô 2x2 vào cb_buf/cr_buf.
-                        if by % 2 == 0 && bx % 2 == 0 {
-                            let cy = by / 2;
-                            let cx = bx / 2;
-                            work.cb_buf[cy][cx] = cb;
-                            work.cr_buf[cy][cx] = cr;
+            // --- Lấy mẫu YCbCr 4:4:4 cho toàn bộ MCU 8x8 ---
+            // Kẹp biên tới pixel hợp lệ cuối cùng (edge replication) để tránh nhiễu viền.
+            for by in 0..8 {
+                let fy = (my0 + by).min(out_h - 1);
+                for bx in 0..8 {
+                    let fx = (mx0 + bx).min(out_w - 1);
+                    let (r, g, b) = if scale == 1 {
+                        let byte_offset = fy * fb_stride_bytes + fx * bpp;
+                        if byte_offset + bpp <= fb_total_bytes {
+                            unsafe {
+                                let b0 = *fb_ptr.add(byte_offset);
+                                let b1 = *fb_ptr.add(byte_offset + 1);
+                                let b2 = *fb_ptr.add(byte_offset + 2);
+                                if is_bgr { (b2, b1, b0) } else { (b0, b1, b2) }
+                            }
+                        } else {
+                            (0, 0, 0)
                         }
-                    }
+                    } else {
+                        // Box-filter: trung bình cộng khối scale x scale pixel nguồn để không đứt nét chữ 1px.
+                        let sy0 = (fy * scale).min(fb_h - 1);
+                        let sy1 = ((fy + 1) * scale).min(fb_h);
+                        let sx0 = (fx * scale).min(fb_w - 1);
+                        let sx1 = ((fx + 1) * scale).min(fb_w);
+                        let mut r_sum = 0u32;
+                        let mut g_sum = 0u32;
+                        let mut b_sum = 0u32;
+                        let mut count = 0u32;
+                        for sy in sy0..sy1 {
+                            let row_base = sy * fb_stride_bytes;
+                            for sx in sx0..sx1 {
+                                let byte_offset = row_base + sx * bpp;
+                                if byte_offset + bpp <= fb_total_bytes {
+                                    unsafe {
+                                        let b0 = *fb_ptr.add(byte_offset);
+                                        let b1 = *fb_ptr.add(byte_offset + 1);
+                                        let b2 = *fb_ptr.add(byte_offset + 2);
+                                        let (pr, pg, pb) = if is_bgr { (b2, b1, b0) } else { (b0, b1, b2) };
+                                        r_sum += pr as u32;
+                                        g_sum += pg as u32;
+                                        b_sum += pb as u32;
+                                        count += 1;
+                                    }
+                                }
+                            }
+                        }
+                        if count > 0 {
+                            (
+                                ((r_sum + count / 2) / count) as u8,
+                                ((g_sum + count / 2) / count) as u8,
+                                ((b_sum + count / 2) / count) as u8,
+                            )
+                        } else {
+                            (0, 0, 0)
+                        }
+                    };
+
+                    let (y, cb, cr) = rgb_to_ycbcr(r, g, b, false);
+                    work.y_buf[by][bx] = y;
+                    work.cb_buf[by][bx] = cb;
+                    work.cr_buf[by][bx] = cr;
                 }
             }
 
-            // Điền Cb/Cr cho các ô thiếu (biên) bằng giá trị từ ô gần nhất.
-            for cy in 0..8 {
-                for cx in 0..8 {
-                    let py = cy * 2;
-                    let px = cx * 2;
-                    if py >= mh || px >= mw {
-                        let sy = py.min(mh - 1);
-                        let sx = px.min(mw - 1);
-                        work.cb_buf[cy][cx] = work.cb_buf[sy / 2][sx / 2];
-                        work.cr_buf[cy][cx] = work.cr_buf[sy / 2][sx / 2];
-                    }
-                }
-            }
-
-            // Tính trung bình 2x2 cho Cb/Cr: cộng 4 pixel rồi >> 2.
-            for cy in 0..8 {
-                for cx in 0..8 {
-                    let y0 = cy * 2;
-                    let x0 = cx * 2;
-                    let y1 = (y0 + 1).min(mh - 1);
-                    let x1 = (x0 + 1).min(mw - 1);
-                    // Đọc 4 điểm Cb/Cr đã lấy mẫu (hoặc đã điền biên ở trên).
-                    let cb_sum = work.cb_buf[y0 / 2][x0 / 2] as i32
-                        + work.cb_buf[y0 / 2][x1 / 2] as i32
-                        + work.cb_buf[y1 / 2][x0 / 2] as i32
-                        + work.cb_buf[y1 / 2][x1 / 2] as i32;
-                    let cr_sum = work.cr_buf[y0 / 2][x0 / 2] as i32
-                        + work.cr_buf[y0 / 2][x1 / 2] as i32
-                        + work.cr_buf[y1 / 2][x0 / 2] as i32
-                        + work.cr_buf[y1 / 2][x1 / 2] as i32;
-                    work.cb_buf[cy][cx] = (cb_sum >> 2) as i16;
-                    work.cr_buf[cy][cx] = (cr_sum >> 2) as i16;
-                }
-            }
-
-            // --- Encode 4 blocks Y, 1 block Cb, 1 block Cr ---
-            // Destructure work để split borrow checker fields.
+            // --- Encode 1 block Y, 1 block Cb, 1 block Cr ---
             let JpegWork {
                 y_buf: y_buf_ref,
                 cb_buf: cb_buf_ref,
@@ -704,34 +699,23 @@ pub fn encode_rgbx_to_jpeg(
                 ..
             } = &mut *work;
 
-            // Y blocks (2x2 arrangement within MCU)
-            for block_y in 0..2 {
-                for block_x in 0..2 {
-                    // Copy 8x8 Y block vào dct_block
-                    for yy in 0..8 {
-                        for xx in 0..8 {
-                            let py = block_y * 8 + yy;
-                            let px = block_x * 8 + xx;
-                            if py < mh && px < mw {
-                                dct_block_ref[yy][xx] = y_buf_ref[py][px] as i32;
-                            } else {
-                                dct_block_ref[yy][xx] = 0;
-                            }
-                        }
-                    }
-                    dct_2d(dct_block_ref);
-                    let nz = quantize_and_zigzag(dct_block_ref, &QTABLE_LUMA, zigzag_ref);
-                    if !encode_block(
-                        bw,
-                        huff_lum_dc_ref,
-                        huff_lum_ac_ref,
-                        &mut prev_dc_ref[0],
-                        zigzag_ref,
-                        nz,
-                    ) {
-                        return None;
-                    }
+            // Y block
+            for yy in 0..8 {
+                for xx in 0..8 {
+                    dct_block_ref[yy][xx] = y_buf_ref[yy][xx] as i32;
                 }
+            }
+            dct_2d(dct_block_ref);
+            let nz = quantize_and_zigzag(dct_block_ref, &QTABLE_LUMA, zigzag_ref);
+            if !encode_block(
+                bw,
+                huff_lum_dc_ref,
+                huff_lum_ac_ref,
+                &mut prev_dc_ref[0],
+                zigzag_ref,
+                nz,
+            ) {
+                return None;
             }
 
             // Cb block

@@ -19,6 +19,7 @@ use crate::remote_crypto;
 use crate::remote_desktop;
 use crate::smb::build_tcp_frame;
 use crate::timer;
+use core::sync::atomic::{AtomicU16, Ordering};
 use spin::Mutex;
 
 const FRAME_SIZE: usize = 1536;
@@ -26,8 +27,18 @@ const FRAME_SIZE: usize = 1536;
 /// Kích thước tối đa payload JSON mỗi khung TCP (giữ dưới MSS 1460, an toàn stack).
 const SIGNALING_MSG_MAX: usize = 512;
 
-/// Cổng signaling mặc định theo spec mới.
+/// Cổng signaling mặc định ban đầu.
 pub const DEFAULT_SERVER_PORT: u16 = 8765;
+
+/// Biến cổng máy chủ signaling hiện hành — có thể thay đổi trực tiếp trong code
+/// hoặc nhập từ ô "Cổng" trong hộp thoại "Cài đặt máy chủ".
+pub static SERVER_PORT: AtomicU16 = AtomicU16::new(DEFAULT_SERVER_PORT);
+
+/// Đọc giá trị cổng signaling hiện đang cấu hình.
+pub fn configured_port() -> u16 {
+    let p = SERVER_PORT.load(Ordering::Relaxed);
+    if p == 0 { DEFAULT_SERVER_PORT } else { p }
+}
 
 /// IP dự phòng dùng khi servers chứa tên miền không phân giải được.
 pub const DEFAULT_SERVER_IP: [u8; 4] = [10, 0, 2, 2];
@@ -409,7 +420,7 @@ fn parse_target_one(item: &str) -> Option<Target> {
         let resolved = Some(ip);
         Some(Target {
             ip,
-            port: port_part.unwrap_or(DEFAULT_SERVER_PORT),
+            port: port_part.unwrap_or_else(configured_port),
             hostname: [0; 64],
             hostname_len: 0,
             resolved,
@@ -424,7 +435,7 @@ fn parse_target_one(item: &str) -> Option<Target> {
         hostname[..bytes.len()].copy_from_slice(bytes);
         Some(Target {
             ip: [0; 4],
-            port: port_part.unwrap_or(DEFAULT_SERVER_PORT),
+            port: port_part.unwrap_or_else(configured_port),
             hostname,
             hostname_len: bytes.len(),
             resolved: None,
@@ -641,15 +652,38 @@ pub fn init() {
         }
     } else {
         s.server_ip = [0, 0, 0, 0];
-        s.server_port = DEFAULT_SERVER_PORT;
+        s.server_port = configured_port();
         s.error = Some("Chưa có target signaling");
     }
     let _ = crate::network::register_tcp_hook(on_tcp_frame);
     let _ = crate::network::register_udp_hook(on_udp_frame);
 }
 
-/// Thay đổi danh sách máy chủ signaling (chuỗi UTF-8, phân cách bằng ',').
+/// Thay đổi danh sách máy chủ signaling (giữ nguyên cổng `SERVER_PORT` hiện hành).
 pub fn set_servers(servers: &str) {
+    let port = configured_port();
+    set_servers_and_port(servers, port);
+}
+
+/// Thay đổi cổng máy chủ signaling (gán vào biến `SERVER_PORT` và kết nối lại).
+#[allow(dead_code)]
+pub fn set_server_port(port: u16) {
+    if port == 0 {
+        return;
+    }
+    SERVER_PORT.store(port, Ordering::Relaxed);
+    let (buf, len) = servers_raw();
+    if let Ok(servers) = core::str::from_utf8(&buf[..len]) {
+        set_servers_and_port(servers, port);
+    }
+}
+
+/// Thay đổi đồng thời danh sách máy chủ và biến cổng `SERVER_PORT` (từ hộp thoại "Cài đặt máy chủ").
+pub fn set_servers_and_port(servers: &str, port: u16) {
+    if port > 0 {
+        SERVER_PORT.store(port, Ordering::Relaxed);
+    }
+    let active_port = configured_port();
     let mut s = SIGNALING.lock();
     let bytes = servers.as_bytes();
     let n = bytes.len().min(128);
@@ -678,7 +712,7 @@ pub fn set_servers(servers: &str) {
         }
     } else {
         s.server_ip = [0, 0, 0, 0];
-        s.server_port = DEFAULT_SERVER_PORT;
+        s.server_port = active_port;
         s.error = Some("Chưa có target signaling");
     }
     s.wstate = WorkerState::Idle;

@@ -7,6 +7,7 @@
 
 use crate::log;
 use crate::netwire::FRAME_SIZE;
+use crate::ps2::{InputEvent, KeyEvent};
 use crate::remote_crypto;
 use crate::remote_desktop;
 use crate::remote_jpeg;
@@ -18,12 +19,19 @@ use spin::Mutex;
 const SESSION_PORT_BASE: u16 = 52000;
 const SESSION_PORT_MAX: u16 = 52999;
 
-/// Kích thước buffer RX/TX của phiên (dưới MSS 1460, an toàn stack).
-const SESSION_MSG_MAX: usize = 512;
-const SESSION_RX_BUF: usize = 2048;
+/// Kích thước buffer RX/TX của phiên (static trong Mutex/BSS, không nằm trên stack).
+const SESSION_MSG_MAX: usize = 2048;
+const SESSION_RX_BUF: usize = 16384;
 
-/// Throttle giữa các lần thử gửi Frame #1 (ticks, @100 Hz = 1 giây).
-const FRAME_RETRY_TICKS: u64 = 100;
+/// Sức chứa hàng đợi sự kiện phím/chuột điều khiển từ xa.
+const REMOTE_INPUT_CAP: usize = 64;
+
+/// Chu kỳ truyền khung hình chuẩn khi màn hình thay đổi (10 ticks @100 Hz = 100 ms ≈ 10 FPS).
+const FRAME_INTERVAL_TICKS: u64 = 10;
+/// Chu kỳ truyền khung hình nhanh ngay sau thao tác chuột/phím (4 ticks @100 Hz = 40 ms).
+const FRAME_INPUT_MIN_TICKS: u64 = 4;
+/// Chu kỳ làm tươi định kỳ khi màn hình đứng yên hoàn toàn (150 ticks @100 Hz = 1.5 giây).
+const FRAME_IDLE_REFRESH_TICKS: u64 = 150;
 
 /// Kích thước MSS cho truyền khung hình JPEG (TCP sliding window).
 const FRAME_MSS: usize = 1200;
@@ -169,9 +177,96 @@ struct Session {
     tx_frame_last_tx_tick: u64,
     /// Đã nhận ACK cho frame hiện tại (chống spam log).
     frame_just_acked: bool,
+    /// Đã log ACK của Frame #1 (chống spam SystemLog ở các frame tiếp theo).
+    f1_ack_logged: bool,
     /// Số khung hình đã gửi thành công.
     frame_count: u32,
+    /// Hash nhanh của khung hình đã gửi gần nhất (phát hiện màn hình đứng yên).
+    last_fb_hash: u64,
+    /// Tick gửi thực tế khung hình gần nhất (dùng cho làm tươi định kỳ khi idle).
+    last_sent_frame_tick: u64,
+    /// Bắt buộc chụp và gửi khung hình kế tiếp ngay sau khi GUI render thao tác input.
+    force_next_frame: bool,
+    /// Số byte còn phải xả bỏ nếu nhận gói tin phụ vượt SESSION_MSG_MAX (chống kẹt stream).
+    rx_skip_remaining: usize,
+    /// Tọa độ con trỏ chuột điều khiển từ xa gần nhất.
+    remote_mouse_x: usize,
+    remote_mouse_y: usize,
+    /// Trạng thái nút chuột trái từ xa đang giữ (tự nhả khi mất kết nối).
+    remote_left_down: bool,
+    /// Trạng thái các phím modifier từ xa đang giữ (tự nhả khi mất kết nối).
+    remote_shift: bool,
+    remote_lshift: bool,
+    remote_ctrl: bool,
+    remote_alt: bool,
+    remote_caps_lock: bool,
+    remote_sysmenu_fired: bool,
+    /// Hàng đợi vòng chứa sự kiện phím/chuột từ Viewer đẩy sang main.rs.
+    input_queue: [InputEvent; REMOTE_INPUT_CAP],
+    input_head: usize,
+    input_tail: usize,
+    input_len: usize,
     initialized: bool,
+}
+
+impl Session {
+    /// Đẩy một sự kiện điều khiển vào hàng đợi vòng.
+    /// Gộp (coalesce) các sự kiện `MouseMove` liên tiếp ở cuối hàng đợi để kéo chuột mượt,
+    /// không làm đầy hàng đợi hay rơi sự kiện click/phím.
+    fn push_input(&mut self, ev: InputEvent) {
+        if let InputEvent::MouseMove(nx, ny) = ev {
+            if self.input_len > 0 {
+                let last_idx = if self.input_tail == 0 {
+                    REMOTE_INPUT_CAP - 1
+                } else {
+                    self.input_tail - 1
+                };
+                if matches!(self.input_queue[last_idx], InputEvent::MouseMove(_, _)) {
+                    self.input_queue[last_idx] = InputEvent::MouseMove(nx, ny);
+                    return;
+                }
+            }
+        }
+        if self.input_len >= REMOTE_INPUT_CAP {
+            // Hàng đợi đầy: nếu đầu hàng là MouseMove thì bỏ qua nó để nhường chỗ cho sự kiện mới.
+            if matches!(self.input_queue[self.input_head], InputEvent::MouseMove(_, _)) {
+                self.input_head = (self.input_head + 1) % REMOTE_INPUT_CAP;
+                self.input_len -= 1;
+            } else {
+                return;
+            }
+        }
+        self.input_queue[self.input_tail] = ev;
+        self.input_tail = (self.input_tail + 1) % REMOTE_INPUT_CAP;
+        self.input_len += 1;
+    }
+
+    fn pop_input(&mut self) -> Option<InputEvent> {
+        if self.input_len == 0 {
+            return None;
+        }
+        let ev = self.input_queue[self.input_head];
+        self.input_head = (self.input_head + 1) % REMOTE_INPUT_CAP;
+        self.input_len -= 1;
+        Some(ev)
+    }
+
+    /// Tự động nhả toàn bộ phím modifier và nút chuột đang giữ khi phiên bị ngắt
+    /// (RST / FIN / timeout), tránh kẹt phím hoặc kẹt kéo cửa sổ trên Easy OS.
+    fn release_remote_inputs(&mut self) {
+        self.remote_shift = false;
+        self.remote_lshift = false;
+        self.remote_ctrl = false;
+        self.remote_alt = false;
+        self.remote_sysmenu_fired = false;
+        self.rx_skip_remaining = 0;
+        if self.remote_left_down {
+            self.remote_left_down = false;
+            let mx = self.remote_mouse_x;
+            let my = self.remote_mouse_y;
+            self.push_input(InputEvent::MouseLeftUp(mx, my));
+        }
+    }
 }
 
 /// Helper: chuyển u32 sang chuỗiDecimal vào buffer, trả về độ dài.
@@ -253,7 +348,25 @@ static SESSION: Mutex<Session> = Mutex::new(Session {
     tx_frame_acked_frame: 0,
     tx_frame_last_tx_tick: 0,
     frame_just_acked: false,
+    f1_ack_logged: false,
     frame_count: 0,
+    last_fb_hash: 0,
+    last_sent_frame_tick: 0,
+    force_next_frame: false,
+    rx_skip_remaining: 0,
+    remote_mouse_x: 512,
+    remote_mouse_y: 384,
+    remote_left_down: false,
+    remote_shift: false,
+    remote_lshift: false,
+    remote_ctrl: false,
+    remote_alt: false,
+    remote_caps_lock: false,
+    remote_sysmenu_fired: false,
+    input_queue: [InputEvent::MouseMove(0, 0); REMOTE_INPUT_CAP],
+    input_head: 0,
+    input_tail: 0,
+    input_len: 0,
     initialized: false,
 });
 
@@ -266,16 +379,25 @@ static mut FB_W: usize = 0;
 static mut FB_H: usize = 0;
 static mut FB_STRIDE_BYTES: usize = 0;
 static mut FB_BPP: usize = 0;
+static mut FB_IS_BGR: bool = true;
 
-/// Cấp đặt thông tin framebuffer (gọi từ main.rs sau khi khởi tạo GUI).
+/// Cấp đặt thông tin framebuffer (gọi từ main.rs sau khi khởi tạo GUI hoặc đổi độ phân giải).
 /// `stride` là số pixel mỗi hàng; chuyển sang byte bên trong.
-pub fn set_framebuffer_info(ptr: *const u8, w: usize, h: usize, stride_pixels: usize, bpp: usize) {
+pub fn set_framebuffer_info(
+    ptr: *const u8,
+    w: usize,
+    h: usize,
+    stride_pixels: usize,
+    bpp: usize,
+    is_bgr: bool,
+) {
     unsafe {
         FB_PTR = ptr;
         FB_W = w;
         FB_H = h;
         FB_STRIDE_BYTES = stride_pixels * bpp;
         FB_BPP = bpp;
+        FB_IS_BGR = is_bgr;
     }
 }
 
@@ -357,7 +479,22 @@ pub fn init() {
     s.tx_frame_acked_frame = 0;
     s.tx_frame_last_tx_tick = 0;
     s.frame_just_acked = false;
+    s.f1_ack_logged = false;
     s.frame_count = 0;
+    s.last_fb_hash = 0;
+    s.last_sent_frame_tick = 0;
+    s.force_next_frame = false;
+    s.rx_skip_remaining = 0;
+    s.remote_left_down = false;
+    s.remote_shift = false;
+    s.remote_lshift = false;
+    s.remote_ctrl = false;
+    s.remote_alt = false;
+    s.remote_caps_lock = false;
+    s.remote_sysmenu_fired = false;
+    s.input_head = 0;
+    s.input_tail = 0;
+    s.input_len = 0;
     // Lấy MAC/IP từ network.
     if let Some((mac, ip_mask, _, _)) = crate::network::status_detail() {
         s.our_mac = mac;
@@ -373,6 +510,11 @@ pub fn init() {
 /// Trả về `true` nếu phiên đã xác thực thành công.
 pub fn is_authenticated() -> bool {
     SESSION.lock().state == SessionState::Authenticated
+}
+
+/// Lấy một sự kiện phím/chuột điều khiển từ xa từ hàng đợi phiên (gọi từ `main.rs`).
+pub fn poll_input() -> Option<InputEvent> {
+    SESSION.lock().pop_input()
 }
 
 /// Bắt đầu kết nối relay tới server.
@@ -400,6 +542,14 @@ pub fn start_relay(server_ip: [u8; 4], server_port: u16, session_id: &str) {
     s.last_activity_tick = s.connect_tick;
     s.have_dst_mac = false;
     s.dst_mac = [0xff; 6];
+    s.rx_len = 0;
+    s.f1_logged = false;
+    s.f1_ack_logged = false;
+    s.frame_count = 0;
+    s.last_fb_hash = 0;
+    s.last_sent_frame_tick = 0;
+    s.force_next_frame = false;
+    s.release_remote_inputs();
     s.need_syn = true;
     session_log!(
         "[REMOTE-SESSION] Relay start session={} -> {}.{}.{}.{}:{}",
@@ -472,7 +622,10 @@ pub fn on_tcp_frame(
                         s.our_seq = s.tx_frame_base_seq.wrapping_add(s.tx_frame_len as u32);
                         s.last_frame_tick = timer::ticks();
                         s.frame_just_acked = true;
-                        log_frame_acked_hook = true;
+                        if !s.f1_ack_logged {
+                            s.f1_ack_logged = true;
+                            log_frame_acked_hook = true;
+                        }
                     }
                 }
             }
@@ -505,7 +658,10 @@ pub fn on_tcp_frame(
             }
             s.srv_seq = tcp_seq.wrapping_add(len as u32);
             s.need_ack = true;
-            log_payload = Some((len, s.rx_len, s.state));
+            // Chỉ log gói RX ở bước WaitAuth để tránh spam UART/SystemLog khi di chuột 60+ Hz.
+            if s.state == SessionState::WaitAuth {
+                log_payload = Some((len, s.rx_len, s.state));
+            }
         }
 
         // Xử lý FIN.
@@ -603,6 +759,11 @@ pub fn poll(now_ticks: u64) -> bool {
     let mut capture_fb_h: usize = 0;
     let mut capture_fb_stride: usize = 0;
     let mut capture_fb_bpp: usize = 0;
+    let mut capture_fb_is_bgr: bool = true;
+    let mut capture_force: bool = false;
+    let mut received_input_this_poll: bool = false;
+    let mut mark_desktop_active: bool = false;
+    let mut mark_desktop_waiting: bool = false;
 
     {
         let mut s = SESSION.lock();
@@ -628,6 +789,7 @@ pub fn poll(now_ticks: u64) -> bool {
 
         // Xử lý RST/FIN.
         if s.reset_received || s.fin_received {
+            let was_auth = s.state == SessionState::Authenticated;
             s.state = SessionState::Idle;
             s.have_dst_mac = false;
             s.dst_mac = [0xff; 6];
@@ -649,6 +811,7 @@ pub fn poll(now_ticks: u64) -> bool {
             s.tx_frame_active = false;
             s.frame_encoding = false;
             s.f1_logged = false;
+            s.f1_ack_logged = false;
             s.tx_frame_len = 0;
             s.tx_frame_sent = 0;
             s.tx_frame_acked_frame = 0;
@@ -656,8 +819,15 @@ pub fn poll(now_ticks: u64) -> bool {
             s.frame_jpeg_sent = 0;
             s.tx_frame_acked = 0;
             s.frame_scale = 0;
+            s.frame_count = 0;
+            s.last_fb_hash = 0;
+            s.force_next_frame = false;
+            s.release_remote_inputs();
             s.reset_received = false;
             s.fin_received = false;
+            if was_auth {
+                mark_desktop_waiting = true;
+            }
             session_log!("[REMOTE-SESSION] Session closed");
             changed = true;
         }
@@ -692,6 +862,10 @@ pub fn poll(now_ticks: u64) -> bool {
                     s.rx_len = 0;
                     s.has_session_key = false;
                     s.tx_counter = 1;
+                    s.tx_frame_active = false;
+                    s.frame_encoding = false;
+                    s.release_remote_inputs();
+                    mark_desktop_waiting = true;
                     session_log!("[REMOTE-SESSION] Relay phiên mất kết nối");
                     changed = true;
                 } else if now_ticks.saturating_sub(s.ping_tick) >= PING_TICKS {
@@ -759,11 +933,55 @@ pub fn poll(now_ticks: u64) -> bool {
 
         // Xử lý buffer RX: tách khung 4-byte + giải mã.
         if s.state == SessionState::WaitAuth || s.state == SessionState::Authenticated {
-            while s.rx_len >= 4 {
+            loop {
+                // Nếu đang xả bỏ phần còn lại của một gói quá lớn (> SESSION_MSG_MAX),
+                // rút cạn trước để luồng TCP không bao giờ bị nghẽn.
+                if s.rx_skip_remaining > 0 {
+                    if s.rx_len == 0 {
+                        break;
+                    }
+                    let drop_n = s.rx_skip_remaining.min(s.rx_len);
+                    s.rx_skip_remaining -= drop_n;
+                    s.rx_len -= drop_n;
+                    if s.rx_len > 0 {
+                        let rem = s.rx_len;
+                        s.rx_buf.copy_within(drop_n..drop_n + rem, 0);
+                    }
+                    if s.rx_skip_remaining > 0 {
+                        break;
+                    }
+                    continue;
+                }
+
+                if s.rx_len < 4 {
+                    break;
+                }
                 let msg_len =
                     u32::from_be_bytes([s.rx_buf[0], s.rx_buf[1], s.rx_buf[2], s.rx_buf[3]])
                         as usize;
-                if msg_len < 16 || msg_len > SESSION_MSG_MAX || s.rx_len < 4 + msg_len {
+                if msg_len < 16 {
+                    // Khung hỏng (nhỏ hơn nonce+tag): bỏ 4 byte đầu để dò lại.
+                    s.rx_len -= 4;
+                    if s.rx_len > 0 {
+                        let rem = s.rx_len;
+                        s.rx_buf.copy_within(4..4 + rem, 0);
+                    }
+                    continue;
+                }
+                if msg_len > SESSION_MSG_MAX {
+                    // Gói phụ vượt ngưỡng (ví dụ đồng bộ clipboard lớn): xả bỏ toàn bộ 4 + msg_len byte.
+                    let total_skip = 4usize.saturating_add(msg_len);
+                    let drop_now = total_skip.min(s.rx_len);
+                    s.rx_skip_remaining = total_skip - drop_now;
+                    s.rx_len -= drop_now;
+                    if s.rx_len > 0 {
+                        let rem = s.rx_len;
+                        s.rx_buf.copy_within(drop_now..drop_now + rem, 0);
+                    }
+                    s.last_activity_tick = now_ticks;
+                    continue;
+                }
+                if s.rx_len < 4 + msg_len {
                     break;
                 }
 
@@ -850,6 +1068,11 @@ pub fn poll(now_ticks: u64) -> bool {
                             s.state = SessionState::Authenticated;
                             s.need_send_auth_ok = true;
                             s.auth_ok_retries = 0;
+                            let sw = unsafe { FB_W }.max(1);
+                            let sh = unsafe { FB_H }.max(1);
+                            s.remote_mouse_x = sw / 2;
+                            s.remote_mouse_y = sh / 2;
+                            mark_desktop_active = true;
                             // Lưu mật khẩu để tự kiểm chứng gói status=ok sau này (ngoài lock).
                             auth_pw_buf[..temp_pass_len].copy_from_slice(&temp_pass[..temp_pass_len]);
                             auth_pw_len = temp_pass_len;
@@ -898,19 +1121,34 @@ pub fn poll(now_ticks: u64) -> bool {
                             s.speed_test_done = true;
                             log_speedtest_done = true;
                         }
-                    } else if msg_type == Some("ping") {
-                        // Keepalive ping: nếu LAN bỏ qua speed test, vẫn đánh dấu done.
-                        // Cắt ngay stream 0x00 nếu đang xả.
-                        if s.tx_frame_active {
-                            s.need_pong = true;
+                    } else if let Some(ev_type) = msg_type {
+                        if ev_type == "ping" {
+                            // Keepalive ping: nếu LAN bỏ qua speed test, vẫn đánh dấu done.
+                            // Cắt ngay stream 0x00 nếu đang xả.
+                            if s.tx_frame_active {
+                                s.need_pong = true;
+                            } else {
+                                send_pong = true;
+                            }
+                            s.ping_tick = now_ticks;
+                            if !s.speed_test_done {
+                                s.bw_remaining = 0;
+                                s.bw_in_flight = 0;
+                                s.speed_test_done = true;
+                            }
                         } else {
-                            send_pong = true;
-                        }
-                        s.ping_tick = now_ticks;
-                        if !s.speed_test_done {
-                            s.bw_remaining = 0;
-                            s.bw_in_flight = 0;
-                            s.speed_test_done = true;
+                            // Nhận gói điều khiển từ Viewer -> chắc chắn phiên đã qua speed test.
+                            if !s.speed_test_done {
+                                s.bw_remaining = 0;
+                                s.bw_in_flight = 0;
+                                s.speed_test_done = true;
+                            }
+                            let screen_w = unsafe { FB_W }.max(1);
+                            let screen_h = unsafe { FB_H }.max(1);
+                            if handle_remote_control_json(&mut s, ev_type, json, screen_w, screen_h) {
+                                s.force_next_frame = true;
+                                received_input_this_poll = true;
+                            }
                         }
                     }
                 }
@@ -966,15 +1204,22 @@ pub fn poll(now_ticks: u64) -> bool {
             }
         }
 
-        // Kích hoạt TX frame #1 sau khi speed test hoàn thành và stream 0x00 đã xả xong.
-        // Chỉ khởi tạo một lần: sao chép thông tin FB ra local, encode sẽ chạy NGOÀI lock.
+        // Kích hoạt truyền khung hình liên tục (~10 FPS khi màn hình đổi, phản hồi tức thì khi có input).
+        // Nếu nhịp này vừa nhận input từ Viewer (`received_input_this_poll`), nhường 1 vòng để
+        // `main.rs` xử lý input và vẽ ngay lên `BACK_BUFFER` rồi mới chụp ở nhịp kế tiếp.
+        let min_gap = if s.force_next_frame {
+            FRAME_INPUT_MIN_TICKS
+        } else {
+            FRAME_INTERVAL_TICKS
+        };
         if s.state == SessionState::Authenticated
             && s.speed_test_done
             && s.bw_remaining == 0
             && s.bw_in_flight == 0
             && !s.tx_frame_active
             && !s.frame_encoding
-            && now_ticks.saturating_sub(s.last_frame_tick) >= FRAME_RETRY_TICKS
+            && !received_input_this_poll
+            && (s.frame_count == 0 || now_ticks.saturating_sub(s.last_frame_tick) >= min_gap)
         {
             s.tx_frame_active = true;
             s.frame_encoding = true;
@@ -982,6 +1227,8 @@ pub fn poll(now_ticks: u64) -> bool {
             s.frame_jpeg_sent = 0;
             s.tx_frame_acked = 0;
             s.frame_scale = 0;
+            capture_force = s.force_next_frame || s.frame_count == 0;
+            s.force_next_frame = false;
 
             // Sao chép thông tin framebuffer ra local để encode NGOÀI lock.
             let fb_ptr = unsafe { FB_PTR };
@@ -989,6 +1236,7 @@ pub fn poll(now_ticks: u64) -> bool {
             let fb_h = unsafe { FB_H };
             let fb_stride_bytes = unsafe { FB_STRIDE_BYTES };
             let fb_bpp = unsafe { FB_BPP };
+            let fb_is_bgr = unsafe { FB_IS_BGR };
 
             // Log chẩn đoán ngay trước khi nén (được in NGOÀI lock sau khi thả lock).
             capture_fb_w = fb_w;
@@ -996,11 +1244,19 @@ pub fn poll(now_ticks: u64) -> bool {
             capture_fb_stride = fb_stride_bytes;
             capture_fb_ptr = fb_ptr;
             capture_fb_bpp = fb_bpp;
+            capture_fb_is_bgr = fb_is_bgr;
             do_capture = true;
         }
 
         s.last_tick = now_ticks;
     } // ← thả SESSION.lock()
+
+    if mark_desktop_active {
+        remote_desktop::set_active();
+    }
+    if mark_desktop_waiting {
+        remote_desktop::set_waiting();
+    }
 
     // ---- Log sự kiện speed test NGOÀI lock ----
     if log_speedtest_ping {
@@ -1653,6 +1909,7 @@ pub fn poll(now_ticks: u64) -> bool {
         let fb_h = capture_fb_h;
         let fb_stride_bytes = capture_fb_stride;
         let fb_bpp = capture_fb_bpp;
+        let fb_is_bgr = capture_fb_is_bgr;
 
         // Chống spam: chỉ log chẩn đoán Frame #1 tối đa 1 lần mỗi phiên.
         let mut do_f1_log = false;
@@ -1697,8 +1954,30 @@ pub fn poll(now_ticks: u64) -> bool {
             s.frame_encoding = false;
             s.last_frame_tick = now_ticks;
         } else {
-            // Nén thẳng scale = 2 (scale=1 thường tràn 64 KiB). Fallback scale=3 nếu cần.
-            let mut scale = 2usize;
+            // So sánh nhanh FNV-1a mẫu trên BACK_BUFFER: nếu màn hình đứng yên hoàn toàn
+            // và chưa tới chu kỳ làm tươi định kỳ thì bỏ qua nén để tiết kiệm CPU + băng thông.
+            let fb_hash = fast_fb_hash(fb_ptr, fb_w, fb_h, fb_stride_bytes, fb_bpp);
+            let skip_unchanged = {
+                let mut s = SESSION.lock();
+                if !capture_force
+                    && s.frame_count > 0
+                    && fb_hash == s.last_fb_hash
+                    && now_ticks.saturating_sub(s.last_sent_frame_tick) < FRAME_IDLE_REFRESH_TICKS
+                {
+                    s.tx_frame_active = false;
+                    s.frame_encoding = false;
+                    s.last_frame_tick = now_ticks;
+                    true
+                } else {
+                    s.last_fb_hash = fb_hash;
+                    false
+                }
+            };
+
+            if !skip_unchanged {
+            // Ưu tiên nén ở độ phân giải gốc 1:1 (scale = 1) để hình ảnh sắc nét.
+            // Chỉ fallback sang scale = 2 hoặc 3 nếu độ phân giải quá lớn tràn 256 KiB.
+            let mut scale = 1usize;
             let mut jpeg_len: Option<usize> = None;
             while scale <= 3 {
                 if do_f1_log {
@@ -1712,7 +1991,7 @@ pub fn poll(now_ticks: u64) -> bool {
                     fb_w,
                     fb_h,
                     fb_stride_bytes,
-                    true, // is_bgr
+                    fb_is_bgr,
                     scale,
                     unsafe { &mut *core::ptr::addr_of_mut!(JPEG_OUT) },
                     fb_bpp,
@@ -1761,10 +2040,7 @@ pub fn poll(now_ticks: u64) -> bool {
                     // JPEG không hợp lệ (ví dụ jlen=0 hoặc marker sai), thử scale khác.
                     jpeg_len = None;
                 }
-                if scale == 3 {
-                    break;
-                }
-                scale = 3;
+                scale += 1;
             }
             match jpeg_len {
                 Some(len) => {
@@ -1812,11 +2088,12 @@ pub fn poll(now_ticks: u64) -> bool {
                             s.tx_frame_last_tx_tick = now_ticks;
                             s.frame_just_acked = false;
                             s.frame_count = s.frame_count.saturating_add(1);
+                            s.last_sent_frame_tick = now_ticks;
                             s.tx_counter = s.tx_counter.wrapping_add(1);
                             s.frame_encoding = false;
+                            s.frame_jpeg_total = len;
                             s.frame_scale = scale;
                             s.tx_frame_active = true;
-                            log_frame_start = true;
                             log_frame_scale = scale;
                             log_frame_jpeg_len = len;
                         }
@@ -1845,70 +2122,70 @@ pub fn poll(now_ticks: u64) -> bool {
                     s.last_frame_tick = now_ticks;
                 }
             }
-        }
-    }
-
-    // ---- Gửi khung hình JPEG (TX sliding window) ----
-    // Chuẩn bị trong lock, gửi NGOÀI lock.
-    let mut send_frame_seg = false;
-    let mut frame_seg_offset: usize = 0;
-    let mut frame_seg_len: usize = 0;
-    let mut frame_seg_session_key = [0u8; 32];
-    let mut frame_seg_tx_counter: u64 = 0;
-    let mut frame_seg_our_mac = [0u8; 6];
-    let mut frame_seg_have_dst_mac = false;
-    let mut frame_seg_dst_mac = [0u8; 6];
-    let mut frame_seg_our_ip = [0u8; 4];
-    let mut frame_seg_server_ip = [0u8; 4];
-    let mut frame_seg_ip_id: u16 = 0;
-    let mut frame_seg_our_port: u16 = 0;
-    let mut frame_seg_server_port: u16 = 0;
-    let mut frame_seg_our_seq: u32 = 0;
-    let mut frame_seg_srv_seq: u32 = 0;
-    let mut frame_seg_is_last: bool = false;
-
-    {
-        let mut s = SESSION.lock();
-        if s.state == SessionState::Authenticated
-            && s.tx_frame_active
-            && s.tx_frame_len > 0
-            && s.tx_frame_acked_frame < s.tx_frame_len
-        {
-            // Cửa sổ trượt: chỉ gửi phân đoạn mới nếu chưa vượt cửa sổ.
-            let in_flight = s.tx_frame_sent.saturating_sub(s.tx_frame_acked_frame);
-            if s.tx_frame_sent < s.tx_frame_len && in_flight < FRAME_WIN {
-                send_frame_seg = true;
-                frame_seg_offset = s.tx_frame_sent;
-                frame_seg_len = (s.tx_frame_len - s.tx_frame_sent).min(FRAME_MSS);
-                frame_seg_session_key = s.session_key;
-                frame_seg_tx_counter = s.tx_counter;
-                frame_seg_our_mac = s.our_mac;
-                frame_seg_have_dst_mac = s.have_dst_mac;
-                frame_seg_dst_mac = s.dst_mac;
-                frame_seg_our_ip = s.our_ip;
-                frame_seg_server_ip = s.server_ip;
-                frame_seg_ip_id = s.ip_id;
-                frame_seg_our_port = s.our_port;
-                frame_seg_server_port = s.server_port;
-                frame_seg_our_seq = s.tx_frame_base_seq.wrapping_add(s.tx_frame_sent as u32);
-                frame_seg_srv_seq = s.srv_seq;
-                frame_seg_is_last = frame_seg_offset + frame_seg_len >= s.tx_frame_len;
-            } else if now_ticks.saturating_sub(s.tx_frame_last_tx_tick) >= 40 {
-                // Retransmit Go-Back-N: kéo tx_frame_sent về tx_frame_acked_frame để phát lại.
-                s.tx_frame_sent = s.tx_frame_acked_frame;
-                s.tx_frame_last_tx_tick = now_ticks;
             }
         }
     }
 
-    // ---- Log sự kiện frame #1 NGOÀI lock ----
-    let mut log_wire = false;
-    let mut frame_scale_val: usize = 0;
+    // ---- Gửi khung hình JPEG (TX sliding window, tối đa 2 phân đoạn mỗi nhịp poll) ----
+    // Chuẩn bị trong lock, gửi NGOÀI lock.
+    let mut frame_scale_val: usize = log_frame_scale;
+    let mut frame_jpeg_val: usize = log_frame_jpeg_len;
     let mut tx_frame_len_val: usize = 0;
     let mut frame_our_seq_val: u32 = 0;
 
-    if send_frame_seg {
-        let seg_ptr = unsafe { WIRE_BUF.as_ptr().add(frame_seg_offset) };
+    for _ in 0..2 {
+        let mut send_frame_seg = false;
+        let mut frame_seg_offset: usize = 0;
+        let mut frame_seg_len: usize = 0;
+        let mut frame_seg_our_mac = [0u8; 6];
+        let mut frame_seg_have_dst_mac = false;
+        let mut frame_seg_dst_mac = [0u8; 6];
+        let mut frame_seg_our_ip = [0u8; 4];
+        let mut frame_seg_server_ip = [0u8; 4];
+        let mut frame_seg_ip_id: u16 = 0;
+        let mut frame_seg_our_port: u16 = 0;
+        let mut frame_seg_server_port: u16 = 0;
+        let mut frame_seg_our_seq: u32 = 0;
+        let mut frame_seg_srv_seq: u32 = 0;
+        let mut frame_seg_is_last: bool = false;
+
+        {
+            let mut s = SESSION.lock();
+            if s.state == SessionState::Authenticated
+                && s.tx_frame_active
+                && s.tx_frame_len > 0
+                && s.tx_frame_acked_frame < s.tx_frame_len
+            {
+                // Cửa sổ trượt: chỉ gửi phân đoạn mới nếu chưa vượt cửa sổ.
+                let in_flight = s.tx_frame_sent.saturating_sub(s.tx_frame_acked_frame);
+                if s.tx_frame_sent < s.tx_frame_len && in_flight < FRAME_WIN {
+                    send_frame_seg = true;
+                    frame_seg_offset = s.tx_frame_sent;
+                    frame_seg_len = (s.tx_frame_len - s.tx_frame_sent).min(FRAME_MSS);
+                    frame_seg_our_mac = s.our_mac;
+                    frame_seg_have_dst_mac = s.have_dst_mac;
+                    frame_seg_dst_mac = s.dst_mac;
+                    frame_seg_our_ip = s.our_ip;
+                    frame_seg_server_ip = s.server_ip;
+                    frame_seg_ip_id = s.ip_id;
+                    frame_seg_our_port = s.our_port;
+                    frame_seg_server_port = s.server_port;
+                    frame_seg_our_seq = s.tx_frame_base_seq.wrapping_add(s.tx_frame_sent as u32);
+                    frame_seg_srv_seq = s.srv_seq;
+                    frame_seg_is_last = frame_seg_offset + frame_seg_len >= s.tx_frame_len;
+                } else if now_ticks.saturating_sub(s.tx_frame_last_tx_tick) >= 40 {
+                    // Retransmit Go-Back-N: kéo tx_frame_sent về tx_frame_acked_frame để phát lại.
+                    s.tx_frame_sent = s.tx_frame_acked_frame;
+                    s.tx_frame_last_tx_tick = now_ticks;
+                }
+            }
+        }
+
+        if !send_frame_seg {
+            break;
+        }
+
+        let seg_ptr = unsafe { (core::ptr::addr_of!(WIRE_BUF) as *const u8).add(frame_seg_offset) };
         let seg_slice = unsafe { core::slice::from_raw_parts(seg_ptr, frame_seg_len) };
 
         // Mã hóa đã xong trước đó (WIRE_BUF chứa toàn bộ frame đã mã hóa).
@@ -1933,8 +2210,12 @@ pub fn poll(now_ticks: u64) -> bool {
             &payload[..payload_len],
         );
         let frame_ok = len > 0 && crate::network::tcp_send(&tx[..len]);
-        if frame_seg_offset == 0 {
-            // Log seg0 ngay sau tcp_send của phân đoạn đầu tiên.
+        let is_first_frame = {
+            let s = SESSION.lock();
+            s.frame_count <= 1
+        };
+        if frame_seg_offset == 0 && is_first_frame {
+            // Chỉ log seg0 cho Frame #1 để không spam SystemLog khi truyền 10 FPS.
             let ok_str = if frame_ok { "true" } else { "false" };
             let mut len_buf = [0u8; 10];
             let len_len = u32_to_str(payload_len as u32, &mut len_buf);
@@ -1954,27 +2235,18 @@ pub fn poll(now_ticks: u64) -> bool {
             s.ip_id = s.ip_id.wrapping_add(1);
             s.tx_frame_sent = s.tx_frame_sent.saturating_add(frame_seg_len);
             s.tx_frame_last_tx_tick = now_ticks;
-            s.tx_counter = frame_seg_tx_counter.wrapping_add(1);
             s.our_seq = s.tx_frame_base_seq.wrapping_add(s.tx_frame_sent as u32);
 
-            // Lưu các giá trị cần log rồi thả lock.
-            log_wire = frame_seg_offset == 0;
-            frame_scale_val = s.frame_scale;
-            tx_frame_len_val = s.tx_frame_len;
-            frame_our_seq_val = frame_seg_our_seq;
-
-            // Log F1 wire chỉ cho phân đoạn đầu.
-            if log_wire {
+            // Lưu các giá trị cần log cho phân đoạn đầu của Frame #1 rồi thả lock.
+            if frame_seg_offset == 0 && s.frame_count <= 1 {
                 log_frame_start = true;
-                log_frame_scale = frame_scale_val;
-                log_frame_jpeg_len = tx_frame_len_val;
+                frame_scale_val = s.frame_scale;
+                frame_jpeg_val = s.frame_jpeg_total;
+                tx_frame_len_val = s.tx_frame_len;
+                frame_our_seq_val = frame_seg_our_seq;
             }
-
-            // Kiểm tra đã gửi xong toàn bộ khung hình.
-            if s.tx_frame_sent >= s.tx_frame_len {
-                // Chờ ACK xác nhận (được xử lý trong on_tcp_frame).
-                // Không reset tx_frame_active ở đây — chờ ACK.
-            }
+        } else {
+            break;
         }
     }
 
@@ -1985,10 +2257,15 @@ pub fn poll(now_ticks: u64) -> bool {
             tx_frame_len_val,
             frame_our_seq_val
         );
+        let scale_str = match frame_scale_val {
+            1 => "1",
+            2 => "2",
+            _ => "3",
+        };
         session_log!(
             "[REMOTE-SESSION] TX frame #1 scale={} jpeg={} wire={} seq={}",
-            if frame_scale_val == 1 { "1" } else { "2" },
-            tx_frame_len_val,
+            scale_str,
+            frame_jpeg_val,
             tx_frame_len_val,
             frame_our_seq_val
         );
@@ -2098,6 +2375,603 @@ fn extract_json_u32(json: &str, key: &str) -> Option<u32> {
         }
     }
     if any { Some(v) } else { None }
+}
+
+/// Hash FNV-1a lấy mẫu nhanh trên framebuffer (mỗi 2 hàng, bước nhảy 8 pixel) để phát hiện thay đổi.
+fn fast_fb_hash(
+    fb_ptr: *const u8,
+    fb_w: usize,
+    fb_h: usize,
+    fb_stride_bytes: usize,
+    fb_bpp: usize,
+) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let bpp = fb_bpp.max(3);
+    let step_bytes = 8 * bpp;
+    let row_limit = fb_w.saturating_mul(bpp).min(fb_stride_bytes);
+    let total = fb_stride_bytes.saturating_mul(fb_h);
+    let mut y = 0usize;
+    while y < fb_h {
+        let row_base = y * fb_stride_bytes;
+        let mut x_off = 0usize;
+        while x_off + 3 <= row_limit {
+            let off = row_base + x_off;
+            if off + 3 <= total {
+                let px = unsafe {
+                    (*fb_ptr.add(off) as u64)
+                        | ((*fb_ptr.add(off + 1) as u64) << 8)
+                        | ((*fb_ptr.add(off + 2) as u64) << 16)
+                };
+                hash ^= px;
+                hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            x_off += step_bytes;
+        }
+        y += 2;
+    }
+    hash
+}
+
+/// Tìm vị trí bắt đầu của giá trị trường JSON sau dấu `:` (đã bỏ khoảng trắng đầu).
+fn extract_json_raw_val<'a>(json: &'a str, key: &str) -> Option<&'a str> {
+    let key_bytes = key.as_bytes();
+    if key_bytes.len() + 2 > 64 {
+        return None;
+    }
+    let mut search = [0u8; 64];
+    search[0] = b'"';
+    search[1..1 + key_bytes.len()].copy_from_slice(key_bytes);
+    search[1 + key_bytes.len()] = b'"';
+    let search_len = 2 + key_bytes.len();
+    let search_str = core::str::from_utf8(&search[..search_len]).unwrap_or("");
+    let mut pos = 0;
+    while let Some(idx) = json[pos..].find(search_str) {
+        let start = pos + idx + search_len;
+        let rest = json[start..].trim_start();
+        if !rest.starts_with(':') {
+            pos = start;
+            continue;
+        }
+        return Some(rest[1..].trim_start());
+    }
+    None
+}
+
+/// Giải mã chuỗi JSON có hỗ trợ ký tự escape (`\"`, `\\`, `\n`, `\t`, `\r`, `\uXXXX`)
+/// vào buffer tĩnh trên stack (tối đa 32 byte cho tên phím).
+fn extract_json_unescaped<'a>(json: &str, key: &str, out: &'a mut [u8; 32]) -> Option<&'a str> {
+    let rest = extract_json_raw_val(json, key)?;
+    if !rest.starts_with('"') {
+        return None;
+    }
+    let bytes = &rest.as_bytes()[1..];
+    let mut i = 0usize;
+    let mut w = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'"' {
+            return core::str::from_utf8(&out[..w]).ok();
+        }
+        if b == b'\\' {
+            i += 1;
+            if i >= bytes.len() {
+                return None;
+            }
+            let esc = bytes[i];
+            match esc {
+                b'"' | b'\\' | b'/' => {
+                    if w < out.len() {
+                        out[w] = esc;
+                        w += 1;
+                    }
+                }
+                b'n' => {
+                    if w < out.len() {
+                        out[w] = b'\n';
+                        w += 1;
+                    }
+                }
+                b'r' => {
+                    if w < out.len() {
+                        out[w] = b'\r';
+                        w += 1;
+                    }
+                }
+                b't' => {
+                    if w < out.len() {
+                        out[w] = b'\t';
+                        w += 1;
+                    }
+                }
+                b'u' if i + 4 < bytes.len() => {
+                    let hex = core::str::from_utf8(&bytes[i + 1..i + 5]).ok()?;
+                    let cp = u32::from_str_radix(hex, 16).ok()?;
+                    if let Some(ch) = char::from_u32(cp) {
+                        let mut cbuf = [0u8; 4];
+                        let enc = ch.encode_utf8(&mut cbuf).as_bytes();
+                        if w + enc.len() <= out.len() {
+                            out[w..w + enc.len()].copy_from_slice(enc);
+                            w += enc.len();
+                        }
+                    }
+                    i += 4;
+                }
+                _ => {
+                    if w < out.len() {
+                        out[w] = esc;
+                        w += 1;
+                    }
+                }
+            }
+            i += 1;
+        } else {
+            if w < out.len() {
+                out[w] = b;
+                w += 1;
+            }
+            i += 1;
+        }
+    }
+    None
+}
+
+/// Đọc giá trị boolean từ JSON (`true` / `false` / `1` / `0`).
+fn extract_json_bool(json: &str, key: &str) -> Option<bool> {
+    let val = extract_json_raw_val(json, key)?;
+    if val.starts_with("true") || val.starts_with("\"true\"") || val.starts_with('1') {
+        Some(true)
+    } else if val.starts_with("false") || val.starts_with("\"false\"") || val.starts_with('0') {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// Đọc số nguyên có dấu từ JSON (hỗ trợ cả dạng `120`, `-1`, `-120.0`).
+fn extract_json_i32(json: &str, key: &str) -> Option<i32> {
+    let mut val = extract_json_raw_val(json, key)?;
+    if val.starts_with('"') {
+        val = &val[1..];
+    }
+    let bytes = val.as_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut idx = 0usize;
+    let mut neg = false;
+    if bytes[0] == b'-' {
+        neg = true;
+        idx += 1;
+    } else if bytes[0] == b'+' {
+        idx += 1;
+    }
+    let mut acc: i64 = 0;
+    let mut any = false;
+    while idx < bytes.len() {
+        let b = bytes[idx];
+        if b.is_ascii_digit() {
+            acc = acc.saturating_mul(10).saturating_add((b - b'0') as i64);
+            any = true;
+            idx += 1;
+        } else {
+            break;
+        }
+    }
+    if !any {
+        return None;
+    }
+    let signed = if neg { -acc } else { acc };
+    Some(signed.clamp(i32::MIN as i64, i32::MAX as i64) as i32)
+}
+
+/// Đọc số thực chuẩn hóa `0.0..=1.0` từ JSON sang fixed-point `0..=1_000_000` (ppm),
+/// thuần số nguyên (không dùng FPU trong Ring 0), hỗ trợ cả ký hiệu khoa học `4.2e-05`.
+fn extract_json_norm_ppm(json: &str, key: &str) -> Option<u32> {
+    let mut val = extract_json_raw_val(json, key)?;
+    if val.starts_with('"') {
+        val = &val[1..];
+    }
+    let bytes = val.as_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut idx = 0usize;
+    if bytes[0] == b'-' {
+        // Mọi số âm đều kẹp về 0.0 -> 0 ppm (vẫn kiểm tra có chữ số hợp lệ phía sau).
+        idx += 1;
+        let mut has_digit = false;
+        while idx < bytes.len() {
+            let b = bytes[idx];
+            if b.is_ascii_digit() {
+                has_digit = true;
+                idx += 1;
+            } else if b == b'.' || b == b'e' || b == b'E' || b == b'-' || b == b'+' {
+                idx += 1;
+            } else {
+                break;
+            }
+        }
+        return if has_digit { Some(0) } else { None };
+    }
+    if bytes[0] == b'+' {
+        idx += 1;
+    }
+
+    let mut int_part: u64 = 0;
+    let mut any_digit = false;
+    while idx < bytes.len() && bytes[idx].is_ascii_digit() {
+        int_part = int_part.saturating_mul(10).saturating_add((bytes[idx] - b'0') as u64);
+        any_digit = true;
+        idx += 1;
+    }
+
+    let mut frac_ppm: u64 = 0;
+    let mut frac_scale: u64 = 100_000;
+    let mut round_up = false;
+    if idx < bytes.len() && bytes[idx] == b'.' {
+        idx += 1;
+        while idx < bytes.len() && bytes[idx].is_ascii_digit() {
+            let d = (bytes[idx] - b'0') as u64;
+            any_digit = true;
+            if frac_scale > 0 {
+                frac_ppm += d * frac_scale;
+                frac_scale /= 10;
+            } else if !round_up && d >= 5 {
+                round_up = true;
+                frac_ppm = frac_ppm.saturating_add(1);
+            }
+            idx += 1;
+        }
+    }
+
+    if !any_digit {
+        return None;
+    }
+
+    let mut ppm: u64 = int_part.saturating_mul(1_000_000).saturating_add(frac_ppm);
+
+    // Hỗ trợ ký hiệu khoa học của Python (ví dụ: 4.5e-05 khi chuột sát mép trái/trên).
+    if idx < bytes.len() && (bytes[idx] == b'e' || bytes[idx] == b'E') {
+        idx += 1;
+        let mut exp_neg = false;
+        if idx < bytes.len() && bytes[idx] == b'-' {
+            exp_neg = true;
+            idx += 1;
+        } else if idx < bytes.len() && bytes[idx] == b'+' {
+            idx += 1;
+        }
+        let mut exp: u32 = 0;
+        let mut has_exp = false;
+        while idx < bytes.len() && bytes[idx].is_ascii_digit() {
+            exp = exp.saturating_mul(10).saturating_add((bytes[idx] - b'0') as u32);
+            has_exp = true;
+            idx += 1;
+        }
+        if has_exp {
+            let steps = exp.min(12);
+            for _ in 0..steps {
+                if exp_neg {
+                    ppm = (ppm + 5) / 10;
+                } else {
+                    ppm = ppm.saturating_mul(10);
+                }
+            }
+        }
+    }
+
+    Some(ppm.min(1_000_000) as u32)
+}
+
+/// Quy đổi tọa độ chuột từ gói JSON (`rx`/`ry` 0.0..=1.0 hoặc `x`/`y` tuyệt đối).
+fn resolve_remote_mouse_coords(
+    json: &str,
+    screen_w: usize,
+    screen_h: usize,
+) -> Option<(usize, usize)> {
+    let max_x = screen_w.saturating_sub(1);
+    let max_y = screen_h.saturating_sub(1);
+    if let (Some(rx_ppm), Some(ry_ppm)) = (
+        extract_json_norm_ppm(json, "rx"),
+        extract_json_norm_ppm(json, "ry"),
+    ) {
+        let ax = (((rx_ppm as u64) * (max_x as u64) + 500_000) / 1_000_000) as usize;
+        let ay = (((ry_ppm as u64) * (max_y as u64) + 500_000) / 1_000_000) as usize;
+        return Some((ax.min(max_x), ay.min(max_y)));
+    }
+    if let (Some(x), Some(y)) = (extract_json_i32(json, "x"), extract_json_i32(json, "y")) {
+        let ax = x.max(0) as usize;
+        let ay = y.max(0) as usize;
+        return Some((ax.min(max_x), ay.min(max_y)));
+    }
+    None
+}
+
+/// Ánh xạ ký tự ASCII thường sang ký tự khi giữ phím Shift (bố cục US-QWERTY chuẩn).
+fn shift_ascii_symbol(ch: char) -> char {
+    match ch {
+        '1' => '!',
+        '2' => '@',
+        '3' => '#',
+        '4' => '$',
+        '5' => '%',
+        '6' => '^',
+        '7' => '&',
+        '8' => '*',
+        '9' => '(',
+        '0' => ')',
+        '-' => '_',
+        '=' => '+',
+        '[' => '{',
+        ']' => '}',
+        '\\' => '|',
+        ';' => ':',
+        '\'' => '"',
+        '`' => '~',
+        ',' => '<',
+        '.' => '>',
+        '/' => '?',
+        other => other,
+    }
+}
+
+/// Xử lý các gói JSON điều khiển chuột/phím từ Viewer trong trạng thái `Authenticated`.
+/// Trả về `true` nếu có sự kiện input hợp lệ được đẩy vào hàng đợi.
+fn handle_remote_control_json(
+    s: &mut Session,
+    ev_type: &str,
+    json: &str,
+    screen_w: usize,
+    screen_h: usize,
+) -> bool {
+    match ev_type {
+        "mouse_move" => {
+            if let Some((mx, my)) = resolve_remote_mouse_coords(json, screen_w, screen_h) {
+                if mx != s.remote_mouse_x || my != s.remote_mouse_y {
+                    s.remote_mouse_x = mx;
+                    s.remote_mouse_y = my;
+                    s.push_input(InputEvent::MouseMove(mx, my));
+                    return true;
+                }
+            }
+            false
+        }
+        "mouse_click" => {
+            if let Some((mx, my)) = resolve_remote_mouse_coords(json, screen_w, screen_h) {
+                s.remote_mouse_x = mx;
+                s.remote_mouse_y = my;
+            }
+            let mx = s.remote_mouse_x.min(screen_w.saturating_sub(1));
+            let my = s.remote_mouse_y.min(screen_h.saturating_sub(1));
+            let button = extract_json_str(json, "button").unwrap_or("left");
+            let pressed = extract_json_bool(json, "pressed")
+                .or_else(|| extract_json_bool(json, "down"))
+                .unwrap_or_else(|| extract_json_str(json, "state") != Some("up"));
+
+            if button.eq_ignore_ascii_case("right") {
+                if pressed {
+                    s.push_input(InputEvent::MouseRightClick(mx, my));
+                    return true;
+                }
+                false
+            } else if button.eq_ignore_ascii_case("left") {
+                if pressed {
+                    s.remote_left_down = true;
+                    s.push_input(InputEvent::MouseLeftClick(mx, my));
+                } else {
+                    s.remote_left_down = false;
+                    s.push_input(InputEvent::MouseLeftUp(mx, my));
+                }
+                true
+            } else {
+                false
+            }
+        }
+        "mouse_scroll" => {
+            if let Some((mx, my)) = resolve_remote_mouse_coords(json, screen_w, screen_h) {
+                s.remote_mouse_x = mx;
+                s.remote_mouse_y = my;
+            }
+            let raw_dy = extract_json_i32(json, "dy").unwrap_or(0);
+            if raw_dy == 0 {
+                return false;
+            }
+            // Trên Windows/Viewer: dy > 0 (+1 hoặc +120) là cuộn lên; Easy OS MouseWheel: delta > 0 là cuộn xuống.
+            let steps = if raw_dy.abs() >= 60 {
+                raw_dy / 120
+            } else {
+                raw_dy
+            };
+            let delta = (-steps).clamp(-5, 5) as i8;
+            if delta == 0 {
+                return false;
+            }
+            let mx = s.remote_mouse_x.min(screen_w.saturating_sub(1));
+            let my = s.remote_mouse_y.min(screen_h.saturating_sub(1));
+            s.push_input(InputEvent::MouseWheel(mx, my, delta));
+            true
+        }
+        "key_event" => {
+            let mut key_buf = [0u8; 32];
+            let Some(key_raw) = extract_json_unescaped(json, "key", &mut key_buf) else {
+                return false;
+            };
+            if key_raw.is_empty() {
+                return false;
+            }
+            let pressed = extract_json_bool(json, "pressed")
+                .or_else(|| extract_json_bool(json, "down"))
+                .unwrap_or_else(|| extract_json_str(json, "state") != Some("up"));
+
+            // Chuẩn hóa chữ thường ASCII cho tên phím đặc biệt (nhưng giữ nguyên key_raw cho ký tự đơn).
+            let mut low_buf = [0u8; 32];
+            let kb = key_raw.as_bytes();
+            let klen = kb.len().min(32);
+            for i in 0..klen {
+                low_buf[i] = kb[i].to_ascii_lowercase();
+            }
+            let low = core::str::from_utf8(&low_buf[..klen]).unwrap_or("");
+
+            // 1. Cập nhật các phím modifier (Shift, Ctrl, Alt, CapsLock).
+            match low {
+                "shift" | "left shift" | "shift_l" | "lshift" | "key.shift" | "key.shift_l" => {
+                    s.remote_lshift = pressed;
+                    s.remote_shift = pressed;
+                    if !pressed {
+                        s.remote_sysmenu_fired = false;
+                    } else if s.remote_ctrl && s.remote_alt && !s.remote_sysmenu_fired {
+                        s.remote_sysmenu_fired = true;
+                        s.push_input(InputEvent::Key(KeyEvent::SystemMenuRescue));
+                        return true;
+                    }
+                    return false;
+                }
+                "right shift" | "shift_r" | "rshift" | "key.shift_r" => {
+                    s.remote_shift = pressed || s.remote_lshift;
+                    return false;
+                }
+                "ctrl" | "control" | "left ctrl" | "right ctrl" | "control_l" | "control_r"
+                | "lctrl" | "rctrl" | "key.ctrl" | "key.ctrl_l" | "key.ctrl_r" => {
+                    s.remote_ctrl = pressed;
+                    if !pressed {
+                        s.remote_sysmenu_fired = false;
+                    } else if s.remote_alt && s.remote_lshift && !s.remote_sysmenu_fired {
+                        s.remote_sysmenu_fired = true;
+                        s.push_input(InputEvent::Key(KeyEvent::SystemMenuRescue));
+                        return true;
+                    }
+                    return false;
+                }
+                "alt" | "left alt" | "right alt" | "alt_l" | "alt_r" | "lalt" | "ralt"
+                | "altgr" | "alt_gr" | "key.alt" | "key.alt_l" | "key.alt_r" | "key.alt_gr" => {
+                    s.remote_alt = pressed;
+                    if !pressed {
+                        s.remote_sysmenu_fired = false;
+                    } else if s.remote_ctrl && s.remote_lshift && !s.remote_sysmenu_fired {
+                        s.remote_sysmenu_fired = true;
+                        s.push_input(InputEvent::Key(KeyEvent::SystemMenuRescue));
+                        return true;
+                    }
+                    return false;
+                }
+                "caps lock" | "capslock" | "caps_lock" | "key.caps_lock" => {
+                    if pressed {
+                        s.remote_caps_lock = !s.remote_caps_lock;
+                    }
+                    return false;
+                }
+                _ => {}
+            }
+
+            // Các phím thường/điều hướng chỉ phát sự kiện khi nhấn xuống (pressed == true).
+            if !pressed {
+                return false;
+            }
+
+            // 2. Các phím chức năng & điều hướng đặc biệt.
+            let mapped: Option<KeyEvent> = match low {
+                "enter" | "return" | "kp_enter" | "numpadenter" | "key.enter" => {
+                    Some(KeyEvent::Enter)
+                }
+                "backspace" | "back" | "key.backspace" => Some(KeyEvent::Backspace),
+                "delete" | "del" | "kp_delete" | "key.delete" => Some(KeyEvent::Delete),
+                "escape" | "esc" | "key.esc" => Some(KeyEvent::Esc),
+                "tab" | "iso_left_tab" | "key.tab" => Some(if s.remote_alt {
+                    KeyEvent::AltTab
+                } else {
+                    KeyEvent::Char('\t')
+                }),
+                "space" | "spacebar" | "key.space" => Some(KeyEvent::Char(' ')),
+                "up" | "arrowup" | "kp_up" | "key.up" => Some(KeyEvent::Up),
+                "down" | "arrowdown" | "kp_down" | "key.down" => Some(KeyEvent::Down),
+                "left" | "arrowleft" | "kp_left" | "key.left" => Some(KeyEvent::Left),
+                "right" | "arrowright" | "kp_right" | "key.right" => Some(KeyEvent::Right),
+                "home" | "kp_home" | "key.home" => Some(if s.remote_ctrl {
+                    KeyEvent::CtrlHome
+                } else {
+                    KeyEvent::Home
+                }),
+                "end" | "kp_end" | "key.end" => Some(if s.remote_ctrl {
+                    KeyEvent::CtrlEnd
+                } else {
+                    KeyEvent::End
+                }),
+                "page up" | "pageup" | "page_up" | "prior" | "kp_prior" | "pgup"
+                | "key.page_up" => Some(KeyEvent::PageUp),
+                "page down" | "pagedown" | "page_down" | "next" | "kp_next" | "pgdn"
+                | "key.page_down" => Some(KeyEvent::PageDown),
+                "f4" | "key.f4" => {
+                    if s.remote_alt {
+                        Some(KeyEvent::AltF4)
+                    } else {
+                        None
+                    }
+                }
+                "f10" | "key.f10" | "win" | "super" | "meta" | "left windows"
+                | "right windows" | "super_l" | "super_r" | "win_l" | "win_r" | "lwin"
+                | "rwin" | "key.cmd" | "key.cmd_r" => Some(KeyEvent::SystemMenu),
+                // Hỗ trợ thêm tên phím dấu câu kiểu Tkinter keysym (nếu có).
+                "minus" => Some(KeyEvent::Char(if s.remote_shift { '_' } else { '-' })),
+                "underscore" => Some(KeyEvent::Char('_')),
+                "equal" => Some(KeyEvent::Char(if s.remote_shift { '+' } else { '=' })),
+                "plus" => Some(KeyEvent::Char('+')),
+                "bracketleft" => Some(KeyEvent::Char(if s.remote_shift { '{' } else { '[' })),
+                "braceleft" => Some(KeyEvent::Char('{')),
+                "bracketright" => Some(KeyEvent::Char(if s.remote_shift { '}' } else { ']' })),
+                "braceright" => Some(KeyEvent::Char('}')),
+                "backslash" => Some(KeyEvent::Char(if s.remote_shift { '|' } else { '\\' })),
+                "bar" => Some(KeyEvent::Char('|')),
+                "semicolon" => Some(KeyEvent::Char(if s.remote_shift { ':' } else { ';' })),
+                "colon" => Some(KeyEvent::Char(':')),
+                "apostrophe" | "quoteright" => {
+                    Some(KeyEvent::Char(if s.remote_shift { '"' } else { '\'' }))
+                }
+                "quotedbl" => Some(KeyEvent::Char('"')),
+                "grave" | "quoteleft" => {
+                    Some(KeyEvent::Char(if s.remote_shift { '~' } else { '`' }))
+                }
+                "asciitilde" => Some(KeyEvent::Char('~')),
+                "comma" => Some(KeyEvent::Char(if s.remote_shift { '<' } else { ',' })),
+                "less" => Some(KeyEvent::Char('<')),
+                "period" => Some(KeyEvent::Char(if s.remote_shift { '>' } else { '.' })),
+                "greater" => Some(KeyEvent::Char('>')),
+                "slash" => Some(KeyEvent::Char(if s.remote_shift { '?' } else { '/' })),
+                "question" => Some(KeyEvent::Char('?')),
+                _ => {
+                    // 3. Ký tự đơn (ASCII hoặc UTF-8 Unicode).
+                    let mut chars = key_raw.chars();
+                    let first = chars.next();
+                    if let (Some(ch), None) = (first, chars.next()) {
+                        if s.remote_ctrl && ch.is_ascii() {
+                            Some(KeyEvent::Ctrl(ch.to_ascii_lowercase()))
+                        } else if ch.is_ascii_lowercase() {
+                            let final_c = if s.remote_shift ^ s.remote_caps_lock {
+                                ch.to_ascii_uppercase()
+                            } else {
+                                ch
+                            };
+                            Some(KeyEvent::Char(final_c))
+                        } else if ch.is_ascii_uppercase() {
+                            Some(KeyEvent::Char(ch))
+                        } else if s.remote_shift && ch.is_ascii() {
+                            Some(KeyEvent::Char(shift_ascii_symbol(ch)))
+                        } else {
+                            Some(KeyEvent::Char(ch))
+                        }
+                    } else {
+                        None
+                    }
+                }
+            };
+
+            if let Some(kev) = mapped {
+                s.push_input(InputEvent::Key(kev));
+                true
+            } else {
+                false
+            }
+        }
+        _ => false,
+    }
 }
 
 /// Xây dựng khung TCP SYN cho phiên.

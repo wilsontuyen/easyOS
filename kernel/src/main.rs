@@ -540,22 +540,6 @@ pub fn run_gui(boot_info: &'static mut BootInfo) -> ! {
     // Đường khẩn (panic/exception) in trực tiếp lên framebuffer từ giờ.
     display::arm_emergency_screen(vram_ptr, info);
 
-    // Cung cấp thông tin màn hình cho module truyền màn hình remote desktop.
-    remote_signaling::set_screen_info(
-        canvas.info.width,
-        canvas.info.height,
-        canvas.info.stride,
-        canvas.info.bytes_per_pixel,
-    );
-    // Cung cấp con trỏ framebuffer cho module truyền khung hình JPEG (Remote Desktop).
-    remote_session::set_framebuffer_info(
-        fb_ptr,
-        canvas.info.width,
-        canvas.info.height,
-        canvas.info.stride,
-        canvas.info.bytes_per_pixel,
-    );
-
     let fs = vfs();
 
     if let Some((saved_w, saved_h)) = display::load_saved_mode() {
@@ -580,6 +564,27 @@ pub fn run_gui(boot_info: &'static mut BootInfo) -> ! {
     let mut screen_w = canvas.info.width;
     let mut screen_h = canvas.info.height;
     hid_set_screen_size(screen_w, screen_h);
+
+    // Cung cấp thông tin màn hình & con trỏ BACK_BUFFER (RAM) cho Remote Desktop
+    // sau khi đã khôi phục độ phân giải thực tế.
+    let fb_is_bgr = !matches!(
+        canvas.info.pixel_format,
+        bootloader_api::info::PixelFormat::Rgb
+    );
+    remote_signaling::set_screen_info(
+        canvas.info.width,
+        canvas.info.height,
+        canvas.info.stride,
+        canvas.info.bytes_per_pixel,
+    );
+    remote_session::set_framebuffer_info(
+        core::ptr::addr_of!(BACK_BUFFER) as *const u8,
+        canvas.info.width,
+        canvas.info.height,
+        canvas.info.stride,
+        canvas.info.bytes_per_pixel,
+        fb_is_bgr,
+    );
     serial_println!(
         "[DISPLAY] active GUI viewport={}x{} stride={} bpp={} active_len={}",
         screen_w,
@@ -717,6 +722,24 @@ pub fn run_gui(boot_info: &'static mut BootInfo) -> ! {
                     screen_h = canvas.info.height;
                     ps2.set_screen_size(screen_w, screen_h);
                     hid_set_screen_size(screen_w, screen_h);
+                    let fb_is_bgr = !matches!(
+                        canvas.info.pixel_format,
+                        bootloader_api::info::PixelFormat::Rgb
+                    );
+                    remote_signaling::set_screen_info(
+                        canvas.info.width,
+                        canvas.info.height,
+                        canvas.info.stride,
+                        canvas.info.bytes_per_pixel,
+                    );
+                    remote_session::set_framebuffer_info(
+                        core::ptr::addr_of!(BACK_BUFFER) as *const u8,
+                        canvas.info.width,
+                        canvas.info.height,
+                        canvas.info.stride,
+                        canvas.info.bytes_per_pixel,
+                        fb_is_bgr,
+                    );
                     need_window_redraw = true;
                 }
             }
@@ -730,15 +753,76 @@ pub fn run_gui(boot_info: &'static mut BootInfo) -> ! {
         if explorer.poll_background(ps2.mouse_x, ps2.mouse_y, fs) || net_changed || sig_changed || sess_changed {
             need_window_redraw = true;
         }
-        // Đrain sự kiện điều khiển ngược từ kỹ sư (MOV/LCL/LUP/KDN/KUP).
-        while let Some(ev) = remote_signaling::poll_input() {
-            explorer.handle_event(
-                ev,
-                fs,
-                &mut need_window_redraw,
-                &mut need_input_only_redraw,
-                &mut need_cursor_redraw,
-            );
+        // Rút sự kiện điều khiển phím/chuột từ Viewer (qua kênh phiên Relay hoặc Signaling).
+        while let Some(event) = remote_session::poll_input().or_else(remote_signaling::poll_input) {
+            had_event = true;
+            let (mx, my) = match event {
+                crate::ps2::InputEvent::MouseMove(m, n)
+                | crate::ps2::InputEvent::MouseLeftClick(m, n)
+                | crate::ps2::InputEvent::MouseRightClick(m, n)
+                | crate::ps2::InputEvent::MouseLeftUp(m, n)
+                | crate::ps2::InputEvent::MouseWheel(m, n, _) => {
+                    if ps2.mouse_x != m || ps2.mouse_y != n {
+                        ps2.mouse_x = m;
+                        ps2.mouse_y = n;
+                        need_cursor_redraw = true;
+                    }
+                    (m, n)
+                }
+                _ => (usize::MAX, usize::MAX),
+            };
+            let remote_mouse_hit = remote_desktop::is_initialized()
+                && (remote_desktop::is_dragging()
+                    || (remote_desktop::is_visible()
+                        && !remote_desktop::is_minimized()
+                        && remote_desktop::frame_rect().contains(mx, my)));
+            if !remote_mouse_hit {
+                explorer.handle_event(
+                    event,
+                    fs,
+                    &mut need_window_redraw,
+                    &mut need_input_only_redraw,
+                    &mut need_cursor_redraw,
+                );
+            }
+            if remote_desktop::is_initialized()
+                && remote_desktop::handle_event(event, screen_w, screen_h)
+            {
+                need_window_redraw = true;
+            }
+            if let Some((width, height)) = explorer.take_display_request() {
+                canvas.restore_cursor_bg();
+                let result = display::set_mode(&mut canvas, width, height);
+                let persisted = if result.is_ok() {
+                    display::save_mode(width, height)
+                } else {
+                    false
+                };
+                explorer.finish_display_change(result, width, height, persisted);
+                screen_w = canvas.info.width;
+                screen_h = canvas.info.height;
+                ps2.set_screen_size(screen_w, screen_h);
+                hid_set_screen_size(screen_w, screen_h);
+                let fb_is_bgr = !matches!(
+                    canvas.info.pixel_format,
+                    bootloader_api::info::PixelFormat::Rgb
+                );
+                remote_signaling::set_screen_info(
+                    canvas.info.width,
+                    canvas.info.height,
+                    canvas.info.stride,
+                    canvas.info.bytes_per_pixel,
+                );
+                remote_session::set_framebuffer_info(
+                    core::ptr::addr_of!(BACK_BUFFER) as *const u8,
+                    canvas.info.width,
+                    canvas.info.height,
+                    canvas.info.stride,
+                    canvas.info.bytes_per_pixel,
+                    fb_is_bgr,
+                );
+                need_window_redraw = true;
+            }
         }
         if explorer.poll_background(ps2.mouse_x, ps2.mouse_y, fs) || net_changed || sig_changed {
             need_window_redraw = true;
