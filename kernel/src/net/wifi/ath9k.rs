@@ -532,23 +532,17 @@ impl Ath9kCard {
             (info.device_id & 0xFF) as u8,
         ];
 
-        // Với các thế hệ chưa hỗ trợ bảng RF riêng (ath10k QCA9377/6174 hoặc AR928x cũ),
-        // nhận diện sạch trên PCIe mà không đụng nhầm thanh ghi MMIO khác kiến trúc.
-        if family == AtherosSiliconFamily::QcaAth10k || family == AtherosSiliconFamily::LegacyAr9002
-        {
-            let msg = match family {
-                AtherosSiliconFamily::LegacyAr9002 => {
-                    "Chip Qualcomm Atheros AR928x thế hệ cũ (chưa bật bộ nạp Legacy DMA)."
-                }
-                _ => "Chip Qualcomm QCA 802.11ac (ath10k) cần tệp firmware riêng.",
-            };
+        // QCA ath10k cần firmware riêng — không đụng MMIO khác kiến trúc.
+        if family == AtherosSiliconFamily::QcaAth10k {
             return Ok(Some(Self {
                 pci_dev: info.dev,
                 vendor_id: info.vendor_id,
                 device_id: info.device_id,
                 srev: 0,
                 family,
-                stage: AthBringupStage::UnsupportedGeneration(msg),
+                stage: AthBringupStage::UnsupportedGeneration(
+                    "Chip Qualcomm QCA 802.11ac (ath10k) cần tệp firmware riêng.",
+                ),
                 rf_kill_blocked: false,
                 mmio: 0,
                 mac: provisional_mac,
@@ -569,6 +563,136 @@ impl Ath9kCard {
                 last_rx_chan: 1,
             }));
         }
+
+        // AR9002 (AR928x và họ cũ): đánh thức PCI, map MMIO BAR0, đọc SREV và MAC để confirm
+        // chip sống trên máy thật trước khi quyết định viết init radio Legacy DMA riêng.
+        wake_pci_d0(info.dev);
+        clear_pci_retry_timeout(info.dev);
+
+        let cmd = info.dev.read(0x04) as u16;
+        info.dev.command((cmd | 0x0406) & !0x0001);
+        pci::enable_upstream_bus_master(info.dev);
+        pci::disable_msi_msix(info.dev);
+
+        let mmio = match map_mmio(mapper, info.dev, mmio_phys, BAR0_ATH9K_BYTES) {
+            Ok(m) => m,
+            Err(e) => {
+                return Ok(Some(Self {
+                    pci_dev: info.dev,
+                    vendor_id: info.vendor_id,
+                    device_id: info.device_id,
+                    srev: 0,
+                    family,
+                    stage: AthBringupStage::HardwareInitFailed(e),
+                    rf_kill_blocked: false,
+                    mmio: 0,
+                    mac: provisional_mac,
+                    calib: Ar9485BoardCalib::DEFAULT_H116,
+                    eeprom_loaded: false,
+                    dma_phys: 0,
+                    dma_virt: 0,
+                    hp_rx_idx: 0,
+                    lp_rx_idx: 0,
+                    txc_idx: 0,
+                    txs_tail: 0,
+                    tx_buf_idx: 0,
+                    active_channel: 1,
+                    active_bssid: [0xFF; 6],
+                    associated: false,
+                    assoc_aid: 0,
+                    last_rssi_dbm: -65,
+                    last_rx_chan: 1,
+                }));
+            }
+        };
+
+        let srev = unsafe { read_volatile((mmio + AR_SREV as u64) as *const u32) };
+        if srev == u32::MAX {
+            return Ok(Some(Self {
+                pci_dev: info.dev,
+                vendor_id: info.vendor_id,
+                device_id: info.device_id,
+                srev: 0,
+                family,
+                stage: AthBringupStage::HardwareInitFailed("ath9k: BAR0 AR9002 không phản hồi (0xFFFFFFFF)"),
+                rf_kill_blocked: false,
+                mmio,
+                mac: provisional_mac,
+                calib: Ar9485BoardCalib::DEFAULT_H116,
+                eeprom_loaded: false,
+                dma_phys: 0,
+                dma_virt: 0,
+                hp_rx_idx: 0,
+                lp_rx_idx: 0,
+                txc_idx: 0,
+                txs_tail: 0,
+                tx_buf_idx: 0,
+                active_channel: 1,
+                active_bssid: [0xFF; 6],
+                associated: false,
+                assoc_aid: 0,
+                last_rssi_dbm: -65,
+                last_rx_chan: 1,
+            }));
+        }
+
+        // Thử đọc MAC từ AR_STA_ID0/AR_STA_ID1 (BIOS có thể đã khởi tạo sẵn).
+        let mut mac = provisional_mac;
+        let st = unsafe { read_volatile((mmio + AR_RTC_STATUS as u64) as *const u32) };
+        if st != u32::MAX && (st & 0x0F) == 0x02 {
+            let id0 = unsafe { read_volatile((mmio + AR_STA_ID0 as u64) as *const u32) };
+            let id1 = unsafe { read_volatile((mmio + AR_STA_ID1 as u64) as *const u32) };
+            if id0 != 0 && id0 != u32::MAX {
+                let b0 = id0.to_le_bytes();
+                let b1 = (id1 & 0xFFFF).to_le_bytes();
+                let cand = [b0[0], b0[1], b0[2], b0[3], b1[0], b1[1]];
+                if cand != [0; 6] && cand != [0xFF; 6] && (cand[0] & 1) == 0 {
+                    mac = cand;
+                }
+            }
+        }
+
+        serial_println!(
+            "[ATH9K] AR928x detected ({:04x}:{:04x} srev=0x{:08x}) MAC={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} — cần viết init radio AR9002 Legacy DMA",
+            info.vendor_id,
+            info.device_id,
+            srev,
+            mac[0],
+            mac[1],
+            mac[2],
+            mac[3],
+            mac[4],
+            mac[5],
+        );
+
+        return Ok(Some(Self {
+            pci_dev: info.dev,
+            vendor_id: info.vendor_id,
+            device_id: info.device_id,
+            srev,
+            family,
+            stage: AthBringupStage::UnsupportedGeneration(
+                "Chip Qualcomm Atheros AR928x (AR9002) detected; cần viết init radio Legacy DMA.",
+            ),
+            rf_kill_blocked: false,
+            mmio,
+            mac,
+            calib: Ar9485BoardCalib::DEFAULT_H116,
+            eeprom_loaded: false,
+            dma_phys: 0,
+            dma_virt: 0,
+            hp_rx_idx: 0,
+            lp_rx_idx: 0,
+            txc_idx: 0,
+            txs_tail: 0,
+            tx_buf_idx: 0,
+            active_channel: 1,
+            active_bssid: [0xFF; 6],
+            associated: false,
+            assoc_aid: 0,
+            last_rssi_dbm: -65,
+            last_rx_chan: 1,
+        }));
 
         wake_pci_d0(info.dev);
         clear_pci_retry_timeout(info.dev);

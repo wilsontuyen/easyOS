@@ -495,6 +495,7 @@
   "Server:": "Server:",
   "Setup payload ESSETUP1 đã sẵn sàng trong ramdisk": "Setup payload ESSETUP1 ready in ramdisk",
   "Sẵn sàng": "Ready",
+  "Sẵn sàng (Phần cứng gốc)": "Ready (native hardware)",
   "Sẵn sàng ({} mạng Wi-Fi trong vùng phủ sóng)": "Ready ({} Wi-Fi networks in range)",
   "Sẵn sàng (Đọc / Ghi)": "Ready (Read / Write)",
   "Sẵn sàng. Mọi thay đổi chỉ lưu nháp cho đến khi xác nhận XOA BO.": "Ready. Changes remain a draft until you confirm with XOA BO.",
@@ -856,5 +857,14 @@
   "Ổ đĩa đã ngắt kết nối.": "The disk was disconnected.",
   "Ổ đĩa đã được ngắt gắn kết hoặc thay thế.": "The drive was unmounted or replaced.",
   "Ổ đĩa: <{}>   |   Hệ thống tệp: FAT32": "Drive: <{}>   |   Filesystem: FAT32",
-  "Ổ đĩa: <{}>   |   Hệ thống tệp: {}": "Drive: <{}>   |   Filesystem: {}"
+  "Ổ đĩa: <{}>   |   Hệ thống tệp: {}": "Drive: <{}>   |   Filesystem: {}",
+  "Wi-Fi: bat dau lenh quet UMAC ({} kenh)": "Wi-Fi: starting UMAC scan command ({} channels)",
+  "Wi-Fi: gui host cmd grp=0x{:02x} cmd=0x{:02x} idx={} qid={} len={}": "Wi-Fi: sending host cmd grp=0x{:02x} cmd=0x{:02x} idx={} qid={} len={}",
+  "Wi-Fi: het thoi gian chinh lenh host cmd=0x{:02x} grp=0x{:02x}": "Wi-Fi: host cmd=0x{:02x} grp=0x{:02x} timed out",
+  "Wi-Fi: het thoi gian chinh lenh quet UMAC": "Wi-Fi: UMAC scan command timed out",
+  "Wi-Fi: khong tim thay mang nao sau quet UMAC, thu lai": "Wi-Fi: no networks found after UMAC scan, retrying",
+  "Wi-Fi: quet UMAC khong tra ket qua, chuyen sang quet kenh phan mem": "Wi-Fi: UMAC scan returned no results, switching to software channel sweep",
+  "Wi-Fi: thong bao hoan tat quet UMAC duoc nhan": "Wi-Fi: UMAC scan complete notification received",
+  "Wi-Fi: tim thay {} mang sau quet": "Wi-Fi: found {} networks after scan",
+  "Wi-Fi: tra loi host cmd qid=0 idx={} cmd=0x{:02x} flags=0x{:02x} len={}": "Wi-Fi: host cmd reply qid=0 idx={} cmd=0x{:02x} flags=0x{:02x} len={}"
 }

@@ -29,12 +29,13 @@ use crate::{
                 IWL_CAPA_LAR_SUPPORT_V3, IWL_CAPA_SOC_LATENCY_SUPPORT, IWL_CAPA_UMAC_SCAN,
                 IWL_CAPA_WFA_TPC_REP_IE,
             },
-            mlme::channel_to_freq_mhz,
+            mlme::{channel_to_freq_mhz, parse_beacon_or_probe_resp},
             ScannedNetwork, WifiPhy,
         },
     },
     pci, serial_println,
 };
+use crate::{log_info, log_warn};
 use core::{
     ptr::{copy_nonoverlapping, read_volatile, write_bytes, write_volatile},
     sync::atomic::{fence, Ordering},
@@ -411,6 +412,11 @@ pub struct IwlWifiCard {
     cmd_timeouts: u32,
     valid_channels: [u8; 51],
     valid_channel_count: usize,
+    // Hàng đợi kết quả quét (Beacon/Probe Response) nhận từ đường RX trong khi UMAC scan chạy.
+    scan_results: [ScannedNetwork; 16],
+    scan_q_head: usize,
+    scan_q_tail: usize,
+    scan_q_count: usize,
 }
 
 fn map_mmio(
@@ -552,11 +558,15 @@ impl IwlWifiCard {
 
     fn write_targ_wrptr(&self, qid: usize, wptr: u32) {
         let val = ((qid as u32) << 8) | (wptr & 0xFF);
+        // HBUS_TARG_WRPTR (0x460) là thanh ghi PRPH, KHÔNG phải MMIO offset.
+        // Phải ghi qua PRPH window (HBUS_TARG_PRPH_WADDR/WDAT), không thì firmware
+        // không bao giờ thấy wptr bump, không lấy TFD, không xử lý host command,
+        // không set ngắt -> CSR_INT=0, moi lenh timeout.
         if self.grab_nic_access() {
-            self.w32(HBUS_TARG_WRPTR, val);
+            self.write_prph_no_grab(HBUS_TARG_WRPTR as u32, val);
             self.release_nic_access();
         } else {
-            self.w32(HBUS_TARG_WRPTR, val);
+            self.write_prph_no_grab(HBUS_TARG_WRPTR as u32, val);
         }
     }
 
@@ -699,6 +709,10 @@ impl IwlWifiCard {
                 cmd_timeouts: 0,
                 valid_channels: default_chans,
                 valid_channel_count: DEFAULT_SAFE_2G_CHANNELS.len(),
+                scan_results: [ScannedNetwork::EMPTY; 16],
+                scan_q_head: 0,
+                scan_q_tail: 0,
+                scan_q_count: 0,
             }));
         }
 
@@ -793,6 +807,10 @@ impl IwlWifiCard {
             cmd_timeouts: 0,
             valid_channels: default_chans,
             valid_channel_count: DEFAULT_SAFE_2G_CHANNELS.len(),
+            scan_results: [ScannedNetwork::EMPTY; 16],
+            scan_q_head: 0,
+            scan_q_tail: 0,
+            scan_q_count: 0,
         };
 
         if card.apm_init().is_ok() {
@@ -816,6 +834,7 @@ impl IwlWifiCard {
                 match card.boot_ucode(fw_blob) {
                     Ok(()) => {
                         card.loaded_fw_name = fw_name;
+                        serial_println!("[IWLWIFI] Auto-boot bundled ucode OK: {}", fw_name);
                     }
                     Err(err) => {
                         serial_println!("[IWLWIFI] Auto-boot bundled ucode failed: {}", err);
@@ -923,6 +942,9 @@ impl IwlWifiCard {
         self.client_tx_write_idx = 0;
         self.scd_base_addr = 0;
         self.umac_scan_active = false;
+        self.scan_q_head = 0;
+        self.scan_q_tail = 0;
+        self.scan_q_count = 0;
         self.phy_ctxt_added = false;
         self.mac_ctxt_added = false;
         self.binding_added = false;
@@ -1039,6 +1061,11 @@ impl IwlWifiCard {
         let stts_ptr = (self.ctrl_virt + OFF_RX_STATUS as u64) as *const RbStatus;
         fence(Ordering::SeqCst);
         let closed = unsafe { read_volatile(stts_ptr).closed_rb_num } & 0x0FFF;
+
+        serial_println!(
+            "[IWLWIFI] pop_next_rx_packet: rx_read_idx={} closed={}",
+            self.rx_read_idx, closed
+        );
 
         while self.rx_read_idx != closed {
             if self.rx_buf_offset + 8 >= 4096 {
@@ -1359,11 +1386,17 @@ impl IwlWifiCard {
             }
         } else if (code == MVM_NOTIF_SCAN_COMPLETE_UMAC
             && (flags_or_grp == 0 || flags_or_grp == MVM_GROUP_LONG))
-            || (code == MVM_NOTIF_SCAN_ITER_COMPLETE_UMAC && flags_or_grp == 0)
+            || (code == MVM_NOTIF_SCAN_ITER_COMPLETE_UMAC
+                && (flags_or_grp == 0 || flags_or_grp == MVM_GROUP_LONG))
         {
             if code == MVM_NOTIF_SCAN_COMPLETE_UMAC {
                 self.umac_scan_active = false;
-                serial_println!("[IWLWIFI] UMAC scan complete notification received");
+                crate::net::wifi::UMAC_SCAN_COMPLETE.fetch_add(1, Ordering::Relaxed);
+                log_info!("Wi-Fi: thong bao hoan tat quet UMAC duoc nhan");
+                serial_println!("[IWLWIFI] UMAC scan complete notification received (no BSS list parsed yet)");
+            } else {
+                crate::net::wifi::UMAC_SCAN_ITER_COMPLETE.fetch_add(1, Ordering::Relaxed);
+                serial_println!("[IWLWIFI] UMAC scan iter complete notification received");
             }
         } else if code == MVM_NOTIF_CALIB_RES_PHY_DB && flags_or_grp == 0 && pkt.len() >= 12 {
             // struct iwm_calib_res_notif_phy_db: [type: u16, length: u16, data[length]]
@@ -1461,7 +1494,7 @@ impl IwlWifiCard {
 
         // Kích hoạt Command Queue (`cmd_qid = 0` trên DQA AC 8265, hoặc `9` trên legacy) với `TX_FIFO_CMD = 7`
         let qid = self.cmd_qid as u32;
-        self.w32(HBUS_TARG_WRPTR, qid << 8);
+        self.write_prph_no_grab(HBUS_TARG_WRPTR as u32, qid << 8);
         self.write_prph_no_grab(SCD_QUEUE_STATUS_BITS_BASE + qid * 4, 1 << 19);
         let aggr = self.read_prph_no_grab(SCD_AGGR_SEL);
         self.write_prph_no_grab(SCD_AGGR_SEL, aggr & !(1 << qid));
@@ -1774,6 +1807,25 @@ impl IwlWifiCard {
             self.send_update_mcc_cmd(*b"ZZ");
         }
 
+        // Lỗi 5: nếu NVM/MCC trả về ít kênh (chỉ 2.4 GHz), fallback về danh sách dual-band
+        // đã có sẵn UMAC_DUAL_BAND_CHANNELS để không mất toàn bộ AP 5 GHz.
+        if self.valid_channel_count <= 11 {
+            let mut tmp = [0u8; 51];
+            tmp[..UMAC_DUAL_BAND_CHANNELS.len()]
+                .copy_from_slice(&UMAC_DUAL_BAND_CHANNELS);
+            self.valid_channels = tmp;
+            self.valid_channel_count = UMAC_DUAL_BAND_CHANNELS.len();
+            serial_println!(
+                "[IWLWIFI] NVM/MCC khong tra kenh 5 GHz; fallback ve danh sach dual-band {} kenh",
+                self.valid_channel_count
+            );
+        }
+        serial_println!(
+            "[IWLWIFI] Valid channels: {} (count={})",
+            self.valid_channel_count,
+            self.valid_channel_count
+        );
+
         // 8. Nạp cấu hình quét UMAC (`SCAN_CFG_CMD`) và phát ngay lượt quét 2.4G + 5G đầu tiên
         if self.umac_scan_supported {
             self.configure_umac_scan();
@@ -2053,7 +2105,10 @@ impl IwlWifiCard {
         req[common_seg_off + 2..common_seg_off + 4].copy_from_slice(&0u16.to_le_bytes());
 
         let slice = unsafe { core::slice::from_raw_parts(stage_ptr as *const u8, req_len) };
-        if !self.send_host_cmd_sync(MVM_CMD_SCAN_REQ_UMAC, MVM_GROUP_LONG, slice, 120) {
+        crate::net::wifi::UMAC_SCAN_CMD_SENT.fetch_add(1, Ordering::Relaxed);
+        log_info!("Wi-Fi: bat dau lenh quet UMAC ({} kenh)", nchan);
+        if !self.send_host_cmd_sync(MVM_CMD_SCAN_REQ_UMAC, MVM_GROUP_LONG, slice, 1000) {
+            log_warn!("Wi-Fi: het thoi gian chinh lenh quet UMAC");
             serial_println!("[IWLWIFI] UMAC scan request rejected/timed out");
             return Err(NetError::Hardware(if self.cmd_timeouts > 0 {
                 "Firmware Wi-Fi không phản hồi lệnh (hết thời gian)."
@@ -2061,6 +2116,7 @@ impl IwlWifiCard {
                 "Card Wi-Fi từ chối lệnh quét UMAC."
             }));
         }
+        crate::net::wifi::UMAC_SCAN_CMD_OK.fetch_add(1, Ordering::Relaxed);
         self.umac_scan_active = true;
         serial_println!("[IWLWIFI] UMAC scan started across {} channels", nchan);
         Ok(())
@@ -2110,6 +2166,10 @@ impl IwlWifiCard {
 
         self.cmd_write_idx = self.cmd_write_idx.wrapping_add(1);
         self.write_targ_wrptr(self.cmd_qid, self.cmd_write_idx as u32);
+        log_info!(
+            "Wi-Fi: enqueue host cmd id=0x{:02x} grp=0x{:02x} idx={} qid={} wptr={} total_len={}",
+            cmd_id, group_id, idx, self.cmd_qid, self.cmd_write_idx as u32, total_len
+        );
         Some(idx)
     }
 
@@ -2127,21 +2187,57 @@ impl IwlWifiCard {
         let Some(sent_idx) = self.enqueue_host_cmd(cmd_id, group_id, payload) else {
             return false;
         };
+        log_info!(
+            "Wi-Fi: gui host cmd grp=0x{:02x} cmd=0x{:02x} idx={} qid={} len={}",
+            group_id, cmd_id, sent_idx, self.cmd_qid, payload.len()
+        );
 
         let mut waited = 0u32;
+        let mut rx_popped: u32 = 0;
+        log_info!(
+            "Wi-Fi: chờ reply host cmd grp=0x{:02x} cmd=0x{:02x} idx={} CSR_INT=0x{:08x} FH_INT=0x{:08x}",
+            group_id, cmd_id, sent_idx,
+            self.r32(CSR_INT), self.r32(CSR_FH_INT_STATUS)
+        );
         while waited < wait_ms {
             self.ack_csr_ints();
 
             while let Some((off, total_bytes)) = self.pop_next_rx_packet() {
+                rx_popped = rx_popped.saturating_add(1);
                 let pkt = unsafe {
                     core::slice::from_raw_parts((self.ctrl_virt + off as u64) as *const u8, total_bytes)
                 };
                 self.handle_common_notif(pkt);
+                // Parse RX MPDU (Beacon/Probe Response) vào scan_queue ngay cả khi đang
+                // chờ ACK của host command khác — tránh nuốt Beacon trong lúc đợi SCAN_REQ_UMAC.
+                let _ = self.handle_rx_mpdu(pkt);
 
                 let r_cmd = pkt[4];
                 let r_flags = pkt[5];
                 let r_idx = pkt[6];
                 let r_qid = pkt[7];
+
+                if r_qid == (self.cmd_qid as u8) {
+                    log_info!(
+                        "Wi-Fi: tra loi host cmd qid=0 idx={} cmd=0x{:02x} flags=0x{:02x} len={}",
+                        r_idx, r_cmd, r_flags, total_bytes
+                    );
+                    if (r_flags & 0x40) != 0 {
+                        serial_println!(
+                            "[IWLWIFI] Host cmd failed: grp=0x{:02x} cmd=0x{:02x} flags=0x{:02x}",
+                            group_id,
+                            cmd_id,
+                            r_flags
+                        );
+                        return false;
+                    }
+                    return true;
+                } else {
+                    log_info!(
+                        "Wi-Fi: pop rx notif cmd=0x{:02x} grp=0x{:02x} idx={} qid={} len={} (khong phai reply lenh dang cho)",
+                        r_cmd, r_flags, r_idx, r_qid, total_bytes
+                    );
+                }
 
                 if r_cmd == MVM_CMD_NVM_ACCESS && (r_flags & 0x40) == 0 && total_bytes >= 16 {
                     // struct iwm_nvm_access_resp: [offset:2, length:2, type:2, status:2, data...]
@@ -2248,7 +2344,17 @@ impl IwlWifiCard {
             waited += 2;
         }
         self.cmd_timeouts = self.cmd_timeouts.saturating_add(1);
-        serial_println!("[IWLWIFI] Host cmd timeout: grp=0x{:02x} cmd=0x{:02x}", group_id, cmd_id);
+        crate::net::wifi::HOST_CMD_TIMEOUTS.fetch_add(1, Ordering::Relaxed);
+        serial_println!(
+            "[IWLWIFI] Host cmd timeout: grp=0x{:02x} cmd=0x{:02x} sent_idx={} cur_write_idx={} cmd_timeouts={} CSR_INT=0x{:08x} FH_INT=0x{:08x} RBD_WPTR={} RBD_RDPTR={} rx_read={} rx_posted={} rx_popped={}",
+            group_id, cmd_id, sent_idx, self.cmd_write_idx, self.cmd_timeouts,
+            self.r32(CSR_INT), self.r32(CSR_FH_INT_STATUS),
+            self.r32(FH_RSCSR_CHNL0_RBDCB_WPTR_REG),
+            self.r32(FH_RSCSR_CHNL0_RDPTR_REG),
+            self.rx_read_idx, self.rx_write_posted,
+            rx_popped
+        );
+        log_warn!("Wi-Fi: het thoi gian chinh lenh host cmd=0x{:02x} grp=0x{:02x}", cmd_id, group_id);
         false
     }
 
@@ -2515,49 +2621,73 @@ impl IwlWifiCard {
 
         // Pha 1: Nạp ảnh hiệu chuẩn INIT -> UMAC paging -> đọc NVM MAC -> thu bảng hiệu chuẩn PHY_DB
         if !parsed.init_img.is_empty() {
+            serial_println!("[IWLWIFI] Pha1: stop_master_and_reset");
             self.stop_master_and_reset();
+            serial_println!("[IWLWIFI] Pha1: apm_init");
             self.apm_init()?;
+            serial_println!("[IWLWIFI] Pha1: apm_init OK");
             self.try_read_wfmp_mac();
+            serial_println!("[IWLWIFI] Pha1: init_rx_and_tx_queues");
             self.init_rx_and_tx_queues()?;
+            serial_println!("[IWLWIFI] Pha1: init_rx_and_tx_queues OK");
+            serial_println!("[IWLWIFI] Pha1: upload_and_start_image INIT");
             if self.upload_and_start_image(image, &parsed.init_img).is_ok()
                 && self.wait_for_alive(1200).is_ok()
                 && self.post_alive_init_scheduler().is_ok()
             {
+                serial_println!("[IWLWIFI] Pha1: INIT+ALIVE+scheduler OK");
                 self.setup_umac_dram_paging(image, &parsed.init_img);
                 self.read_nvm_mac_override();
                 self.run_init_calibration(parsed.init_calib_flow, parsed.init_calib_event);
+                serial_println!("[IWLWIFI] Pha1: calibration done");
+            } else {
+                serial_println!("[IWLWIFI] Pha1: INIT+ALIVE+scheduler FAIL");
             }
         }
 
         // Pha 2: Nạp ảnh vận hành chính Runtime (`RT`)
+        serial_println!("[IWLWIFI] Pha2: stop_master_and_reset");
         self.stop_master_and_reset();
+        serial_println!("[IWLWIFI] Pha2: apm_init");
         self.apm_init().map_err(|e| {
             self.stage = IwlBringupStage::FirmwareLoadFailed(e);
+            serial_println!("[IWLWIFI] Pha2: apm_init FAIL: {}", e);
             e
         })?;
+        serial_println!("[IWLWIFI] Pha2: apm_init OK");
+        serial_println!("[IWLWIFI] Pha2: init_rx_and_tx_queues");
         self.init_rx_and_tx_queues().map_err(|e| {
             self.stage = IwlBringupStage::FirmwareLoadFailed(e);
+            serial_println!("[IWLWIFI] Pha2: init_rx_and_tx_queues FAIL: {}", e);
             e
         })?;
+        serial_println!("[IWLWIFI] Pha2: init_rx_and_tx_queues OK");
+        serial_println!("[IWLWIFI] Pha2: upload_and_start_image RT");
         self.upload_and_start_image(image, &parsed.rt_img)
             .map_err(|e| {
                 self.stage = IwlBringupStage::FirmwareLoadFailed(e);
+                serial_println!("[IWLWIFI] Pha2: upload_and_start_image RT FAIL: {}", e);
                 e
             })?;
-
+        serial_println!("[IWLWIFI] Pha2: upload_and_start_image RT OK");
+        serial_println!("[IWLWIFI] Pha2: wait_for_alive RT");
         self.wait_for_alive(1500).map_err(|e| {
             self.stage = IwlBringupStage::FirmwareLoadFailed(e);
+            serial_println!("[IWLWIFI] Pha2: wait_for_alive RT FAIL: {}", e);
             e
         })?;
-
+        serial_println!("[IWLWIFI] Pha2: wait_for_alive RT OK");
+        serial_println!("[IWLWIFI] Pha2: post_alive_init_scheduler");
         self.post_alive_init_scheduler().map_err(|e| {
             self.stage = IwlBringupStage::FirmwareLoadFailed(e);
+            serial_println!("[IWLWIFI] Pha2: post_alive_init_scheduler FAIL: {}", e);
             e
         })?;
-
+        serial_println!("[IWLWIFI] Pha2: post_alive_init_scheduler OK");
         self.stage = IwlBringupStage::FirmwareAlive;
         self.setup_umac_dram_paging(image, &parsed.rt_img);
         self.init_runtime_mvm_pipeline(parsed.rt_calib_flow, parsed.rt_calib_event);
+        serial_println!("[IWLWIFI] Pha2: FirmwareAlive reached");
 
         serial_println!(
             "[IWLWIFI] {} ALIVE! fw=\"{}\" MAC={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
@@ -2630,6 +2760,100 @@ impl IwlWifiCard {
     }
 }
 
+impl IwlWifiCard {
+    /// Đẩy một kết quả quét (Beacon/Probe Response) vào hàng đợi kết quả UMAC.
+    /// Dedup theo BSSID: nếu BSSID đã có trong queue, cập nhật tại chỗ (RSSI / channel mới nhất);
+    /// không push mới. Chỉ push mới khi BSSID chưa có.
+    fn scan_queue_push(&mut self, net: ScannedNetwork) {
+        // Dedup theo BSSID: cập nhật mục đã có thay vì push trùng.
+        for i in 0..self.scan_q_count {
+            let idx = (self.scan_q_head + i) % self.scan_results.len();
+            if self.scan_results[idx].bssid == net.bssid {
+                if net.rssi_dbm >= self.scan_results[idx].rssi_dbm {
+                    self.scan_results[idx] = net;
+                }
+                return;
+            }
+        }
+
+        if self.scan_q_count >= self.scan_results.len() {
+            // Hàng đợi đầy: trả vớt mục cũ nhất.
+            self.scan_q_head = (self.scan_q_head + 1) % self.scan_results.len();
+        } else {
+            self.scan_q_count += 1;
+        }
+        self.scan_results[self.scan_q_tail] = net;
+        self.scan_q_tail = (self.scan_q_tail + 1) % self.scan_results.len();
+    }
+
+    /// Lấy một kết quả quét từ đầu hàng đợi UMAC.
+    fn scan_queue_pop(&mut self) -> Option<ScannedNetwork> {
+        if self.scan_q_count == 0 {
+            return None;
+        }
+        let net = self.scan_results[self.scan_q_head];
+        self.scan_q_head = (self.scan_q_head + 1) % self.scan_results.len();
+        self.scan_q_count -= 1;
+        Some(net)
+    }
+
+    /// Phân tích một khung RX MPDU (cmd=0xC1) từ firmware: parse Beacon/Probe Response
+    /// và đẩy vào hàng đợi kết quả quét. Không phụ thuộc buffer của caller — parse trước,
+    /// sau đó caller tự quyết định có copy vào buffer của mình hay không.
+    /// Trả về `Some(mpdu_len)` nếu là khung dữ liệu hợp lệ có thể trả về cho caller,
+    /// `None` nếu không phải MPDU hoặc không parse được.
+    fn handle_rx_mpdu(&mut self, pkt: &[u8]) -> Option<usize> {
+        // IWM_REPLY_RX_MPDU_CMD = 0xC1:
+        // pkt[0..4]: len_n_flags, pkt[4..8]: cmd_header, pkt[8..10]: byte_count,
+        // pkt[10..12]: reserved(0), pkt[12 .. 12 + mpdu_len]: khung 802.11,
+        // pkt[12 + mpdu_len .. 16 + mpdu_len]: uint32_t rx_pkt_status!
+        if pkt.len() < 12 + 10 + 4 {
+            return None;
+        }
+        let cmd_id = pkt[4];
+        let grp = pkt[5];
+        if cmd_id != MVM_REPLY_RX_MPDU || grp != 0 {
+            return None;
+        }
+
+        let mpdu_len = u16::from_le_bytes([pkt[8], pkt[9]]) as usize;
+        if mpdu_len < 10 || 12 + mpdu_len + 4 > pkt.len() {
+            return None;
+        }
+
+        let st_off = 12 + mpdu_len;
+        let rx_pkt_status = u32::from_le_bytes([
+            pkt[st_off],
+            pkt[st_off + 1],
+            pkt[st_off + 2],
+            pkt[st_off + 3],
+        ]);
+        // Bit 0: IWM_RX_MPDU_RES_STATUS_CRC_OK. Chỉ yêu cầu CRC_OK; bit 1 (OVERRUN_OK)
+        // không bắt buộc — Beacon CRC đúng nhưng bị tràn RX FIFO nhẹ vẫn phải được parse.
+        if rx_pkt_status & 0x01 == 0 {
+            return None;
+        }
+
+        crate::net::wifi::RX_MPDU_RECEIVED.fetch_add(1, Ordering::Relaxed);
+
+        // Phân tích Beacon / Probe Response từ khung RX vào hàng đợi kết quả quét UMAC.
+        // Parse TRƯỚC khi kiểm tra buf.len() của caller: dù caller buffer nhỏ, Beacon
+        // vẫn được push vào scan_queue để không bị mất SSID.
+        let fb_chan = if self.last_rx_chan != 0 {
+            self.last_rx_chan
+        } else {
+            self.active_channel
+        };
+        if let Some(net) =
+            parse_beacon_or_probe_resp(&pkt[12..12 + mpdu_len], fb_chan, self.last_rssi_dbm)
+        {
+            self.scan_queue_push(net);
+        }
+
+        Some(mpdu_len)
+    }
+}
+
 impl WifiPhy for IwlWifiCard {
     fn driver_name(&self) -> &'static str {
         self.family.label()
@@ -2673,7 +2897,7 @@ impl WifiPhy for IwlWifiCard {
     }
 
     fn poll_scanned_network(&mut self) -> Option<ScannedNetwork> {
-        None
+        self.scan_queue_pop()
     }
 
     fn set_channel(&mut self, channel: u8) -> Result<(), NetError> {
@@ -2697,6 +2921,29 @@ impl WifiPhy for IwlWifiCard {
 
     fn is_firmware_scan_active(&self) -> bool {
         self.umac_scan_active
+    }
+
+    fn disable_firmware_scan(&mut self) {
+        self.umac_scan_supported = false;
+        self.umac_scan_active = false;
+        serial_println!("[IWLWIFI] Firmware UMAC scan disabled, falling back to software channel-sweep");
+    }
+
+    fn restart_umac_scan(&mut self) -> Result<(), NetError> {
+        if self.stage != IwlBringupStage::FirmwareAlive {
+            return Err(NetError::Hardware("Firmware Wi-Fi chưa khởi động (ALIVE)."));
+        }
+        if !self.umac_scan_supported {
+            return Err(NetError::Hardware("UMAC scan không được hỗ trợ."));
+        }
+        match self.trigger_umac_scan() {
+            Ok(()) => {
+                self.umac_scan_active = true;
+                serial_println!("[IWLWIFI] UMAC scan restarted");
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
     }
 
     fn prepare_station_context(&mut self, bssid: [u8; 6], channel: u8) -> Result<(), NetError> {
@@ -2851,31 +3098,24 @@ impl WifiPhy for IwlWifiCard {
             };
             self.handle_common_notif(pkt);
 
-            let cmd_id = pkt[4];
-            let grp = pkt[5];
-
-            // IWM_REPLY_RX_MPDU_CMD = 0xC1:
-            // pkt[0..4]: len_n_flags, pkt[4..8]: cmd_header, pkt[8..10]: byte_count, pkt[10..12]: reserved(0),
-            // pkt[12 .. 12 + mpdu_len]: khung 802.11, pkt[12 + mpdu_len .. 16 + mpdu_len]: uint32_t rx_pkt_status!
-            if cmd_id == MVM_REPLY_RX_MPDU && grp == 0 && total_bytes >= 12 + 10 + 4 {
-                let mpdu_len = u16::from_le_bytes([pkt[8], pkt[9]]) as usize;
-                if mpdu_len < 10 || 12 + mpdu_len + 4 > total_bytes || mpdu_len > buf.len() {
-                    continue;
+            // Gọi handle_rx_mpdu để parse Beacon/Probe Response vào scan_queue,
+            // bất kể caller có truyền buffer lớn hay nhỏ.
+            if let Some(mpdu_len) = self.handle_rx_mpdu(pkt) {
+                // Chỉ copy vào buffer caller nếu buffer đủ lớn.
+                if mpdu_len <= buf.len() {
+                    buf[..mpdu_len].copy_from_slice(&pkt[12..12 + mpdu_len]);
+                    return Ok(mpdu_len);
                 }
-                let st_off = 12 + mpdu_len;
-                let rx_pkt_status = u32::from_le_bytes([
-                    pkt[st_off],
-                    pkt[st_off + 1],
-                    pkt[st_off + 2],
-                    pkt[st_off + 3],
-                ]);
-                // Bit 0: IWM_RX_MPDU_RES_STATUS_CRC_OK, Bit 1: IWM_RX_MPDU_RES_STATUS_OVERRUN_OK
-                if (rx_pkt_status & 0x03) != 0x03 {
-                    continue;
-                }
-                buf[..mpdu_len].copy_from_slice(&pkt[12..12 + mpdu_len]);
-                return Ok(mpdu_len);
+                // Buffer caller quá nhỏ: vẫn đã push kết quả quét ở trên, chỉ không
+                // trả về khung dữ liệu cho caller. Tiếp tục drain packet tiếp theo.
+                continue;
             }
+
+            serial_println!(
+                "[IWLWIFI] RX pkt cmd=0x{:02x} grp=0x{:02x} len={}",
+                pkt[4], pkt[5], total_bytes
+            );
+            crate::net::wifi::SWEEP_RX_PKTS.fetch_add(1, Ordering::Relaxed);
         }
 
         Err(NetError::WouldBlock)

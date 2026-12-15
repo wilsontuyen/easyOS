@@ -1339,6 +1339,16 @@ pub fn wifi_start_scan() -> Result<(), &'static str> {
     Ok(())
 }
 
+/// Trả về (kênh đã quét, beacon nhận, probe đã gửi, gói RX đã nhận) để hiển thị chẩn đoán trên VGA.
+pub fn wifi_sweep_debug() -> (usize, usize, usize, usize) {
+    crate::net::wifi::sweep_debug()
+}
+
+/// Trả về (scan complete, scan iter complete, RX MPDU, scan cmd sent, scan cmd ok, host cmd timeouts) cho chẩn đoán Intel UMAC trên VGA.
+pub fn wifi_umac_debug() -> (usize, usize, usize, usize, usize, usize) {
+    crate::net::wifi::umac_debug()
+}
+
 /// Khi mở cửa sổ **Mạng Wi-Fi**: giữ nguyên danh sách mạng đã quét ở nền lúc khởi động, chỉ tự phát lệnh quét nếu danh sách đang trống và chưa quét.
 pub fn wifi_ensure_scan_on_open() -> Result<bool, &'static str> {
     let started = {

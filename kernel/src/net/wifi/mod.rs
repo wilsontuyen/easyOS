@@ -41,6 +41,8 @@ use self::{
 
 #[cfg(not(test))]
 use crate::net::device::{NetDevice, NetError};
+use crate::{log_info, log_warn, serial_println};
+use core::sync::atomic::{AtomicUsize, Ordering};
 #[cfg(not(test))]
 pub type PciHandle = crate::pci::Device;
 
@@ -79,6 +81,42 @@ mod test_shim {
 
 pub const MAX_SSID_LEN: usize = 32;
 pub const MAX_SCANNED_NETWORKS: usize = 24;
+
+/// Bộ đếm chẩn đoán cho quét phần mềm (software sweep) — hiển thị trên màn hình VGA.
+pub static SWEEP_CHANNEL_TRIED: AtomicUsize = AtomicUsize::new(0);
+pub static SWEEP_BEACON_SEEN: AtomicUsize = AtomicUsize::new(0);
+pub static SWEEP_PROBE_SENT: AtomicUsize = AtomicUsize::new(0);
+pub static SWEEP_RX_PKTS: AtomicUsize = AtomicUsize::new(0);
+
+/// Trả về (kênh đã quét, beacon nhận, probe đã gửi, gói RX đã nhận) cho log trên màn hình VGA.
+pub fn sweep_debug() -> (usize, usize, usize, usize) {
+    (
+        SWEEP_CHANNEL_TRIED.load(Ordering::Relaxed),
+        SWEEP_BEACON_SEEN.load(Ordering::Relaxed),
+        SWEEP_PROBE_SENT.load(Ordering::Relaxed),
+        SWEEP_RX_PKTS.load(Ordering::Relaxed),
+    )
+}
+
+/// Bộ đếm chẩn đoán cho UMAC scan notif và RX MPDU (Intel iwlwifi).
+pub static UMAC_SCAN_COMPLETE: AtomicUsize = AtomicUsize::new(0);
+pub static UMAC_SCAN_ITER_COMPLETE: AtomicUsize = AtomicUsize::new(0);
+pub static RX_MPDU_RECEIVED: AtomicUsize = AtomicUsize::new(0);
+pub static UMAC_SCAN_CMD_SENT: AtomicUsize = AtomicUsize::new(0);
+pub static UMAC_SCAN_CMD_OK: AtomicUsize = AtomicUsize::new(0);
+pub static HOST_CMD_TIMEOUTS: AtomicUsize = AtomicUsize::new(0);
+
+/// Trả về (scan complete, scan iter complete, RX MPDU, scan cmd sent, scan cmd ok, host cmd timeouts) cho chẩn đoán Intel UMAC.
+pub fn umac_debug() -> (usize, usize, usize, usize, usize, usize) {
+    (
+        UMAC_SCAN_COMPLETE.load(Ordering::Relaxed),
+        UMAC_SCAN_ITER_COMPLETE.load(Ordering::Relaxed),
+        RX_MPDU_RECEIVED.load(Ordering::Relaxed),
+        UMAC_SCAN_CMD_SENT.load(Ordering::Relaxed),
+        UMAC_SCAN_CMD_OK.load(Ordering::Relaxed),
+        HOST_CMD_TIMEOUTS.load(Ordering::Relaxed),
+    )
+}
 
 /// Tên mạng không dây (SSID, tối đa 32 octets theo chuẩn IEEE 802.11).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -228,6 +266,18 @@ pub trait WifiPhy {
         false
     }
 
+    /// Tắt quét firmware UMAC, cho phép `WifiNetAdapter` fallback sang quét phần mềm từng kênh
+    /// (Probe Request + Beacon/Probe Response) khi UMAC scan không trả về danh sách BSS.
+    fn disable_firmware_scan(&mut self) {
+        // Mặc định: không làm gì (dùng cho card không có UMAC scan).
+    }
+
+    /// Khởi động lại yêu cầu quét UMAC trên phần cứng (dùng khi lượt quét trước không có kết quả).
+    fn restart_umac_scan(&mut self) -> Result<(), NetError> {
+        let _ = self.start_scan();
+        Ok(())
+    }
+
     /// Hook thông báo cho phần cứng chuẩn bị MAC/PHY/Station context trước khi gửi Auth/Assoc tới `bssid`.
     fn prepare_station_context(&mut self, _bssid: [u8; 6], _channel: u8) -> Result<(), NetError> {
         Ok(())
@@ -253,6 +303,8 @@ pub struct WifiNetAdapter<P: WifiPhy> {
     scanned: [ScannedNetwork; MAX_SCANNED_NETWORKS],
     scanned_count: usize,
     scan_revision: u64,
+    // Số lượt UMAC scan hoàn thành liên tiếp không có kết quả BSS (dùng để quyết định fallback quét phần mềm).
+    umac_empty_scans: u8,
     // Trạng thái MLME & bảo mật WPA2-PSK
     pmk: [u8; 32],
     wpa2_hs: Option<Wpa2Handshake>,
@@ -294,6 +346,7 @@ impl<P: WifiPhy> WifiNetAdapter<P> {
             scanned: [ScannedNetwork::EMPTY; MAX_SCANNED_NETWORKS],
             scanned_count: 0,
             scan_revision: 0,
+            umac_empty_scans: 0,
             pmk: [0; 32],
             wpa2_hs: None,
             wpa2_keys: None,
@@ -402,6 +455,7 @@ impl<P: WifiPhy> WifiNetAdapter<P> {
         }
         self.disconnect();
         self.scanned_count = 0;
+        self.umac_empty_scans = 0;
         self.scan_chan_idx = 0;
         self.scan_next_tick = 0;
         self.scan_revision = self.scan_revision.wrapping_add(1);
@@ -554,7 +608,32 @@ impl<P: WifiPhy> WifiNetAdapter<P> {
                         self.scan_next_tick = now_tick.wrapping_add(750);
                     }
                     if !self.phy.is_firmware_scan_active() || now_tick >= self.scan_next_tick {
-                        self.state = WifiState::Idle;
+                        if self.scanned_count == 0 {
+                            // UMAC scan hoàn thành nhưng không trả về danh sách BSS nào.
+                            self.umac_empty_scans = self.umac_empty_scans.saturating_add(1);
+                            if self.umac_empty_scans >= 2 {
+                                // Fallback sang quét phần mềm từng kênh (Probe Request + Beacon/Probe Response)
+                                // khi UMAC scan vonges lần hai vẫn không có kết quả.
+                                self.phy.disable_firmware_scan();
+                                self.umac_empty_scans = 0;
+                                self.scan_chan_idx = 0;
+                                self.scan_next_tick = now_tick;
+                                self.current_channel = 1;
+                                log_warn!("Wi-Fi: quet UMAC khong tra ket qua, chuyen sang quet kenh phan mem");
+                                serial_println!(
+                                    "[WIFI] UMAC scan khong tra ket qua; fallback ve quet kenh phan mem"
+                                );
+                            } else {
+                                // Gửi lại yêu cầu quét UMAC thay vì tắt firmware scan.
+                                log_warn!("Wi-Fi: khong tim thay mang nao sau quet UMAC, thu lai");
+                                self.scan_next_tick = now_tick.wrapping_add(750);
+                                let _ = self.phy.restart_umac_scan();
+                            }
+                        } else {
+                            self.umac_empty_scans = 0;
+                            log_info!("Wi-Fi: tim thay {} mang sau quet", self.scanned_count);
+                            self.state = WifiState::Idle;
+                        }
                     }
                 } else if now_tick >= self.scan_next_tick {
                     let mut tuned_ch: Option<u8> = None;
@@ -571,6 +650,12 @@ impl<P: WifiPhy> WifiNetAdapter<P> {
                         self.scan_next_tick = now_tick.wrapping_add(9); // ~90 ms mỗi kênh hỗ trợ
                         let mac = self.phy.mac_address();
                         let seq = self.next_seq();
+                        SWEEP_CHANNEL_TRIED.fetch_add(1, Ordering::Relaxed);
+                        SWEEP_PROBE_SENT.fetch_add(1, Ordering::Relaxed);
+                        serial_println!(
+                            "[WIFI] Software sweep: tune channel {}, tx Probe Request",
+                            ch
+                        );
                         if let Some(n) = build_probe_request(mac, None, seq, &mut self.dot11_tx) {
                             let _ = self.phy.transmit_80211(&self.dot11_tx[..n]);
                         }
@@ -627,7 +712,20 @@ impl<P: WifiPhy> WifiNetAdapter<P> {
                 if let Some(net) =
                     parse_beacon_or_probe_resp(&self.dot11_rx[..len], fallback_ch, rssi)
                 {
+                    SWEEP_BEACON_SEEN.fetch_add(1, Ordering::Relaxed);
+                    serial_println!(
+                        "[WIFI] RX Beacon/ProbeResp ch={} ssid={} rssi={} bssid={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+                        net.channel,
+                        net.ssid.as_str(),
+                        net.rssi_dbm,
+                        net.bssid[0], net.bssid[1], net.bssid[2], net.bssid[3], net.bssid[4], net.bssid[5]
+                    );
                     self.upsert_scanned(net);
+                } else {
+                    serial_println!(
+                        "[WIFI] RX Beacon/ProbeResp ch={} parse failed",
+                        fallback_ch
+                    );
                 }
             }
             MGMT_SUBTYPE_AUTH if self.state == WifiState::Authenticating => {
@@ -1169,6 +1267,20 @@ impl WifiPhy for AnyWifiCard {
         match self {
             Self::Intel(c) => c.is_firmware_scan_active(),
             Self::Atheros(c) => c.is_firmware_scan_active(),
+        }
+    }
+
+    fn disable_firmware_scan(&mut self) {
+        match self {
+            Self::Intel(c) => c.disable_firmware_scan(),
+            Self::Atheros(c) => c.disable_firmware_scan(),
+        }
+    }
+
+    fn restart_umac_scan(&mut self) -> Result<(), NetError> {
+        match self {
+            Self::Intel(c) => c.restart_umac_scan(),
+            Self::Atheros(c) => c.restart_umac_scan(),
         }
     }
 

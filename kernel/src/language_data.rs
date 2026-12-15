@@ -496,6 +496,7 @@ pub static ENGLISH: &[(&str, &str)] = &[
     ("Server:", "Server:"),
     ("Setup payload ESSETUP1 đã sẵn sàng trong ramdisk", "Setup payload ESSETUP1 ready in ramdisk"),
     ("Sẵn sàng", "Ready"),
+    ("Sẵn sàng (Phần cứng gốc)", "Ready (native hardware)"),
     ("Sẵn sàng ({} mạng Wi-Fi trong vùng phủ sóng)", "Ready ({} Wi-Fi networks in range)"),
     ("Sẵn sàng (Đọc / Ghi)", "Ready (Read / Write)"),
     ("Sẵn sàng. Mọi thay đổi chỉ lưu nháp cho đến khi xác nhận XOA BO.", "Ready. Changes remain a draft until you confirm with XOA BO."),
@@ -625,6 +626,15 @@ pub static ENGLISH: &[(&str, &str)] = &[
     ("Vị trí: /Root (Hệ thống tệp RAM)", "Location: /Root (RAM filesystem)"),
     ("Vị trí: Bảng điều khiển góc trên phải màn hình", "Location: Top-right control panel"),
     ("WM: đạt giới hạn cửa sổ (64)", "WM: window limit reached (64)"),
+    ("Wi-Fi: bat dau lenh quet UMAC ({} kenh)", "Wi-Fi: starting UMAC scan command ({} channels)"),
+    ("Wi-Fi: gui host cmd grp=0x{:02x} cmd=0x{:02x} idx={} qid={} len={}", "Wi-Fi: sending host cmd grp=0x{:02x} cmd=0x{:02x} idx={} qid={} len={}"),
+    ("Wi-Fi: het thoi gian chinh lenh host cmd=0x{:02x} grp=0x{:02x}", "Wi-Fi: host cmd=0x{:02x} grp=0x{:02x} timed out"),
+    ("Wi-Fi: het thoi gian chinh lenh quet UMAC", "Wi-Fi: UMAC scan command timed out"),
+    ("Wi-Fi: khong tim thay mang nao sau quet UMAC, thu lai", "Wi-Fi: no networks found after UMAC scan, retrying"),
+    ("Wi-Fi: quet UMAC khong tra ket qua, chuyen sang quet kenh phan mem", "Wi-Fi: UMAC scan returned no results, switching to software channel sweep"),
+    ("Wi-Fi: thong bao hoan tat quet UMAC duoc nhan", "Wi-Fi: UMAC scan complete notification received"),
+    ("Wi-Fi: tim thay {} mang sau quet", "Wi-Fi: found {} networks after scan"),
+    ("Wi-Fi: tra loi host cmd qid=0 idx={} cmd=0x{:02x} flags=0x{:02x} len={}", "Wi-Fi: host cmd reply qid=0 idx={} cmd=0x{:02x} flags=0x{:02x} len={}"),
     ("Xem thêm: ID phiên và mật khẩu kết nối", "Details: Session ID and connection password"),
     ("Xin lại IP", "Renew IP"),
     ("Xung đột", "Conflict"),
@@ -1106,6 +1116,36 @@ macro_rules! tr_write {
         match $crate::i18n::language() {
             $crate::i18n::Language::Vietnamese => core::write!($out, "Tổng sector: {}" $(, $args)*),
             $crate::i18n::Language::English => core::write!($out, "Total sectors: {}" $(, $args)*),
+        }
+    };
+    ($out:expr, "Wi-Fi: bat dau lenh quet UMAC ({} kenh)" $(, $args:expr)* $(,)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::Vietnamese => core::write!($out, "Wi-Fi: bat dau lenh quet UMAC ({} kenh)" $(, $args)*),
+            $crate::i18n::Language::English => core::write!($out, "Wi-Fi: starting UMAC scan command ({} channels)" $(, $args)*),
+        }
+    };
+    ($out:expr, "Wi-Fi: gui host cmd grp=0x{:02x} cmd=0x{:02x} idx={} qid={} len={}" $(, $args:expr)* $(,)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::Vietnamese => core::write!($out, "Wi-Fi: gui host cmd grp=0x{:02x} cmd=0x{:02x} idx={} qid={} len={}" $(, $args)*),
+            $crate::i18n::Language::English => core::write!($out, "Wi-Fi: sending host cmd grp=0x{:02x} cmd=0x{:02x} idx={} qid={} len={}" $(, $args)*),
+        }
+    };
+    ($out:expr, "Wi-Fi: het thoi gian chinh lenh host cmd=0x{:02x} grp=0x{:02x}" $(, $args:expr)* $(,)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::Vietnamese => core::write!($out, "Wi-Fi: het thoi gian chinh lenh host cmd=0x{:02x} grp=0x{:02x}" $(, $args)*),
+            $crate::i18n::Language::English => core::write!($out, "Wi-Fi: host cmd=0x{:02x} grp=0x{:02x} timed out" $(, $args)*),
+        }
+    };
+    ($out:expr, "Wi-Fi: tim thay {} mang sau quet" $(, $args:expr)* $(,)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::Vietnamese => core::write!($out, "Wi-Fi: tim thay {} mang sau quet" $(, $args)*),
+            $crate::i18n::Language::English => core::write!($out, "Wi-Fi: found {} networks after scan" $(, $args)*),
+        }
+    };
+    ($out:expr, "Wi-Fi: tra loi host cmd qid=0 idx={} cmd=0x{:02x} flags=0x{:02x} len={}" $(, $args:expr)* $(,)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::Vietnamese => core::write!($out, "Wi-Fi: tra loi host cmd qid=0 idx={} cmd=0x{:02x} flags=0x{:02x} len={}" $(, $args)*),
+            $crate::i18n::Language::English => core::write!($out, "Wi-Fi: host cmd reply qid=0 idx={} cmd=0x{:02x} flags=0x{:02x} len={}" $(, $args)*),
         }
     };
     ($out:expr, "[{}]   Máy tính Windows / LAN (Nhấp đúp để mở)" $(, $args:expr)* $(,)?) => {
