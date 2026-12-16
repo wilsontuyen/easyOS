@@ -440,15 +440,36 @@ impl WifiManagerView {
             (_, WifiState::Failed(err)) => {
                 let _ = write!(line, "{}", crate::i18n::tr(err));
             }
-            (_, WifiState::Idle | WifiState::Uninitialized | WifiState::Scanning) => {
-                let (ch, beacon, probe, rx) = network::wifi_sweep_debug();
-                let (sc, sic, rxmpdu, scmd_sent, scmd_ok, hcmd_timeout) = network::wifi_umac_debug();
-                let _ = write!(
-                    line,
-                    "Quét: {}k {}b {}p {}rx | UMAC: {} {} {} {} {} T{} | {} mạng",
-                    ch, beacon, probe, rx, sc, sic, rxmpdu, scmd_sent, scmd_ok, hcmd_timeout, snap.scanned_count
-                );
-                state_color = muted;
+            (_, WifiState::Idle | WifiState::Uninitialized) => {
+                if snap.present {
+                    let (ch, beacon, probe, rx) = network::wifi_sweep_debug();
+                    let (sc, sic, rxmpdu, scmd_sent, scmd_ok, hcmd_timeout) =
+                        network::wifi_umac_debug();
+                    if ch > 0 || scmd_sent > 0 {
+                        let _ = write!(
+                            line,
+                            "Quét: {}k {}b {}p {}rx | UMAC: {} {} {} {} {} T{} | {} mạng",
+                            ch,
+                            beacon,
+                            probe,
+                            rx,
+                            sc,
+                            sic,
+                            rxmpdu,
+                            scmd_sent,
+                            scmd_ok,
+                            hcmd_timeout,
+                            snap.scanned_count
+                        );
+                    } else {
+                        let _ = crate::tr_write!(
+                            line,
+                            "Sẵn sàng ({} mạng Wi-Fi trong vùng phủ sóng)",
+                            snap.scanned_count
+                        );
+                    }
+                    state_color = muted;
+                }
             }
         }
         canvas.draw_text(x + 18, y + 64, line.text(), state_color, bg);

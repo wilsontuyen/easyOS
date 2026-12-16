@@ -10,6 +10,7 @@
 
 #![allow(dead_code)]
 
+pub mod ar9002_initvals;
 pub mod ar9485_initvals;
 #[cfg(not(test))]
 pub mod ath9k;
@@ -41,10 +42,24 @@ use self::{
 
 #[cfg(not(test))]
 use crate::net::device::{NetDevice, NetError};
+#[cfg(not(test))]
 use crate::{log_info, log_warn, serial_println};
 use core::sync::atomic::{AtomicUsize, Ordering};
 #[cfg(not(test))]
 pub type PciHandle = crate::pci::Device;
+
+#[cfg(test)]
+macro_rules! serial_println {
+    ($($arg:tt)*) => {};
+}
+#[cfg(test)]
+macro_rules! log_info {
+    ($($arg:tt)*) => {};
+}
+#[cfg(test)]
+macro_rules! log_warn {
+    ($($arg:tt)*) => {};
+}
 
 #[cfg(test)]
 pub use self::test_shim::{NetDevice, NetError, PciHandle};
@@ -647,7 +662,7 @@ impl<P: WifiPhy> WifiNetAdapter<P> {
                     }
                     if let Some(ch) = tuned_ch {
                         self.current_channel = ch;
-                        self.scan_next_tick = now_tick.wrapping_add(9); // ~90 ms mỗi kênh hỗ trợ
+                        self.scan_next_tick = now_tick.wrapping_add(12); // ~120 ms mỗi kênh (> chu kỳ Beacon 102.4 ms)
                         let mac = self.phy.mac_address();
                         let seq = self.next_seq();
                         SWEEP_CHANNEL_TRIED.fetch_add(1, Ordering::Relaxed);
@@ -1058,6 +1073,20 @@ pub const fn ar9485_channel_sel_2g(freq_mhz: u32) -> u32 {
     let chan_int = (freq_mhz * 4) / div;
     let chan_frac = (((freq_mhz * 4) % div) * 0x20000) / div;
     (chan_int << 17) | chan_frac
+}
+
+/// Tính hệ số tổng hợp tần số `CHANSEL_2G` (`(freq * 0x10000) / 15`) của họ Qualcomm AR9002 (`AR9280/AR9285/AR9287`).
+pub const fn ar9002_channel_sel_2g(freq_mhz: u32) -> u32 {
+    (freq_mhz * 0x10000) / 15
+}
+
+/// Giải mã thanh ghi `AR_SREV (0x4020)` thành `(mac_version, mac_rev)` khớp `ath9k_hw_read_revisions`.
+pub const fn decode_ath9k_srev_pair(srev: u32) -> (u32, u32) {
+    if (srev & 0xFF) == 0xFF {
+        ((srev & 0xFFFC_0000) >> 12, (srev >> 8) & 0x0F)
+    } else {
+        ((srev >> 4) & 0x0F, srev & 0x07)
+    }
 }
 
 /// Bộ điều hợp phần cứng Wi-Fi PCIe đa hãng (Intel `iwlwifi` + Qualcomm Atheros `ath9k`).

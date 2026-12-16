@@ -866,5 +866,12 @@
   "Wi-Fi: quet UMAC khong tra ket qua, chuyen sang quet kenh phan mem": "Wi-Fi: UMAC scan returned no results, switching to software channel sweep",
   "Wi-Fi: thong bao hoan tat quet UMAC duoc nhan": "Wi-Fi: UMAC scan complete notification received",
   "Wi-Fi: tim thay {} mang sau quet": "Wi-Fi: found {} networks after scan",
-  "Wi-Fi: tra loi host cmd qid=0 idx={} cmd=0x{:02x} flags=0x{:02x} len={}": "Wi-Fi: host cmd reply qid=0 idx={} cmd=0x{:02x} flags=0x{:02x} len={}"
+  "Wi-Fi: tra loi host cmd qid=0 idx={} cmd=0x{:02x} flags=0x{:02x} len={}": "Wi-Fi: host cmd reply qid=0 idx={} cmd=0x{:02x} flags=0x{:02x} len={}",
+  "Chip Atheros AR5416/AR9160 radio rời thế hệ đầu chưa nạp bảng RF Bank6.": "First-gen external-radio Atheros AR5416/AR9160 RF Bank6 tables are not bundled.",
+  "Chưa khởi tạo radio Qualcomm Atheros.": "Qualcomm Atheros radio is not initialized yet.",
+  "ath9k: khối nguồn AR_RTC_STATUS của AR928x không bật lên ON": "ath9k: AR928x AR_RTC_STATUS power block did not reach ON",
+  "ath9k: quá thời gian nhả reset AR_RTC_RC trên AR928x": "ath9k: timed out releasing AR_RTC_RC reset on AR928x",
+  "ath9k: trình điều khiển AR928x hiện cấu hình dải 2.4 GHz": "ath9k: AR928x driver currently operates in the 2.4 GHz band",
+  "ath9k: chưa xác định được biến thể AR9002": "ath9k: unknown AR9002 silicon variant",
+  "ath9k: thiếu vùng RAM 32-bit liên tục cho vòng DMA": "ath9k: insufficient contiguous 32-bit RAM for DMA ring"
 }

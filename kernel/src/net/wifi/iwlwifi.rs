@@ -558,15 +558,13 @@ impl IwlWifiCard {
 
     fn write_targ_wrptr(&self, qid: usize, wptr: u32) {
         let val = ((qid as u32) << 8) | (wptr & 0xFF);
-        // HBUS_TARG_WRPTR (0x460) là thanh ghi PRPH, KHÔNG phải MMIO offset.
-        // Phải ghi qua PRPH window (HBUS_TARG_PRPH_WADDR/WDAT), không thì firmware
-        // không bao giờ thấy wptr bump, không lấy TFD, không xử lý host command,
-        // không set ngắt -> CSR_INT=0, moi lenh timeout.
+        // `HBUS_TARG_WRPTR (0x460)` là thanh ghi HBUS ánh xạ trực tiếp tại `BAR0 + 0x460`
+        // (`IWM_WRITE(sc, IWM_HBUS_TARG_WRPTR, ...)` trong `if_iwm.c`), cần giữ `MAC_ACCESS_REQ`.
         if self.grab_nic_access() {
-            self.write_prph_no_grab(HBUS_TARG_WRPTR as u32, val);
+            self.w32(HBUS_TARG_WRPTR, val);
             self.release_nic_access();
         } else {
-            self.write_prph_no_grab(HBUS_TARG_WRPTR as u32, val);
+            self.w32(HBUS_TARG_WRPTR, val);
         }
     }
 
@@ -1062,11 +1060,6 @@ impl IwlWifiCard {
         fence(Ordering::SeqCst);
         let closed = unsafe { read_volatile(stts_ptr).closed_rb_num } & 0x0FFF;
 
-        serial_println!(
-            "[IWLWIFI] pop_next_rx_packet: rx_read_idx={} closed={}",
-            self.rx_read_idx, closed
-        );
-
         while self.rx_read_idx != closed {
             if self.rx_buf_offset + 8 >= 4096 {
                 self.retire_current_rx_rbd();
@@ -1494,7 +1487,7 @@ impl IwlWifiCard {
 
         // Kích hoạt Command Queue (`cmd_qid = 0` trên DQA AC 8265, hoặc `9` trên legacy) với `TX_FIFO_CMD = 7`
         let qid = self.cmd_qid as u32;
-        self.write_prph_no_grab(HBUS_TARG_WRPTR as u32, qid << 8);
+        self.w32(HBUS_TARG_WRPTR, qid << 8);
         self.write_prph_no_grab(SCD_QUEUE_STATUS_BITS_BASE + qid * 4, 1 << 19);
         let aggr = self.read_prph_no_grab(SCD_AGGR_SEL);
         self.write_prph_no_grab(SCD_AGGR_SEL, aggr & !(1 << qid));
@@ -1806,23 +1799,8 @@ impl IwlWifiCard {
         if self.has_capa(IWL_CAPA_LAR_SUPPORT) {
             self.send_update_mcc_cmd(*b"ZZ");
         }
-
-        // Lỗi 5: nếu NVM/MCC trả về ít kênh (chỉ 2.4 GHz), fallback về danh sách dual-band
-        // đã có sẵn UMAC_DUAL_BAND_CHANNELS để không mất toàn bộ AP 5 GHz.
-        if self.valid_channel_count <= 11 {
-            let mut tmp = [0u8; 51];
-            tmp[..UMAC_DUAL_BAND_CHANNELS.len()]
-                .copy_from_slice(&UMAC_DUAL_BAND_CHANNELS);
-            self.valid_channels = tmp;
-            self.valid_channel_count = UMAC_DUAL_BAND_CHANNELS.len();
-            serial_println!(
-                "[IWLWIFI] NVM/MCC khong tra kenh 5 GHz; fallback ve danh sach dual-band {} kenh",
-                self.valid_channel_count
-            );
-        }
         serial_println!(
-            "[IWLWIFI] Valid channels: {} (count={})",
-            self.valid_channel_count,
+            "[IWLWIFI] Valid regulatory scan channels: {}",
             self.valid_channel_count
         );
 
@@ -2187,18 +2165,9 @@ impl IwlWifiCard {
         let Some(sent_idx) = self.enqueue_host_cmd(cmd_id, group_id, payload) else {
             return false;
         };
-        log_info!(
-            "Wi-Fi: gui host cmd grp=0x{:02x} cmd=0x{:02x} idx={} qid={} len={}",
-            group_id, cmd_id, sent_idx, self.cmd_qid, payload.len()
-        );
 
         let mut waited = 0u32;
         let mut rx_popped: u32 = 0;
-        log_info!(
-            "Wi-Fi: chờ reply host cmd grp=0x{:02x} cmd=0x{:02x} idx={} CSR_INT=0x{:08x} FH_INT=0x{:08x}",
-            group_id, cmd_id, sent_idx,
-            self.r32(CSR_INT), self.r32(CSR_FH_INT_STATUS)
-        );
         while waited < wait_ms {
             self.ack_csr_ints();
 
@@ -2216,28 +2185,6 @@ impl IwlWifiCard {
                 let r_flags = pkt[5];
                 let r_idx = pkt[6];
                 let r_qid = pkt[7];
-
-                if r_qid == (self.cmd_qid as u8) {
-                    log_info!(
-                        "Wi-Fi: tra loi host cmd qid=0 idx={} cmd=0x{:02x} flags=0x{:02x} len={}",
-                        r_idx, r_cmd, r_flags, total_bytes
-                    );
-                    if (r_flags & 0x40) != 0 {
-                        serial_println!(
-                            "[IWLWIFI] Host cmd failed: grp=0x{:02x} cmd=0x{:02x} flags=0x{:02x}",
-                            group_id,
-                            cmd_id,
-                            r_flags
-                        );
-                        return false;
-                    }
-                    return true;
-                } else {
-                    log_info!(
-                        "Wi-Fi: pop rx notif cmd=0x{:02x} grp=0x{:02x} idx={} qid={} len={} (khong phai reply lenh dang cho)",
-                        r_cmd, r_flags, r_idx, r_qid, total_bytes
-                    );
-                }
 
                 if r_cmd == MVM_CMD_NVM_ACCESS && (r_flags & 0x40) == 0 && total_bytes >= 16 {
                     // struct iwm_nvm_access_resp: [offset:2, length:2, type:2, status:2, data...]

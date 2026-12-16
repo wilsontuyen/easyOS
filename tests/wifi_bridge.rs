@@ -905,3 +905,68 @@ fn full_wpa2_4way_handshake_and_ccmp_data_plane_end_to_end() {
     let rx_n = a.receive(&mut rx_buf).unwrap();
     assert_eq!(&rx_buf[..rx_n], &eth_frame([0xFF; 6], GW, 0x0806, &[0x77; 28])[..]);
 }
+
+#[test]
+fn atheros_ar9485_tx_ptr_checksum_and_2g_synth_math() {
+    use wifi::{ar9003_ptr_checksum_words, ar9485_channel_sel_2g, ar9485_initvals};
+
+    // Kiểm tra kích thước bảng INI của AR9485 được sinh đúng đặc tả Atheros AR9003
+    assert_eq!(ar9485_initvals::AR9485_SOC_PREAMBLE.len(), 8);
+    assert_eq!(ar9485_initvals::AR9485_MAC_CORE.len(), 158);
+    assert_eq!(ar9485_initvals::AR9485_BB_CORE.len(), 133);
+    assert_eq!(ar9485_initvals::AR9485_RADIO_CORE.len(), 61);
+    assert_eq!(ar9485_initvals::AR9485_PCIE_SERDES.len(), 3);
+
+    // Kênh 1 (2412 MHz): (2412 * 4) = 9648 = 80 * 120 + 48
+    // chan_int = 80 (0x50), chan_frac = (48 * 0x20000) / 120 = 52428 (0xCCCC)
+    let sel_ch1 = ar9485_channel_sel_2g(2412);
+    assert_eq!(sel_ch1 >> 17, 80);
+    assert_eq!(sel_ch1 & 0x1FFFF, (48 * 0x20000) / 120);
+
+    // Kênh 6 (2437 MHz) và Kênh 11 (2462 MHz) tăng nghiêm ngặt theo tần số
+    let sel_ch6 = ar9485_channel_sel_2g(2437);
+    let sel_ch11 = ar9485_channel_sel_2g(2462);
+    assert!(sel_ch1 < sel_ch6 && sel_ch6 < sel_ch11);
+
+    // Checksum con trỏ DMA `ar9003_txc` gấp 32-bit thành 16-bit khớp `ar9003_calc_ptr_chksum`
+    let info = (0x168Cu32 << 16) | (1 << 15) | (1 << 14) | 0x17;
+    let data0 = 0x0123_4800u32;
+    let ctl3 = 60u32 << 16;
+    let words = [info, 0, data0, ctl3, 0, 0, 0, 0, 0, 0];
+    let raw_sum = info.wrapping_add(data0).wrapping_add(ctl3);
+    let expected = (((raw_sum & 0xFFFF) + (raw_sum >> 16)) & 0xFFFF) as u16;
+    assert_eq!(ar9003_ptr_checksum_words(&words), expected);
+}
+
+#[test]
+fn atheros_ar9002_ar928x_srev_decode_ini_tables_and_2g_synth() {
+    use wifi::{ar9002_channel_sel_2g, ar9002_initvals, decode_ath9k_srev_pair};
+
+    // Kiểm tra kích thước 19 bảng INI 2.4 GHz HT20 của AR9280 / AR9285 / AR9287
+    assert_eq!(ar9002_initvals::AR9280_PCIE_SERDES.len(), 10);
+    assert_eq!(ar9002_initvals::AR9285_MODES_2G20.len(), 302);
+    assert_eq!(ar9002_initvals::AR9285_COMMON.len(), 316);
+    assert_eq!(ar9002_initvals::AR9285_TX_GAIN_ORIG_2G20.len(), 37);
+    assert_eq!(ar9002_initvals::AR9285_TX_GAIN_XE20_NORM_2G20.len(), 37);
+    assert_eq!(ar9002_initvals::AR9287_MODES_2G20.len(), 43);
+    assert_eq!(ar9002_initvals::AR9287_COMMON.len(), 365);
+    assert_eq!(ar9002_initvals::AR9287_RX_GAIN_2G20.len(), 258);
+    assert_eq!(ar9002_initvals::AR9287_TX_GAIN_2G20.len(), 45);
+    assert_eq!(ar9002_initvals::AR9287_CCK_FIR_NORMAL.len(), 3);
+    assert_eq!(ar9002_initvals::AR9280_MODES_2G20.len(), 46);
+    assert_eq!(ar9002_initvals::AR9280_COMMON.len(), 340);
+
+    // Giải mã AR_SREV (ID2 = 0xFF): AR9280 2.0 (0x80.1), AR9285 1.2 (0xC0.2), AR9287 1.3 (0x180.3), AR9485 1.1 (0x240.1)
+    assert_eq!(decode_ath9k_srev_pair((0x080 << 12) | (1 << 8) | 0xFF), (0x080, 1));
+    assert_eq!(decode_ath9k_srev_pair((0x0C0 << 12) | (2 << 8) | 0xFF), (0x0C0, 2));
+    assert_eq!(decode_ath9k_srev_pair((0x180 << 12) | (3 << 8) | 0xFF), (0x180, 3));
+    assert_eq!(decode_ath9k_srev_pair((0x240 << 12) | (1 << 8) | 0xFF), (0x240, 1));
+
+    // CHANSEL_2G(2412) = (2412 * 65536) / 15 = 0x00A0_CCCD -> int = 80, frac = 0x0CCCD (~0.4 * 2^17)
+    let ch1 = ar9002_channel_sel_2g(2412);
+    let ch6 = ar9002_channel_sel_2g(2437);
+    let ch13 = ar9002_channel_sel_2g(2472);
+    assert_eq!(ch1, (2412 * 0x10000) / 15);
+    assert_eq!(ch1 >> 17, 80);
+    assert!(ch1 < ch6 && ch6 < ch13);
+}

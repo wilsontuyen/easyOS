@@ -1,12 +1,15 @@
-//! Driver phần cứng gốc (`#![no_std]`, không cần tệp firmware ngoài) cho dòng
-//! **Qualcomm Atheros `ath9k` (`vendor = 0x168C`, kiến trúc `AR9003` EDMA)**,
-//! tối ưu trực tiếp cho chip **Qualcomm Atheros AR9485 (`PCI 168c:0032` / `168c:0037`, `SREV 0x240`)**
-//! băng tần 2.4 GHz 802.11b/g/n (1T1R).
+//! Driver phần cứng gốc (`#![no_std]`, không cần tệp firmware ngoài) cho toàn bộ họ
+//! **Qualcomm Atheros `ath9k` (`vendor = 0x168C`)**, hỗ trợ song song cả hai kiến trúc silicon:
+//! 1. **Kiến trúc `AR9002` Legacy Linked-List DMA** (`struct ar5416_desc`, `AR_RXDP` / `AR_CR_RXE = 0x04`):
+//!    - **AR9285** (`PCI 168c:002b` / `002c`, `SREV 0xC0`, 1T1R 2.4 GHz, `eeprom_4k`, hiệu chuẩn CLC + PA)
+//!    - **AR9287** (`PCI 168c:002d` / `002e`, `SREV 0x180`, 2T2R 2.4 GHz, `eeprom_9287`, Async FIFO v1.3+)
+//!    - **AR9280** (`PCI 168c:0029` / `002a`, `SREV 0x80`, 2T2R 2.4/5 GHz chạy ở dải 2.4 GHz, `eeprom_def`)
+//! 2. **Kiến trúc `AR9003` EDMA FIFO** (`ar9003_rxs` 48B, `ar9003_txc` 128B, `ar9003_txs` 36B):
+//!    - **AR9485** (`PCI 168c:0032` / `0037`, `SREV 0x240`, 1T1R 2.4 GHz, giải nén `ar9300_eeprom`/OTP)
 //!
-//! Toàn bộ quy trình đánh thức RTC, khởi tạo BB/RTC DPLL, giải nén hiệu chuẩn EEPROM/OTP
-//! (`ar9300_eeprom`), nạp bảng thanh ghi INI (`ar9485_initvals`), điều chỉnh bộ tổng hợp tần số
-//! `SYNTH4/SYNTH7` và vòng DMA `EDMA` (`ar9003_rxs` 48 byte, `ar9003_txc` 128 byte, `ar9003_txs` 36 byte)
-//! được đối chiếu 1:1 với đặc tả phần cứng Qualcomm Atheros `ath9k` (Dual BSD/ISC).
+//! Toàn bộ địa chỉ thanh ghi MAC/PHY, giải mã `AR_SREV`, khởi tạo PLL (44 MHz / 117 MHz), đọc EEPROM/OTP,
+//! nội suy bảng công suất `PDADC`/`OLPC`, nạp bảng INI và quản lý vòng DMA được đối chiếu 1:1 với
+//! đặc tả phần cứng Qualcomm Atheros `ath9k` (Dual BSD/ISC).
 
 #![allow(dead_code)]
 
@@ -15,6 +18,15 @@ use crate::{
     net::{
         device::{delay_ms, wake_pci_d0, NetError, PciNetInfo},
         wifi::{
+            ar9002_initvals::{
+                AR9280_COMMON, AR9280_MODES_2G20, AR9280_PCIE_SERDES, AR9280_RX_GAIN_13DB_2G20,
+                AR9280_RX_GAIN_23DB_2G20, AR9280_RX_GAIN_ORIG_2G20, AR9280_TX_GAIN_HIGH_PWR_2G20,
+                AR9280_TX_GAIN_ORIG_2G20, AR9285_COMMON, AR9285_MODES_2G20,
+                AR9285_TX_GAIN_HIGH_PWR_2G20, AR9285_TX_GAIN_ORIG_2G20,
+                AR9285_TX_GAIN_XE20_HIGH_2G20, AR9285_TX_GAIN_XE20_NORM_2G20,
+                AR9287_CCK_FIR_NORMAL, AR9287_COMMON, AR9287_MODES_2G20, AR9287_RX_GAIN_2G20,
+                AR9287_TX_GAIN_2G20,
+            },
             ar9485_initvals::{
                 AR9485_BB_CORE, AR9485_BB_POSTAMBLE_2G20, AR9485_BB_PREAMBLE, AR9485_MAC_CORE,
                 AR9485_MAC_POSTAMBLE_2G20, AR9485_PCIE_SERDES, AR9485_RADIO_CORE,
@@ -47,8 +59,10 @@ const BAR0_ATH9K_BYTES: u64 = 0x0002_0000; // 128 KiB BAR0 cho toàn bộ dải 
 
 // Bố cục vùng đệm DMA 32-bit liên tục (36 trang = 144 KiB = 0x24000, không dùng stack GUI)
 const ATH_DMA_PAGES: usize = 36;
-const HP_RX_COUNT: usize = 8; // <= độ sâu FIFO phần cứng HP (16)
-const LP_RX_COUNT: usize = 48; // <= độ sâu FIFO phần cứng LP (128)
+const HP_RX_COUNT: usize = 8; // <= độ sâu FIFO phần cứng HP (16) của AR9003
+const LP_RX_COUNT: usize = 48; // <= độ sâu FIFO phần cứng LP (128) của AR9003
+const LEGACY_RX_COUNT: usize = 48; // Số descriptor danh sách liên kết RX của AR9002
+const LEGACY_TX_COUNT: usize = 16; // Số descriptor TX của AR9002
 const RX_BUF_STRIDE: usize = 2048;
 const RX_STATUS_BYTES: usize = 48; // sizeof(struct ar9003_rxs) = 12 * 4
 const RX_DATABUF_BYTES: u32 = (RX_BUF_STRIDE - RX_STATUS_BYTES) as u32; // 2000
@@ -57,22 +71,36 @@ const TXC_RING_COUNT: usize = 16; // 16 * 128 B = 2048 B
 const TXS_RING_COUNT: usize = 32; // 32 * 36 B = 1152 B
 const TX_BUF_COUNT: usize = 8; // 8 * 2048 B = 16384 B
 
+// Offset dùng cho AR9003 EDMA:
 const OFF_HP_RX_BUFS: usize = 0x00000; // 8 * 2048 = 16 KiB (0x00000..0x04000)
 const OFF_LP_RX_BUFS: usize = 0x04000; // 48 * 2048 = 96 KiB (0x04000..0x1C000)
+// Offset dùng cho AR9002 Legacy DMA:
+const OFF_LEG_RX_BUFS: usize = 0x00000; // 48 * 2048 = 96 KiB (0x00000..0x18000)
+const OFF_LEG_RX_DESCS: usize = 0x18000; // 48 * 128 B = 6 KiB (0x18000..0x19800)
+const OFF_LEG_TX_DESCS: usize = 0x1C000; // 16 * 128 B = 2 KiB (0x1C000..0x1C800)
+
+// Offset dùng chung / AR9003 TX + vùng nháp EEPROM (tuyệt đối không đặt mảng lớn lên stack):
 const OFF_TXC_RING: usize = 0x1C000; // 16 * 128 = 2 KiB (0x1C000..0x1C800)
 const OFF_TXS_RING: usize = 0x1D000; // 32 * 36 = 1152 B (0x1D000..0x1D480)
 const OFF_TX_BUFS: usize = 0x1E000; // 8 * 2048 = 16 KiB (0x1E000..0x22000)
-const OFF_EEP_UNPACK: usize = 0x22000; // 1088 B vùng giải nén ar9300_eeprom
-const OFF_EEP_RAW: usize = 0x23000; // 2048 B vùng đọc khối nén EEPROM/OTP
+const OFF_EEP_UNPACK: usize = 0x22000; // 4096 B vùng giải nén EEPROM / bảng nháp VPD PDADC
+const OFF_EEP_RAW: usize = 0x23000; // 4096 B vùng đọc thô EEPROM/OTP
 const AR9300_EEPROM_STRUCT_BYTES: usize = 1088;
 
 const ATHEROS_VENDOR_ID: u32 = 0x168C;
+
+// Mã phiên bản silicon `macVersion` sau khi giải mã `AR_SREV` (`reg.h:782-805`)
+const AR_SREV_VERSION_9280: u32 = 0x080;
+const AR_SREV_VERSION_9285: u32 = 0x0C0;
+const AR_SREV_VERSION_9287: u32 = 0x180;
+const AR_SREV_VERSION_9300: u32 = 0x1C0;
 const AR_SREV_VERSION_9485: u32 = 0x240;
 
 // ============================================================================
-// Thanh ghi MAC / DMA / QCU / DCU / RTC / PHY của dòng AR9003 (AR9485)
+// Thanh ghi MAC / DMA / QCU / DCU / RTC dùng chung giữa AR9002 và AR9003
 // ============================================================================
 const AR_CR: usize = 0x0008;
+const AR_RXDP: usize = 0x000C; // Con trỏ danh sách descriptor RX của AR9002
 const AR_CFG: usize = 0x0014;
 const AR_RXBP_THRESH: usize = 0x0018;
 const AR_IER: usize = 0x0024;
@@ -83,6 +111,8 @@ const AR_RXNPTO: usize = 0x0048;
 const AR_TXNPTO: usize = 0x004C;
 const AR_RPGTO: usize = 0x0050;
 const AR_DATABUF_SIZE: usize = 0x0060;
+const AR_GTXTO: usize = 0x0064;
+const AR_CST: usize = 0x006C;
 const AR_HP_RXDP: usize = 0x0074;
 const AR_LP_RXDP: usize = 0x0078;
 
@@ -106,16 +136,25 @@ const AR5416_EEPROM_OFFSET: usize = 0x2000;
 
 const AR_RC: usize = 0x4000;
 const AR_WA: usize = 0x4004;
+const AR_PCIE_PM_CTRL: usize = 0x4014;
 const AR_SREV: usize = 0x4020;
-const AR_INTR_SYNC_CAUSE_CLR: usize = 0x402C;
+const AR_AHB_MODE: usize = 0x4024;
+const AR_INTR_SYNC_CAUSE_CLR: usize = 0x4028;
+const AR_INTR_SYNC_ENABLE: usize = 0x402C;
 const AR_INTR_ASYNC_MASK: usize = 0x4030;
 const AR_INTR_SYNC_MASK: usize = 0x4034;
-const AR_GPIO_IN_OUT: usize = 0x4048;
-const AR_GPIO_OE_OUT: usize = 0x4050;
-const AR_GPIO_OUTPUT_MUX1: usize = 0x4068;
-const AR_GPIO_OUTPUT_MUX2: usize = 0x406C;
-const AR_GPIO_OUTPUT_MUX3: usize = 0x4070;
-const AR_EEPROM_STATUS_DATA: usize = 0x4084;
+const AR_INTR_ASYNC_ENABLE: usize = 0x403C;
+
+// Khác biệt địa chỉ GPIO / EEPROM Status giữa AR9002 và AR9003 (`reg.h:1177-1260`)
+const AR9002_GPIO_INPUT_EN_VAL: usize = 0x4054;
+const AR9002_EEPROM_STATUS_DATA: usize = 0x407C;
+const AR9002_OBS: usize = 0x4080;
+
+const AR9003_GPIO_OE_OUT: usize = 0x4050;
+const AR9003_GPIO_OUTPUT_MUX1: usize = 0x4068;
+const AR9003_GPIO_OUTPUT_MUX2: usize = 0x406C;
+const AR9003_GPIO_OUTPUT_MUX3: usize = 0x4070;
+const AR9003_EEPROM_STATUS_DATA: usize = 0x4084;
 
 const AR_RTC_RC: usize = 0x7000;
 const AR_RTC_PLL_CONTROL: usize = 0x7014;
@@ -123,6 +162,29 @@ const AR_RTC_RESET: usize = 0x7040;
 const AR_RTC_STATUS: usize = 0x7044;
 const AR_RTC_SLEEP_CLK: usize = 0x7048;
 const AR_RTC_FORCE_WAKE: usize = 0x704C;
+
+// Dải thanh ghi Analog Shift của AR9002 (`0x7800..0x78B8`, bắt buộc trễ 100 us sau mỗi lần ghi)
+const AR9287_AN_RF2G3_CH0: usize = 0x7808;
+const AR_AN_RF2G1_CH0: usize = 0x7810;
+const AR9285_AN_RF2G1: usize = 0x7820;
+const AR9285_AN_RF2G2: usize = 0x7824;
+const AR9285_AN_RF2G3: usize = 0x7828;
+const AR9285_AN_RF2G4: usize = 0x782C;
+const AR9285_AN_RF2G5: usize = 0x7830;
+const AR_AN_RF2G1_CH1: usize = 0x7834;
+const AR9285_AN_RF2G6: usize = 0x7834;
+const AR9285_AN_RF2G7: usize = 0x7838;
+const AR9285_AN_RF2G8: usize = 0x783C;
+const AR9285_AN_RF2G9: usize = 0x7840;
+const AR9285_AN_RXTXBB1: usize = 0x7854;
+const AR9287_AN_RF2G3_CH1: usize = 0x785C;
+const AR_AN_SYNTH9: usize = 0x7868;
+const AR9285_AN_TOP2: usize = 0x7868;
+const AR9285_AN_TOP3: usize = 0x786C;
+const AR_AN_TOP1: usize = 0x7890;
+const AR_AN_TOP2: usize = 0x7894;
+const AR9287_AN_TXPC0: usize = 0x7898;
+const AR9287_AN_TOP2: usize = 0x78B4;
 
 const AR_STA_ID0: usize = 0x8000;
 const AR_STA_ID1: usize = 0x8004;
@@ -143,26 +205,92 @@ const AR_BSSMSKL: usize = 0x80E0;
 const AR_BSSMSKU: usize = 0x80E4;
 const AR_PHY_ERR: usize = 0x810C;
 const AR_RXFIFO_CFG: usize = 0x8114;
+const AR_MAC_PCU_LOGIC_ANALYZER: usize = 0x8264;
+const AR_2040_MODE: usize = 0x8318;
 const AR_SELFGEN_MASK: usize = 0x832C;
 const AR_PCU_TXBUF_CTRL: usize = 0x8340;
 const AR_PCU_MISC_MODE2: usize = 0x8344;
+const AR_MAC_PCU_ASYNC_FIFO_REG3: usize = 0x8358;
 
-const AR_PHY_TIMING3: usize = 0x9808;
+// ============================================================================
+// Thanh ghi PHY riêng của dòng AR9002 (`ar9002_phy.h`)
+// ============================================================================
+const AR9002_PHY_BASE: usize = 0x9800;
+const AR9002_PHY_TURBO: usize = 0x9804;
+const AR9002_PHY_TEST2: usize = 0x9808;
+const AR9002_PHY_TIMING3: usize = 0x9814;
+const AR9002_PHY_ACTIVE: usize = 0x981C;
+const AR9002_PHY_RF_CTL2: usize = 0x9824;
+const AR9002_PHY_RF_CTL3: usize = 0x9828;
+const AR9002_PHY_ADC_CTL: usize = 0x982C;
+const AR9002_PHY_ADC_SERIAL_CTL: usize = 0x9830;
+const AR9002_PHY_RF_CTL4: usize = 0x9834;
+const AR9002_PHY_SETTLING: usize = 0x9844;
+const AR9002_PHY_RXGAIN: usize = 0x9848;
+const AR9002_PHY_DESIRED_SZ: usize = 0x9850;
+const AR9002_PHY_AGC_CONTROL: usize = 0x9860;
+const AR9002_PHY_CCA: usize = 0x9864;
+const AR9002_PHY_SYNTH_CONTROL: usize = 0x9874;
 const AR_PHY_RX_DELAY: usize = 0x9914;
+const AR9002_PHY_TIMING_CTRL4: usize = 0x9920;
+const AR9002_PHY_POWER_TX_RATE1: usize = 0x9934;
+const AR9002_PHY_POWER_TX_RATE2: usize = 0x9938;
+const AR9002_PHY_POWER_TX_RATE_MAX: usize = 0x993C;
+const AR9002_PHY_FRAME_CTL: usize = 0x9944;
+const AR9002_PHY_SWITCH_CHAIN_0: usize = 0x9960;
+const AR9002_PHY_SWITCH_COM: usize = 0x9964;
+const AR9002_PHY_RFBUS_REQ: usize = 0x997C;
+const AR9002_PHY_RX_CHAINMASK: usize = 0x99A4;
+const AR9002_PHY_MULTICHAIN_GAIN_CTL: usize = 0x99AC;
+const AR9002_PHY_EXT_CCA0: usize = 0x99B8;
+const AR9002_PHY_HALFGI: usize = 0x99D0;
+const AR9002_PHY_RFBUS_GRANT: usize = 0x9C20;
+const AR9002_PHY_MODE: usize = 0xA200;
+const AR9002_PHY_CCK_TX_CTRL: usize = 0xA204;
+const AR9002_PHY_CCK_DETECT: usize = 0xA208;
+const AR9002_PHY_GAIN_2GHZ: usize = 0xA20C;
+const AR9002_PHY_FORCE_CLKEN_CCK: usize = 0xA22C;
+const AR9002_PHY_POWER_TX_RATE3: usize = 0xA234;
+const AR9002_PHY_POWER_TX_RATE4: usize = 0xA238;
+const AR9002_PHY_TPCRG1: usize = 0xA258;
+const AR9002_PHY_TX_PWRCTRL6_0: usize = 0xA270;
+const AR9002_PHY_TX_PWRCTRL6_1: usize = 0xB270;
+const AR9002_PHY_TPCRG5: usize = 0xA26C;
+const AR9002_PHY_TX_PWRCTRL7: usize = 0xA274;
+const AR9002_PHY_TX_PWRCTRL8: usize = 0xA278;
+const AR9002_PHY_TX_PWRCTRL9: usize = 0xA27C;
+const AR9002_PHY_PDADC_TBL_BASE: usize = 0xA280; // AR_PHY_BASE + (672 << 2)
+const AR9002_PHY_TX_GAIN_TBL1: usize = 0xA300;
+const AR9002_PHY_CL_CAL_CTL: usize = 0xA358;
+const AR9002_PHY_CLC_TBL1: usize = 0xA35C;
+const AR9002_PHY_POWER_TX_RATE5: usize = 0xA38C;
+const AR9002_PHY_POWER_TX_RATE6: usize = 0xA390;
+const AR9002_PHY_TX_PWRCTRL10: usize = 0xA394;
+const AR9002_PHY_CH0_TX_PWRCTRL11: usize = 0xA398;
+const AR9002_PHY_CH1_TX_PWRCTRL11: usize = 0xB398;
+const AR9002_PHY_CAL_CHAINMASK: usize = 0xA39C;
+const AR9002_PHY_POWER_TX_SUB: usize = 0xA3C8;
+const AR9002_PHY_XPA_CFG: usize = 0xA3D8;
+const AR9002_PHY_CH0_TX_PWRCTRL12: usize = 0xA3DC;
+const AR9002_PHY_CH0_TX_PWRCTRL13: usize = 0xA3E0;
 
-const AR_PHY_GEN_CTRL: usize = 0xA204;
-const AR_PHY_MODE: usize = 0xA208;
-const AR_PHY_ACTIVE: usize = 0xA20C;
-const AR_PHY_RFBUS_REQ: usize = 0xA23C;
-const AR_PHY_RFBUS_GRANT: usize = 0xA240;
-const AR_PHY_SWITCH_CHAIN_0: usize = 0xA284;
-const AR_PHY_SWITCH_COM: usize = 0xA288;
-const AR_PHY_SWITCH_COM_2: usize = 0xA28C;
-const AR_PHY_RX_CHAINMASK: usize = 0xA2A0;
-const AR_PHY_CAL_CHAINMASK: usize = 0xA2C0;
-const AR_PHY_AGC_CONTROL: usize = 0xA2C4;
-const AR_PHY_SYNTH_CONTROL: usize = 0xA340;
-const AR_PHY_POWER_TX_RATE_BASE: usize = 0xA3C0; // 0xA3C0..=0xA3E4 (9 thanh ghi công suất phát)
+// ============================================================================
+// Thanh ghi PHY / OTP / DPLL riêng của dòng AR9003 (`ar9003_phy.h`)
+// ============================================================================
+const AR9003_PHY_TIMING3: usize = 0x9808;
+const AR9003_PHY_GEN_CTRL: usize = 0xA204;
+const AR9003_PHY_MODE: usize = 0xA208;
+const AR9003_PHY_ACTIVE: usize = 0xA20C;
+const AR9003_PHY_RFBUS_REQ: usize = 0xA23C;
+const AR9003_PHY_RFBUS_GRANT: usize = 0xA240;
+const AR9003_PHY_SWITCH_CHAIN_0: usize = 0xA284;
+const AR9003_PHY_SWITCH_COM: usize = 0xA288;
+const AR9003_PHY_SWITCH_COM_2: usize = 0xA28C;
+const AR9003_PHY_RX_CHAINMASK: usize = 0xA2A0;
+const AR9003_PHY_CAL_CHAINMASK: usize = 0xA2C0;
+const AR9003_PHY_AGC_CONTROL: usize = 0xA2C4;
+const AR9003_PHY_SYNTH_CONTROL: usize = 0xA340;
+const AR9003_PHY_POWER_TX_RATE_BASE: usize = 0xA3C0; // 0xA3C0..=0xA3E4 (9 thanh ghi)
 
 const AR9300_OTP_BASE: usize = 0x14000;
 const AR9300_OTP_STATUS: usize = 0x15F18;
@@ -178,9 +306,16 @@ const AR_PHY_PMU1: usize = 0x16C40;
 const AR_PHY_PMU2: usize = 0x16C44;
 
 // Các cờ thanh ghi quan trọng
+const AR_CR_RXE_AR9002: u32 = 0x0000_0004;
+const AR_CR_RXD: u32 = 0x0000_0020;
+
+const AR_DIAG_ENCRYPT_DIS: u32 = 0x0000_0008;
+const AR_DIAG_DECRYPT_DIS: u32 = 0x0000_0010;
 const AR_DIAG_RX_DIS: u32 = 0x0000_0020;
 const AR_DIAG_RX_ABORT: u32 = 0x0200_0000;
 
+const AR_STA_ID1_KSRCHDIS: u32 = 0x0008_0000;
+const AR_STA_ID1_RTS_USE_DEF: u32 = 0x0080_0000;
 const AR_STA_ID1_BASE_RATE_11B: u32 = 0x0200_0000;
 const AR_STA_ID1_PRESERVE_SEQNUM: u32 = 0x2000_0000;
 
@@ -199,9 +334,34 @@ const AR_TX_DONE: u32 = 0x0000_0001;
 const ATH_RATE_1M_CCK: u32 = 0x1B;
 const ATH_RATE_6M_OFDM: u32 = 0x0B;
 
+const AR5416_EEPROM_MAGIC: u16 = 0xA55A;
 const AR9300_BASE_ADDR_4K: i32 = 0x0FFF;
 const AR9300_BASE_ADDR: i32 = 0x03FF;
 const AR9300_BASE_ADDR_512: i32 = 0x01FF;
+
+/// Descriptor DMA Legacy dùng chung cho cả RX và TX của dòng `AR9002` (`struct ar5416_desc`, `mac.h:276`).
+/// Căn lề tròn 128 byte (32 * 4) để mỗi descriptor nằm trọn trong một burst PCIe 128B.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Ar5416Desc {
+    pub ds_link: u32,
+    pub ds_data: u32,
+    pub ds_ctl0: u32,
+    pub ds_ctl1: u32,
+    pub hw: [u32; 20],
+    pub pad: [u32; 8],
+}
+
+impl Ar5416Desc {
+    pub const ZERO: Self = Self {
+        ds_link: 0,
+        ds_data: 0,
+        ds_ctl0: 0,
+        ds_ctl1: 0,
+        hw: [0; 20],
+        pad: [0; 8],
+    };
+}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -310,12 +470,34 @@ pub const fn ar9003_calc_ptr_checksum(txc: &Ar9003Txc) -> u16 {
     (((sum & 0xFFFF) + (sum >> 16)) & 0xFFFF) as u16
 }
 
-/// Tính hệ số bộ tổng hợp tần số `channelSel` 2.4 GHz (40 MHz refclk, `div = 120`) của AR9485 (`ar9003_hw_set_channel`).
+/// Tính hệ số bộ tổng hợp tần số `channelSel` 2.4 GHz của AR9485 (`ar9003_hw_set_channel`).
 pub const fn ar9485_synth_channel_sel_2g(freq_mhz: u32) -> u32 {
     let div = 120u32;
     let chan_int = (freq_mhz * 4) / div;
     let chan_frac = (((freq_mhz * 4) % div) * 0x20000) / div;
     (chan_int << 17) | chan_frac
+}
+
+/// Tính hệ số bộ tổng hợp tần số `CHANSEL_2G` của họ AR9002 (`phy.h:21`, `ar9002_hw_set_channel`).
+pub const fn ar9002_synth_channel_sel_2g(freq_mhz: u32) -> u32 {
+    (freq_mhz * 0x10000) / 15
+}
+
+/// Giải mã thanh ghi `AR_SREV (0x4020)` thành `(mac_version, mac_rev)` khớp `ath9k_hw_read_revisions` (`hw.c:296-315`).
+pub const fn decode_ath9k_srev(srev: u32) -> (u32, u32) {
+    if (srev & 0xFF) == 0xFF {
+        ((srev & 0xFFFC_0000) >> 12, (srev >> 8) & 0x0F)
+    } else {
+        ((srev >> 4) & 0x0F, srev & 0x07)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Ar9002Chip {
+    None,
+    Ar9280,
+    Ar9285,
+    Ar9287,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -338,7 +520,7 @@ impl AtherosSiliconFamily {
         }
     }
 
-    pub const fn label(self, device_id: u16) -> &'static str {
+    pub const fn label(self, device_id: u16, chip_9002: Ar9002Chip) -> &'static str {
         match self {
             Self::Ar9485 => match device_id {
                 0x0037 => "Qualcomm Atheros AR9485/AR1111 Wireless",
@@ -350,7 +532,17 @@ impl AtherosSiliconFamily {
                 0x0036 => "Qualcomm Atheros QCA9565/AR9565 Wireless",
                 _ => "Qualcomm Atheros AR9003 Wireless",
             },
-            Self::LegacyAr9002 => "Qualcomm Atheros AR928x Wireless",
+            Self::LegacyAr9002 => match chip_9002 {
+                Ar9002Chip::Ar9285 => "Qualcomm Atheros AR9285 Wireless",
+                Ar9002Chip::Ar9287 => "Qualcomm Atheros AR9287 Wireless",
+                Ar9002Chip::Ar9280 => "Qualcomm Atheros AR9280 Wireless",
+                Ar9002Chip::None => match device_id {
+                    0x0029 | 0x002A => "Qualcomm Atheros AR9280 Wireless",
+                    0x002B | 0x002C => "Qualcomm Atheros AR9285 Wireless",
+                    0x002D | 0x002E => "Qualcomm Atheros AR9287 Wireless",
+                    _ => "Qualcomm Atheros AR928x Wireless",
+                },
+            },
             Self::QcaAth10k => "Qualcomm Atheros QCA Wireless",
         }
     }
@@ -376,11 +568,10 @@ struct Ar9485BoardCalib {
 }
 
 impl Ar9485BoardCalib {
-    // Giá trị mặc định chuẩn từ mẫu `ar9300_h116` (templateVersion = 4, 1x1/2x2 PCIe 2.4G)
     const DEFAULT_H116: Self = Self {
-        feature_enable: 0x1D, // bật internal regulator + fastClock + doubling + temp comp
+        feature_enable: 0x1D,
         tuning_caps: 0,
-        txrx_gain: 0x10, // tx_gain_idx = 1 / low_ob_db, rx_gain_idx = 0 (xLNA) -> nếu ko có OTP dùng wo_xlna (1)
+        txrx_gain: 0x10,
         rf_silent: 0,
         ant_ctrl_common: 0x0000_0110,
         ant_ctrl_common2: 0x0004_4444,
@@ -388,22 +579,149 @@ impl Ar9485BoardCalib {
     };
 }
 
+/// Dữ liệu hiệu chuẩn bo mạch 2.4 GHz trích từ EEPROM `4K` (AR9285), `AR9287` hoặc `DEF` (AR9280).
+#[derive(Clone, Copy)]
+struct Ar9002BoardCalib {
+    valid: bool,
+    eep_rev: u16,
+    modal_ver: u8,
+    rx_mask: u8,
+    tx_mask: u8,
+    tx_gain_type: u8,
+    rx_gain_type: u8,
+    open_loop_pwr_ctrl: u8,
+    pwr_table_offset: i8,
+    dac_lp_mode: u8,
+    desired_scale_cck: u8,
+    ant_ctrl_common: u32,
+    ant_ctrl_chain: [u32; 2],
+    switch_settling: u8,
+    tx_rx_atten: [u8; 2],
+    rx_tx_margin: [u8; 2],
+    adc_desired_size: u8,
+    tx_end_to_xpa_off: u8,
+    tx_end_to_rx_on: u8,
+    tx_frame_to_xpa_on: u8,
+    thresh62: u8,
+    xpd_gain: u8,
+    iq_cal_i: [u8; 2],
+    iq_cal_q: [u8; 2],
+    pd_gain_overlap: u8,
+    xpa_bias_lvl: u8,
+    tx_frame_to_data_start: u8,
+    tx_frame_to_pa_on: u8,
+    bsw_atten: [u8; 2],
+    bsw_margin: [u8; 2],
+    xatten2_db: [u8; 2],
+    xatten2_margin: [u8; 2],
+    ob: [u8; 5],
+    db1: [u8; 5],
+    db2: [u8; 5],
+    ob_ch1: u8,
+    db_ch1: u8,
+    lna_ctl: u8,
+    misc_bits: u8,
+    antdiv_ctl1: u8,
+    antdiv_ctl2: u8,
+    bb_desired_scale: u8,
+    pwr_dec_2chain: u8,
+    pwr_dec_3chain: u8,
+    // Điểm hiệu chuẩn công suất 2.4 GHz cho bộ điều khiển vòng kín PDADC / vòng hở OLPC:
+    cal_pier_fbin: [u8; 4],
+    num_cal_piers: u8,
+    // Tối đa 2 chuỗi (chain 0/1) * 4 kênh pier * 2 mức xpdGain * 5 điểm (pwr, vpd) = 80 B mỗi mảng
+    cal_pwr_pdg: [[[[u8; 5]; 2]; 4]; 2],
+    cal_vpd_pdg: [[[[u8; 5]; 2]; 4]; 2],
+    olpc_ref_pwr: [[i8; 4]; 2],
+    target_pow2x_cck: u8,
+    target_pow2x_ofdm: u8,
+    target_pow2x_ht20: u8,
+}
+
+impl Ar9002BoardCalib {
+    const fn default_for(chip: Ar9002Chip) -> Self {
+        let two_chain = matches!(chip, Ar9002Chip::Ar9280 | Ar9002Chip::Ar9287);
+        let mask = if two_chain { 0x03 } else { 0x01 };
+        Self {
+            valid: false,
+            eep_rev: 0,
+            modal_ver: 0,
+            rx_mask: mask,
+            tx_mask: mask,
+            tx_gain_type: 0,
+            rx_gain_type: 2, // AR5416_EEP_RXGAIN_ORIG
+            open_loop_pwr_ctrl: 0,
+            pwr_table_offset: -5,
+            dac_lp_mode: 0,
+            desired_scale_cck: 0,
+            ant_ctrl_common: 0x0000_0110,
+            ant_ctrl_chain: [0x0000_0150, 0x0000_0150],
+            switch_settling: 0x2C,
+            tx_rx_atten: [23, 23],
+            rx_tx_margin: [0, 0],
+            adc_desired_size: 0xEC, // -20
+            tx_end_to_xpa_off: 0,
+            tx_end_to_rx_on: 0x02,
+            tx_frame_to_xpa_on: 0x0E,
+            thresh62: 28,
+            xpd_gain: 0,
+            iq_cal_i: [0, 0],
+            iq_cal_q: [0, 0],
+            pd_gain_overlap: 6,
+            xpa_bias_lvl: 0,
+            tx_frame_to_data_start: 0x0E,
+            tx_frame_to_pa_on: 0x0E,
+            bsw_atten: [0, 0],
+            bsw_margin: [0, 0],
+            xatten2_db: [0, 0],
+            xatten2_margin: [0, 0],
+            ob: [3; 5],
+            db1: [3; 5],
+            db2: [3; 5],
+            ob_ch1: 3,
+            db_ch1: 3,
+            lna_ctl: 0,
+            misc_bits: 0,
+            antdiv_ctl1: 0,
+            antdiv_ctl2: 0,
+            bb_desired_scale: 0,
+            pwr_dec_2chain: 0,
+            pwr_dec_3chain: 0,
+            cal_pier_fbin: [0xFF; 4],
+            num_cal_piers: 0,
+            cal_pwr_pdg: [[[[0; 5]; 2]; 4]; 2],
+            cal_vpd_pdg: [[[[0; 5]; 2]; 4]; 2],
+            olpc_ref_pwr: [[28; 4]; 2],
+            target_pow2x_cck: 30,  // 15 dBm
+            target_pow2x_ofdm: 30, // 15 dBm
+            target_pow2x_ht20: 28, // 14 dBm
+        }
+    }
+}
+
 pub struct Ath9kCard {
     pub pci_dev: pci::Device,
     pub vendor_id: u16,
     pub device_id: u16,
     pub srev: u32,
+    pub mac_version: u32,
+    pub mac_rev: u32,
     pub family: AtherosSiliconFamily,
+    pub chip_9002: Ar9002Chip,
     pub stage: AthBringupStage,
     pub rf_kill_blocked: bool,
     mmio: u64,
     mac: [u8; 6],
     calib: Ar9485BoardCalib,
+    calib_9002: Ar9002BoardCalib,
     eeprom_loaded: bool,
     dma_phys: u64,
     dma_virt: u64,
     hp_rx_idx: usize,
     lp_rx_idx: usize,
+    leg_rx_head: usize,
+    leg_rx_tail: usize,
+    leg_tx_idx: usize,
     txc_idx: usize,
     txs_tail: usize,
     tx_buf_idx: usize,
@@ -469,11 +787,17 @@ fn udelay_approx(us: u32) {
 impl Ath9kCard {
     #[inline]
     fn r32(&self, offset: usize) -> u32 {
+        if self.mmio == 0 {
+            return u32::MAX;
+        }
         unsafe { read_volatile((self.mmio + offset as u64) as *const u32) }
     }
 
     #[inline]
     fn w32(&self, offset: usize, val: u32) {
+        if self.mmio == 0 {
+            return;
+        }
         unsafe { write_volatile((self.mmio + offset as u64) as *mut u32, val) }
     }
 
@@ -495,6 +819,18 @@ impl Ath9kCard {
         self.w32(offset, (cur & !mask) | ((val << shift) & mask));
     }
 
+    #[inline]
+    fn analog_shift_rmw(&self, offset: usize, mask: u32, shift: u32, val: u32) {
+        self.rmw_field(offset, mask, shift, val);
+        udelay_approx(100);
+    }
+
+    #[inline]
+    fn analog_shift_write(&self, offset: usize, val: u32) {
+        self.w32(offset, val);
+        udelay_approx(100);
+    }
+
     fn wait_reg(&self, offset: usize, mask: u32, expected: u32, timeout_us: u32) -> bool {
         let loops = (timeout_us / 5).max(1);
         for _ in 0..loops {
@@ -508,7 +844,12 @@ impl Ath9kCard {
     }
 
     pub fn model_label(&self) -> &'static str {
-        self.family.label(self.device_id)
+        self.family.label(self.device_id, self.chip_9002)
+    }
+
+    #[inline]
+    fn is_ar9287_async_fifo(&self) -> bool {
+        self.chip_9002 == Ar9002Chip::Ar9287 && self.mac_rev >= 3
     }
 
     pub fn probe_fuzzy(
@@ -532,14 +873,17 @@ impl Ath9kCard {
             (info.device_id & 0xFF) as u8,
         ];
 
-        // QCA ath10k cần firmware riêng — không đụng MMIO khác kiến trúc.
+        // Dòng QCA 802.11ac (`ath10k`, ví dụ QCA9377/QCA6174) yêu cầu firmware rời: nhận diện sạch không chạm BAR0.
         if family == AtherosSiliconFamily::QcaAth10k {
             return Ok(Some(Self {
                 pci_dev: info.dev,
                 vendor_id: info.vendor_id,
                 device_id: info.device_id,
                 srev: 0,
+                mac_version: 0,
+                mac_rev: 0,
                 family,
+                chip_9002: Ar9002Chip::None,
                 stage: AthBringupStage::UnsupportedGeneration(
                     "Chip Qualcomm QCA 802.11ac (ath10k) cần tệp firmware riêng.",
                 ),
@@ -547,11 +891,15 @@ impl Ath9kCard {
                 mmio: 0,
                 mac: provisional_mac,
                 calib: Ar9485BoardCalib::DEFAULT_H116,
+                calib_9002: Ar9002BoardCalib::default_for(Ar9002Chip::None),
                 eeprom_loaded: false,
                 dma_phys: 0,
                 dma_virt: 0,
                 hp_rx_idx: 0,
                 lp_rx_idx: 0,
+                leg_rx_head: 0,
+                leg_rx_tail: 0,
+                leg_tx_idx: 0,
                 txc_idx: 0,
                 txs_tail: 0,
                 tx_buf_idx: 0,
@@ -564,136 +912,7 @@ impl Ath9kCard {
             }));
         }
 
-        // AR9002 (AR928x và họ cũ): đánh thức PCI, map MMIO BAR0, đọc SREV và MAC để confirm
-        // chip sống trên máy thật trước khi quyết định viết init radio Legacy DMA riêng.
-        wake_pci_d0(info.dev);
-        clear_pci_retry_timeout(info.dev);
-
-        let cmd = info.dev.read(0x04) as u16;
-        info.dev.command((cmd | 0x0406) & !0x0001);
-        pci::enable_upstream_bus_master(info.dev);
-        pci::disable_msi_msix(info.dev);
-
-        let mmio = match map_mmio(mapper, info.dev, mmio_phys, BAR0_ATH9K_BYTES) {
-            Ok(m) => m,
-            Err(e) => {
-                return Ok(Some(Self {
-                    pci_dev: info.dev,
-                    vendor_id: info.vendor_id,
-                    device_id: info.device_id,
-                    srev: 0,
-                    family,
-                    stage: AthBringupStage::HardwareInitFailed(e),
-                    rf_kill_blocked: false,
-                    mmio: 0,
-                    mac: provisional_mac,
-                    calib: Ar9485BoardCalib::DEFAULT_H116,
-                    eeprom_loaded: false,
-                    dma_phys: 0,
-                    dma_virt: 0,
-                    hp_rx_idx: 0,
-                    lp_rx_idx: 0,
-                    txc_idx: 0,
-                    txs_tail: 0,
-                    tx_buf_idx: 0,
-                    active_channel: 1,
-                    active_bssid: [0xFF; 6],
-                    associated: false,
-                    assoc_aid: 0,
-                    last_rssi_dbm: -65,
-                    last_rx_chan: 1,
-                }));
-            }
-        };
-
-        let srev = unsafe { read_volatile((mmio + AR_SREV as u64) as *const u32) };
-        if srev == u32::MAX {
-            return Ok(Some(Self {
-                pci_dev: info.dev,
-                vendor_id: info.vendor_id,
-                device_id: info.device_id,
-                srev: 0,
-                family,
-                stage: AthBringupStage::HardwareInitFailed("ath9k: BAR0 AR9002 không phản hồi (0xFFFFFFFF)"),
-                rf_kill_blocked: false,
-                mmio,
-                mac: provisional_mac,
-                calib: Ar9485BoardCalib::DEFAULT_H116,
-                eeprom_loaded: false,
-                dma_phys: 0,
-                dma_virt: 0,
-                hp_rx_idx: 0,
-                lp_rx_idx: 0,
-                txc_idx: 0,
-                txs_tail: 0,
-                tx_buf_idx: 0,
-                active_channel: 1,
-                active_bssid: [0xFF; 6],
-                associated: false,
-                assoc_aid: 0,
-                last_rssi_dbm: -65,
-                last_rx_chan: 1,
-            }));
-        }
-
-        // Thử đọc MAC từ AR_STA_ID0/AR_STA_ID1 (BIOS có thể đã khởi tạo sẵn).
-        let mut mac = provisional_mac;
-        let st = unsafe { read_volatile((mmio + AR_RTC_STATUS as u64) as *const u32) };
-        if st != u32::MAX && (st & 0x0F) == 0x02 {
-            let id0 = unsafe { read_volatile((mmio + AR_STA_ID0 as u64) as *const u32) };
-            let id1 = unsafe { read_volatile((mmio + AR_STA_ID1 as u64) as *const u32) };
-            if id0 != 0 && id0 != u32::MAX {
-                let b0 = id0.to_le_bytes();
-                let b1 = (id1 & 0xFFFF).to_le_bytes();
-                let cand = [b0[0], b0[1], b0[2], b0[3], b1[0], b1[1]];
-                if cand != [0; 6] && cand != [0xFF; 6] && (cand[0] & 1) == 0 {
-                    mac = cand;
-                }
-            }
-        }
-
-        serial_println!(
-            "[ATH9K] AR928x detected ({:04x}:{:04x} srev=0x{:08x}) MAC={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} — cần viết init radio AR9002 Legacy DMA",
-            info.vendor_id,
-            info.device_id,
-            srev,
-            mac[0],
-            mac[1],
-            mac[2],
-            mac[3],
-            mac[4],
-            mac[5],
-        );
-
-        return Ok(Some(Self {
-            pci_dev: info.dev,
-            vendor_id: info.vendor_id,
-            device_id: info.device_id,
-            srev,
-            family,
-            stage: AthBringupStage::UnsupportedGeneration(
-                "Chip Qualcomm Atheros AR928x (AR9002) detected; cần viết init radio Legacy DMA.",
-            ),
-            rf_kill_blocked: false,
-            mmio,
-            mac,
-            calib: Ar9485BoardCalib::DEFAULT_H116,
-            eeprom_loaded: false,
-            dma_phys: 0,
-            dma_virt: 0,
-            hp_rx_idx: 0,
-            lp_rx_idx: 0,
-            txc_idx: 0,
-            txs_tail: 0,
-            tx_buf_idx: 0,
-            active_channel: 1,
-            active_bssid: [0xFF; 6],
-            associated: false,
-            assoc_aid: 0,
-            last_rssi_dbm: -65,
-            last_rx_chan: 1,
-        }));
-
+        // Đánh thức PCIe D0, bật Bus Master + Memory Space, ánh xạ BAR0 và giải mã `AR_SREV`
         wake_pci_d0(info.dev);
         clear_pci_retry_timeout(info.dev);
 
@@ -708,30 +927,76 @@ impl Ath9kCard {
             return Err("ath9k: BAR0 không phản hồi (0xFFFFFFFF)");
         }
 
-        let ver2 = (srev >> 18) & 0x3FFF;
-        if ver2 == AR_SREV_VERSION_9485 {
-            family = AtherosSiliconFamily::Ar9485;
+        let (mac_version, mac_rev) = decode_ath9k_srev(srev);
+        let mut chip_9002 = Ar9002Chip::None;
+        match mac_version {
+            AR_SREV_VERSION_9485 => {
+                family = AtherosSiliconFamily::Ar9485;
+            }
+            AR_SREV_VERSION_9287 => {
+                family = AtherosSiliconFamily::LegacyAr9002;
+                chip_9002 = Ar9002Chip::Ar9287;
+            }
+            AR_SREV_VERSION_9285 => {
+                family = AtherosSiliconFamily::LegacyAr9002;
+                chip_9002 = Ar9002Chip::Ar9285;
+            }
+            AR_SREV_VERSION_9280 => {
+                family = AtherosSiliconFamily::LegacyAr9002;
+                chip_9002 = Ar9002Chip::Ar9280;
+            }
+            v if v >= AR_SREV_VERSION_9300 => {
+                if family != AtherosSiliconFamily::Ar9485 {
+                    family = AtherosSiliconFamily::Ar9003Other;
+                }
+            }
+            _ => {
+                if family == AtherosSiliconFamily::LegacyAr9002 {
+                    chip_9002 = match info.device_id {
+                        0x0029 | 0x002A if mac_version >= AR_SREV_VERSION_9280 => {
+                            Ar9002Chip::Ar9280
+                        }
+                        0x002B | 0x002C => Ar9002Chip::Ar9285,
+                        0x002D | 0x002E => Ar9002Chip::Ar9287,
+                        _ => Ar9002Chip::None,
+                    };
+                }
+            }
         }
 
-        if family != AtherosSiliconFamily::Ar9485 {
+        let supported_ar9002 =
+            family == AtherosSiliconFamily::LegacyAr9002 && chip_9002 != Ar9002Chip::None;
+        let supported_ar9485 = family == AtherosSiliconFamily::Ar9485;
+
+        if !supported_ar9485 && !supported_ar9002 {
+            let msg = if family == AtherosSiliconFamily::LegacyAr9002 {
+                "Chip Atheros AR5416/AR9160 radio rời thế hệ đầu chưa nạp bảng RF Bank6."
+            } else {
+                "Biến thể Qualcomm AR9003 chưa nạp bảng RF INI riêng."
+            };
             return Ok(Some(Self {
                 pci_dev: info.dev,
                 vendor_id: info.vendor_id,
                 device_id: info.device_id,
                 srev,
+                mac_version,
+                mac_rev,
                 family,
-                stage: AthBringupStage::UnsupportedGeneration(
-                    "Biến thể Qualcomm AR9003 chưa nạp bảng RF INI riêng.",
-                ),
+                chip_9002,
+                stage: AthBringupStage::UnsupportedGeneration(msg),
                 rf_kill_blocked: false,
                 mmio,
                 mac: provisional_mac,
                 calib: Ar9485BoardCalib::DEFAULT_H116,
+                calib_9002: Ar9002BoardCalib::default_for(chip_9002),
                 eeprom_loaded: false,
                 dma_phys: 0,
                 dma_virt: 0,
                 hp_rx_idx: 0,
                 lp_rx_idx: 0,
+                leg_rx_head: 0,
+                leg_rx_tail: 0,
+                leg_tx_idx: 0,
                 txc_idx: 0,
                 txs_tail: 0,
                 tx_buf_idx: 0,
@@ -749,7 +1014,7 @@ impl Ath9kCard {
             let mut alloc = FRAME_ALLOCATOR.lock();
             alloc
                 .alloc_contiguous_32bit(ATH_DMA_PAGES)
-                .ok_or("ath9k: thiếu vùng RAM 32-bit liên tục cho vòng EDMA")?
+                .ok_or("ath9k: thiếu vùng RAM 32-bit liên tục cho vòng DMA")?
                 .as_u64()
         };
         let dma_virt = phys_offset + dma_phys;
@@ -762,20 +1027,27 @@ impl Ath9kCard {
             vendor_id: info.vendor_id,
             device_id: info.device_id,
             srev,
+            mac_version,
+            mac_rev,
             family,
-            stage: AthBringupStage::HardwareInitFailed("Chưa khởi tạo radio AR9485."),
+            chip_9002,
+            stage: AthBringupStage::HardwareInitFailed("Chưa khởi tạo radio Qualcomm Atheros."),
             rf_kill_blocked: false,
             mmio,
             mac: provisional_mac,
             calib: Ar9485BoardCalib {
-                txrx_gain: 0x01, // mặc định an toàn wo_xlna nếu không đọc được OTP
+                txrx_gain: 0x01,
                 ..Ar9485BoardCalib::DEFAULT_H116
             },
+            calib_9002: Ar9002BoardCalib::default_for(chip_9002),
             eeprom_loaded: false,
             dma_phys,
             dma_virt,
             hp_rx_idx: 0,
             lp_rx_idx: 0,
+            leg_rx_head: 0,
+            leg_rx_tail: 0,
+            leg_tx_idx: 0,
             txc_idx: 0,
             txs_tail: 0,
             tx_buf_idx: 0,
@@ -787,16 +1059,23 @@ impl Ath9kCard {
             last_rx_chan: 1,
         };
 
-        match card.bringup_ar9485_radio() {
+        let bringup_res = if supported_ar9002 {
+            card.bringup_ar9002_radio()
+        } else {
+            card.bringup_ar9485_radio()
+        };
+
+        match bringup_res {
             Ok(()) => {
                 serial_println!(
-                    "[ATH9K] {} READY ({:04x}:{:04x} srev=0x{:08x}) eep={} gain=0x{:02x} MAC={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+                    "[ATH9K] {} READY ({:04x}:{:04x} srev=0x{:08x} ver=0x{:x}.{}) eep={} MAC={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
                     card.model_label(),
                     card.vendor_id,
                     card.device_id,
                     card.srev,
+                    card.mac_version,
+                    card.mac_rev,
                     card.eeprom_loaded,
-                    card.calib.txrx_gain,
                     card.mac[0],
                     card.mac[1],
                     card.mac[2],
@@ -807,18 +1086,1479 @@ impl Ath9kCard {
             }
             Err(err) => {
                 card.stage = AthBringupStage::HardwareInitFailed(err);
-                serial_println!("[ATH9K] AR9485 bringup failed: {}", err);
+                serial_println!(
+                    "[ATH9K] {} bringup failed: {}",
+                    card.model_label(),
+                    err
+                );
             }
         }
 
         Ok(Some(card))
     }
 
-    /// Đánh thức khối RTC, lưu MAC sẵn có (nếu BIOS đã nạp), reset MAC và giải nén hiệu chuẩn EEPROM/OTP.
+    // ========================================================================
+    // NHÁNH 1: HỌ AR9002 LEGACY LINKED-LIST DMA (AR9280 / AR9285 / AR9287)
+    // ========================================================================
+    fn bringup_ar9002_radio(&mut self) -> Result<(), &'static str> {
+        self.disable_hw_interrupts();
+        self.configure_ar9002_pcie_wa_and_serdes();
+
+        self.w32(AR_RTC_FORCE_WAKE, 0x03);
+        udelay_approx(20);
+        self.try_capture_bios_sta_mac();
+
+        self.power_on_and_reset_rtc_ar9002(true)?;
+        self.init_ar9002_pll();
+
+        // Đọc EEPROM nhà máy không nén (`4K` cho AR9285, `9287` cho AR9287, `DEF` cho AR9280)
+        self.load_ar9002_eeprom();
+
+        // Khởi động đầy đủ MAC + Baseband + Radio + Legacy RX/TX DMA trên kênh 1 (2412 MHz)
+        self.reset_ar9002_to_channel(1)?;
+        self.stage = AthBringupStage::RadioReady;
+        Ok(())
+    }
+
+    fn configure_ar9002_pcie_wa_and_serdes(&self) {
+        self.prog_ini_slice(AR9280_PCIE_SERDES);
+        delay_ms(1);
+
+        // `ar9002_hw_configpcipowersave(ah, false)` (`ar9002_hw.c:295-321`)
+        let mut wa = match self.chip_9002 {
+            Ar9002Chip::Ar9280 => 0x0040_073B & !(1 << 14),
+            _ => (0x004A_050B & !(1 << 14)) | (1 << 6) | (1 << 7),
+        };
+        if self.chip_9002 == Ar9002Chip::Ar9285 && (self.r32(AR_AN_SYNTH9) & 0x07) == 0x01 {
+            wa |= 1 << 23;
+        }
+        self.w32(AR_WA, wa);
+        self.set_bit(AR_PCIE_PM_CTRL, 0x0008_0000);
+    }
+
+    fn power_on_and_reset_rtc_ar9002(&self, force_power_on: bool) -> Result<(), &'static str> {
+        self.w32(AR_RTC_FORCE_WAKE, 0x03);
+        let need_pon = force_power_on || (self.r32(AR_RTC_STATUS) & 0x0F) != 0x02;
+        if need_pon {
+            // `ath9k_hw_set_reset_power_on` (`hw.c:1456-1477`): bật `AR_RC_AHB (1)` trước khi hạ `AR_RTC_RESET`
+            self.w32(AR_RC, 0x01);
+            self.w32(AR_RTC_RESET, 0);
+            udelay_approx(10);
+            self.w32(AR_RC, 0);
+            self.w32(AR_RTC_RESET, 1);
+            if !self.wait_reg(AR_RTC_STATUS, 0x0F, 0x02, 20_000) {
+                return Err("ath9k: khối nguồn AR_RTC_STATUS của AR928x không bật lên ON");
+            }
+        }
+
+        // Cold/Warm MAC reset (`AR_RTC_RC = 0x03 -> 0`, `udelay(100)`)
+        self.w32(AR_RTC_RC, 0x03);
+        udelay_approx(100);
+        self.w32(AR_RTC_RC, 0);
+        if !self.wait_reg(AR_RTC_RC, 0x03, 0x00, 20_000) {
+            return Err("ath9k: quá thời gian nhả reset AR_RTC_RC trên AR928x");
+        }
+        self.w32(AR_RC, 0);
+        Ok(())
+    }
+
+    fn init_ar9002_pll(&self) {
+        // `ar9002_hw_compute_pll_control` (`ar9002_phy.c:304-328`): 2.4 GHz -> REFDIV=5 [13:10], DIV=0x2C (44 MHz)
+        self.w32(AR_RTC_PLL_CONTROL, (5 << 10) | 0x2C);
+        delay_ms(1);
+        self.w32(AR_RTC_SLEEP_CLK, 1 << 1); // AR_RTC_FORCE_DERIVED_CLK
+    }
+
+    fn nvram_read_word_ar9002(&self, word_off: usize) -> Option<u16> {
+        let _ = self.r32(AR5416_EEPROM_OFFSET + (word_off << 2));
+        if !self.wait_reg(AR9002_EEPROM_STATUS_DATA, 0x0005_0000, 0, 1500) {
+            return None;
+        }
+        Some((self.r32(AR9002_EEPROM_STATUS_DATA) & 0xFFFF) as u16)
+    }
+
+    fn load_ar9002_eeprom(&mut self) {
+        if self.dma_virt == 0 {
+            return;
+        }
+        let magic = self.nvram_read_word_ar9002(0).unwrap_or(0);
+        let word_swap = magic == AR5416_EEPROM_MAGIC.swap_bytes();
+        let (start_word, word_count): (usize, usize) = match self.chip_9002 {
+            Ar9002Chip::Ar9285 => (64, 192),  // 384 B đủ phủ toàn bộ ar5416_eeprom_4k
+            Ar9002Chip::Ar9287 => (128, 256), // 512 B đủ phủ toàn bộ ar9287_eeprom
+            Ar9002Chip::Ar9280 => (256, 600), // 1200 B đủ phủ toàn bộ ar5416_eeprom_def
+            Ar9002Chip::None => return,
+        };
+
+        let raw = unsafe {
+            core::slice::from_raw_parts_mut(
+                (self.dma_virt + OFF_EEP_RAW as u64) as *mut u8,
+                word_count * 2,
+            )
+        };
+        for i in 0..word_count {
+            let Some(mut w) = self.nvram_read_word_ar9002(start_word + i) else {
+                return;
+            };
+            if word_swap {
+                w = w.swap_bytes();
+            }
+            let le = w.to_le_bytes();
+            raw[i * 2] = le[0];
+            raw[i * 2 + 1] = le[1];
+        }
+
+        let len_field = u16::from_le_bytes([raw[0], raw[1]]);
+        let eep_misc = raw[7];
+        let big_endian = (eep_misc & 0x01) != 0;
+        let ver_raw = if big_endian {
+            u16::from_be_bytes([raw[4], raw[5]])
+        } else {
+            u16::from_le_bytes([raw[4], raw[5]])
+        };
+        if len_field == 0 || len_field == 0xFFFF || ((ver_raw >> 12) & 0x0F) != 0x0E {
+            return;
+        }
+
+        // Kiểm tra checksum XOR 16-bit trên vùng dữ liệu hợp lệ
+        let cksum_words = ((len_field as usize) / 2).min(word_count);
+        if cksum_words >= 8 {
+            let mut xor_sum: u16 = 0;
+            for i in 0..cksum_words {
+                xor_sum ^= u16::from_le_bytes([raw[i * 2], raw[i * 2 + 1]]);
+            }
+            if xor_sum != 0xFFFF && magic != AR5416_EEPROM_MAGIC && !word_swap {
+                return;
+            }
+        }
+
+        let rd_u32 = |buf: &[u8], off: usize| -> u32 {
+            let b = [buf[off], buf[off + 1], buf[off + 2], buf[off + 3]];
+            if big_endian {
+                u32::from_be_bytes(b)
+            } else {
+                u32::from_le_bytes(b)
+            }
+        };
+
+        let cand_mac = [raw[12], raw[13], raw[14], raw[15], raw[16], raw[17]];
+        if cand_mac != [0; 6] && cand_mac != [0xFF; 6] && (cand_mac[0] & 1) == 0 {
+            self.mac = cand_mac;
+        }
+
+        let mut c = Ar9002BoardCalib::default_for(self.chip_9002);
+        c.valid = true;
+        c.eep_rev = ver_raw & 0x0FFF;
+        c.rx_mask = (raw[18] & 0x03).max(1);
+        c.tx_mask = (raw[19] & 0x03).max(1);
+
+        match self.chip_9002 {
+            Ar9002Chip::Ar9285 => {
+                // `struct ar5416_eeprom_4k`: base (0..32), custData (32..52), modalHeader (52..120)
+                c.rx_mask = 0x01;
+                c.tx_mask = 0x01;
+                c.tx_gain_type = raw[31];
+                c.ant_ctrl_chain[0] = rd_u32(raw, 52);
+                c.ant_ctrl_common = rd_u32(raw, 56);
+                c.switch_settling = raw[61];
+                c.tx_rx_atten[0] = raw[62];
+                c.rx_tx_margin[0] = raw[63];
+                c.adc_desired_size = raw[64];
+                c.tx_end_to_xpa_off = raw[67];
+                c.tx_end_to_rx_on = raw[68];
+                c.tx_frame_to_xpa_on = raw[69];
+                c.thresh62 = raw[70];
+                c.xpd_gain = raw[72];
+                c.iq_cal_i[0] = raw[74];
+                c.iq_cal_q[0] = raw[75];
+                c.pd_gain_overlap = raw[76];
+                let ob01 = raw[77];
+                let db1_01 = raw[78];
+                c.xpa_bias_lvl = raw[79];
+                c.tx_frame_to_data_start = raw[80];
+                c.tx_frame_to_pa_on = raw[81];
+                c.bsw_atten[0] = raw[83];
+                c.bsw_margin[0] = raw[84];
+                c.xatten2_db[0] = raw[86];
+                c.xatten2_margin[0] = raw[87];
+                let db2_01 = raw[88];
+                c.modal_ver = raw[89];
+                let ob23 = raw[90];
+                let ob4_ad1 = raw[91];
+                let db1_23 = raw[92];
+                let db1_4_ad2 = raw[93];
+                let db2_23 = raw[94];
+                let db2_4 = raw[95];
+                c.bb_desired_scale = raw[98] & 0x1F;
+
+                if c.modal_ver >= 3 {
+                    c.antdiv_ctl1 = (ob4_ad1 >> 4) & 0x0F;
+                    c.antdiv_ctl2 = (db1_4_ad2 >> 4) & 0x0F;
+                }
+                if c.modal_ver >= 2 {
+                    c.ob = [
+                        ob01 & 0x0F,
+                        (ob01 >> 4) & 0x0F,
+                        ob23 & 0x0F,
+                        (ob23 >> 4) & 0x0F,
+                        ob4_ad1 & 0x0F,
+                    ];
+                    c.db1 = [
+                        db1_01 & 0x0F,
+                        (db1_01 >> 4) & 0x0F,
+                        db1_23 & 0x0F,
+                        (db1_23 >> 4) & 0x0F,
+                        db1_4_ad2 & 0x0F,
+                    ];
+                    c.db2 = [
+                        db2_01 & 0x0F,
+                        (db2_01 >> 4) & 0x0F,
+                        db2_23 & 0x0F,
+                        (db2_23 >> 4) & 0x0F,
+                        db2_4 & 0x0F,
+                    ];
+                } else if c.modal_ver == 1 {
+                    c.ob = [ob01 & 0x0F, (ob01 >> 4) & 0x0F, (ob01 >> 4) & 0x0F, (ob01 >> 4) & 0x0F, (ob01 >> 4) & 0x0F];
+                    c.db1 = [db1_01 & 0x0F, (db1_01 >> 4) & 0x0F, (db1_01 >> 4) & 0x0F, (db1_01 >> 4) & 0x0F, (db1_01 >> 4) & 0x0F];
+                    c.db2 = [db2_01 & 0x0F, (db2_01 >> 4) & 0x0F, (db2_01 >> 4) & 0x0F, (db2_01 >> 4) & 0x0F, (db2_01 >> 4) & 0x0F];
+                } else {
+                    c.ob = [ob01 & 0x0F; 5];
+                    c.db1 = [db1_01 & 0x0F; 5];
+                    c.db2 = [db1_01 & 0x0F; 5];
+                }
+
+                // calFreqPier2G[3] tại +120..123, calPierData2G[1][3] tại +123..183 (mỗi pier = 20B: pwr[2][5] + vpd[2][5])
+                let mut piers = 0usize;
+                for p in 0..3 {
+                    let fb = raw[120 + p];
+                    if fb == 0xFF || fb == 0 {
+                        break;
+                    }
+                    c.cal_pier_fbin[p] = fb;
+                    let base = 123 + p * 20;
+                    for g in 0..2 {
+                        for k in 0..5 {
+                            c.cal_pwr_pdg[0][p][g][k] = raw[base + g * 5 + k];
+                            c.cal_vpd_pdg[0][p][g][k] = raw[base + 10 + g * 5 + k];
+                        }
+                    }
+                    piers += 1;
+                }
+                c.num_cal_piers = piers as u8;
+                // calTargetPowerCck[3] tại +183 (3*5=15B), calTargetPower2G[3] tại +198 (15B), HT20[3] tại +213 (3*9=27B)
+                if raw[184] > 0 && raw[184] <= 60 {
+                    c.target_pow2x_cck = raw[184];
+                }
+                if raw[199] > 0 && raw[199] <= 60 {
+                    c.target_pow2x_ofdm = raw[199];
+                }
+                if raw[214] > 0 && raw[214] <= 60 {
+                    c.target_pow2x_ht20 = raw[214];
+                }
+            }
+            Ar9002Chip::Ar9287 => {
+                // `struct ar9287_eeprom`: base (0..64), custData (64..96), modalHeader (96..195)
+                c.open_loop_pwr_ctrl = raw[31];
+                c.pwr_table_offset = raw[32] as i8;
+                if c.pwr_table_offset == 0 {
+                    c.pwr_table_offset = -5;
+                }
+                c.ant_ctrl_chain[0] = rd_u32(raw, 96);
+                c.ant_ctrl_chain[1] = rd_u32(raw, 100);
+                c.ant_ctrl_common = rd_u32(raw, 104);
+                c.switch_settling = raw[110];
+                c.tx_rx_atten = [raw[111], raw[112]];
+                c.rx_tx_margin = [raw[113], raw[114]];
+                c.adc_desired_size = raw[115];
+                c.tx_end_to_xpa_off = raw[116];
+                c.tx_end_to_rx_on = raw[117];
+                c.tx_frame_to_xpa_on = raw[118];
+                c.thresh62 = raw[119];
+                c.xpd_gain = raw[122];
+                c.iq_cal_i = [raw[124], raw[125]];
+                c.iq_cal_q = [raw[126], raw[127]];
+                c.pd_gain_overlap = raw[128];
+                c.xpa_bias_lvl = raw[129];
+                c.tx_frame_to_data_start = raw[130];
+                c.tx_frame_to_pa_on = raw[131];
+                c.bsw_atten = [raw[133], raw[134]];
+                c.bsw_margin = [raw[135], raw[136]];
+                c.modal_ver = raw[138];
+                c.db1[0] = raw[139];
+                c.db2[0] = raw[140];
+                c.ob[0] = raw[141]; // ob_cck
+                c.ob[1] = raw[142]; // ob_psk
+                c.ob[2] = raw[143]; // ob_qam
+                c.ob[3] = raw[144]; // ob_pal_off
+
+                // calFreqPier2G[3] tại +195..198; calPierData2G[2][3] (mỗi union = 40B) tại +198..438
+                let mut piers = 0usize;
+                for p in 0..3 {
+                    let fb = raw[195 + p];
+                    if fb == 0xFF || fb == 0 {
+                        break;
+                    }
+                    c.cal_pier_fbin[p] = fb;
+                    for ch in 0..2 {
+                        let base = 198 + (ch * 3 + p) * 40;
+                        c.olpc_ref_pwr[ch][p] = raw[base] as i8;
+                    }
+                    piers += 1;
+                }
+                c.num_cal_piers = piers as u8;
+                // calTargetPowerCck[3] tại +438 (15B), calTargetPower2G[3] tại +453 (15B), HT20[3] tại +468
+                if raw[439] > 0 && raw[439] <= 60 {
+                    c.target_pow2x_cck = raw[439];
+                }
+                if raw[454] > 0 && raw[454] <= 60 {
+                    c.target_pow2x_ofdm = raw[454];
+                }
+                if raw[469] > 0 && raw[469] <= 60 {
+                    c.target_pow2x_ht20 = raw[469];
+                }
+            }
+            Ar9002Chip::Ar9280 => {
+                // `struct ar5416_eeprom_def`: base (0..64), custData (64..128), modal[0]=5G (128..232), modal[1]=2G (232..336)
+                c.rx_gain_type = raw[34];
+                c.open_loop_pwr_ctrl = raw[36];
+                c.dac_lp_mode = raw[37];
+                c.tx_gain_type = raw[38];
+                c.desired_scale_cck = raw[40];
+                let pto = raw[41] as i8;
+                c.pwr_table_offset = if pto != 0 { pto } else { -5 };
+
+                c.ant_ctrl_chain[0] = rd_u32(raw, 232);
+                c.ant_ctrl_chain[1] = rd_u32(raw, 236);
+                c.ant_ctrl_common = rd_u32(raw, 244);
+                c.switch_settling = raw[251];
+                c.tx_rx_atten = [raw[252], raw[253]];
+                c.rx_tx_margin = [raw[255], raw[256]];
+                c.adc_desired_size = raw[258];
+                c.tx_end_to_xpa_off = raw[263];
+                c.tx_end_to_rx_on = raw[264];
+                c.tx_frame_to_xpa_on = raw[265];
+                c.thresh62 = raw[266];
+                c.xpd_gain = raw[270];
+                c.iq_cal_i = [raw[272], raw[273]];
+                c.iq_cal_q = [raw[275], raw[276]];
+                c.pd_gain_overlap = raw[278];
+                c.ob[0] = raw[279];
+                c.db1[0] = raw[280];
+                c.xpa_bias_lvl = raw[281];
+                c.pwr_dec_2chain = raw[282];
+                c.pwr_dec_3chain = raw[283];
+                c.tx_frame_to_data_start = raw[284];
+                c.tx_frame_to_pa_on = raw[285];
+                c.bsw_atten = [raw[287], raw[288]];
+                c.bsw_margin = [raw[290], raw[291]];
+                c.xatten2_db = [raw[294], raw[295]];
+                c.xatten2_margin = [raw[297], raw[298]];
+                c.ob_ch1 = raw[300];
+                c.db_ch1 = raw[301];
+                c.lna_ctl = raw[302];
+                c.misc_bits = raw[303];
+            }
+            Ar9002Chip::None => return,
+        }
+
+        self.calib_9002 = c;
+        self.eeprom_loaded = true;
+    }
+
+    fn prog_ar9002_ini_slice(&self, table: &[(u32, u32)]) {
+        for (i, &(reg, val)) in table.iter().enumerate() {
+            self.w32(reg as usize, val);
+            // `ar5008_phy.c:762-765`: thanh ghi shift analog `0x7800..0x78A0` trên PCIe bắt buộc trễ 100 us
+            if (0x7800..0x78A0).contains(&reg) {
+                udelay_approx(100);
+            } else if (i & 0x1F) == 0x1F {
+                udelay_approx(1);
+            }
+        }
+    }
+
+    fn enable_ar9287_async_fifo(&self) {
+        if self.is_ar9287_async_fifo() {
+            self.set_bit(AR_MAC_PCU_ASYNC_FIFO_REG3, 0x0000_0400); // DATAPATH_SEL
+            self.set_bit(AR9002_PHY_MODE, 0x80); // ASYNCFIFO
+            self.clear_bit(AR_MAC_PCU_ASYNC_FIFO_REG3, 0x8000_0000); // SOFT_RESET
+            self.set_bit(AR_MAC_PCU_ASYNC_FIFO_REG3, 0x8000_0000);
+        }
+    }
+
+    fn set_ar9002_channel_regs_ht20(&self) {
+        let dac_fifo = if matches!(self.chip_9002, Ar9002Chip::Ar9285 | Ar9002Chip::Ar9287) {
+            self.r32(AR9002_PHY_TURBO) & 0x0000_0800
+        } else {
+            0
+        };
+        // HT_EN (0x40) | SHORT_GI_40 (0x80) | WALSH (0x100) | SINGLE_HT_LTF1 (0x200)
+        self.w32(AR9002_PHY_TURBO, 0x0000_03C0 | dac_fifo);
+        self.w32(AR_2040_MODE, 0);
+        self.w32(AR_GTXTO, 25 << 16);
+        self.w32(AR_CST, 0x0F << 16);
+    }
+
+    fn set_ar9002_delta_slope(&self, freq_mhz: u32) {
+        let compute = |scaled: u32| -> (u32, u32) {
+            let mut msb = 31u32;
+            while msb > 0 {
+                if ((scaled >> msb) & 1) != 0 {
+                    break;
+                }
+                msb -= 1;
+            }
+            let coef_exp = 38u32.saturating_sub(msb);
+            let shift = 24u32.saturating_sub(coef_exp);
+            let half = if shift > 0 { 1u32 << (shift - 1) } else { 0 };
+            let man = scaled.wrapping_add(half) >> shift;
+            let exp = coef_exp.saturating_sub(16);
+            (man, exp)
+        };
+
+        let base_scaled = 0x6400_0000u32 / freq_mhz.max(2400);
+        let (man, exp) = compute(base_scaled);
+        self.rmw_field(AR9002_PHY_TIMING3, 0xFFFE_0000, 17, man);
+        self.rmw_field(AR9002_PHY_TIMING3, 0x0001_E000, 13, exp);
+
+        let (gi_man, gi_exp) = compute((9 * base_scaled) / 10);
+        self.rmw_field(AR9002_PHY_HALFGI, 0x0007_FFF0, 4, gi_man);
+        self.rmw_field(AR9002_PHY_HALFGI, 0x0000_000F, 0, gi_exp);
+    }
+
+    fn set_ar9002_synth_freq_2g(&self, freq_mhz: u32) {
+        if self.chip_9002 == Ar9002Chip::Ar9287 {
+            self.prog_ar9002_ini_slice(AR9287_CCK_FIR_NORMAL);
+        } else {
+            self.clear_bit(AR9002_PHY_CCK_TX_CTRL, 0x0000_0010);
+        }
+        let chan_sel = ar9002_synth_channel_sel_2g(freq_mhz);
+        let reg32 = (self.r32(AR9002_PHY_SYNTH_CONTROL) & 0xC000_0000)
+            | (1 << 29) // bMode = 1
+            | (1 << 28) // fracMode = 1
+            | chan_sel;
+        self.w32(AR9002_PHY_SYNTH_CONTROL, reg32);
+    }
+
+    fn apply_ar9002_board_values(&self) {
+        let c = &self.calib_9002;
+        if !c.valid {
+            return;
+        }
+
+        match self.chip_9002 {
+            Ar9002Chip::Ar9285 => {
+                // `ath9k_hw_4k_set_board_values` (`eeprom_4k.c:756-1032`)
+                self.w32(AR9002_PHY_SWITCH_COM, c.ant_ctrl_common);
+                self.w32(AR9002_PHY_SWITCH_CHAIN_0, c.ant_ctrl_chain[0]);
+                self.rmw_field(
+                    AR9002_PHY_TIMING_CTRL4,
+                    0x0000_07FF,
+                    0,
+                    ((c.iq_cal_i[0] as u32 & 0x3F) << 5) | (c.iq_cal_q[0] as u32 & 0x1F),
+                );
+
+                let atten = if c.eep_rev >= 3 { c.tx_rx_atten[0] } else { 23 };
+                if c.eep_rev >= 3 {
+                    for blk in [0usize, 0x1000usize] {
+                        self.rmw_field(AR9002_PHY_GAIN_2GHZ + blk, 0x0001_F000, 12, c.bsw_margin[0] as u32);
+                        self.rmw_field(AR9002_PHY_GAIN_2GHZ + blk, 0x0000_003F, 0, c.bsw_atten[0] as u32);
+                        self.rmw_field(AR9002_PHY_GAIN_2GHZ + blk, 0x003E_0000, 17, c.xatten2_margin[0] as u32);
+                        self.rmw_field(AR9002_PHY_GAIN_2GHZ + blk, 0x0000_0FC0, 6, c.xatten2_db[0] as u32);
+                    }
+                }
+                for blk in [0usize, 0x1000usize] {
+                    self.rmw_field(AR9002_PHY_RXGAIN + blk, 0x0000_3F80, 7, atten as u32);
+                    self.rmw_field(AR9002_PHY_RXGAIN + blk, 0x001F_C000, 14, c.rx_tx_margin[0] as u32);
+                }
+
+                // Chuyển mạch phân tập ăng-ten LNA1/LNA2 của AR9285 (`AR_PHY_MULTICHAIN_GAIN_CTL`)
+                if c.modal_ver >= 3 {
+                    let ad1 = c.antdiv_ctl1 as u32;
+                    let ad2 = c.antdiv_ctl2 as u32;
+                    let mut mc = self.r32(AR9002_PHY_MULTICHAIN_GAIN_CTL) & !0x7F00_0000;
+                    mc |= (ad1 & 0x1) << 24;
+                    mc |= (ad2 & 0x3) << 25;
+                    mc |= ((ad2 >> 2) & 0x3) << 27;
+                    mc |= ((ad1 >> 1) & 0x1) << 29;
+                    mc |= ((ad1 >> 2) & 0x1) << 30;
+                    self.w32(AR9002_PHY_MULTICHAIN_GAIN_CTL, mc);
+
+                    let cck_det = (self.r32(AR9002_PHY_CCK_DETECT) & !0x2000)
+                        | (((ad1 >> 3) & 0x1) << 13);
+                    self.w32(AR9002_PHY_CCK_DETECT, cck_det);
+                }
+
+                // Nạp OB / DB1 / DB2 qua thanh ghi analog shift (trễ 100 us mỗi lần)
+                self.analog_shift_rmw(AR9285_AN_RF2G3, 0x00E0_0000, 21, c.ob[0] as u32);
+                self.analog_shift_rmw(AR9285_AN_RF2G3, 0x001C_0000, 18, c.ob[1] as u32);
+                self.analog_shift_rmw(AR9285_AN_RF2G3, 0x0003_8000, 15, c.ob[2] as u32);
+                self.analog_shift_rmw(AR9285_AN_RF2G3, 0x0000_7000, 12, c.ob[3] as u32);
+                self.analog_shift_rmw(AR9285_AN_RF2G3, 0x0000_0E00, 9, c.ob[4] as u32);
+                self.analog_shift_rmw(AR9285_AN_RF2G3, 0x0000_01C0, 6, c.db1[0] as u32);
+                self.analog_shift_rmw(AR9285_AN_RF2G3, 0x0000_0038, 3, c.db1[1] as u32);
+                self.analog_shift_rmw(AR9285_AN_RF2G3, 0x0000_0007, 0, c.db1[2] as u32);
+                self.analog_shift_rmw(AR9285_AN_RF2G4, 0xE000_0000, 29, c.db1[3] as u32);
+                self.analog_shift_rmw(AR9285_AN_RF2G4, 0x1C00_0000, 26, c.db1[4] as u32);
+                self.analog_shift_rmw(AR9285_AN_RF2G4, 0x0380_0000, 23, c.db2[0] as u32);
+                self.analog_shift_rmw(AR9285_AN_RF2G4, 0x0070_0000, 20, c.db2[1] as u32);
+                self.analog_shift_rmw(AR9285_AN_RF2G4, 0x000E_0000, 17, c.db2[2] as u32);
+                self.analog_shift_rmw(AR9285_AN_RF2G4, 0x0001_C000, 14, c.db2[3] as u32);
+                self.analog_shift_rmw(AR9285_AN_RF2G4, 0x0000_3800, 11, c.db2[4] as u32);
+
+                if c.tx_gain_type == 0 && c.bb_desired_scale != 0 {
+                    let s = c.bb_desired_scale as u32;
+                    let m6 = 1 | (1 << 5) | (1 << 10) | (1 << 15) | (1 << 20) | (1 << 25);
+                    for r in [AR9002_PHY_TX_PWRCTRL8, AR9002_PHY_TX_PWRCTRL10, AR9002_PHY_CH0_TX_PWRCTRL12] {
+                        let v = (self.r32(r) & !(m6 * 0x1F)) | (m6 * s);
+                        self.w32(r, v);
+                    }
+                    let m3 = 1 | (1 << 5) | (1 << 15);
+                    let v9 = (self.r32(AR9002_PHY_TX_PWRCTRL9) & !(m3 * 0x1F)) | (m3 * s);
+                    self.w32(AR9002_PHY_TX_PWRCTRL9, v9);
+                    let m2 = 1 | (1 << 5);
+                    for r in [AR9002_PHY_CH0_TX_PWRCTRL11, AR9002_PHY_CH0_TX_PWRCTRL13] {
+                        let v = (self.r32(r) & !(m2 * 0x1F)) | (m2 * s);
+                        self.w32(r, v);
+                    }
+                }
+            }
+            Ar9002Chip::Ar9287 => {
+                // `ath9k_hw_ar9287_set_board_values` (`eeprom_9287.c:849-960`)
+                self.w32(AR9002_PHY_SWITCH_COM, c.ant_ctrl_common);
+                for ch in 0..2usize {
+                    let blk = ch * 0x1000;
+                    self.w32(AR9002_PHY_SWITCH_CHAIN_0 + blk, c.ant_ctrl_chain[ch]);
+                    self.rmw_field(
+                        AR9002_PHY_TIMING_CTRL4 + blk,
+                        0x0000_07FF,
+                        0,
+                        ((c.iq_cal_i[ch] as u32 & 0x3F) << 5) | (c.iq_cal_q[ch] as u32 & 0x1F),
+                    );
+                    self.rmw_field(AR9002_PHY_GAIN_2GHZ + blk, 0x0001_F000, 12, c.bsw_margin[ch] as u32);
+                    self.rmw_field(AR9002_PHY_GAIN_2GHZ + blk, 0x0000_003F, 0, c.bsw_atten[ch] as u32);
+                    self.rmw_field(AR9002_PHY_RXGAIN + blk, 0x0000_3F80, 7, c.tx_rx_atten[ch] as u32);
+                    self.rmw_field(AR9002_PHY_RXGAIN + blk, 0x001F_C000, 14, c.rx_tx_margin[ch] as u32);
+                }
+
+                let bias_bits = ((c.db1[0] as u32 & 0x7) << 29)
+                    | ((c.db2[0] as u32 & 0x7) << 26)
+                    | ((c.ob[0] as u32 & 0x7) << 23)
+                    | ((c.ob[1] as u32 & 0x7) << 20)
+                    | ((c.ob[2] as u32 & 0x7) << 17)
+                    | ((c.ob[3] as u32 & 0x7) << 14);
+                for reg in [AR9287_AN_RF2G3_CH0, AR9287_AN_RF2G3_CH1] {
+                    let cur = self.r32(reg) & !0xFFFF_C000;
+                    self.analog_shift_write(reg, cur | bias_bits);
+                }
+                self.analog_shift_rmw(AR9287_AN_TOP2, 0xC000_0000, 30, c.xpa_bias_lvl as u32);
+            }
+            Ar9002Chip::Ar9280 => {
+                // `ath9k_hw_def_set_board_values` (`eeprom_def.c:466-635`)
+                self.w32(AR9002_PHY_SWITCH_COM, c.ant_ctrl_common & 0xFFFF);
+                for ch in 0..2usize {
+                    let blk = ch * 0x1000;
+                    self.w32(AR9002_PHY_SWITCH_CHAIN_0 + blk, c.ant_ctrl_chain[ch]);
+                    self.rmw_field(
+                        AR9002_PHY_TIMING_CTRL4 + blk,
+                        0x0000_07FF,
+                        0,
+                        ((c.iq_cal_i[ch] as u32 & 0x3F) << 5) | (c.iq_cal_q[ch] as u32 & 0x1F),
+                    );
+                    let atten = if c.eep_rev >= 3 { c.tx_rx_atten[ch] } else { 23 };
+                    if c.eep_rev >= 3 {
+                        self.rmw_field(AR9002_PHY_GAIN_2GHZ + blk, 0x0001_F000, 12, c.bsw_margin[ch] as u32);
+                        self.rmw_field(AR9002_PHY_GAIN_2GHZ + blk, 0x0000_003F, 0, c.bsw_atten[ch] as u32);
+                        self.rmw_field(AR9002_PHY_GAIN_2GHZ + blk, 0x003E_0000, 17, c.xatten2_margin[ch] as u32);
+                        self.rmw_field(AR9002_PHY_GAIN_2GHZ + blk, 0x0000_0FC0, 6, c.xatten2_db[ch] as u32);
+                    }
+                    self.rmw_field(AR9002_PHY_RXGAIN + blk, 0x0000_3F80, 7, atten as u32);
+                    self.rmw_field(AR9002_PHY_RXGAIN + blk, 0x001F_C000, 14, c.rx_tx_margin[ch] as u32);
+                }
+
+                self.analog_shift_rmw(AR_AN_RF2G1_CH0, 0x0380_0000, 23, c.ob[0] as u32);
+                self.analog_shift_rmw(AR_AN_RF2G1_CH0, 0x1C00_0000, 26, c.db1[0] as u32);
+                self.analog_shift_rmw(AR_AN_RF2G1_CH1, 0x0380_0000, 23, c.ob_ch1 as u32);
+                self.analog_shift_rmw(AR_AN_RF2G1_CH1, 0x1C00_0000, 26, c.db_ch1 as u32);
+                self.analog_shift_rmw(AR_AN_TOP2, 0xC000_0000, 30, c.xpa_bias_lvl as u32);
+                self.analog_shift_rmw(AR_AN_TOP2, 0x0020_0000, 21, u32::from((c.lna_ctl & 0x20) != 0));
+                self.rmw_field(AR9002_PHY_XPA_CFG, 1, 0, u32::from((c.lna_ctl & 0x40) != 0));
+
+                if c.eep_rev >= 0x13 {
+                    self.rmw_field(AR9002_PHY_CCK_TX_CTRL, 0x0000_000C, 2, c.misc_bits as u32);
+                }
+                if c.eep_rev >= 0x14 {
+                    self.analog_shift_rmw(AR_AN_TOP1, 0x0004_0000, 18, c.dac_lp_mode as u32);
+                    self.rmw_field(AR9002_PHY_FRAME_CTL, 0x0000_0038, 3, (c.misc_bits >> 2) as u32);
+                    self.rmw_field(AR9002_PHY_TX_PWRCTRL9, 0x0000_7C00, 10, c.desired_scale_cck as u32);
+                }
+            }
+            Ar9002Chip::None => return,
+        }
+
+        // Các thanh ghi thời gian chuyển mạch TX/RX và ngưỡng CCA chung cho AR9280/AR9285/AR9287
+        self.rmw_field(AR9002_PHY_SETTLING, 0x0000_3F80, 7, c.switch_settling as u32);
+        self.rmw_field(AR9002_PHY_DESIRED_SZ, 0x0000_00FF, 0, c.adc_desired_size as u32);
+        let ctl4 = ((c.tx_end_to_xpa_off as u32) << 24)
+            | ((c.tx_end_to_xpa_off as u32) << 16)
+            | ((c.tx_frame_to_xpa_on as u32) << 8)
+            | (c.tx_frame_to_xpa_on as u32);
+        self.w32(AR9002_PHY_RF_CTL4, ctl4);
+        self.rmw_field(AR9002_PHY_RF_CTL3, 0x00FF_0000, 16, c.tx_end_to_rx_on as u32);
+        self.rmw_field(AR9002_PHY_CCA, 0x000F_F000, 12, c.thresh62 as u32);
+        self.rmw_field(AR9002_PHY_EXT_CCA0, 0x0000_00FF, 0, c.thresh62 as u32);
+        if c.eep_rev >= 2 || self.chip_9002 == Ar9002Chip::Ar9287 {
+            self.rmw_field(AR9002_PHY_RF_CTL2, 0x0000_00FF, 0, c.tx_frame_to_data_start as u32);
+            self.rmw_field(AR9002_PHY_RF_CTL2, 0x0000_FF00, 8, c.tx_frame_to_pa_on as u32);
+        }
+    }
+
+    fn apply_ar9002_txpower(&self, freq_mhz: u32) {
+        let c = &self.calib_9002;
+        let fbin = freq_mhz.saturating_sub(2300) as u8;
+
+        // 1. Khởi tạo OLPC cho AR9287 (`ar9287_eeprom_olpc_set_pdadcs`, `eeprom_9287.c:312-351`)
+        if self.chip_9002 == Ar9002Chip::Ar9287 && c.open_loop_pwr_ctrl != 0 {
+            self.set_bit(AR9002_PHY_TX_PWRCTRL9, 0x8000_0000);
+            self.analog_shift_rmw(AR9287_AN_TXPC0, 0x0000_C000, 14, 2);
+            for r in [AR9002_PHY_TX_PWRCTRL6_0, AR9002_PHY_TX_PWRCTRL6_1] {
+                let v = (self.r32(r) & !0x0300_0000) | (0x03 << 24);
+                self.w32(r, v);
+            }
+            let piers = (c.num_cal_piers as usize).min(3);
+            for ch in 0..2usize {
+                if (c.tx_mask & (1 << ch)) == 0 {
+                    continue;
+                }
+                let ref_pwr = if piers == 0 {
+                    28i32
+                } else {
+                    let mut chosen = c.olpc_ref_pwr[ch][0] as i32;
+                    for p in 0..piers {
+                        if fbin <= c.cal_pier_fbin[p] {
+                            chosen = if p == 0 || fbin == c.cal_pier_fbin[p] {
+                                c.olpc_ref_pwr[ch][p] as i32
+                            } else {
+                                ((c.olpc_ref_pwr[ch][p - 1] as i32) + (c.olpc_ref_pwr[ch][p] as i32)) / 2
+                            };
+                            break;
+                        }
+                        chosen = c.olpc_ref_pwr[ch][p] as i32;
+                    }
+                    chosen
+                };
+                let reg = if ch == 0 {
+                    AR9002_PHY_CH0_TX_PWRCTRL11
+                } else {
+                    AR9002_PHY_CH1_TX_PWRCTRL11
+                };
+                let cur = self.r32(reg) & !0x00FF_0000;
+                self.w32(reg, cur | (((ref_pwr as u32) & 0xFF) << 16));
+            }
+        }
+
+        // 2. Nạp bảng VPD PDADC vòng kín cho AR9285 (`ath9k_hw_set_4k_power_cal_table`, `eeprom_4k.c:283-384`)
+        if self.chip_9002 == Ar9002Chip::Ar9285
+            && c.valid
+            && c.num_cal_piers > 0
+            && self.dma_virt != 0
+        {
+            self.program_ar9285_pdadc_table(fbin);
+        }
+
+        // 3. Ghi công suất mục tiêu theo tốc độ (cộng bù `-pwr_table_offset * 2`, thường là `+10` half-dB)
+        // và BẮT BUỘC mở `AR9002_PHY_POWER_TX_RATE_MAX = 63` (vì bảng INI Common ghi 0 vào `0x993C`!).
+        let delta = (-(c.pwr_table_offset as i16) * 2).clamp(0, 20) as u8;
+        let p_cck = (c.target_pow2x_cck.saturating_add(delta)).min(63) as u32;
+        let p_ofdm = (c.target_pow2x_ofdm.saturating_add(delta)).min(63) as u32;
+        let p_ht20 = (c.target_pow2x_ht20.saturating_add(delta)).min(63) as u32;
+
+        let pack4 = |v: u32| (v & 0x3F) | ((v & 0x3F) << 8) | ((v & 0x3F) << 16) | ((v & 0x3F) << 24);
+        self.w32(AR9002_PHY_POWER_TX_RATE1, pack4(p_ofdm));
+        self.w32(AR9002_PHY_POWER_TX_RATE2, pack4(p_ofdm));
+        self.w32(AR9002_PHY_POWER_TX_RATE3, pack4(p_cck));
+        self.w32(AR9002_PHY_POWER_TX_RATE4, pack4(p_cck));
+        self.w32(AR9002_PHY_POWER_TX_RATE5, pack4(p_ht20));
+        self.w32(AR9002_PHY_POWER_TX_RATE6, pack4(p_ht20));
+        if self.chip_9002 == Ar9002Chip::Ar9280 {
+            self.w32(
+                AR9002_PHY_POWER_TX_SUB,
+                ((c.pwr_dec_3chain as u32 & 0x3F) << 6) | (c.pwr_dec_2chain as u32 & 0x3F),
+            );
+        }
+        self.w32(AR9002_PHY_POWER_TX_RATE_MAX, 63);
+    }
+
+    fn program_ar9285_pdadc_table(&self, fbin: u8) {
+        let c = &self.calib_9002;
+        let mut xpd_vals = [0u16; 2];
+        let mut num_xpd = 0usize;
+        for i in 1..=4usize {
+            let bit = 4 - i;
+            if ((c.xpd_gain >> bit) & 1) != 0 {
+                if num_xpd < 2 {
+                    xpd_vals[num_xpd] = bit as u16;
+                    num_xpd += 1;
+                }
+            }
+        }
+        if num_xpd == 0 {
+            return;
+        }
+
+        let overlap = if c.eep_rev >= 2 && c.pd_gain_overlap != 0 {
+            c.pd_gain_overlap as i16
+        } else {
+            (self.r32(AR9002_PHY_TPCRG5) & 0x0F) as i16
+        };
+
+        self.rmw_field(AR9002_PHY_TPCRG1, 0x0000_C000, 14, ((num_xpd - 1) & 0x3) as u32);
+        self.rmw_field(AR9002_PHY_TPCRG1, 0x0003_0000, 16, xpd_vals[0] as u32);
+        self.rmw_field(AR9002_PHY_TPCRG1, 0x000C_0000, 18, xpd_vals[1] as u32);
+        self.rmw_field(AR9002_PHY_TPCRG1, 0x0030_0000, 20, 0);
+
+        // Dùng vùng nháp DMA `OFF_EEP_UNPACK` (không dùng stack!) cho bảng VPD (2*64B) và PDADC (128B)
+        let scratch = unsafe {
+            core::slice::from_raw_parts_mut((self.dma_virt + OFF_EEP_UNPACK as u64) as *mut u8, 512)
+        };
+        scratch.fill(0);
+
+        let piers = (c.num_cal_piers as usize).min(3);
+        let (idx_l, idx_r) = if fbin <= c.cal_pier_fbin[0] || piers == 1 {
+            (0usize, 0usize)
+        } else if fbin >= c.cal_pier_fbin[piers - 1] {
+            (piers - 1, piers - 1)
+        } else {
+            let mut l = 0usize;
+            let mut r = piers - 1;
+            for p in 0..(piers - 1) {
+                if fbin == c.cal_pier_fbin[p] {
+                    l = p;
+                    r = p;
+                    break;
+                }
+                if fbin < c.cal_pier_fbin[p + 1] {
+                    l = p;
+                    r = p + 1;
+                    break;
+                }
+            }
+            (l, r)
+        };
+
+        let interp = |t: i32, sl: i32, sr: i32, tl: i32, tr: i32| -> i32 {
+            if sr == sl {
+                tl
+            } else {
+                ((t - sl) * tr + (sr - t) * tl) / (sr - sl)
+            }
+        };
+
+        let fill_vpd = |p_min: u8, p_max: u8, p_list: &[u8; 5], v_list: &[u8; 5], out: &mut [u8]| {
+            let mut curr = p_min;
+            let steps = ((p_max.saturating_sub(p_min)) / 2) as usize;
+            for slot in out.iter_mut().take(steps.min(63) + 1) {
+                let mut il = 0usize;
+                let mut ir = 1usize;
+                if curr <= p_list[0] {
+                    il = 0;
+                    ir = 1;
+                } else if curr >= p_list[4] {
+                    il = 3;
+                    ir = 4;
+                } else {
+                    for k in 0..4 {
+                        if curr < p_list[k + 1] {
+                            il = k;
+                            ir = k + 1;
+                            break;
+                        }
+                    }
+                }
+                *slot = interp(
+                    curr as i32,
+                    p_list[il] as i32,
+                    p_list[ir] as i32,
+                    v_list[il] as i32,
+                    v_list[ir] as i32,
+                )
+                .clamp(0, 255) as u8;
+                curr = curr.saturating_add(2);
+            }
+        };
+
+        let mut min_pwr = [0u8; 2];
+        let mut max_pwr = [0u8; 2];
+        for g in 0..num_xpd {
+            if idx_l == idx_r {
+                min_pwr[g] = c.cal_pwr_pdg[0][idx_l][g][0];
+                max_pwr[g] = c.cal_pwr_pdg[0][idx_l][g][4];
+                fill_vpd(
+                    min_pwr[g],
+                    max_pwr[g],
+                    &c.cal_pwr_pdg[0][idx_l][g],
+                    &c.cal_vpd_pdg[0][idx_l][g],
+                    &mut scratch[g * 64..(g + 1) * 64],
+                );
+            } else {
+                min_pwr[g] = c.cal_pwr_pdg[0][idx_l][g][0].max(c.cal_pwr_pdg[0][idx_r][g][0]);
+                max_pwr[g] = c.cal_pwr_pdg[0][idx_l][g][4].min(c.cal_pwr_pdg[0][idx_r][g][4]);
+                let (vpd_i, tmp_lr) = scratch.split_at_mut(128);
+                fill_vpd(
+                    min_pwr[g],
+                    max_pwr[g],
+                    &c.cal_pwr_pdg[0][idx_l][g],
+                    &c.cal_vpd_pdg[0][idx_l][g],
+                    &mut tmp_lr[0..64],
+                );
+                fill_vpd(
+                    min_pwr[g],
+                    max_pwr[g],
+                    &c.cal_pwr_pdg[0][idx_r][g],
+                    &c.cal_vpd_pdg[0][idx_r][g],
+                    &mut tmp_lr[64..128],
+                );
+                let steps = ((max_pwr[g].saturating_sub(min_pwr[g])) / 2) as usize;
+                for j in 0..=steps.min(63) {
+                    vpd_i[g * 64 + j] = interp(
+                        fbin as i32,
+                        c.cal_pier_fbin[idx_l] as i32,
+                        c.cal_pier_fbin[idx_r] as i32,
+                        tmp_lr[j] as i32,
+                        tmp_lr[64 + j] as i32,
+                    )
+                    .clamp(0, 255) as u8;
+                }
+            }
+        }
+
+        let (vpd_tbl, pdadc_area) = scratch.split_at_mut(128);
+        let pdadc = &mut pdadc_area[..128];
+        let mut bounds = [58u16; 4];
+        let mut k = 0usize;
+
+        for g in 0..num_xpd {
+            bounds[g] = if g + 1 == num_xpd {
+                (max_pwr[g] as u16) / 2
+            } else {
+                ((max_pwr[g] as u16) + (min_pwr[g + 1] as u16)) / 4
+            }
+            .min(63);
+
+            let mut ss: i16 = if g == 0 {
+                -((min_pwr[g] as i16) / 2)
+            } else {
+                (bounds[g - 1] as i16) - ((min_pwr[g] as i16) / 2) - overlap + 1
+            };
+
+            let vpd_g = &vpd_tbl[g * 64..(g + 1) * 64];
+            let step_low = ((vpd_g[1] as i16) - (vpd_g[0] as i16)).max(1);
+            while ss < 0 && k < 127 {
+                pdadc[k] = ((vpd_g[0] as i16) + ss * step_low).clamp(0, 255) as u8;
+                k += 1;
+                ss += 1;
+            }
+
+            let sz = (((max_pwr[g].saturating_sub(min_pwr[g])) / 2) + 1) as i16;
+            let tgt = (bounds[g] as i16) + overlap - ((min_pwr[g] as i16) / 2);
+            let max_idx = tgt.min(sz);
+            while ss < max_idx && k < 127 {
+                if ss >= 0 && (ss as usize) < 64 {
+                    pdadc[k] = vpd_g[ss as usize];
+                    k += 1;
+                }
+                ss += 1;
+            }
+
+            let step_hi = if sz >= 2 {
+                ((vpd_g[(sz - 1) as usize] as i16) - (vpd_g[(sz - 2) as usize] as i16)).max(1)
+            } else {
+                1
+            };
+            if tgt >= max_idx && sz >= 1 {
+                while ss <= tgt && k < 127 {
+                    let val = (vpd_g[(sz - 1) as usize] as i16) + (ss - max_idx + 1) * step_hi;
+                    pdadc[k] = val.clamp(0, 255) as u8;
+                    k += 1;
+                    ss += 1;
+                }
+            }
+        }
+        if k > 0 {
+            let last = pdadc[k - 1];
+            while k < 128 {
+                pdadc[k] = last;
+                k += 1;
+            }
+        }
+
+        let tpcrg5 = ((overlap as u32) & 0x0F)
+            | (((bounds[0] as u32) & 0x3F) << 4)
+            | (((bounds[1] as u32) & 0x3F) << 10)
+            | (((bounds[2] as u32) & 0x3F) << 16)
+            | (((bounds[3] as u32) & 0x3F) << 22);
+        self.w32(AR9002_PHY_TPCRG5, tpcrg5);
+
+        for j in 0..32usize {
+            let w = u32::from_le_bytes([
+                pdadc[j * 4],
+                pdadc[j * 4 + 1],
+                pdadc[j * 4 + 2],
+                pdadc[j * 4 + 3],
+            ]);
+            self.w32(AR9002_PHY_PDADC_TBL_BASE + j * 4, w);
+        }
+    }
+
+    fn init_ar9002_clocks_qcu_and_dma(&mut self) {
+        // Xung nhịp MAC 2.4 GHz của AR9002: 117 MHz cho AR9287 v1.3+ Async FIFO, 44 MHz cho các chip còn lại (`hw.c:47-52`)
+        let clockrate: u32 = if self.is_ar9287_async_fifo() { 117 } else { 44 };
+        if self.is_ar9287_async_fifo() {
+            self.w32(AR_USEC, 0x12E0_0074);
+            self.w32(AR_D_GBL_IFS_EIFS, 363 * clockrate);
+        } else {
+            let cur_usec = self.r32(AR_USEC);
+            self.w32(AR_USEC, (cur_usec & !0x7F) | (clockrate - 1));
+            self.w32(AR_D_GBL_IFS_EIFS, 85 * clockrate);
+        }
+        self.w32(AR_D_GBL_IFS_SIFS, 10 * clockrate);
+        self.w32(AR_D_GBL_IFS_SLOT, 9 * clockrate);
+        self.w32(
+            AR_TIME_OUT,
+            ((48 * clockrate) << 16) | (64 * clockrate), // CTS 48 us, ACK 64 us (`hw.c:1129-1130`)
+        );
+        self.w32(AR_RSSI_THR, 0x0000_0702);
+        self.w32(AR_MAX_CFP_DUR, 0);
+
+        // Khởi tạo QCU 0 -> DCU 0 (`ath9k_hw_resettxqueue`)
+        self.w32(AR_Q_TXD, 0x03FF);
+        udelay_approx(10);
+        self.w32(AR_Q_TXD, 0);
+        self.w32(AR_D0_QCUMASK, 1 << 0);
+        self.w32(AR_D0_LCL_IFS, 15 | (1023 << 10) | (2 << 20));
+        self.w32(AR_D0_RETRY_LIMIT, 10 | (10 << 4) | (32 << 8) | (32 << 14));
+        self.w32(AR_Q0_MISC, 0x0000_0800);
+        self.w32(AR_D0_MISC, 0x0000_1102);
+
+        // Workaround đặc thù của AR9287 v1.3+ (`hw.c:1998-2005`)
+        if self.is_ar9287_async_fifo() {
+            self.set_bit(AR_MAC_PCU_LOGIC_ANALYZER, 0x2000_0000);
+            self.rmw_field(AR_AHB_MODE, 0x0000_00C0, 6, 3);
+            self.set_bit(AR_PCU_MISC_MODE2, 0x0002_0000);
+        }
+
+        // `ath9k_hw_set_dma` cho AR9002 (`hw.c:1203-1260`):
+        self.w32(AR_CFG, 0);
+        self.set_bit(AR_AHB_MODE, 0x0000_0004); // AR_AHB_PREFETCH_RD_EN
+        // AR_TXCFG: DMASZ_128B (5) | FTRIG_512B (8 << 4)
+        self.rmw_field(AR_TXCFG, 0x0000_03F7, 0, (8 << 4) | 5);
+        self.rmw_field(AR_RXCFG, 0x07, 0, 5);
+        self.w32(AR_RXFIFO_CFG, 0x0200);
+        let txbuf_usable = if self.chip_9002 == Ar9002Chip::Ar9285 {
+            0x0380 // AR9285 dùng nửa kích thước TX FIFO (`AR_9285_PCU_TXBUF_CTRL_USABLE_SIZE`)
+        } else {
+            0x0700
+        };
+        self.w32(AR_PCU_TXBUF_CTRL, txbuf_usable);
+        self.w32(AR9002_OBS, 8);
+
+        self.leg_tx_idx = 0;
+        self.tx_buf_idx = 0;
+        unsafe {
+            write_bytes(
+                (self.dma_virt + OFF_LEG_TX_DESCS as u64) as *mut u8,
+                0,
+                LEGACY_TX_COUNT * core::mem::size_of::<Ar5416Desc>(),
+            );
+        }
+        fence(Ordering::SeqCst);
+    }
+
+    /// Hiệu chuẩn Carrier Leak (CLC) + PA Offset cho AR9285 và hiệu chuẩn AGC cho AR9280/AR9287 (`ar9002_calib.c:747-890`).
+    fn run_ar9002_init_calibration(&self) {
+        if self.chip_9002 == Ar9002Chip::Ar9285 {
+            let run_cl_cal = || -> bool {
+                self.set_bit(AR9002_PHY_CL_CAL_CTL, 0x02);
+                self.set_bit(AR9002_PHY_CL_CAL_CTL, 0x01);
+                self.set_bit(AR9002_PHY_TURBO, 0x04); // DYN2040_EN
+                self.clear_bit(AR9002_PHY_AGC_CONTROL, 0x0001_0000); // FLTR_CAL
+                self.clear_bit(AR9002_PHY_TPCRG1, 0x0040_0000); // PD_CAL_ENABLE
+                self.set_bit(AR9002_PHY_AGC_CONTROL, 0x01);
+                let ok1 = self.wait_reg(AR9002_PHY_AGC_CONTROL, 0x01, 0, 20_000);
+                self.clear_bit(AR9002_PHY_TURBO, 0x04);
+                self.clear_bit(AR9002_PHY_CL_CAL_CTL, 0x01);
+                self.clear_bit(AR9002_PHY_CL_CAL_CTL, 0x02);
+                if !ok1 {
+                    return false;
+                }
+                self.clear_bit(AR9002_PHY_ADC_CTL, 0x8000); // OFF_PWDADC
+                self.set_bit(AR9002_PHY_AGC_CONTROL, 0x0001_0000);
+                self.set_bit(AR9002_PHY_TPCRG1, 0x0040_0000);
+                self.set_bit(AR9002_PHY_AGC_CONTROL, 0x01);
+                let ok2 = self.wait_reg(AR9002_PHY_AGC_CONTROL, 0x01, 0, 20_000);
+                self.set_bit(AR9002_PHY_ADC_CTL, 0x8000);
+                self.clear_bit(AR9002_PHY_CL_CAL_CTL, 0x02);
+                self.clear_bit(AR9002_PHY_AGC_CONTROL, 0x0001_0000);
+                ok2
+            };
+
+            if run_cl_cal() {
+                let txgain_max = ((self.r32(AR9002_PHY_TX_PWRCTRL7) >> 13) & 0x3F) as usize;
+                let mut gain_mask = 0u32;
+                let mut clc_num = 0usize;
+                for i in 0..=txgain_max.min(31) {
+                    let clc_gain = (self.r32(AR9002_PHY_TX_GAIN_TBL1 + i * 4) >> 1) & 0x0F;
+                    if (gain_mask & (1 << clc_gain)) == 0 {
+                        gain_mask |= 1 << clc_gain;
+                        clc_num += 1;
+                    }
+                }
+                let mut zeros = 0usize;
+                for i in 0..clc_num.min(16) {
+                    let v = self.r32(AR9002_PHY_CLC_TBL1 + i * 4);
+                    if ((v >> 16) & 0x7FF) == 0 {
+                        zeros += 1;
+                    }
+                    if ((v >> 5) & 0x7FF) == 0 {
+                        zeros += 1;
+                    }
+                }
+                if zeros > 6 {
+                    let rf2g5_org = self.r32(AR9285_AN_RF2G5);
+                    let xe = (self.r32(AR_AN_SYNTH9) & 0x07) == 0x01;
+                    let ic50 = if xe { 0x0500 } else { 0x0400 };
+                    self.analog_shift_write(AR9285_AN_RF2G5, (rf2g5_org & 0xFFFF_F8FF) | ic50);
+                    let _ = run_cl_cal();
+                    self.analog_shift_write(AR9285_AN_RF2G5, rf2g5_org);
+                }
+            }
+
+            // `ar9285_hw_pa_cal` (`ar9002_calib.c:541-643`) khi không dùng high-power PA ngoài
+            if self.calib_9002.tx_gain_type != 1 {
+                let saved_regs: [usize; 7] = [
+                    AR9285_AN_TOP3,
+                    AR9285_AN_RXTXBB1,
+                    AR9285_AN_RF2G1,
+                    AR9285_AN_RF2G2,
+                    AR9285_AN_TOP2,
+                    AR9285_AN_RF2G8,
+                    AR9285_AN_RF2G7,
+                ];
+                let mut saved_vals = [0u32; 7];
+                for (idx, &r) in saved_regs.iter().enumerate() {
+                    saved_vals[idx] = self.r32(r);
+                }
+                self.clear_bit(AR9285_AN_RF2G6, 0x01);
+                self.set_bit(AR9002_PHY_TEST2, 1 << 27);
+                self.analog_shift_rmw(AR9285_AN_TOP3, 0x0080_0000, 23, 1);
+                self.analog_shift_rmw(AR9285_AN_RXTXBB1, 0x0000_0020, 5, 1);
+                self.analog_shift_rmw(AR9285_AN_RXTXBB1, 0x0000_0080, 7, 1);
+                self.analog_shift_rmw(AR9285_AN_RXTXBB1, 0x0000_0100, 8, 1);
+                self.analog_shift_rmw(AR9285_AN_RF2G2, 0x0000_1000, 12, 0);
+                self.analog_shift_rmw(AR9285_AN_RF2G7, 0x0000_0002, 1, 0);
+                self.analog_shift_rmw(AR9285_AN_RF2G1, 0x0000_0800, 11, 0);
+                self.analog_shift_rmw(AR9285_AN_RF2G1, 0x0200_0000, 25, 0);
+                self.analog_shift_rmw(AR9285_AN_RF2G1, 0x0100_0000, 24, 0);
+                self.analog_shift_rmw(AR9285_AN_RF2G1, 0x0080_0000, 23, 0);
+                self.analog_shift_rmw(AR9285_AN_RF2G8, 0x0001_C000, 14, 7);
+                self.analog_shift_rmw(AR9285_AN_RF2G7, 0xE000_0000, 29, 0);
+                let ccomp_org = (self.r32(AR9285_AN_RF2G6) >> 11) & 0x0F;
+                self.analog_shift_rmw(AR9285_AN_RF2G6, 0x0000_7800, 11, 0x0F);
+
+                self.w32(AR9285_AN_TOP2, 0xCA03_58A0);
+                udelay_approx(30);
+                self.rmw_field(AR9285_AN_RF2G6, 0x03F0_0000, 20, 0);
+                self.rmw_field(AR9285_AN_RF2G3, 0x0200_0000, 25, 0);
+
+                for i in (1..=6u32).rev() {
+                    let bit = 1u32 << (19 + i);
+                    let v = self.r32(AR9285_AN_RF2G6) | bit;
+                    self.w32(AR9285_AN_RF2G6, v);
+                    udelay_approx(2);
+                    let spare9 = (self.r32(AR9285_AN_RF2G9) >> 9) & 0x01;
+                    let v2 = (self.r32(AR9285_AN_RF2G6) & !bit) | (spare9 << (19 + i));
+                    self.w32(AR9285_AN_RF2G6, v2);
+                }
+                self.rmw_field(AR9285_AN_RF2G3, 0x0200_0000, 25, 1);
+                udelay_approx(2);
+                let spare0 = (self.r32(AR9285_AN_RF2G9) >> 9) & 0x01;
+                self.rmw_field(AR9285_AN_RF2G3, 0x0200_0000, 25, spare0);
+
+                self.set_bit(AR9285_AN_RF2G6, 0x01);
+                self.clear_bit(AR9002_PHY_TEST2, 1 << 27);
+                for (idx, &r) in saved_regs.iter().enumerate() {
+                    self.analog_shift_write(r, saved_vals[idx]);
+                }
+                self.analog_shift_rmw(AR9285_AN_RF2G6, 0x0000_7800, 11, ccomp_org);
+            }
+        } else {
+            if self.chip_9002 == Ar9002Chip::Ar9280 {
+                self.clear_bit(AR9002_PHY_ADC_CTL, 0x8000);
+            }
+            self.set_bit(AR9002_PHY_AGC_CONTROL, 0x0001_0000);
+            self.set_bit(AR9002_PHY_AGC_CONTROL, 0x01);
+            let _ = self.wait_reg(AR9002_PHY_AGC_CONTROL, 0x01, 0, 20_000);
+            if self.chip_9002 == Ar9002Chip::Ar9280 {
+                self.set_bit(AR9002_PHY_ADC_CTL, 0x8000);
+            }
+            self.clear_bit(AR9002_PHY_AGC_CONTROL, 0x0001_0000);
+        }
+    }
+
+    fn setup_legacy_rx_ring(&mut self) {
+        self.leg_rx_head = 0;
+        self.leg_rx_tail = LEGACY_RX_COUNT - 1;
+        let desc_stride = core::mem::size_of::<Ar5416Desc>();
+
+        for i in 0..LEGACY_RX_COUNT {
+            let buf_phys = (self.dma_phys + (OFF_LEG_RX_BUFS + i * RX_BUF_STRIDE) as u64) as u32;
+            let desc_off = OFF_LEG_RX_DESCS + i * desc_stride;
+            let desc_virt = (self.dma_virt + desc_off as u64) as *mut Ar5416Desc;
+            let next_phys = if i + 1 < LEGACY_RX_COUNT {
+                (self.dma_phys + (OFF_LEG_RX_DESCS + (i + 1) * desc_stride) as u64) as u32
+            } else {
+                0
+            };
+
+            let mut d = Ar5416Desc::ZERO;
+            d.ds_link = next_phys;
+            d.ds_data = buf_phys;
+            d.ds_ctl1 = (RX_BUF_STRIDE as u32) & 0x0FFF; // 2048 = 0x800
+            unsafe {
+                write_volatile(desc_virt, d);
+            }
+        }
+        fence(Ordering::SeqCst);
+
+        let head_phys = (self.dma_phys + OFF_LEG_RX_DESCS as u64) as u32;
+        self.w32(AR_RXDP, head_phys);
+        self.w32(AR_CR, AR_CR_RXE_AR9002);
+    }
+
+    fn reset_ar9002_to_channel(&mut self, channel: u8) -> Result<(), &'static str> {
+        let freq = channel_to_freq_mhz(channel).unwrap_or(2412) as u32;
+        if freq > 2484 {
+            return Err("ath9k: trình điều khiển AR928x hiện cấu hình dải 2.4 GHz");
+        }
+        self.active_channel = channel;
+
+        self.w32(AR9002_PHY_ACTIVE, 0);
+        self.power_on_and_reset_rtc_ar9002(false)?;
+        self.init_ar9002_pll();
+        self.disable_hw_interrupts();
+
+        // Tắt JTAG trên GPIO (`hw.c:1950`) và bật Async FIFO nếu là AR9287 v1.3+
+        self.set_bit(AR9002_GPIO_INPUT_EN_VAL, 0x0002_0000);
+        self.enable_ar9287_async_fifo();
+
+        // `ar5008_hw_process_ini` (`ar5008_phy.c:741-815`): Modes -> RxGain -> TxGain -> Common
+        self.w32(AR9002_PHY_BASE, 0x0000_0007);
+        self.w32(AR9002_PHY_ADC_SERIAL_CTL, 1);
+        self.w32(AR9002_PHY_ADC_SERIAL_CTL, 0);
+
+        match self.chip_9002 {
+            Ar9002Chip::Ar9285 => {
+                self.prog_ar9002_ini_slice(AR9285_MODES_2G20);
+                let is_xe20 = (self.r32(AR_AN_SYNTH9) & 0x07) == 0x01;
+                let tx_tbl = match (self.calib_9002.tx_gain_type == 1, is_xe20) {
+                    (true, true) => AR9285_TX_GAIN_XE20_HIGH_2G20,
+                    (true, false) => AR9285_TX_GAIN_HIGH_PWR_2G20,
+                    (false, true) => AR9285_TX_GAIN_XE20_NORM_2G20,
+                    (false, false) => AR9285_TX_GAIN_ORIG_2G20,
+                };
+                self.prog_ar9002_ini_slice(tx_tbl);
+                self.prog_ar9002_ini_slice(AR9285_COMMON);
+            }
+            Ar9002Chip::Ar9287 => {
+                self.prog_ar9002_ini_slice(AR9287_MODES_2G20);
+                self.prog_ar9002_ini_slice(AR9287_RX_GAIN_2G20);
+                self.prog_ar9002_ini_slice(AR9287_TX_GAIN_2G20);
+                self.prog_ar9002_ini_slice(AR9287_COMMON);
+            }
+            Ar9002Chip::Ar9280 => {
+                self.prog_ar9002_ini_slice(AR9280_MODES_2G20);
+                let rx_tbl = if self.calib_9002.eep_rev >= 0x11 {
+                    match self.calib_9002.rx_gain_type {
+                        0 => AR9280_RX_GAIN_23DB_2G20,
+                        1 => AR9280_RX_GAIN_13DB_2G20,
+                        _ => AR9280_RX_GAIN_ORIG_2G20,
+                    }
+                } else {
+                    AR9280_RX_GAIN_ORIG_2G20
+                };
+                self.prog_ar9002_ini_slice(rx_tbl);
+                let tx_tbl = if self.calib_9002.eep_rev >= 0x13 && self.calib_9002.tx_gain_type == 1 {
+                    AR9280_TX_GAIN_HIGH_PWR_2G20
+                } else {
+                    AR9280_TX_GAIN_ORIG_2G20
+                };
+                self.prog_ar9002_ini_slice(tx_tbl);
+                self.prog_ar9002_ini_slice(AR9280_COMMON);
+            }
+            Ar9002Chip::None => return Err("ath9k: chưa xác định được biến thể AR9002"),
+        }
+
+        // `ar5008_hw_override_ini`: chặn RX tạm thời + tắt AES/keycache phần cứng để WPA2 CCMP phần mềm hoạt động sạch
+        self.set_bit(
+            AR_DIAG_SW,
+            AR_DIAG_RX_DIS | AR_DIAG_RX_ABORT | AR_DIAG_ENCRYPT_DIS | AR_DIAG_DECRYPT_DIS,
+        );
+        let mut misc2 = self.r32(AR_PCU_MISC_MODE2) & !(0x0000_0040 | 0x0010_0000);
+        if self.chip_9002 == Ar9002Chip::Ar9287 {
+            misc2 &= !0x0200_0000;
+        }
+        misc2 |= 0x0000_0080; // CFP_IGNORE
+        self.w32(AR_PCU_MISC_MODE2, misc2);
+
+        self.set_ar9002_channel_regs_ht20();
+
+        let rx_mask = (self.calib_9002.rx_mask & 0x03).max(1) as u32;
+        let tx_mask = (self.calib_9002.tx_mask & 0x03).max(1) as u32;
+        self.w32(AR9002_PHY_RX_CHAINMASK, rx_mask);
+        self.w32(AR9002_PHY_CAL_CHAINMASK, rx_mask);
+        self.w32(AR_SELFGEN_MASK, tx_mask);
+
+        self.apply_ar9002_txpower(freq);
+
+        let mut rf_mode = 0x04u32; // AR_PHY_MODE_DYNAMIC
+        if self.is_ar9287_async_fifo() {
+            rf_mode |= 0x80;
+        }
+        self.w32(AR9002_PHY_MODE, rf_mode);
+
+        self.set_ar9002_delta_slope(freq);
+        self.clear_bit(AR9002_PHY_FORCE_CLKEN_CCK, 0x0000_0040);
+        self.apply_ar9002_board_values();
+        self.program_mac_addresses_and_filter();
+        self.set_ar9002_synth_freq_2g(freq);
+        self.init_ar9002_clocks_qcu_and_dma();
+
+        // `ar5008_hw_init_bb`: kích hoạt PHY và chờ khóa pha bộ tổng hợp tần số
+        let rx_delay = self.r32(AR_PHY_RX_DELAY) & 0x3FFF;
+        self.w32(AR9002_PHY_ACTIVE, 1);
+        udelay_approx((rx_delay / 10).clamp(200, 3000));
+
+        self.run_ar9002_init_calibration();
+        if rx_mask == 0x03 {
+            self.w32(AR9002_PHY_RX_CHAINMASK, rx_mask);
+            self.w32(AR9002_PHY_CAL_CHAINMASK, rx_mask);
+        }
+
+        // Khởi tạo danh sách liên kết 48 RX descriptors, nạp `AR_RXDP`, bật `AR_CR_RXE (0x04)` rồi mở cổng PCU RX
+        self.setup_legacy_rx_ring();
+        self.clear_bit(AR_DIAG_SW, AR_DIAG_RX_DIS | AR_DIAG_RX_ABORT);
+        Ok(())
+    }
+
+    fn fast_tune_ar9002_2g(&mut self, channel: u8) -> Result<(), NetError> {
+        let Some(freq) = channel_to_freq_mhz(channel) else {
+            return Err(NetError::InvalidFrame);
+        };
+        if channel > 13 || freq > 2484 {
+            return Err(NetError::InvalidFrame);
+        }
+        if self.active_channel == channel {
+            self.w32(AR_CR, AR_CR_RXE_AR9002);
+            return Ok(());
+        }
+
+        // Theo `hw.c:1794`, AR9280 PCIe không hỗ trợ fast channel change -> thực hiện reset kênh đầy đủ (~3 ms)
+        if self.chip_9002 == Ar9002Chip::Ar9280 {
+            return self
+                .reset_ar9002_to_channel(channel)
+                .map_err(NetError::Hardware);
+        }
+
+        let _ = self.wait_reg(AR_Q_TXE, 1, 0, 2500);
+        self.w32(AR9002_PHY_RFBUS_REQ, 1);
+        if !self.wait_reg(AR9002_PHY_RFBUS_GRANT, 1, 1, 1500) {
+            self.w32(AR9002_PHY_RFBUS_REQ, 0);
+            return self
+                .reset_ar9002_to_channel(channel)
+                .map_err(NetError::Hardware);
+        }
+
+        self.set_ar9002_channel_regs_ht20();
+        self.set_ar9002_synth_freq_2g(freq as u32);
+        self.apply_ar9002_txpower(freq as u32);
+        self.set_ar9002_delta_slope(freq as u32);
+        let rx_delay = self.r32(AR_PHY_RX_DELAY) & 0x3FFF;
+        self.w32(AR9002_PHY_ACTIVE, 1);
+        udelay_approx((rx_delay / 10).clamp(150, 1500));
+        self.w32(AR9002_PHY_RFBUS_REQ, 0);
+
+        self.active_channel = channel;
+        self.ensure_legacy_rx_alive();
+        Ok(())
+    }
+
+    fn ensure_legacy_rx_alive(&self) {
+        if self.dma_virt == 0 || self.mmio == 0 {
+            return;
+        }
+        if (self.r32(AR_CR) & AR_CR_RXE_AR9002) == 0 {
+            let desc_stride = core::mem::size_of::<Ar5416Desc>();
+            let head_off = OFF_LEG_RX_DESCS + self.leg_rx_head * desc_stride;
+            let head_virt = (self.dma_virt + head_off as u64) as *const Ar5416Desc;
+            let st8 = unsafe { read_volatile(&(*head_virt).hw[8]) };
+            if (st8 & AR_RX_DONE) == 0 {
+                let head_phys = (self.dma_phys + head_off as u64) as u32;
+                self.w32(AR_RXDP, head_phys);
+            }
+            self.w32(AR_CR, AR_CR_RXE_AR9002);
+        }
+    }
+
+    fn try_pop_legacy_rx_ring(&mut self, out_buf: &mut [u8]) -> Option<usize> {
+        if self.dma_virt == 0 || self.mmio == 0 {
+            return None;
+        }
+        let desc_stride = core::mem::size_of::<Ar5416Desc>();
+
+        for _ in 0..LEGACY_RX_COUNT {
+            let head = self.leg_rx_head;
+            let desc_off = OFF_LEG_RX_DESCS + head * desc_stride;
+            let desc_virt = (self.dma_virt + desc_off as u64) as *mut Ar5416Desc;
+            let desc_phys = (self.dma_phys + desc_off as u64) as u32;
+
+            fence(Ordering::SeqCst);
+            let st8 = unsafe { read_volatile(&(*desc_virt).hw[8]) };
+            if (st8 & AR_RX_DONE) == 0 {
+                self.ensure_legacy_rx_alive();
+                break;
+            }
+
+            let st0 = unsafe { read_volatile(&(*desc_virt).hw[0]) };
+            let st1 = unsafe { read_volatile(&(*desc_virt).hw[1]) };
+            let st4 = unsafe { read_volatile(&(*desc_virt).hw[4]) };
+
+            let frame_ok = (st8 & AR_RX_FRAME_OK) != 0;
+            let more = (st1 & 0x0000_1000) != 0;
+            let raw_len = (st1 & 0x0FFF) as usize;
+
+            let mut copied_len: Option<usize> = None;
+            // Atheros đính kèm 4 byte FCS ở cuối khung 802.11 (`raw_len = mpdu_len + 4`)
+            if frame_ok && !more && raw_len >= 14 && raw_len <= RX_BUF_STRIDE {
+                let mpdu_len = raw_len - 4;
+                if mpdu_len <= out_buf.len() {
+                    let rssi_comb = ((st4 >> 24) & 0xFF) as i8;
+                    let rssi_ant0 = (st0 & 0xFF) as i8;
+                    let rssi_rel = if rssi_comb > 0 && rssi_comb != -128 {
+                        rssi_comb as i16
+                    } else {
+                        rssi_ant0 as i16
+                    };
+                    if (1..=95).contains(&rssi_rel) {
+                        self.last_rssi_dbm = (-95i16 + rssi_rel).clamp(-100, -15) as i8;
+                    }
+                    self.last_rx_chan = self.active_channel;
+
+                    let buf_virt =
+                        (self.dma_virt + (OFF_LEG_RX_BUFS + head * RX_BUF_STRIDE) as u64) as *const u8;
+                    let payload_slice = unsafe { core::slice::from_raw_parts(buf_virt, mpdu_len) };
+                    out_buf[..mpdu_len].copy_from_slice(payload_slice);
+                    copied_len = Some(mpdu_len);
+                }
+            }
+
+            // Tái chế descriptor vừa đọc về cuối danh sách liên kết (`ath_rx_buf_link`)
+            let buf_phys =
+                (self.dma_phys + (OFF_LEG_RX_BUFS + head * RX_BUF_STRIDE) as u64) as u32;
+            let mut fresh = Ar5416Desc::ZERO;
+            fresh.ds_link = 0;
+            fresh.ds_data = buf_phys;
+            fresh.ds_ctl1 = (RX_BUF_STRIDE as u32) & 0x0FFF;
+            unsafe {
+                write_volatile(desc_virt, fresh);
+            }
+            fence(Ordering::SeqCst);
+
+            let prev_tail = self.leg_rx_tail;
+            let tail_virt =
+                (self.dma_virt + (OFF_LEG_RX_DESCS + prev_tail * desc_stride) as u64) as *mut Ar5416Desc;
+            unsafe {
+                write_volatile(&mut (*tail_virt).ds_link, desc_phys);
+            }
+            fence(Ordering::SeqCst);
+
+            self.leg_rx_tail = head;
+            self.leg_rx_head = (head + 1) % LEGACY_RX_COUNT;
+
+            // Đánh thức bộ đọc danh sách liên kết RX (`ath9k_hw_rxena`) và khôi phục ngay nếu vừa chạm EOL
+            self.w32(AR_CR, AR_CR_RXE_AR9002);
+            self.ensure_legacy_rx_alive();
+
+            if let Some(n) = copied_len {
+                crate::net::wifi::SWEEP_RX_PKTS.fetch_add(1, Ordering::Relaxed);
+                return Some(n);
+            }
+        }
+
+        None
+    }
+
+    fn transmit_legacy_ar9002(&mut self, dot11_frame: &[u8]) -> Result<(), NetError> {
+        let _ = self.wait_reg(AR_Q_TXE, 1, 0, 3000);
+
+        let buf_slot = self.tx_buf_idx;
+        self.tx_buf_idx = (self.tx_buf_idx + 1) % TX_BUF_COUNT;
+        let desc_slot = self.leg_tx_idx;
+        self.leg_tx_idx = (self.leg_tx_idx + 1) % LEGACY_TX_COUNT;
+
+        let pkt_off = OFF_TX_BUFS + buf_slot * RX_BUF_STRIDE;
+        let pkt_virt = (self.dma_virt + pkt_off as u64) as *mut u8;
+        let pkt_phys = (self.dma_phys + pkt_off as u64) as u32;
+
+        unsafe {
+            copy_nonoverlapping(dot11_frame.as_ptr(), pkt_virt, dot11_frame.len());
+        }
+
+        let is_multicast = (dot11_frame[4] & 1) != 0;
+        let is_data = (dot11_frame[0] & 0x0C) == 0x08;
+        let hw_rate = if is_multicast || !is_data {
+            ATH_RATE_1M_CCK
+        } else {
+            ATH_RATE_6M_OFDM
+        };
+        let tries: u32 = if is_multicast { 1 } else { 8 };
+        let pkt_len_with_fcs = (dot11_frame.len() + 4) as u32;
+        let chain_sel = (self.calib_9002.tx_mask & 0x03).max(1) as u32;
+
+        // `ar9002_set_txdesc` (`ar9002_mac.c:212-314`):
+        let mut desc = Ar5416Desc::ZERO;
+        desc.ds_link = 0;
+        desc.ds_data = pkt_phys;
+        // ds_ctl0: FrameLen | XmitPower0 (0x3F = tuân theo bảng rate power) | ClrDestMask (bit 24)
+        desc.ds_ctl0 = (pkt_len_with_fcs & 0x0FFF) | (0x3F << 16) | 0x0100_0000;
+        // ds_ctl1: BufLen | NoAck (bit 24 cho khung quảng bá), FrameType = NORMAL (0)
+        desc.ds_ctl1 =
+            ((dot11_frame.len() as u32) & 0x0FFF) | (if is_multicast { 0x0100_0000 } else { 0 });
+        // hw[0] = ds_ctl2: XmitDataTries0 [19:16] | DurUpdateEna (bit 15)
+        desc.hw[0] = (tries << 16) | (if is_multicast { 0 } else { 0x0000_8000 });
+        // hw[1] = ds_ctl3: XmitRate0 [7:0]
+        desc.hw[1] = hw_rate;
+        // hw[5] = ds_ctl7: ChainSel0 tại bits [4:2]
+        desc.hw[5] = chain_sel << 2;
+
+        let desc_off = OFF_LEG_TX_DESCS + desc_slot * core::mem::size_of::<Ar5416Desc>();
+        let desc_virt = (self.dma_virt + desc_off as u64) as *mut Ar5416Desc;
+        let desc_phys = (self.dma_phys + desc_off as u64) as u32;
+        unsafe {
+            write_volatile(desc_virt, desc);
+        }
+        fence(Ordering::SeqCst);
+
+        self.w32(AR_Q0_TXDP, desc_phys);
+        self.w32(AR_Q_TXE, 1 << 0);
+        Ok(())
+    }
+
+    // ========================================================================
+    // NHÁNH 2: HỌ AR9003 EDMA FIFO (AR9485)
+    // ========================================================================
     fn bringup_ar9485_radio(&mut self) -> Result<(), &'static str> {
         self.disable_hw_interrupts();
 
-        // Tắt L1 ASPM/D3 workaround (`AR_WA`) và ép RTC thức (`AR_RTC_FORCE_WAKE`)
         let wa = self.r32(AR_WA);
         let base_wa = if wa == 0 || wa == u32::MAX {
             0x0040_073F
@@ -830,24 +2570,22 @@ impl Ath9kCard {
         self.w32(AR_RTC_FORCE_WAKE, 0x03);
         udelay_approx(20);
 
-        // Thử đọc MAC từ `AR_STA_ID0/1` trước khi cold-reset trong trường hợp BIOS đã khởi tạo sẵn
         self.try_capture_bios_sta_mac();
 
-        self.power_on_and_reset_rtc()?;
+        self.power_on_and_reset_rtc_ar9485()?;
         self.init_ar9485_pll();
-
-        // Đọc và giải nén cấu hình nhà máy từ EEPROM hoặc OTP on-chip
         self.restore_eeprom_or_otp();
 
-        // Khởi động đầy đủ MAC + Baseband + Radio + EDMA trên kênh 1 (2412 MHz)
-        self.reset_hw_to_channel(1)?;
+        self.reset_ar9485_to_channel(1)?;
         self.stage = AthBringupStage::RadioReady;
         Ok(())
     }
 
     fn disable_hw_interrupts(&self) {
         self.w32(AR_IER, 0);
+        self.w32(AR_INTR_ASYNC_ENABLE, 0);
         self.w32(AR_INTR_ASYNC_MASK, 0);
+        self.w32(AR_INTR_SYNC_ENABLE, 0);
         self.w32(AR_INTR_SYNC_MASK, 0);
         let sync = self.r32(AR_INTR_SYNC_CAUSE_CLR);
         if sync != 0 && sync != u32::MAX {
@@ -872,9 +2610,8 @@ impl Ath9kCard {
         }
     }
 
-    fn power_on_and_reset_rtc(&self) -> Result<(), &'static str> {
+    fn power_on_and_reset_rtc_ar9485(&self) -> Result<(), &'static str> {
         self.w32(AR_RTC_FORCE_WAKE, 0x03);
-        // Nếu RTC chưa ở trạng thái ON (0x02), thực hiện chu trình Power-On Reset
         if (self.r32(AR_RTC_STATUS) & 0x0F) != 0x02 {
             self.w32(AR_RTC_RESET, 0);
             udelay_approx(20);
@@ -884,7 +2621,6 @@ impl Ath9kCard {
             }
         }
 
-        // Cold + Warm MAC reset (`AR_RTC_RC = 0x03 -> 0`)
         self.w32(AR_RC, 0);
         self.w32(AR_RTC_RC, 0x03);
         udelay_approx(60);
@@ -896,39 +2632,29 @@ impl Ath9kCard {
         Ok(())
     }
 
-    /// Thiết lập BB DPLL và RTC PLL cho AR9485 (40 MHz refclk) khớp `ath9k_hw_init_pll` (`hw.c:768-797, 915`).
     fn init_ar9485_pll(&self) {
-        // 1. Đưa DPLL vào trạng thái power-down trước khi đổi hệ số nhân/chia
         self.w32(AR_CH0_BB_DPLL2, (1 << 16) | (0x40 << 19) | (0x04 << 26));
-        // REFDIV = 5 [31:27], NINI = 0x58 [26:18], NFRAC = 0
         self.w32(AR_CH0_BB_DPLL1, (0x05 << 27) | (0x58 << 18));
-        // LOCAL_PLL = 1 (bit 30), KI = 4 [29:26], KD = 0x40 [25:19], EN_NEGTRIG = 1 (bit 18), PLL_PWD = 1 (bit 16), OUTDIV = 1 [15:13]
         let dpll2_cfg =
             (1 << 30) | (0x04 << 26) | (0x40 << 19) | (1 << 18) | (1 << 16) | (1 << 13);
         self.w32(AR_CH0_BB_DPLL2, dpll2_cfg);
-        // PHASE_SHIFT = 0x6 [29:23]
         let dpll3 = (self.r32(AR_CH0_BB_DPLL3) & !(0x7F << 23)) | (0x06 << 23);
         self.w32(AR_CH0_BB_DPLL3, dpll3);
         udelay_approx(20);
-        // Xóa cờ PLL_PWD (bit 16) để khóa vòng pha DPLL
         self.w32(AR_CH0_BB_DPLL2, dpll2_cfg & !(1 << 16));
         delay_ms(1);
 
-        // 2. Cấu hình `AR_RTC_PLL_CONTROL` (`REFDIV = 5 << 10 | DIV = 0x2C`)
         self.w32(AR_RTC_PLL_CONTROL, (0x05 << 10) | 0x2C);
         delay_ms(1);
-        self.w32(AR_RTC_SLEEP_CLK, 1 << 1); // AR_RTC_FORCE_DERIVED_CLK
+        self.w32(AR_RTC_SLEEP_CLK, 1 << 1);
     }
 
-    // ========================================================================
-    // Đọc & giải nén EEPROM / OTP định dạng AR9300 (`ar9003_eeprom.c`)
-    // ========================================================================
-    fn nvram_read_word_eeprom(&self, word_off: usize) -> Option<u16> {
+    fn nvram_read_word_eeprom_ar9485(&self, word_off: usize) -> Option<u16> {
         let _ = self.r32(AR5416_EEPROM_OFFSET + (word_off << 2));
-        if !self.wait_reg(AR_EEPROM_STATUS_DATA, 0x0005_0000, 0, 1500) {
+        if !self.wait_reg(AR9003_EEPROM_STATUS_DATA, 0x0005_0000, 0, 1500) {
             return None;
         }
-        Some((self.r32(AR_EEPROM_STATUS_DATA) & 0xFFFF) as u16)
+        Some((self.r32(AR9003_EEPROM_STATUS_DATA) & 0xFFFF) as u16)
     }
 
     fn read_eeprom_rev(&self, mut address: i32, out: &mut [u8]) -> bool {
@@ -939,7 +2665,7 @@ impl Ath9kCard {
         let mut count = out.len();
 
         if (address & 1) == 0 && count > 0 {
-            let Some(w) = self.nvram_read_word_eeprom((address / 2) as usize) else {
+            let Some(w) = self.nvram_read_word_eeprom_ar9485((address / 2) as usize) else {
                 return false;
             };
             out[pos] = (w & 0xFF) as u8;
@@ -951,7 +2677,7 @@ impl Ath9kCard {
             if address < 0 {
                 return false;
             }
-            let Some(w) = self.nvram_read_word_eeprom((address / 2) as usize) else {
+            let Some(w) = self.nvram_read_word_eeprom_ar9485((address / 2) as usize) else {
                 return false;
             };
             out[pos] = (w >> 8) as u8;
@@ -964,7 +2690,7 @@ impl Ath9kCard {
             if address < 0 {
                 return false;
             }
-            let Some(w) = self.nvram_read_word_eeprom((address / 2) as usize) else {
+            let Some(w) = self.nvram_read_word_eeprom_ar9485((address / 2) as usize) else {
                 return false;
             };
             out[pos] = (w >> 8) as u8;
@@ -974,7 +2700,6 @@ impl Ath9kCard {
 
     fn otp_read_word(&self, word_addr: usize) -> Option<u32> {
         let _ = self.r32(AR9300_OTP_BASE + (word_addr << 2));
-        // AR9300_OTP_STATUS_TYPE (0x7) == AR9300_OTP_STATUS_VALID (0x4)
         if !self.wait_reg(AR9300_OTP_STATUS, 0x07, 0x04, 1500) {
             return None;
         }
@@ -1008,15 +2733,13 @@ impl Ath9kCard {
         eep_buf.fill(0);
         eep_buf[0] = 2;
         eep_buf[1] = template_id;
-        // Điền các trường nền tảng của `ar9300_default / h112 / h116 / x112 / x113` tại offset chuẩn:
-        // [32]=txrxMask, [42]=featureEnable, [48]=txrxgain, [53..57]=antCtrlCommon, [57..61]=antCtrlCommon2, [61..63]=antCtrlChain[0]
         let (txrx_mask, feat, gain, ant_com, ant_com2, ant_ch0): (u8, u8, u8, u32, u32, u16) =
             match template_id {
-                3 => (0x77, 0x0D, 0x10, 0x110, 0x44444, 0x0150), // ar9300_h112
-                4 => (0x33, 0x0D, 0x10, 0x110, 0x44444, 0x0010), // ar9300_h116 (chuẩn AR9485!)
-                5 => (0x77, 0x0D, 0x00, 0x110, 0x22222, 0x0010), // ar9300_x112
-                6 => (0x77, 0x0D, 0x21, 0x110, 0x44444, 0x0150), // ar9300_x113
-                _ => (0x77, 0x0C, 0x00, 0x110, 0x22222, 0x0150), // ar9300_default (2)
+                3 => (0x77, 0x0D, 0x10, 0x110, 0x44444, 0x0150),
+                4 => (0x33, 0x0D, 0x10, 0x110, 0x44444, 0x0010),
+                5 => (0x77, 0x0D, 0x00, 0x110, 0x22222, 0x0010),
+                6 => (0x77, 0x0D, 0x21, 0x110, 0x44444, 0x0150),
+                _ => (0x77, 0x0C, 0x00, 0x110, 0x22222, 0x0150),
             };
         eep_buf[32] = txrx_mask;
         eep_buf[42] = feat;
@@ -1095,11 +2818,9 @@ impl Ath9kCard {
             let expected = u16::from_le_bytes([raw_buf[4 + length], raw_buf[4 + length + 1]]);
             if cksum == expected {
                 if code == 0 && length == AR9300_EEPROM_STRUCT_BYTES {
-                    // _CompressNone
                     eep_buf.copy_from_slice(&raw_buf[4..4 + length]);
                     applied_blocks += 1;
                 } else if code == 3 {
-                    // _CompressBlock
                     if reference != 0 {
                         Self::apply_template_header(eep_buf, reference);
                     }
@@ -1164,9 +2885,6 @@ impl Ath9kCard {
         true
     }
 
-    // ========================================================================
-    // Khởi tạo MAC / Baseband / Radio / EDMA theo đúng `ath9k_hw_reset`
-    // ========================================================================
     fn prog_ini_slice(&self, table: &[(u32, u32)]) {
         for (i, &(reg, val)) in table.iter().enumerate() {
             self.w32(reg as usize, val);
@@ -1176,24 +2894,26 @@ impl Ath9kCard {
         }
     }
 
-    fn configure_gpio_output_mux(&self, gpio: u32, mux_type: u32) {
+    fn configure_ar9003_gpio_output_mux(&self, gpio: u32, mux_type: u32) {
         if gpio >= 16 {
             return;
         }
         let addr = if gpio > 11 {
-            AR_GPIO_OUTPUT_MUX3
+            AR9003_GPIO_OUTPUT_MUX3
         } else if gpio > 5 {
-            AR_GPIO_OUTPUT_MUX2
+            AR9003_GPIO_OUTPUT_MUX2
         } else {
-            AR_GPIO_OUTPUT_MUX1
+            AR9003_GPIO_OUTPUT_MUX1
         };
         let shift = (gpio % 6) * 5;
         let cur = self.r32(addr);
         self.w32(addr, (cur & !(0x1F << shift)) | ((mux_type & 0x1F) << shift));
-        // Cấu hình hướng chân GPIO là Output (2 bit mỗi chân trong AR_GPIO_OE_OUT, 0x3 = Always Output)
         let oe_shift = gpio * 2;
-        let oe = self.r32(AR_GPIO_OE_OUT);
-        self.w32(AR_GPIO_OE_OUT, (oe & !(0x3 << oe_shift)) | (0x3 << oe_shift));
+        let oe = self.r32(AR9003_GPIO_OE_OUT);
+        self.w32(
+            AR9003_GPIO_OE_OUT,
+            (oe & !(0x3 << oe_shift)) | (0x3 << oe_shift),
+        );
     }
 
     fn write_pmu_checked(&self, reg: usize, val: u32) -> bool {
@@ -1210,27 +2930,29 @@ impl Ath9kCard {
 
     fn apply_ar9485_board_values(&self) {
         let rx_gain_idx = self.calib.txrx_gain & 0x0F;
-        // 1. Nếu bo mạch dùng eLNA ngoài (`rx_gain_idx == 0`), bật điều khiển xLNA trên GPIO 9
         if rx_gain_idx == 0 {
-            self.configure_gpio_output_mux(9, 1); // AR_GPIO_OUTPUT_MUX_AS_PCIE_ATTENTION_LED = 1
+            self.configure_ar9003_gpio_output_mux(9, 1);
         }
 
-        // 2. Bảng chuyển mạch ăng-ten 2.4 GHz (`AR_PHY_SWITCH_COM`, `COM_2`, `CHAIN_0`)
-        self.rmw_field(AR_PHY_SWITCH_COM, 0x0000_FFFF, 0, self.calib.ant_ctrl_common);
         self.rmw_field(
-            AR_PHY_SWITCH_COM_2,
+            AR9003_PHY_SWITCH_COM,
+            0x0000_FFFF,
+            0,
+            self.calib.ant_ctrl_common,
+        );
+        self.rmw_field(
+            AR9003_PHY_SWITCH_COM_2,
             0x00FF_FFFF,
             0,
             self.calib.ant_ctrl_common2,
         );
         self.rmw_field(
-            AR_PHY_SWITCH_CHAIN_0,
+            AR9003_PHY_SWITCH_CHAIN_0,
             0x0000_0FFF,
             0,
             self.calib.ant_ctrl_chain0 as u32,
         );
 
-        // 3. Bộ ổn áp nội PMU (`featureEnable & BIT(4)`) cho AR9485
         if (self.calib.feature_enable & (1 << 4)) != 0 {
             let pmu2_clr = self.r32(AR_PHY_PMU2) & !(1 << 21);
             if self.write_pmu_checked(AR_PHY_PMU2, pmu2_clr) {
@@ -1252,20 +2974,18 @@ impl Ath9kCard {
             }
         }
 
-        // 4. Hiệu chỉnh tụ thạch anh XTAL (`featureEnable & 0x40`)
         if (self.calib.feature_enable & 0x40) != 0 {
             let caps = (self.calib.tuning_caps & 0x7F) as u32;
             self.rmw_field(AR_CH0_XTAL, 0x7F00_0000, 24, caps);
             self.rmw_field(AR_CH0_XTAL, 0x00FE_0000, 17, caps);
         }
 
-        // 5. Công suất phát mục tiêu an toàn (16 dBm = 32 half-dB = 0x20 mỗi tốc độ CCK/OFDM/HT20)
         for i in 0..9usize {
-            self.w32(AR_PHY_POWER_TX_RATE_BASE + i * 4, 0x2020_2020);
+            self.w32(AR9003_PHY_POWER_TX_RATE_BASE + i * 4, 0x2020_2020);
         }
     }
 
-    fn set_delta_slope(&self, freq_mhz: u32) {
+    fn set_ar9485_delta_slope(&self, freq_mhz: u32) {
         let coef_scaled = 0x6400_0000u32 / freq_mhz.max(2400);
         let mut msb = 31u32;
         while msb > 0 {
@@ -1274,24 +2994,20 @@ impl Ath9kCard {
             }
             msb -= 1;
         }
-        // COEF_SCALE_S = 24 -> coef_exp = 14 - (msb - 24) = 38 - msb
         let coef_exp = 38u32.saturating_sub(msb);
         let shift = 24u32.saturating_sub(coef_exp);
         let half = if shift > 0 { 1u32 << (shift - 1) } else { 0 };
         let ds_coef_man = coef_scaled.wrapping_add(half) >> shift;
         let ds_coef_exp = coef_exp.saturating_sub(16);
 
-        self.rmw_field(AR_PHY_TIMING3, 0xFFFE_0000, 17, ds_coef_man);
-        self.rmw_field(AR_PHY_TIMING3, 0x0001_E000, 13, ds_coef_exp);
+        self.rmw_field(AR9003_PHY_TIMING3, 0xFFFE_0000, 17, ds_coef_man);
+        self.rmw_field(AR9003_PHY_TIMING3, 0x0001_E000, 13, ds_coef_exp);
     }
 
-    fn set_synth_freq_2g(&self, freq_mhz: u32) {
+    fn set_ar9485_synth_freq_2g(&self, freq_mhz: u32) {
         let chan_sel = ar9485_synth_channel_sel_2g(freq_mhz);
-        // bMode = 1 (bit 29) cho 2.4 GHz
-        self.w32(AR_PHY_SYNTH_CONTROL, 1 << 29);
-        // AR_PHY_SYNTH4_LONG_SHIFT_SELECT = bit 1
+        self.w32(AR9003_PHY_SYNTH_CONTROL, 1 << 29);
         self.set_bit(AR_PHY_65NM_CH0_SYNTH4, 1 << 1);
-        // Nạp SYNTH7 và chốt xung `loadSynthChannel` (bit 31)
         let base = (chan_sel << 2) | (1 << 30);
         self.w32(AR_PHY_65NM_CH0_SYNTH7, base);
         self.w32(AR_PHY_65NM_CH0_SYNTH7, base | (1 << 31));
@@ -1300,6 +3016,8 @@ impl Ath9kCard {
     fn program_mac_addresses_and_filter(&self) {
         let sta0 = u32::from_le_bytes([self.mac[0], self.mac[1], self.mac[2], self.mac[3]]);
         let sta1 = (u16::from_le_bytes([self.mac[4], self.mac[5]]) as u32)
+            | AR_STA_ID1_KSRCHDIS
+            | AR_STA_ID1_RTS_USE_DEF
             | AR_STA_ID1_BASE_RATE_11B
             | AR_STA_ID1_PRESERVE_SEQNUM;
         self.w32(AR_STA_ID0, sta0);
@@ -1325,37 +3043,32 @@ impl Ath9kCard {
         let mut rx_filter =
             AR_RX_UCAST | AR_RX_MCAST | AR_RX_BCAST | AR_RX_BEACON | AR_RX_PROBE_REQ;
         if !self.associated {
-            // Khi đang quét hoặc bắt tay Auth/Assoc, bật thêm PROM để thu trọn mọi Beacon & Probe Response.
             rx_filter |= AR_RX_PROM;
         }
         self.w32(AR_RX_FILTER, rx_filter);
         self.w32(AR_PHY_ERR, 0);
     }
 
-    fn init_mac_clocks_and_qcu0(&mut self) {
-        // Xung nhịp 2.4 GHz HT20 = 40 MHz (`clockrate = 40`, `AR_USEC = 39`)
+    fn init_ar9485_clocks_and_qcu0(&mut self) {
+        // Xung nhịp 2.4 GHz OFDM/HT20 trên Atheros = 44 MHz (`ATH9K_CLOCK_RATE_2GHZ_OFDM = 44`, `AR_USEC = 43`)
         let cur_usec = self.r32(AR_USEC);
-        self.w32(AR_USEC, (cur_usec & !0xFF) | 39);
-        self.w32(AR_D_GBL_IFS_SIFS, 10 * 40); // 10 us
-        self.w32(AR_D_GBL_IFS_SLOT, 9 * 40); // 9 us short slot
-        self.w32(AR_D_GBL_IFS_EIFS, 3600);
-        self.w32(AR_TIME_OUT, (2500 << 16) | 2500); // ACK & CTS timeout (~62 us)
+        self.w32(AR_USEC, (cur_usec & !0x7F) | 43);
+        self.w32(AR_D_GBL_IFS_SIFS, 10 * 44);
+        self.w32(AR_D_GBL_IFS_SLOT, 9 * 44);
+        self.w32(AR_D_GBL_IFS_EIFS, 85 * 44);
+        self.w32(AR_TIME_OUT, ((48 * 44) << 16) | (64 * 44));
         self.w32(AR_RSSI_THR, 0x0000_0702);
         self.w32(AR_MAX_CFP_DUR, 0);
 
-        // Kích hoạt QCU 0 ánh xạ sang DCU 0 (`ath9k_hw_resettxqueue`)
         self.w32(AR_Q_TXD, 0x03FF);
         udelay_approx(10);
         self.w32(AR_Q_TXD, 0);
         self.w32(AR_D0_QCUMASK, 1 << 0);
-        // CWMIN = 15, CWMAX = 1023 (shift 10), AIFS = 2 (shift 20)
         self.w32(AR_D0_LCL_IFS, 15 | (1023 << 10) | (2 << 20));
-        // FR_SH = 10, STA_SH = 32 (shift 8), STA_LG = 32 (shift 14)
         self.w32(AR_D0_RETRY_LIMIT, 10 | (10 << 4) | (32 << 8) | (32 << 14));
-        self.w32(AR_Q0_MISC, 0x0000_0800); // AR_Q_MISC_DCU_EARLY_TERM_REQ
-        self.w32(AR_D0_MISC, 0x0000_1102); // CW_BKOFF_EN | FRAG_WAIT_EN | 0x2
+        self.w32(AR_Q0_MISC, 0x0000_0800);
+        self.w32(AR_D0_MISC, 0x0000_1102);
 
-        // Cấu hình DMA EDMA 128-byte burst (`AR_DMASIZE_128B = 5`)
         self.w32(AR_CFG, 0);
         self.rmw_field(AR_TXCFG, 0x07, 0, 5);
         self.rmw_field(AR_RXCFG, 0x07, 0, 5);
@@ -1368,7 +3081,6 @@ impl Ath9kCard {
         self.w32(AR_AES_MUTE_MASK0, 0xFFFF_FFFC);
         self.w32(AR_AES_MUTE_MASK1, 0x0000_FFFF);
 
-        // Khởi tạo vòng trạng thái TX EDMA (`ar9003_txs` * 32)
         self.txc_idx = 0;
         self.txs_tail = 0;
         self.tx_buf_idx = 0;
@@ -1386,8 +3098,7 @@ impl Ath9kCard {
         }
         fence(Ordering::SeqCst);
         let txs_start = (self.dma_phys + OFF_TXS_RING as u64) as u32;
-        let txs_end =
-            txs_start + (TXS_RING_COUNT * core::mem::size_of::<Ar9003Txs>()) as u32;
+        let txs_end = txs_start + (TXS_RING_COUNT * core::mem::size_of::<Ar9003Txs>()) as u32;
         self.w32(AR_Q_STATUS_RING_START, txs_start);
         self.w32(AR_Q_STATUS_RING_END, txs_end);
     }
@@ -1396,9 +3107,8 @@ impl Ath9kCard {
         self.hp_rx_idx = 0;
         self.lp_rx_idx = 0;
         self.w32(AR_DATABUF_SIZE, RX_DATABUF_BYTES);
-        self.w32(AR_RXBP_THRESH, (1 << 8) | 1); // LP thresh = 1, HP thresh = 1
+        self.w32(AR_RXBP_THRESH, (1 << 8) | 1);
 
-        // Xóa sạch 48-byte `Ar9003Rxs` ở đầu từng buffer rồi nạp địa chỉ vật lý vào FIFO HP & LP
         for i in 0..HP_RX_COUNT {
             let off = OFF_HP_RX_BUFS + i * RX_BUF_STRIDE;
             unsafe {
@@ -1417,20 +3127,18 @@ impl Ath9kCard {
         }
     }
 
-    fn reset_hw_to_channel(&mut self, channel: u8) -> Result<(), &'static str> {
+    fn reset_ar9485_to_channel(&mut self, channel: u8) -> Result<(), &'static str> {
         let freq = channel_to_freq_mhz(channel).unwrap_or(2412) as u32;
         if freq > 2484 {
             return Err("ath9k: AR9485 chỉ hỗ trợ băng tần 2.4 GHz");
         }
         self.active_channel = channel;
 
-        // Tắt baseband trước khi reset MAC
-        self.w32(AR_PHY_ACTIVE, 0);
-        self.power_on_and_reset_rtc()?;
+        self.w32(AR9003_PHY_ACTIVE, 0);
+        self.power_on_and_reset_rtc_ar9485()?;
         self.init_ar9485_pll();
         self.disable_hw_interrupts();
 
-        // Nạp đầy đủ chuỗi bảng INI 2.4 GHz HT20 (`ar9003_hw_process_ini`)
         self.prog_ini_slice(AR9485_SOC_PREAMBLE);
         self.prog_ini_slice(AR9485_BB_PREAMBLE);
         self.prog_ini_slice(AR9485_MAC_CORE);
@@ -1453,84 +3161,90 @@ impl Ath9kCard {
             3 => AR9485_TX_GAIN_HIGH_POWER_2G20,
             5 => AR9485_TX_GAIN_GREEN_OB_DB_2G20,
             6 => AR9485_TX_GAIN_GREEN_SPUR_2G20,
-            _ => AR9485_TX_GAIN_LOW_OB_DB_2G20, // mode 0 & mode 2
+            _ => AR9485_TX_GAIN_LOW_OB_DB_2G20,
         };
         self.prog_ini_slice(tx_gain_tbl);
         self.prog_ini_slice(AR9485_PCIE_SERDES);
 
-        // `ar9003_hw_override_ini`: chặn RX tạm thời cho đến khi nạp xong FIFO EDMA
-        self.set_bit(AR_DIAG_SW, AR_DIAG_RX_DIS | AR_DIAG_RX_ABORT);
+        self.set_bit(
+            AR_DIAG_SW,
+            AR_DIAG_RX_DIS | AR_DIAG_RX_ABORT | AR_DIAG_ENCRYPT_DIS | AR_DIAG_DECRYPT_DIS,
+        );
         let misc2 = (self.r32(AR_PCU_MISC_MODE2) & !0x0000_0040) | 0x0200_1000;
         self.w32(AR_PCU_MISC_MODE2, misc2);
 
-        // Chế độ vô tuyến 2.4 GHz Dynamic (CCK + OFDM) + HT20
-        self.w32(AR_PHY_MODE, 0x04);
-        let gen_ctrl = (self.r32(AR_PHY_GEN_CTRL) | 0x0000_1005) & !0x0000_0010;
-        self.w32(AR_PHY_GEN_CTRL, gen_ctrl);
+        self.w32(AR9003_PHY_MODE, 0x04);
+        let gen_ctrl = (self.r32(AR9003_PHY_GEN_CTRL) | 0x0000_1005) & !0x0000_0010;
+        self.w32(AR9003_PHY_GEN_CTRL, gen_ctrl);
 
-        // Cấu hình 1x1 chainmask (Chain 0)
-        self.w32(AR_PHY_RX_CHAINMASK, 0x01);
-        self.w32(AR_PHY_CAL_CHAINMASK, 0x01);
+        self.w32(AR9003_PHY_RX_CHAINMASK, 0x01);
+        self.w32(AR9003_PHY_CAL_CHAINMASK, 0x01);
         self.w32(AR_SELFGEN_MASK, 0x01);
 
-        self.set_delta_slope(freq);
+        self.set_ar9485_delta_slope(freq);
         self.apply_ar9485_board_values();
-        self.set_synth_freq_2g(freq);
+        self.set_ar9485_synth_freq_2g(freq);
 
         self.program_mac_addresses_and_filter();
-        self.init_mac_clocks_and_qcu0();
-        self.setup_edma_rx_fifos();
+        self.init_ar9485_clocks_and_qcu0();
 
-        // Bật PHY & chờ bộ tổng hợp tần số khóa pha (`ar9003_hw_init_bb`)
         let rx_delay = self.r32(AR_PHY_RX_DELAY) & 0x3FFF;
-        self.w32(AR_PHY_ACTIVE, 1);
+        self.w32(AR9003_PHY_ACTIVE, 1);
         udelay_approx((rx_delay / 10).clamp(200, 3000));
 
-        // Hiệu chuẩn offset ADC/AGC (`AR_PHY_AGC_CONTROL_CAL = bit 0`)
-        self.set_bit(AR_PHY_AGC_CONTROL, 1);
-        let _ = self.wait_reg(AR_PHY_AGC_CONTROL, 1, 0, 20_000);
+        self.set_bit(AR9003_PHY_AGC_CONTROL, 1);
+        let _ = self.wait_reg(AR9003_PHY_AGC_CONTROL, 1, 0, 20_000);
 
-        // Mở khóa thu gói EDMA RX (`ar9003_hw_rx_enable` + `ath9k_hw_startpcureceive`)
+        self.w32(AR_CR, 0);
+        self.setup_edma_rx_fifos();
         self.w32(AR_CR, 0);
         self.clear_bit(AR_DIAG_SW, AR_DIAG_RX_DIS | AR_DIAG_RX_ABORT);
         Ok(())
     }
 
-    /// Đổi kênh nhanh trên dải 2.4 GHz (`ath9k_hw_channel_change`) chỉ mất ~0.2 ms, giữ nguyên FIFO EDMA.
-    fn fast_tune_channel_2g(&mut self, channel: u8) -> Result<(), NetError> {
+    fn fast_tune_ar9485_2g(&mut self, channel: u8) -> Result<(), NetError> {
         let Some(freq) = channel_to_freq_mhz(channel) else {
             return Err(NetError::InvalidFrame);
         };
-        if channel > 14 || freq > 2484 {
+        if channel > 13 || freq > 2484 {
             return Err(NetError::InvalidFrame);
         }
         if self.active_channel == channel {
             return Ok(());
         }
 
-        // Chờ hàng đợi QCU 0 phát nốt khung đang dở (nếu có) trước khi xin RF bus
         let _ = self.wait_reg(AR_Q_TXE, 1, 0, 2500);
 
-        self.w32(AR_PHY_RFBUS_REQ, 1);
-        if !self.wait_reg(AR_PHY_RFBUS_GRANT, 1, 1, 1500) {
-            self.w32(AR_PHY_RFBUS_REQ, 0);
-            // Nếu RF bus đang kẹt, fallback về reset đầy đủ trên kênh mới
+        self.w32(AR9003_PHY_RFBUS_REQ, 1);
+        if !self.wait_reg(AR9003_PHY_RFBUS_GRANT, 1, 1, 1500) {
+            self.w32(AR9003_PHY_RFBUS_REQ, 0);
             return self
-                .reset_hw_to_channel(channel)
+                .reset_ar9485_to_channel(channel)
                 .map_err(NetError::Hardware);
         }
 
-        self.set_synth_freq_2g(freq as u32);
-        self.set_delta_slope(freq as u32);
+        self.set_ar9485_synth_freq_2g(freq as u32);
+        self.set_ar9485_delta_slope(freq as u32);
         udelay_approx(150);
-        self.w32(AR_PHY_RFBUS_REQ, 0);
+        self.w32(AR9003_PHY_RFBUS_REQ, 0);
 
         self.active_channel = channel;
         self.w32(AR_CR, 0);
         Ok(())
     }
 
+    fn tune_channel_2g(&mut self, channel: u8) -> Result<(), NetError> {
+        if self.family == AtherosSiliconFamily::LegacyAr9002 {
+            self.fast_tune_ar9002_2g(channel)
+        } else {
+            self.fast_tune_ar9485_2g(channel)
+        }
+    }
+
     fn drain_tx_status_ring(&mut self) {
+        if self.dma_virt == 0 || self.family == AtherosSiliconFamily::LegacyAr9002 {
+            return;
+        }
         let txs_base = (self.dma_virt + OFF_TXS_RING as u64) as *mut Ar9003Txs;
         for _ in 0..TXS_RING_COUNT {
             let entry_ptr = unsafe { txs_base.add(self.txs_tail) };
@@ -1547,6 +3261,9 @@ impl Ath9kCard {
     }
 
     fn try_pop_edma_rx_queue(&mut self, is_hp: bool, out_buf: &mut [u8]) -> Option<usize> {
+        if self.dma_virt == 0 || self.mmio == 0 {
+            return None;
+        }
         let (base_off, count, rxdp_reg, cur_idx) = if is_hp {
             (OFF_HP_RX_BUFS, HP_RX_COUNT, AR_HP_RXDP, self.hp_rx_idx)
         } else {
@@ -1586,7 +3303,6 @@ impl Ath9kCard {
             let raw_len = (st2 & 0x0FFF) as usize;
 
             let mut copied_len: Option<usize> = None;
-            // Atheros đính kèm 4 byte FCS ở cuối payload 802.11 (`raw_len = mpdu_len + 4`)
             if valid_desc
                 && frame_ok
                 && raw_len >= 14
@@ -1601,7 +3317,7 @@ impl Ath9kCard {
                     } else {
                         rssi_ant0 as i16
                     };
-                    if (1..=90).contains(&rssi_rel) {
+                    if (1..=95).contains(&rssi_rel) {
                         self.last_rssi_dbm = (-95i16 + rssi_rel).clamp(-100, -15) as i8;
                     }
                     self.last_rx_chan = self.active_channel;
@@ -1614,7 +3330,6 @@ impl Ath9kCard {
                 }
             }
 
-            // Xóa sạch header `Ar9003Rxs` (48 byte) và đẩy trả buffer vào cuối FIFO phần cứng ngay lập tức
             unsafe {
                 write_bytes(buf_virt, 0, RX_STATUS_BYTES);
             }
@@ -1622,6 +3337,7 @@ impl Ath9kCard {
             self.w32(rxdp_reg, buf_phys);
 
             if let Some(n) = copied_len {
+                crate::net::wifi::SWEEP_RX_PKTS.fetch_add(1, Ordering::Relaxed);
                 self.w32(AR_CR, 0);
                 return Some(n);
             }
@@ -1641,8 +3357,8 @@ impl WifiPhy for Ath9kCard {
     }
 
     fn needs_firmware(&self) -> bool {
-        // AR9485 không dùng firmware ngoài; trả `true` chỉ khi phần cứng chưa sẵn sàng để chặn quét lỗi.
-        self.stage != AthBringupStage::RadioReady
+        // Họ ath9k (AR928x & AR9485) không dùng firmware ngoài; trả `true` nếu phần cứng hoặc DMA chưa sẵn sàng.
+        self.stage != AthBringupStage::RadioReady || self.dma_virt == 0 || self.mmio == 0
     }
 
     fn firmware_candidates(&self) -> &'static [&'static str] {
@@ -1671,7 +3387,7 @@ impl WifiPhy for Ath9kCard {
                 self.assoc_aid = 0;
                 self.active_bssid = [0xFF; 6];
                 self.program_mac_addresses_and_filter();
-                self.fast_tune_channel_2g(1)
+                self.tune_channel_2g(1)
             }
             AthBringupStage::UnsupportedGeneration(msg)
             | AthBringupStage::HardwareInitFailed(msg) => Err(NetError::Hardware(msg)),
@@ -1689,7 +3405,7 @@ impl WifiPhy for Ath9kCard {
         if self.stage != AthBringupStage::RadioReady {
             return Err(NetError::Hardware("Radio Qualcomm Atheros chưa sẵn sàng."));
         }
-        self.fast_tune_channel_2g(channel)
+        self.tune_channel_2g(channel)
     }
 
     fn last_rx_rssi_dbm(&self) -> i8 {
@@ -1715,7 +3431,7 @@ impl WifiPhy for Ath9kCard {
         self.associated = false;
         self.assoc_aid = 0;
         self.active_bssid = bssid;
-        self.fast_tune_channel_2g(channel)?;
+        self.tune_channel_2g(channel)?;
         self.program_mac_addresses_and_filter();
         Ok(())
     }
@@ -1728,15 +3444,18 @@ impl WifiPhy for Ath9kCard {
     }
 
     fn transmit_80211(&mut self, dot11_frame: &[u8]) -> Result<(), NetError> {
-        if self.stage != AthBringupStage::RadioReady {
+        if self.stage != AthBringupStage::RadioReady || self.dma_virt == 0 || self.mmio == 0 {
             return Err(NetError::LinkDown);
         }
         if dot11_frame.len() < 24 || dot11_frame.len() + 4 > RX_BUF_STRIDE {
             return Err(NetError::InvalidFrame);
         }
 
+        if self.family == AtherosSiliconFamily::LegacyAr9002 {
+            return self.transmit_legacy_ar9002(dot11_frame);
+        }
+
         self.drain_tx_status_ring();
-        // Chờ ngắn (tối đa ~3 ms) nếu QCU 0 còn đang phát nốt khung trước đó
         let _ = self.wait_reg(AR_Q_TXE, 1, 0, 3000);
 
         let buf_slot = self.tx_buf_idx;
@@ -1763,22 +3482,16 @@ impl WifiPhy for Ath9kCard {
         let pkt_len_with_fcs = (dot11_frame.len() + 4) as u32;
 
         let mut txc = Ar9003Txc::ZERO;
-        // info: DescId = 0x168C [31:16], TxRxDesc = 1 (bit 15), CtrlStat = 1 (bit 14), QCU = 0 [11:8], len = 0x17 (23 dwords)
         txc.info = (ATHEROS_VENDOR_ID << 16) | (1 << 15) | (1 << 14) | 0x17;
         txc.link = 0;
         txc.data0 = pkt_phys;
         txc.ctl3 = ((dot11_frame.len() as u32) << 16) & 0x0FFF_0000;
         txc.ctl10 = ar9003_calc_ptr_checksum(&txc) as u32;
-        // ctl11: FrameLen (kèm 4B FCS) | XmitPower0 (0x3F = tuân theo bảng rate power) | ClrDestMask (bit 24)
         txc.ctl11 = (pkt_len_with_fcs & 0x0FFF) | (0x3F << 16) | 0x0100_0000;
-        // ctl12: NoAck (bit 24) cho khung quảng bá, FrameType = NORMAL (0)
         txc.ctl12 = if is_multicast { 0x0100_0000 } else { 0 };
-        // ctl13: XmitDataTries0 [19:16] | DurUpdateEna (bit 15)
         txc.ctl13 = (tries << 16) | (if is_multicast { 0 } else { 0x0000_8000 });
         txc.ctl14 = hw_rate;
-        // ctl18: ChainSel0 = 0x01 (Chain 0 tại bits [4:2])
         txc.ctl18 = 0x01 << 2;
-        // ctl19: AR_Not_Sounding (bit 29)
         txc.ctl19 = 0x2000_0000;
 
         let txc_off = OFF_TXC_RING + txc_slot * core::mem::size_of::<Ar9003Txc>();
@@ -1795,11 +3508,18 @@ impl WifiPhy for Ath9kCard {
     }
 
     fn receive_80211(&mut self, buf: &mut [u8]) -> Result<usize, NetError> {
-        if self.stage != AthBringupStage::RadioReady {
+        if self.stage != AthBringupStage::RadioReady || self.dma_virt == 0 || self.mmio == 0 {
             return Err(NetError::WouldBlock);
         }
-        self.drain_tx_status_ring();
 
+        if self.family == AtherosSiliconFamily::LegacyAr9002 {
+            if let Some(n) = self.try_pop_legacy_rx_ring(buf) {
+                return Ok(n);
+            }
+            return Err(NetError::WouldBlock);
+        }
+
+        self.drain_tx_status_ring();
         if let Some(n) = self.try_pop_edma_rx_queue(true, buf) {
             return Ok(n);
         }
@@ -1813,8 +3533,13 @@ impl WifiPhy for Ath9kCard {
         if self.mmio != 0 {
             self.disable_hw_interrupts();
             self.w32(AR_Q_TXD, 0x03FF);
+            self.w32(AR_CR, AR_CR_RXD);
             self.set_bit(AR_DIAG_SW, AR_DIAG_RX_DIS | AR_DIAG_RX_ABORT);
-            self.w32(AR_PHY_ACTIVE, 0);
+            if self.family == AtherosSiliconFamily::LegacyAr9002 {
+                self.w32(AR9002_PHY_ACTIVE, 0);
+            } else {
+                self.w32(AR9003_PHY_ACTIVE, 0);
+            }
         }
         let cmd = dev.read(0x04) as u16;
         dev.command(cmd & !0x0004);
