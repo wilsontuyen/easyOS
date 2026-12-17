@@ -12,7 +12,7 @@
 
 pub mod ar9002_initvals;
 pub mod ar9485_initvals;
-#[cfg(not(test))]
+pub mod ar9003_initvals;
 pub mod ath9k;
 pub mod bundled_fw;
 pub mod firmware;

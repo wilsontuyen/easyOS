@@ -1216,3 +1216,311 @@ pub fn volume_label(d: &mut impl BlockDevice, start: u64, out: &mut [u8]) -> Opt
     log_ntfs(m.text());
     Some(trimmed)
 }
+
+// ============================================================================
+// NTFS GHI CƠ BẢN — xuất file .txt vào phân vùng NTFS.
+// Chỉ hỗ trợ ghi file nhỏ (resident $DATA, tối đa ~900 bytes) vào thư mục gốc.
+// ============================================================================
+
+/// Thông tin NTFS cần thiết để ghi.
+struct NtfsWriteCtx {
+    volume_lba: u64,
+    cluster_bytes: u64,
+    mft_lcn: u64,
+    mft_runs: [u8; MAX_RUN_BYTES],
+    mft_runs_len: usize,
+    mft_size: u64,
+    record_bytes: u64,
+}
+
+fn put16(b: &mut [u8], o: usize, v: u16) {
+    b[o..o + 2].copy_from_slice(&v.to_le_bytes());
+}
+fn put32(b: &mut [u8], o: usize, v: u32) {
+    b[o..o + 4].copy_from_slice(&v.to_le_bytes());
+}
+fn put64(b: &mut [u8], o: usize, v: u64) {
+    b[o..o + 8].copy_from_slice(&v.to_le_bytes());
+}
+
+/// Đọc $BITMAP (MFT record #7) để tìm cluster trống.
+fn read_bitmap(ctx: &NtfsWriteCtx, disk: &mut Disk, out: &mut [u8]) -> Result<usize> {
+    let rb = ctx.record_bytes as usize;
+    let mut rec = [0u8; MAX_RECORD];
+    let off = 7u64 * ctx.record_bytes;
+    if off + ctx.record_bytes > ctx.mft_size {
+        return Err("$Bitmap ngoài vùng MFT");
+    }
+    let mut runs = [0u8; MAX_RUN_BYTES];
+    runs[..ctx.mft_runs_len].copy_from_slice(&ctx.mft_runs[..ctx.mft_runs_len]);
+    let n = stream_read(
+        ctx.volume_lba,
+        ctx.cluster_bytes,
+        disk,
+        &runs[..ctx.mft_runs_len],
+        ctx.mft_size,
+        off,
+        &mut rec[..rb],
+    )?;
+    if n < rb {
+        return Err("Đọc $Bitmap bản ghi không đầy.");
+    }
+    apply_fixup(&mut rec[..rb], rb)?;
+    let Some(data_off) = NtfsFs::find_attr(&rec, rb, ATTR_DATA) else {
+        return Err("$Bitmap không có $DATA");
+    };
+    if rec[data_off + 8] == 0 {
+        let val_len = u32_at(&rec, data_off + 0x10) as usize;
+        let val_off = data_off + u16_at(&rec, data_off + 0x14) as usize;
+        let n = val_len.min(out.len());
+        out[..n].copy_from_slice(&rec[val_off..val_off + n]);
+        return Ok(n);
+    }
+    let roff = data_off + u16_at(&rec, data_off + 0x20) as usize;
+    let rend = data_off + u32_at(&rec, data_off + 4) as usize;
+    let size = u64_at(&rec, data_off + 0x30);
+    stream_read(
+        ctx.volume_lba,
+        ctx.cluster_bytes,
+        disk,
+        &rec[roff..rend],
+        size,
+        0,
+        out,
+    )
+}
+
+/// Tìm cluster trống đầu tiên trong bitmap.
+fn find_free_cluster(bitmap: &[u8], bitmap_len: usize, total_clusters: u64) -> Option<u64> {
+    for i in 0..bitmap_len {
+        let b = bitmap[i];
+        if b == 0xFF { continue; }
+        for bit in 0..8u8 {
+            if b & (1 << bit) == 0 {
+                let cluster = (i as u64) * 8 + bit as u64;
+                if cluster < total_clusters {
+                    return Some(cluster);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Tìm MFT record trống bắt đầu từ record 16.
+fn find_free_mft_record(ctx: &NtfsWriteCtx, disk: &mut Disk) -> Option<u64> {
+    let rb = ctx.record_bytes as usize;
+    let mut rec = [0u8; MAX_RECORD];
+    let mut runs = [0u8; MAX_RUN_BYTES];
+    runs[..ctx.mft_runs_len].copy_from_slice(&ctx.mft_runs[..ctx.mft_runs_len]);
+    for n in 16u64.. {
+        let off = n * ctx.record_bytes;
+        if off + ctx.record_bytes > ctx.mft_size { break; }
+        let nr = stream_read(
+            ctx.volume_lba,
+            ctx.cluster_bytes,
+            disk,
+            &runs[..ctx.mft_runs_len],
+            ctx.mft_size,
+            off,
+            &mut rec[..rb],
+        ).ok()?;
+        if nr < rb { break; }
+        apply_fixup(&mut rec[..rb], rb).ok()?;
+        if &rec[0..4] != b"FILE" { continue; }
+        let flags = u16_at(&rec, 0x16);
+        if flags & 0x1 == 0 { return Some(n); }
+    }
+    None
+}
+
+/// Ghi MFT record mới với các attributes cơ bản.
+fn write_mft_record(
+    ctx: &NtfsWriteCtx,
+    disk: &mut Disk,
+    mft_ref: u64,
+    filename: &str,
+    data: &[u8],
+) -> Result<()> {
+    let rb = ctx.record_bytes as usize;
+    let mut rec = [0u8; MAX_RECORD];
+    for b in rec.iter_mut() { *b = 0; }
+
+    rec[0..4].copy_from_slice(b"FILE");
+    put16(&mut rec, 0x04, 0x3C);
+    put16(&mut rec, 0x06, 1);
+    put16(&mut rec, 0x10, 1);
+    put16(&mut rec, 0x12, 1);
+    put16(&mut rec, 0x14, 0x38);
+    put16(&mut rec, 0x16, 0x01);
+
+    let name_chars = filename.chars().count();
+    let file_name_len = 0x42 + name_chars * 2;
+    let data_attr_len = 0x18 + data.len();
+    let si_len = 0x38;
+
+    let si_off = 0x38;
+    let fn_off = si_off + si_len;
+    let data_off = fn_off + file_name_len;
+    let total_used = data_off + data_attr_len;
+    if total_used > rb { return Err("MFT record quá nhỏ."); }
+
+    put32(&mut rec, 0x18, total_used as u32);
+    put32(&mut rec, 0x1C, rb as u32);
+
+    // $STANDARD_INFORMATION
+    put32(&mut rec, si_off, ATTR_STANDARD);
+    put32(&mut rec, si_off + 4, si_len as u32);
+    rec[si_off + 8] = 0;
+    rec[si_off + 9] = 0;
+    put16(&mut rec, si_off + 0x0A, 0);
+    put16(&mut rec, si_off + 0x0C, 0);
+    put16(&mut rec, si_off + 0x0E, 1);
+    put32(&mut rec, si_off + 0x10, 0x48);
+    put16(&mut rec, si_off + 0x14, (si_off + 0x20) as u16);
+    rec[si_off + 0x16] = 0;
+    rec[si_off + 0x17] = 0;
+
+    // $FILE_NAME
+    put32(&mut rec, fn_off, ATTR_FILE_NAME);
+    put32(&mut rec, fn_off + 4, file_name_len as u32);
+    rec[fn_off + 8] = 0;
+    rec[fn_off + 9] = 0;
+    put16(&mut rec, fn_off + 0x0A, 0);
+    put16(&mut rec, fn_off + 0x0C, 0);
+    put16(&mut rec, fn_off + 0x0E, 2);
+    let val_off = fn_off + 0x42;
+    put64(&mut rec, val_off, 5);
+    put64(&mut rec, val_off + 0x28, data.len() as u64);
+    put64(&mut rec, val_off + 0x30, data.len() as u64);
+    put32(&mut rec, val_off + 0x38, 0x20);
+    put32(&mut rec, val_off + 0x3C, 0);
+    rec[val_off + 0x40] = name_chars as u8;
+    rec[val_off + 0x41] = 1;
+    let mut name_pos = val_off + 0x42;
+    for ch in filename.chars() {
+        let code = ch as u16;
+        rec[name_pos] = code as u8;
+        rec[name_pos + 1] = (code >> 8) as u8;
+        name_pos += 2;
+    }
+
+    // $DATA (resident)
+    put32(&mut rec, data_off, ATTR_DATA);
+    put32(&mut rec, data_off + 4, data_attr_len as u32);
+    rec[data_off + 8] = 0;
+    rec[data_off + 9] = 0;
+    put16(&mut rec, data_off + 0x0A, 0);
+    put16(&mut rec, data_off + 0x0C, 0);
+    put16(&mut rec, data_off + 0x0E, 1);
+    put32(&mut rec, data_off + 0x10, data.len() as u32);
+    put16(&mut rec, data_off + 0x14, (data_off + 0x18) as u16);
+    rec[data_off + 0x16] = 0;
+    rec[data_off + 0x17] = 0;
+    rec[data_off + 0x18..data_off + 0x18 + data.len()].copy_from_slice(data);
+
+    // Ghi record vào đĩa
+    let off = mft_ref * ctx.record_bytes;
+    let mut sector_buf: Sector = [0; 512];
+    for i in 0..(rb / 512) {
+        let sector_lba = (off / 512) + i as u64;
+        disk.read(sector_lba, &mut sector_buf)?;
+        let rec_start = i * 512;
+        sector_buf[..512].copy_from_slice(&rec[rec_start..rec_start + 512]);
+        apply_fixup(&mut sector_buf[..512], 512)?;
+        disk.write(sector_lba, &sector_buf)?;
+    }
+    disk.flush()?;
+    Ok(())
+}
+
+/// Xuất dữ liệu log ra file .txt trên phân vùng NTFS.
+/// Ghi file `EASYOS_LOG_YYYYMMDD_HHMMSS.TXT` vào thư mục gốc.
+pub fn ntfs_export_log(disk: &mut Disk, start: u64, filename: &str, data: &[u8]) -> core::result::Result<(), &'static str> {
+    // Đọc boot sector
+    let mut bs: Sector = [0; 512];
+    disk.read(start, &mut bs)?;
+    if crate::install_disk::detect_fs_name(&bs) != Some("NTFS") {
+        return Err("Không phải phân vùng NTFS.");
+    }
+    let cluster_bytes = bpb_cluster_bytes(bs[13]);
+    let mft_lcn_signed = i64::from_le_bytes(bs[48..56].try_into().map_err(|_| "MFT LCN lỗi")?);
+    let cpr = bs[64] as i8;
+    if mft_lcn_signed <= 0 || cpr == 0 || !(512..=(2 << 20)).contains(&cluster_bytes) {
+        return Err("Boot sector NTFS không hỗ trợ.");
+    }
+    let mft_lcn = mft_lcn_signed as u64;
+    let record_bytes: u64 = if cpr > 0 { cpr as u64 * cluster_bytes } else { 1u64 << cpr.unsigned_abs().min(31) };
+    if !(1024..=MAX_RECORD as u64).contains(&record_bytes) {
+        return Err("Kích thước bản ghi MFT không hỗ trợ.");
+    }
+    let rb = record_bytes as usize;
+
+    // Đọc $MFT #0 để lấy runlist
+    let mut rec = [0u8; MAX_RECORD];
+    let base_lba = start + mft_lcn * cluster_bytes / 512;
+    let mut sector: Sector = [0; 512];
+    for i in 0..rb / 512 {
+        disk.read(base_lba + i as u64, &mut sector)?;
+        rec[i * 512..(i + 1) * 512].copy_from_slice(&sector);
+    }
+    apply_fixup(&mut rec[..rb], rb)?;
+    // Tìm $DATA attribute của $MFT #0
+    let Some(data_off) = NtfsFs::find_attr(&rec, rb, ATTR_DATA) else {
+        return Err("$MFT #0 không có $DATA");
+    };
+    if rec[data_off + 8] != 1 || u64_at(&rec, data_off + 0x10) != 0 {
+        return Err("$DATA của $MFT không phải non-resident.");
+    }
+    let mft_size_val = u64_at(&rec, data_off + 0x30);
+    let roff = data_off + u16_at(&rec, data_off + 0x20) as usize;
+    let rend = data_off + u32_at(&rec, data_off + 4) as usize;
+    let mft_runs = &rec[roff..rend];
+
+    let ctx = NtfsWriteCtx {
+        volume_lba: start,
+        cluster_bytes,
+        mft_lcn,
+        mft_runs: {
+            let mut r = [0u8; MAX_RUN_BYTES];
+            r[..mft_runs.len()].copy_from_slice(mft_runs);
+            r
+        },
+        mft_runs_len: mft_runs.len(),
+        mft_size: mft_size_val,
+        record_bytes,
+    };
+
+    // Đọc $BITMAP để tìm cluster trống
+    let total_clusters = (ctx.mft_size / ctx.cluster_bytes).max(1);
+    let bitmap_len = (total_clusters / 8).min(65536) as usize;
+    let mut bitmap = [0u8; 65536];
+    let bitmap_n = read_bitmap(&ctx, disk, &mut bitmap)?;
+    let Some(free_cluster) = find_free_cluster(&bitmap[..bitmap_n], bitmap_n, total_clusters) else {
+        return Err("Không tìm thấy cluster trống.");
+    };
+
+    // Tìm MFT record trống
+    let Some(mft_ref) = find_free_mft_record(&ctx, disk) else {
+        return Err("Không tìm thấy MFT record trống.");
+    };
+
+    // Ghi data vào cluster đã chọn
+    let cluster_start_lba = start + free_cluster * cluster_bytes / 512;
+    let sectors_per_cluster = (cluster_bytes / 512) as u64;
+    for i in 0..sectors_per_cluster {
+        let mut sector_buf = [0u8; 512];
+        let data_offset = (i * 512) as usize;
+        if data_offset < data.len() {
+            let end = (data_offset + 512).min(data.len());
+            sector_buf[..end - data_offset].copy_from_slice(&data[data_offset..end]);
+        }
+        disk.write(cluster_start_lba + i, &sector_buf)?;
+    }
+    disk.flush()?;
+
+    // Ghi MFT record
+    write_mft_record(&ctx, disk, mft_ref, filename, data)?;
+
+    Ok(())
+}

@@ -556,19 +556,27 @@ impl EasyExplorer {
         let devices = crate::drive_manager::scan_devices_snapshot();
         for d in devices.iter().flatten() {
             if disk_count < 4 {
+                let (model_str, serial_str) = match d {
+                    DiskSource::Ata(a) => (
+                        core::str::from_utf8(&a.model).unwrap_or("ATA"),
+                        core::str::from_utf8(&a.serial).unwrap_or(""),
+                    ),
+                    DiskSource::Ahci(a) => (a.model_text(), a.serial_text()),
+                    DiskSource::Usb(_) => ("USB Mass Storage", ""),
+                };
+                let mut model = [0u8; 40];
+                let mb = model_str.as_bytes();
+                model[..mb.len().min(40)].copy_from_slice(&mb[..mb.len().min(40)]);
+                let mut serial = [0u8; 20];
+                let sb = serial_str.as_bytes();
+                serial[..sb.len().min(20)].copy_from_slice(&sb[..sb.len().min(20)]);
                 disks[disk_count] = Some(DiskInfo {
                     index: d.index(),
                     present: true,
                     sectors: d.sectors(),
                     size_mib: d.sectors() / SECTORS_PER_MIB as u64,
-                    model: match d {
-                        DiskSource::Ata(a) => a.model,
-                        DiskSource::Ahci(a) => a.model,
-                    },
-                    serial: match d {
-                        DiskSource::Ata(a) => a.serial,
-                        DiskSource::Ahci(a) => a.serial,
-                    },
+                    model,
+                    serial,
                 });
                 disk_count += 1;
             }

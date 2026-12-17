@@ -565,7 +565,7 @@ pub fn init(mapper: &mut OffsetPageTable<'_>) {
                 Ok(None) => {}
                 Err(err) => crate::serial_println!("[IWLWIFI] Probe error: {}", err),
             }
-        } else if witem.vendor_id == 0x168C {
+        } else if witem.vendor_id == 0x168C || witem.vendor_id == 0x17CB {
             match Ath9kCard::probe_fuzzy(witem, mapper) {
                 Ok(Some(ath)) => {
                     let mut adapter = WifiNetAdapter::new(AnyWifiCard::Atheros(ath));

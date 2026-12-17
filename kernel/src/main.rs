@@ -38,6 +38,7 @@ mod ps2;
 mod usb;
 mod xhci;
 mod usbhid;
+mod usb_msd;
 mod explorer;
 mod text_navigation;
 mod trace;
@@ -137,7 +138,7 @@ pub static mut SAVED_BOOT_INFO: Option<&'static mut BootInfo> = None;
 /// Dieu khien xHCI (USB 3.0 / 2.0 / 1.1) duoc khoi tao trong kernel_main va
 /// chia cho vong lap GUI qua static (run_gui duoc goi tu syscall_dispatcher,
 /// khong co truy cap thuan tuyen den `mapper` o day).
-static mut XHCI: Option<XhciController> = None;
+pub static mut XHCI: Option<XhciController> = None;
 
 pub static BOOTLOADER_CONFIG: BootloaderConfig = {
     let mut config = BootloaderConfig::new_default();
@@ -226,17 +227,20 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     unsafe {
         match crate::xhci::start(&mut mapper, phys_offset_virt) {
             Ok(mut xhci) => {
+                let ctrl_count = xhci.controller_count();
                 display::advance_boot_loading_step();
                 // Enumerate USB devices (keyboard, mouse) and register HID
                 let count = crate::xhci::enumerate_usb_devices(&mut xhci);
                 display::advance_boot_loading_step();
                 serial_println!("[xHCI] enumerated {} USB device(s)", count);
+                crate::log_info!("[xHCI] OK: {} ctrl, {} USB dev", ctrl_count, count);
                 XHCI = Some(xhci);
                 serial_println!("[xHCI] USB stack đã khởi tạo.");
             }
             Err(e) => {
                 display::advance_boot_loading_step();
                 serial_println!("[xHCI] Khởi tạo thất bại: {} (bàn phím/chuột PS/2 vẫn hoạt động)", e);
+                crate::log_warn!("[xHCI] Khoi tao that bai: {}", e);
             }
         }
     }

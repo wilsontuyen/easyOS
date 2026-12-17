@@ -6,6 +6,7 @@ use crate::{
     fat32::Volume,
     partitions::{self, Code, Partition, CODE_LEN},
     ps2::{InputEvent, KeyEvent},
+    usb_msd,
 };
 use core::fmt::{self, Write};
 use spin::Mutex;
@@ -425,6 +426,75 @@ fn start_locked(scan: &mut ScanCore, epoch: u64) {
     // Reset mdadm scan_volume log deduplication state for new scan session.
     crate::mdadm::scan_volume_log_reset();
     crate::serial_println!("[DRIVES] scan begin disks={} total_parts={}", scan.disk_total, total_parts);
+
+    // Quet hot-plug xHCI de nhan USB cam sau khi boot, truoc khi dang ky USB MSD.
+    // Su dung so buoc dong dap theo tong so port cac controller (toi thieu 32 lan de du qua het port).
+    if let Some(xhci) = unsafe { crate::XHCI.as_mut() } {
+        use crate::usb::UsbController;
+        let steps = xhci.total_ports().max(1);
+        for _ in 0..steps {
+            xhci.poll_hotplug();
+        }
+        xhci.log_connected_ports();
+    }
+
+    // Dang ky cac thiet bi USB Mass Storage moi (o USB FAT32 duoc them vao danh sach pending).
+    // Chay SAU khi scan.pending da duoc reset de trang bi khong bi xoa.
+    usb_msd::poll_and_register();
+    let mut usb_disk_count = 0usize;
+    let mut usb_part_count = 0usize;
+    for i in 0..usb_msd::disk_count() {
+        let Some(disk_ref) = usb_msd::disk_at_mut(i) else { continue };
+        if !disk_ref.is_initialized() { continue; }
+        let mut disk = *disk_ref; // Copy ra gia tri (UsbMsdDisk la Copy)
+        let mut usb_src = DiskSource::Usb(disk);
+        // Collect partition truoc de tranh borrow conflict (visit muon &mut usb_src,
+        // cung nhu process_one_partition cung muon &mut usb_src).
+        let mut parts: [Option<(u64, u64, u8)>; 64] = [None; 64];
+        let mut part_idx = 0usize;
+        let mut found_part = false;
+        let _ = partitions::visit(&mut usb_src, |_, p| {
+            found_part = true;
+            if part_idx < 64 {
+                parts[part_idx] = Some((p.start, p.sectors, p.kind));
+                part_idx += 1;
+            }
+            Ok(())
+        });
+        for part_opt in parts.iter_mut().flatten() {
+            let (start, sectors, kind) = *part_opt;
+            let p = Partition { start, sectors, kind };
+            crate::log_info!(
+                "[USB-MSD] part start={} sec={} kind={:#04x}",
+                p.start,
+                p.sectors,
+                p.kind
+            );
+            process_one_partition(&mut usb_src, p, scan);
+            usb_part_count = usb_part_count.saturating_add(1);
+        }
+        if !found_part {
+            // Fallback superfloppy: mount toan bo o tu LBA 0
+            let sectors = disk.sectors();
+            if crate::fat32::Volume::mount(&mut disk, 0, sectors).is_ok() {
+                let part = Partition {
+                    start: 0,
+                    sectors,
+                    kind: 0x0c, // FAT32
+                };
+                push_pending(scan, usb_src, part);
+                usb_part_count = usb_part_count.saturating_add(1);
+            }
+        }
+        usb_disk_count = usb_disk_count.saturating_add(1);
+    }
+    crate::log_info!(
+        "[USB-MSD] scan: usb_devs={} msd_disks={} init={} parts={}",
+        crate::usb::device_count(),
+        usb_msd::disk_count(),
+        usb_disk_count,
+        usb_part_count
+    );
 }
 
 /// Đảm bảo có dữ liệu ổ dùng chung: chưa từng quét, quét xong nhưng epoch phân

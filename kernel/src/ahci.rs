@@ -2,7 +2,7 @@
 use crate::{
     ata,
     block::{BlockDevice, Sector},
-    pci, serial_println,
+    pci, serial_println, usb_msd,
 };
 use core::{
     ptr,
@@ -197,6 +197,7 @@ impl BlockDevice for AhciDisk {
 pub enum DiskSource {
     Ata(ata::Disk),
     Ahci(AhciDisk),
+    Usb(usb_msd::UsbMsdDisk),
 }
 impl From<ata::Disk> for DiskSource {
     fn from(disk: ata::Disk) -> Self {
@@ -208,18 +209,21 @@ impl DiskSource {
         match self {
             Self::Ata(d) => d.index,
             Self::Ahci(d) => d.index(),
+            Self::Usb(d) => 0x80u8.saturating_add(d.hw_slot()), // USB disks: index rieng, khong trung ATA/AHCI
         }
     }
     pub fn model_text(&self) -> &str {
         match self {
             Self::Ata(d) => d.model_text(),
             Self::Ahci(d) => d.model_text(),
+            Self::Usb(_) => "USB Mass Storage",
         }
     }
     pub fn serial_text(&self) -> &str {
         match self {
             Self::Ata(d) => d.serial_text(),
             Self::Ahci(d) => d.serial_text(),
+            Self::Usb(_) => "",
         }
     }
 }
@@ -228,24 +232,28 @@ impl BlockDevice for DiskSource {
         match self {
             Self::Ata(d) => d.sectors(),
             Self::Ahci(d) => d.sectors(),
+            Self::Usb(d) => d.sectors(),
         }
     }
     fn read(&mut self, lba: u64, b: &mut Sector) -> Result<(), &'static str> {
         match self {
             Self::Ata(d) => d.read(lba, b),
             Self::Ahci(d) => d.read(lba, b),
+            Self::Usb(d) => d.read(lba, b),
         }
     }
     fn write(&mut self, lba: u64, b: &Sector) -> Result<(), &'static str> {
         match self {
             Self::Ata(d) => d.write(lba, b),
             Self::Ahci(d) => d.write(lba, b),
+            Self::Usb(d) => d.write(lba, b),
         }
     }
     fn flush(&mut self) -> Result<(), &'static str> {
         match self {
             Self::Ata(d) => d.flush(),
             Self::Ahci(d) => d.flush(),
+            Self::Usb(d) => d.flush(),
         }
     }
 }

@@ -1,10 +1,52 @@
 //! Viewer for the RAM log, including recovered fatal records from disk.
 use core::fmt::{self, Write};
+use crate::ahci::DiskSource;
 use crate::canvas::GuiCanvas;
-use crate::log::{self, LogLevel, LOG_CAPACITY, LOG_MSG_MAX};
+use crate::drive_manager::{scan_drives_snapshot, Drive, DriveFs, ensure_scan};
+use crate::log::{self, ExportResult, LogLevel, LOG_CAPACITY, LOG_MSG_MAX};
+use crate::ntfs::ntfs_export_log;
 use crate::ps2::KeyEvent;
 use crate::ui::geom::Rect;
 use crate::ui::widgets::{Button, ButtonKind, ButtonState};
+
+/// Trạng thái chọn ổ xuất log (hiện khi nhấn X / nút "Xuất [X]").
+struct DrivePicker {
+    drives: [Option<Drive>; 64],
+    count: usize,
+    selected: usize,
+}
+
+impl DrivePicker {
+    /// Quét danh sách tất cả các phân vùng đã quét (FAT32, NTFS, Btrfs, Ext, HFS…)
+    /// để người dùng chọn nơi xuất log. Chỉ phân vùng FAT32 mới ghi được.
+    fn new() -> Self {
+        // begin_rescan chay start_locked, da bao gom xhci.poll_hotplug() + usb_msd::poll_and_register().
+        crate::drive_manager::begin_rescan();
+        // Cho quet chay den khi khong con trang thai Scanning
+        while matches!(
+            crate::drive_manager::scan_state(),
+            crate::drive_manager::ScanState::Scanning { .. }
+        ) {
+            crate::drive_manager::scan_step();
+        }
+        let mut raw = [const { None }; 64];
+        let count = scan_drives_snapshot(&mut raw);
+        let mut drives = [const { None }; 64];
+        let mut n = 0usize;
+        for i in 0..count.min(64) {
+            if let Some(d) = raw[i] {
+                drives[n] = Some(d);
+                n += 1;
+            }
+        }
+        Self { drives, count: n, selected: 0 }
+    }
+
+    /// ổ hiện đang được chọn (None nếu danh sách trống).
+    fn selected_drive(&self) -> Option<Drive> {
+        self.drives[self.selected]
+    }
+}
 
 struct Label { bytes: [u8; 160], len: usize }
 impl Label {
@@ -20,6 +62,30 @@ impl Write for Label {
     }
 }
 
+/// Thông tin xác nhận ghi đè file nhật ký đã tồn tại.
+struct ExportConfirmInfo {
+    disk: DiskSource,
+    part_start: u64,
+    part_sectors: u64,
+    /// Mã ổ (ví dụ "A1"), kết thúc bằng '\0'.
+    drive_code: [u8; 8],
+    drive_code_len: usize,
+    /// Tên file, kết thúc bằng '\0'.
+    filename: [u8; 32],
+    filename_len: usize,
+    /// Dung lượng file cũ (MiB).
+    size_mib: u64,
+}
+
+impl ExportConfirmInfo {
+    fn drive_code_str(&self) -> &str {
+        core::str::from_utf8(&self.drive_code[..self.drive_code_len]).unwrap_or("")
+    }
+    fn filename_str(&self) -> &str {
+        core::str::from_utf8(&self.filename[..self.filename_len]).unwrap_or("")
+    }
+}
+
 pub struct SystemLog {
     filter: Option<LogLevel>,
     offset: usize,
@@ -27,6 +93,9 @@ pub struct SystemLog {
     seen_revision: u64,
     focused: Option<usize>,   // Chi so nut dang focus bang Tab (None = chua focus)
     scroll: crate::scrollbar::ScrollState,
+    export_msg: Option<&'static str>,       // Thong bao ket qua xuat nhat ky (hien tam tren man hinh)
+    export_picker: Option<DrivePicker>,     // Dialog chon o xuat (None = chua mo)
+    export_confirm: Option<ExportConfirmInfo>, // Dialog xac nhan ghi de file ton tai
 }
 
 const BTN_COUNT: usize = 4; // Chi trong 4 nut loc: Tat ca / Tin / Bao / Loi
@@ -41,6 +110,9 @@ impl SystemLog {
             seen_revision: u64::MAX,
             focused: None,
             scroll: crate::scrollbar::ScrollState::new(),
+            export_msg: None,
+            export_picker: None,
+            export_confirm: None,
         }
     }
 
@@ -60,10 +132,132 @@ impl SystemLog {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent, width: usize, height: usize) -> bool {
+        // Khi dialog xac nhan ghi de dang mo: chi xu ly Enter (xac nhan) / Esc (huy).
+        if self.export_confirm.is_some() {
+            match key {
+                KeyEvent::Esc => {
+                    self.export_confirm = None;
+                    self.export_msg = Some("Huy ghi de file nhat ky.");
+                    return false;
+                }
+                KeyEvent::Enter => {
+                    if let Some(confirm) = self.export_confirm.take() {
+                        let mut disk = confirm.disk;
+                        match crate::log::export_log_to_file_ex(
+                            &mut disk,
+                            confirm.part_start,
+                            confirm.part_sectors,
+                            confirm.drive_code_str(),
+                            true, // overwrite
+                        ) {
+                            ExportResult::Ok => {
+                                self.export_msg = Some("Da ghi de file nhat ky.");
+                            }
+                            ExportResult::Error(e) => self.export_msg = Some(e),
+                            ExportResult::FileExists { .. } => {
+                                self.export_msg = Some("Khong the ghi de file.");
+                            }
+                        }
+                    }
+                    return false;
+                }
+                _ => return false,
+            }
+        }
+
+        // Khi dialog chon o dang mo: chi xu ly phim chon o, khong lan xuong log viewer.
+        if self.export_picker.is_some() {
+            match key {
+                KeyEvent::Esc => {
+                    self.export_picker = None;
+                    self.export_msg = Some("Huy chon o xuat nhat ky.");
+                    return false;
+                }
+                KeyEvent::Up => {
+                    if let Some(p) = self.export_picker.as_mut() {
+                        if p.selected > 0 { p.selected -= 1; }
+                    }
+                    return false;
+                }
+                KeyEvent::Down => {
+                    if let Some(p) = self.export_picker.as_mut() {
+                        if p.selected + 1 < p.count { p.selected += 1; }
+                    }
+                    return false;
+                }
+                KeyEvent::Enter => {
+                    if let Some(picker) = self.export_picker.take() {
+                        if let Some(drive) = picker.selected_drive() {
+                            let mut disk = drive.disk;
+                            let part_start = drive.partition.start;
+                            let drive_code = drive.code.text();
+                            match drive.fs {
+                                DriveFs::Fat32 => {
+                                    let part_sectors = drive.partition.sectors;
+                                    match crate::log::export_log_to_file_ex(
+                                        &mut disk, part_start, part_sectors, drive_code, false,
+                                    ) {
+                                        ExportResult::Ok => {
+                                            self.export_msg = Some("Da xuat nhat ky ra o FAT32 duoc chon.");
+                                        }
+                                        ExportResult::FileExists {
+                                            drive_code,
+                                            drive_code_len,
+                                            filename,
+                                            filename_len,
+                                            size_mib,
+                                        } => {
+                                            self.export_confirm = Some(ExportConfirmInfo {
+                                                disk: drive.disk,
+                                                part_start,
+                                                part_sectors,
+                                                drive_code,
+                                                drive_code_len,
+                                                filename,
+                                                filename_len,
+                                                size_mib,
+                                            });
+                                        }
+                                        ExportResult::Error(e) => self.export_msg = Some(e),
+                                    }
+                                }
+                                DriveFs::Ntfs => {
+                                    let mut log_buf = [0u8; 4096];
+                                    let written = crate::log::format_log_entries(&mut log_buf);
+                                    match ntfs_export_log(
+                                        &mut disk, part_start, drive_code, &log_buf[..written],
+                                    ) {
+                                        Ok(()) => {
+                                            self.export_msg = Some("Da xuat nhat ky ra o NTFS duoc chon.");
+                                        }
+                                        Err(e) => self.export_msg = Some(e),
+                                    }
+                                }
+                                _ => {
+                                    self.export_msg = Some("Chi co the xuat nhat ky ra o FAT32 hoac NTFS.");
+                                }
+                            }
+                        } else {
+                            self.export_msg = Some("Khong co o de chon.");
+                        }
+                    }
+                    return false;
+                }
+                _ => return false,
+            }
+        }
+
         let rows = Self::rows(width, height);
         let mut page = const { log::LogPage::empty() };
         log::read_page(self.filter, self.offset, rows, self.follow, &mut page);
         self.offset = page.start;
+
+        // Xoa thong bao xuat cu khi co thao tac moi (trung gian phim xuat duoc luu ben duoi)
+        let is_export = matches!(key, KeyEvent::Char('x') | KeyEvent::Char('X'));
+        if !is_export {
+            self.export_msg = None;
+        }
+
         match key {
             KeyEvent::Esc => return true,
             KeyEvent::Char('a') | KeyEvent::Char('A') => self.set_filter(None),
@@ -71,8 +265,12 @@ impl SystemLog {
             KeyEvent::Char('w') | KeyEvent::Char('W') => self.set_filter(Some(LogLevel::Warn)),
             KeyEvent::Char('e') | KeyEvent::Char('E') => self.set_filter(Some(LogLevel::Error)),
             KeyEvent::Char('x') | KeyEvent::Char('X') => {
-                // Export log to FAT32 USB
-                let _ = crate::log::export_log_to_any_fat32();
+                // Luon mo dialog chon o de nguoi dung co phan hoi trinh quan sat.
+                let picker = DrivePicker::new();
+                self.export_picker = Some(picker);
+                if self.export_picker.as_ref().unwrap().count == 0 {
+                    self.export_msg = Some("Khong tim thay phan vuong nao de xuat log.");
+                }
             }
             KeyEvent::Home | KeyEvent::CtrlHome => { self.follow = false; self.offset = 0; }
             KeyEvent::End | KeyEvent::CtrlEnd => self.follow = true,
@@ -152,6 +350,8 @@ impl SystemLog {
     }
 
     pub fn handle_move(&mut self, mx: usize, my: usize, x: usize, y: usize, w: usize, h: usize) -> bool {
+        // Khi dialog chon o dang mo: khong lan su kien chuot xuong log viewer.
+        if self.export_picker.is_some() { return false; }
         let rows = Self::rows(w, h);
         let mut page = const { log::LogPage::empty() };
         log::read_page(self.filter, self.offset, rows, self.follow, &mut page);
@@ -168,6 +368,8 @@ impl SystemLog {
     }
 
     pub fn handle_click(&mut self, mx: usize, my: usize, x: usize, y: usize, w: usize, h: usize) -> bool {
+        // Khi dialog chon o dang mo: khong lan su kien chuot xuong log viewer.
+        if self.export_picker.is_some() { return false; }
         if mx < x || my < y || mx >= x + w || my >= y + h { return false; }
         let rows = Self::rows(w, h);
         let mut page = const { log::LogPage::empty() };
@@ -196,6 +398,7 @@ impl SystemLog {
             match rx {
                 14..=134 => Some(KeyEvent::PageUp),
                 144..=264 => Some(KeyEvent::PageDown),
+                _ if rx >= w.saturating_sub(340) && rx <= w.saturating_sub(190) => Some(KeyEvent::Char('x')),
                 _ if rx >= w.saturating_sub(174) && rx <= w.saturating_sub(16) => Some(KeyEvent::Char('f')),
                 _ => None,
             }
@@ -204,6 +407,17 @@ impl SystemLog {
     }
 
     pub fn render(&mut self, canvas: &mut GuiCanvas, x: usize, y: usize, w: usize, h: usize) {
+        // Khi dialog xac nhan ghi de dang mo: ve dialog xac nhan.
+        if let Some(confirm) = &self.export_confirm {
+            self.render_confirm(canvas, confirm, x, y, w, h);
+            return;
+        }
+        // Khi dialog chon o dang mo: ve dialog chon o thay thanh log viewer.
+        if let Some(picker) = &self.export_picker {
+            self.render_picker(canvas, picker, x, y, w, h);
+            return;
+        }
+
         let rows = Self::rows(w, h);
         let mut page = const { log::LogPage::empty() };
         log::read_page(self.filter, self.offset, rows, self.follow, &mut page);
@@ -300,6 +514,11 @@ impl SystemLog {
         Button::new(2, "Sau [PgDn]", ButtonKind::Secondary)
             .with_state(btn_state(self.focused, 6))
             .render(canvas, Rect::new(x + 144, btn_y, 120, btn_h));
+        if w >= 700 {
+            Button::new(8, "Xuất [X]", ButtonKind::Secondary)
+                .with_state(btn_state(self.focused, 8))
+                .render(canvas, Rect::new(x + w - 340, btn_y, 150, btn_h));
+        }
         let follow_label = if self.follow {
             crate::i18n::tr("Theo dõi [F]: Bật")
         } else {
@@ -308,13 +527,83 @@ impl SystemLog {
         Button::new(3, follow_label, if self.follow { ButtonKind::Primary } else { ButtonKind::Secondary })
             .with_state(btn_state(self.focused, 7))
             .render(canvas, Rect::new(x + w - 174, btn_y, 158, btn_h));
-        let retention = if crate::crash_log::available() {
+        let status_text: &str = if let Some(msg) = self.export_msg {
+            msg
+        } else if crate::crash_log::available() {
             crate::i18n::tr("256 sự kiện RAM; có bộ lưu lỗi trên đĩa. Home/End: đầu/cuối. Esc: đóng.")
         } else {
             crate::i18n::tr("256 sự kiện RAM; chưa có ổ FAT32 Easy OS để lưu lỗi. Esc: đóng.")
         };
-        canvas.draw_text(x + 14, y + h - 34, crate::i18n::tr(retention),
+        canvas.draw_text(x + 14, y + h - 34, status_text,
             crate::theme::NEUTRAL_500, crate::theme::NEUTRAL_100);
     }
 
+    /// Ve dialog chon o xuat nhat ky (overlay tren cua so Nhat ky he thong).
+    fn render_picker(&self, canvas: &mut GuiCanvas, picker: &DrivePicker, x: usize, y: usize, w: usize, h: usize) {
+        let ink = crate::theme::NEUTRAL_800;
+        let white = crate::theme::WHITE;
+        canvas.fill_rect(x, y, w, h, crate::theme::NEUTRAL_100);
+        let dw = w.saturating_sub(80).min(520);
+        let dh = 220;
+        let dx = x + (w.saturating_sub(dw)) / 2;
+        let dy = y + (h.saturating_sub(dh)) / 2;
+        canvas.fill_rect(dx, dy, dw, dh, crate::theme::NEUTRAL_200);
+        canvas.draw_border(dx, dy, dw, dh, crate::theme::NEUTRAL_600);
+        canvas.fill_rect(dx, dy, dw, 34, crate::theme::NEUTRAL_700);
+        canvas.draw_text(dx + 14, dy + 9, "Chon o xuat nhat ky", white, crate::theme::NEUTRAL_700);
+        canvas.fill_rect(dx + dw - 28, dy + 5, 22, 22, crate::theme::CRITICAL);
+        canvas.draw_text(dx + dw - 22, dy + 8, "X", white, crate::theme::CRITICAL);
+        canvas.draw_text(dx + 14, dy + 48,
+            "Len/Xuong: chon  Enter: xuat o day  Esc: huy",
+            ink, crate::theme::NEUTRAL_200);
+        let mut ly = dy + 80;
+        for (i, d) in picker.drives[..picker.count].iter().enumerate() {
+            let selected = i == picker.selected;
+            let row_bg = if selected { crate::theme::ACCENT } else { white };
+            let fg = if selected { white } else { ink };
+            canvas.fill_rect(dx + 18, ly, dw.saturating_sub(36), 30, row_bg);
+            if let Some(drive) = d {
+                let mut line = Label::new();
+                let _ = crate::tr_write!(line, "<{}>  {}  |  {} MiB  |  LBA {}",
+                    drive.code.text(), drive.fs.name(),
+                    drive.partition.sectors / 2048,
+                    drive.partition.start);
+                canvas.draw_text(dx + 24, ly + 6, line.text(), fg, row_bg);
+            }
+            ly += 34;
+            if ly > dy + dh - 40 { break; }
+        }
+        if picker.count == 0 {
+            canvas.draw_text(dx + 14, dy + dh - 30,
+                "Khong co phan vuong nao.",
+                crate::theme::NEUTRAL_500, crate::theme::NEUTRAL_200);
+        }
+    }
+
+    /// Ve dialog xac nhan ghi de file nhat ky da ton tai (overlay tren cua so Nhat ky he thong).
+    fn render_confirm(&self, canvas: &mut GuiCanvas, confirm: &ExportConfirmInfo, x: usize, y: usize, w: usize, h: usize) {
+        let ink = crate::theme::NEUTRAL_800;
+        let white = crate::theme::WHITE;
+        canvas.fill_rect(x, y, w, h, crate::theme::NEUTRAL_100);
+        let dw = w.saturating_sub(80).min(520);
+        let dh = 180;
+        let dx = x + (w.saturating_sub(dw)) / 2;
+        let dy = y + (h.saturating_sub(dh)) / 2;
+        canvas.fill_rect(dx, dy, dw, dh, crate::theme::NEUTRAL_200);
+        canvas.draw_border(dx, dy, dw, dh, crate::theme::NEUTRAL_600);
+        canvas.fill_rect(dx, dy, dw, 34, crate::theme::NEUTRAL_700);
+        canvas.draw_text(dx + 14, dy + 9, "Xac nhan ghi de", white, crate::theme::NEUTRAL_700);
+        canvas.fill_rect(dx + dw - 28, dy + 5, 22, 22, crate::theme::CRITICAL);
+        canvas.draw_text(dx + dw - 22, dy + 8, "X", white, crate::theme::CRITICAL);
+        let mut line = Label::new();
+        let _ = crate::tr_write!(line, "O dia: {}  |  Ten file: {}  |  Dung luong cu: {} MiB",
+            confirm.drive_code_str(), confirm.filename_str(), confirm.size_mib);
+        canvas.draw_text(dx + 14, dy + 60, line.text(), ink, crate::theme::NEUTRAL_200);
+        let mut line2 = Label::new();
+        let _ = write!(line2, "File da ton tai. Ban co muon ghi de khong?");
+        canvas.draw_text(dx + 14, dy + 90, line2.text(), ink, crate::theme::NEUTRAL_200);
+        canvas.draw_text(dx + 14, dy + 120,
+            "Enter: Xac nhận ghi de  Esc: Huy",
+            crate::theme::NEUTRAL_500, crate::theme::NEUTRAL_200);
+    }
 }

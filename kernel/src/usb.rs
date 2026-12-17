@@ -61,9 +61,12 @@ pub const USB_ENDPOINT_XFER_INT: u8 = 3;
 /// Lop thiet bi USB.
 pub const USB_CLASS_HID: u8 = 0x03;
 pub const USB_CLASS_HUB: u8 = 0x09;
+pub const USB_CLASS_MASS_STORAGE: u8 = 0x08;
 pub const USB_SUBCLASS_BOOT_INTERFACE: u8 = 0x01;
+pub const USB_SUBCLASS_SCSI: u8 = 0x06;
 pub const USB_PROTOCOL_KEYBOARD: u8 = 0x01;
 pub const USB_PROTOCOL_MOUSE: u8 = 0x02;
+pub const USB_PROTOCOL_BOT: u8 = 0x50;
 
 /// So luong thiet bi toi da duoc theo doi cung luc.
 pub const MAX_DEVICES: usize = 16;
@@ -255,6 +258,17 @@ pub trait UsbController: Sized {
         ep: &UsbEndpoint,
         data: &mut [u8],
     ) -> Result<usize, &'static str>;
+    /// Gui/nhan du lieu qua endpoint Bulk (dung cho USB Mass Storage BOT).
+    /// `is_in` = true doc tu thiet bi, false gui den thiet bi.
+    fn bulk_transfer(
+        &mut self,
+        _dev: &mut UsbDevice,
+        _ep_addr: u8,
+        _data: &mut [u8],
+        _is_in: bool,
+    ) -> Result<usize, &'static str> {
+        Err("USB: bulk transfer khong duoc ho tro boi dieu khien nay.")
+    }
     /// Quet cong USB len cham / cam nong (non-blocking, dinh ky).
     fn poll_hotplug(&mut self) {}
 }

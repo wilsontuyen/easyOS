@@ -1,0 +1,3561 @@
+INFO : Framebuffer info: FrameBufferInfo { byte_len: 2764800, width: 1280, height: 720, pixel_format: Bgr, bytes_per_pixel: 3, stride: 1280 }
+INFO : 4th Stage
+INFO : BiosInfo { stage_4: Region { start: 130000, len: 24fe8 }, kernel: Region { start: 1000000, len: 857350 }, ramdisk: Region { start: 1858000, len: 0 }, config_file: Region { start: 1858000, len: d3 }, last_used_addr: 18580d2, framebuffer: BiosFramebufferInfo { region: Region { start: fd000000, len: 2a3000 }, width: 500, height: 2d0, bytes_per_pixel: 3, stride: 500, pixel_format: Bgr }, memory_map_addr: 1207c, memory_map_len: 7 }
+INFO : BIOS boot
+INFO : Elf file loaded at Pointer {
+    addr: 0x0000000001000000,
+    metadata: 8745808,
+}
+INFO : virtual_address_offset: 0x10000000000
+INFO : Handling Segment: Ph64(ProgramHeader64 { type_: Ok(Load), flags: Flags(4), offset: 0, virtual_addr: 0, physical_addr: 0, file_size: 2d4f94, mem_size: 2d4f94, align: 1000 })
+INFO : Handling Segment: Ph64(ProgramHeader64 { type_: Ok(Load), flags: Flags(5), offset: 2d4fa0, virtual_addr: 2d5fa0, physical_addr: 2d5fa0, file_size: 13ab84, mem_size: 13ab84, align: 1000 })
+INFO : Handling Segment: Ph64(ProgramHeader64 { type_: Ok(Load), flags: Flags(6), offset: 40fb28, virtual_addr: 411b28, physical_addr: 411b28, file_size: 21878, mem_size: 224d8, align: 1000 })
+INFO : Mapping bss section
+INFO : Handling Segment: Ph64(ProgramHeader64 { type_: Ok(Load), flags: Flags(6), offset: 432000, virtual_addr: 435000, physical_addr: 435000, file_size: 424d40, mem_size: 21c4111, align: 1000 })
+INFO : Mapping bss section
+INFO : Entry point at: 0x100003b1170
+INFO : Creating GDT at PhysAddr(0x365b000)
+INFO : Map framebuffer
+INFO : Map physical memory
+INFO : Allocate bootinfo
+INFO : Create Memory Map
+INFO : Create bootinfo
+INFO : Jumping to kernel entry point at VirtAddr(0x100003b1170)
+[OK] Khởi động Kernel x86_64 MyRustOS...
+[LOG INFO] Kernel x86_64 MyRustOS bắt đầu khởi động
+[GDT] Đã khởi tạo GDT & TSS: KCode=0x8, KData=0x10, UData=0x1B, UCode=0x23, UCode32=0x2B, TSS=0x30
+[DEBUG] GDT init xong
+[LOG INFO] GDT & TSS đã khởi tạo
+[TIMER] PIC remapped + PIT init at 100 Hz (IDT 0x20, handler đăng ký bởi caller)
+[DEBUG] Timer init xong
+[LOG INFO] PIC + PIT timer đã khởi tạo (100 Hz)
+[IDT] Đã khởi tạo IDT và đăng ký các Exception Handlers thành công (kèm int 0x80 DPL=3)
+[TIMER TEST] RAX preserved across IRQ entry
+[DEBUG] IDT init xong (bộ ngoại lệ + int 0x80 + timer IRQ 0x20)
+[LOG INFO] IDT đã khởi tạo (exception + int 0x80 + timer IRQ 0x20)
+[SYSCALL] Đã thiết lập IA32_LSTAR=0x100003EA9AC, IA32_STAR đã kích hoạt cho Ring 3!
+[DEBUG] Syscall init xong
+[LOG INFO] MSR System Call (IA32_EFER/STAR/LSTAR/FMASK) đã thiết lập
+========== [MEMORY MAP (bootloader_api)] ==========
+  [00] 0x0000000000 - 0x000009FC00 |    639 KiB | Usable (RAM Khả Dụng)
+  [01] 0x000009FC00 - 0x00000A0000 |      1 KiB | Reserved (System / ACPI / MMIO)
+  [02] 0x00000F0000 - 0x0000100000 |     64 KiB | Reserved (System / ACPI / MMIO)
+  [03] 0x0000100000 - 0x0001000000 |  15360 KiB | Usable (RAM Khả Dụng)
+  [04] 0x0001000000 - 0x0001858000 |   8544 KiB | Reserved (Bootloader)
+  [05] 0x0001858000 - 0x0001859000 |      4 KiB | Usable (RAM Khả Dụng)
+  [06] 0x0001859000 - 0x0003A6A000 |  34884 KiB | Reserved (Bootloader)
+  [07] 0x0003A6A000 - 0x001FFDF000 | 464340 KiB | Usable (RAM Khả Dụng)
+  [08] 0x001FFDF000 - 0x0020000000 |    132 KiB | Reserved (System / ACPI / MMIO)
+  [09] 0x00FFFC0000 - 0x0100000000 |    256 KiB | Reserved (System / ACPI / MMIO)
+  [10] 0xFD00000000 - 0x10000000000 | 12582912 KiB | Reserved (System / ACPI / MMIO)
+[MEM] Tổng Usable RAM: 469 MiB | Reserved/System: 12330 MiB
+====================================================
+[MEM] Physical Frame Allocator (Bitmap) san sang: Usable = 120084 frames (480336 KiB), Free = 120084 frames
+[MEM] Bảng phân trang 4 cấp (PML4, PDPT, PD, PT) đã được thiết lập tại PhysMemOffset: 0x0000028000000000
+[MEM] Ánh xạ Higher-Half thành công: Virt 0x0000010000000000 -> Phys 0x0000000000000000 (256 MiB)
+[MEM] Kernel stack page duoc map: Virt 0x0000010000FFF000 -> Phys PhysAddr(0x6e000)
+[MEM] Kernel stack page duoc map: Virt 0x0000010001000000 -> Phys PhysAddr(0x6f000)
+[MEM] Double Fault IST stack page duoc map: Virt 0x00000100002FF000 -> Phys PhysAddr(0x70000)
+[MEM] Double Fault IST stack page duoc map: Virt 0x0000010000300000 -> Phys PhysAddr(0x71000)
+[DEBUG] Memory init xong
+[LOG INFO] Hệ thống bộ nhớ ảo + Frame Allocator đã khởi tạo
+[DISPLAY] adapter=QEMU VGA id=B0C5 vram=16777216 boot=1280x720 mapped=2764800
+[DISPLAY] framebuffer mapped bytes=14745600 id=b0c5
+[OK] Đã vẽ logo Easy OS
+[POWER] ACPI pm1a=0x604 pm1b=0x0 S5=(0x0,0x0) reset=0x0
+[PCI NET] 00:03.0 class=02:00 vid:did=8086:100e rev=03 bar0=0xfebc0000 mmio=Some(4273733632) io=Some(49152) irq=11
+[LOG INFO] PCI Net {:02x}:{:02x}.{} {:02x}:{:02x} {:04x}:{:04x} irq={}
+[NET] Intel GbE (8086:100e) ready PCI 00:03.0 MAC=52:54:00:12:34:56 link=true
+[NET PROBE] 00:03.0 Intel GbE (8086:100e) link=UP
+[LOG INFO] Probe {:02x}:{:02x}.{} {} {:04x}:{:04x} link={}
+[NET] ARP broadcast probe transmitted (42 bytes) 10.0.2.15 -> 10.0.2.2
+[NET] Selected 00:03.0 Intel GbE MAC=52:54:00:12:34:56 link=UP
+[LOG INFO] {} {:02x}:{:02x}.{} {} {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} link={}
+[xHCI 00:04.0] init ok: MMIO=0xfebf0000 ports=8 slots=16 ctx=32B scratchpads=0
+[xHCI DBG] submit cmd_type=9 ctrl_flags=0x2400 param_lo=0x00000000 param_hi=0x00000000
+[xHCI DBG] cmd_complete ev_type=33 ev_slot=1 ev_ep=0 cc=1 status=0x01000000 param_lo=0x0007e000 param_hi=0x00000000
+[xHCI DBG] submit cmd_type=11 ctrl_flags=0x1002c00 param_lo=0x00083000 param_hi=0x00000000
+[xHCI DBG] cmd_complete ev_type=33 ev_slot=1 ev_ep=0 cc=1 status=0x01000000 param_lo=0x0007e010 param_hi=0x00000000
+[xHCI ctrl#0] slot=1 port=1 VID=46F4 PID=0001 class=00
+[xHCI] enumerated 0 USB device(s)
+[xHCI] USB stack đã khởi tạo.
+[xHCI DBG] ensure_bulk_endpoint hw_slot=1 ep_addr=0x81 is_in=true dci=3 ep_type=5 max_packet=1024 in_ctx_phys=0x0008a000 ring_phys=0x00088000 buf_phys=0x00089000 ctx_sz=32 new_max_dci=3
+[xHCI DBG] Input Context dump: ICC_DW0=0x00000000 ICC_DW1=0x00000008 Slot_DW0=0x20400000 Slot_DW1=0x00010000 Slot_DW2=0x00000000 EP3_DW0=0x00000000 EP3_DW1=0x02050400 EP3_DW2=0x00088001 EP3_DW3=0x00000000 EP3_DW4=0x00000000
+[xHCI DBG] submit cmd_type=12 ctrl_flags=0x1003000 param_lo=0x0008a000 param_hi=0x00000000
+[xHCI DBG] cmd_complete ev_type=33 ev_slot=1 ev_ep=0 cc=5 status=0x05000000 param_lo=0x0007e020 param_hi=0x00000000
+[USB-MSD] register dev_idx=0 loi: xHCI: command completion error.
+[THREAD] Đã copy 119 bytes mã user vào Virt 0x0000000040000000
+[LOG INFO] Đã copy mã user_sample_code vào bộ nhớ user
+[SCHED] Tao thread #0 'user_sample_thread'
+[LOG INFO] SCHED: tạo thread mới
+[LOG INFO] Tạo thread 0 'user_sample_thread' vào scheduler
+[SCHED] Tao thread #1 'user_sample_thread_1'
+[LOG INFO] SCHED: tạo thread mới
+[LOG INFO] Tạo thread 1 'user_sample_thread_1' vào scheduler
+[TRACE] Recorder đã bắt ghi.
+================ [PE BINARY LOADER] ================
+[PE] ImageBase: 0x0000000040000000 | EntryPoint RVA: 0x00001000 (Virt: 0x0000000040001000)
+[PE] SizeOfImage: 8 KiB | So luong Section: 1
+  [0] .text    | RVA 0x00001000 -> Virt 0x0000000040001000 | Size: 128 B (1 trang)
+  [PE] Đã chép 107 bytes từ file offset 0x200 vào RAM Virt 0x0000000040001000
+====================================================
+[PE] Nạp thành công file PE 64-bit vào RAM! EntryPoint: 0x0000000040001000
+[PE TEST] Đã sẵn sàng thực thi PE EntryPoint: 0x0000000040001000
+[PE TEST] Tạo PML4 mới tại 0x0000000000100000 cho process PE
+[SCHED] Tao thread #2 'pe_test_thread'
+[LOG INFO] SCHED: tạo thread mới
+[LOG INFO] Tạo thread 2 'pe_test_thread' (PE EntryPoint, CR3 riêng) vào scheduler
+[PE TEST] Thread 2 sẵn sàng chạy PE .EXE qua scheduler
+[SCHED] Đặt thread hiện tại #0 'user_sample_thread'
+[DEBUG] CPU interrupts enabled (STI)
+[LOG INFO] CPU ngắt được bật (STI), timer có thể ngắt tiến trình
+[THREAD] Bắt đầu chạy thread 0 qua switch_to_user...
+[LOG INFO] Bắt đầu chuyển ngang đến thread 0 (switch_to_user)
+[SYSCALL SYS_PRINT] [USER MODE (Ring 3)] Gọi Syscall sys_print thành công từ x
+[SYSCALL SYS_YIELD] Thread yêu cầu nhượng CPU.
+[LOG INFO] GỌI HỆ THỐNG: SYS_YIELD
+[SCHED] Thread #0 chuyển sang Ready (con 1 lần)
+[SCHED] Chuyen den thread #1 'user_sample_thread_1' (CR3=0x0000000001859000)
+[LOG INFO] SCHED: chuyển đến thread tiếp theo
+[SCHED] Timer preempt thread #1 -> Ready (con 1 lần)
+[SCHED] Chuyen den thread #2 'pe_test_thread' (CR3=0x0000000000100000)
+[LOG INFO] SCHED: chuyển đến thread tiếp theo
+[TIMER] reload CR3 0x0000000001859000 -> 0x0000000000100000
+[SYSCALL SYS_PRINT] [PE LOADER (Ring 3)] Chay file .EXE 64-bit thanh cong!
+[SYSCALL SYS_EXIT] Thread Ring 3 kết thúc với mã thoát: 0
+[LOG INFO] GỌI HỆ THỐNG: SYS_EXIT
+[SCHED] Thread #2 kết thúc (Terminated)
+[LOG INFO] SCHED: thread hiện tại kết thúc
+[SCHED] Thread #2 đã kết thúc, bỏ qua
+[SCHED] Chuyen den thread #0 'user_sample_thread' (CR3=0x0000000001859000)
+[LOG INFO] SCHED: chuyển đến thread tiếp theo
+[SYSCALL SYS_EXIT] Thread Ring 3 kết thúc với mã thoát: 0
+[LOG INFO] GỌI HỆ THỐNG: SYS_EXIT
+[SCHED] Thread #0 kết thúc (Terminated)
+[LOG INFO] SCHED: thread hiện tại kết thúc
+[SCHED] Thread #0 đã kết thúc, bỏ qua
+[SCHED] Chuyen den thread #1 'user_sample_thread_1' (CR3=0x0000000001859000)
+[LOG INFO] SCHED: chuyển đến thread tiếp theo
+[SYSCALL SYS_PRINT] [USER MODE (Ring 3)] Gọi Syscall sys_print thành công từ x
+[SYSCALL SYS_YIELD] Thread yêu cầu nhượng CPU.
+[LOG INFO] GỌI HỆ THỐNG: SYS_YIELD
+[SCHED] Thread #1 hết lượt chạy, kết thúc
+[SCHED] Không còn thread sẵn sàng
+[SYSCALL SYS_EXIT] Thread Ring 3 kết thúc với mã thoát: 0
+[LOG INFO] GỌI HỆ THỐNG: SYS_EXIT
+[SCHED] Không còn thread sẵn sàng
+[GUI] SAVED_BOOT_INFO lấy được, khởi động run_gui()...
+[FS] created folder name=System parent=0:0:1 persistent=false
+[FS] created folder name=Drivers parent=0:1:1 persistent=false
+[FS] created folder name=Boot parent=0:1:1 persistent=false
+[FS] created folder name=Documents parent=0:0:1 persistent=false
+[FS] created file name=readme.txt parent=0:4:1 persistent=false
+[FS] saved name=readme.txt bytes=173 persistent=false
+[FS] created file name=todo.txt parent=0:4:1 persistent=false
+[FS] saved name=todo.txt bytes=156 persistent=false
+[FS] created folder name=Projects parent=0:0:1 persistent=false
+[FS] created folder name=Games parent=0:0:1 persistent=false
+[FS] created file name=welcome.txt parent=0:0:1 persistent=false
+[FS] saved name=welcome.txt bytes=163 persistent=false
+[SETUP] no payload (disk boot) - setup hidden
+[LOG WARN] Lịch sử sập máy không có sẵn: không có phân vùng FAT32 Easy OS hợp lệ
+[OK] Khởi động Easy Explorer GUI v1.4 (Desktop & Dragging)...
+[DISPLAY] active GUI viewport=1280x720 stride=1280 bpp=3 active_len=2764800
+[LANG] initial code=vi
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[KBD] ready: i8042 cfg=0x43 sw_set2=false
+[MOUSE] defaults reply=0xFA
+[MOUSE] device=3 wheel=true explorer=false
+[MOUSE] enable reply=0xFA
+[NET] DHCP DISCOVER queued tx=2
+[NET RAW RX] #1 src=52:55:0a:00:02:02 dst=52:54:00:12:34:56 ethertype=0x0806 len=64
+[LOG INFO] RX #1 len={} type=0x{:04x} from {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}
+[ARP] Learned 10.0.2.2 -> 52:55:0a:00:02:02
+[NET RAW RX] #2 src=52:55:0a:00:02:02 dst=ff:ff:ff:ff:ff:ff ethertype=0x0800 len=590
+[NET] DHCP OFFER received rx=2 tx=2
+[NET] DHCP REQUEST queued tx=3
+[NET RAW RX] #3 src=52:55:0a:00:02:02 dst=ff:ff:ff:ff:ff:ff ethertype=0x0800 len=590
+[LOG INFO] Network DHCP bound {}.{}.{}.{}
+[NET] DHCP ACK rx=3 tx=3 lease=86400
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET RAW RX] #4 src=52:55:0a:00:02:02 dst=52:54:00:12:34:56 ethertype=0x0800 len=590
+[NET RAW RX] #5 src=52:55:0a:00:02:02 dst=52:54:00:12:34:56 ethertype=0x0800 len=120
+[NET RAW RX] #6 src=52:55:0a:00:02:02 dst=52:54:00:12:34:56 ethertype=0x0806 len=64
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET RAW RX] #7 src=52:55:0a:00:02:03 dst=52:54:00:12:34:56 ethertype=0x0806 len=64
+[ARP] Learned 10.0.2.3 -> 52:55:0a:00:02:03
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[NET RAW RX] #8 src=52:55:0a:00:02:02 dst=52:54:00:12:34:56 ethertype=0x0800 len=120
+[NET RAW RX] #9 src=52:55:0a:00:02:02 dst=52:54:00:12:34:56 ethertype=0x0800 len=120
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET RAW RX] #10 src=52:55:0a:00:02:02 dst=52:54:00:12:34:56 ethertype=0x0800 len=590
+[NET RAW RX] #11 src=52:55:0a:00:02:02 dst=52:54:00:12:34:56 ethertype=0x0800 len=120
+[NET RAW RX] #12 src=52:55:0a:00:02:02 dst=52:54:00:12:34:56 ethertype=0x0806 len=64
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET RAW RX] #13 src=52:55:0a:00:02:03 dst=52:54:00:12:34:56 ethertype=0x0806 len=64
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[NET RAW RX] #14 src=52:55:0a:00:02:02 dst=52:54:00:12:34:56 ethertype=0x0800 len=120
+[NET RAW RX] #15 src=52:55:0a:00:02:02 dst=52:54:00:12:34:56 ethertype=0x0800 len=120
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET RAW RX] #16 src=52:55:0a:00:02:02 dst=52:54:00:12:34:56 ethertype=0x0800 len=590
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
+[NET] LAN discovery: WSD Probe + NBSTAT query
+[NET] ARP neighbor 10.0.2.2; unicast NBSTAT
+[NET] ARP neighbor 10.0.2.3; unicast NBSTAT
+[LOG INFO] Quét LAN hoàn tất: {} máy tìm được
+[RENDER] full repaint phys=1280x720 logic=1280x720
+[GUI] draw_desktop start
+[GUI] fill_rect done
+[GUI] draw_desktop_icons start
+[GUI] icon1 fill_rect
+[GUI] draw_desktop_icons done
+[GUI] draw_desktop_icons done
