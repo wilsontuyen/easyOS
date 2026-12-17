@@ -504,7 +504,7 @@ fn adapter_receive_budget_is_non_blocking() {
     }
     let mut out = [0u8; 1514];
     assert_eq!(a.receive(&mut out), Err(NetError::WouldBlock));
-    assert_eq!(a.phy.rx_queue.len(), 12); // chỉ tiêu thụ tối đa 8 khung mỗi lần poll
+    assert_eq!(a.phy.rx_queue.len(), 0); // chỉ tiêu thụ tối đa 32 khung mỗi lần poll (20 < 32 -> hết hàng đợi)
 }
 
 #[test]

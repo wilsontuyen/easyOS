@@ -238,7 +238,7 @@ const AR9002_PHY_RXGAIN: usize = 0x9848;
 const AR9002_PHY_DESIRED_SZ: usize = 0x9850;
 const AR9002_PHY_AGC_CONTROL: usize = 0x9860;
 const AR9002_PHY_CCA: usize = 0x9864;
-const AR9002_PHY_MINCCA_PWR_MASK: u32 = 0x0FF8_0000; // bits [27:19] của AR9002_PHY_CCA (0x9864)
+const AR9280_PHY_MINCCA_PWR_MASK: u32 = 0x1FF0_0000; // bits [28:20] của AR9002_PHY_CCA (0x9864) cho AR9280/AR9285/AR9287
 const AR_PHY_AGC_CONTROL_NF: u32 = 0x0000_0002;
 const AR_PHY_AGC_CONTROL_ENABLE_NF: u32 = 0x0000_8000;
 const AR_PHY_AGC_CONTROL_NO_UPDATE_NF: u32 = 0x0002_0000;
@@ -736,6 +736,7 @@ pub struct Ath9kCard {
     active_channel: u8,
     active_bssid: [u8; 6],
     associated: bool,
+    pa_cal_done: bool,
     assoc_aid: u16,
     last_rssi_dbm: i8,
     last_rx_chan: u8,
@@ -947,6 +948,7 @@ impl Ath9kCard {
                     active_channel: 1,
                     active_bssid: [0xFF; 6],
                     associated: false,
+                    pa_cal_done: false,
                     assoc_aid: 0,
                     last_rssi_dbm: -65,
                     last_rx_chan: 1,
@@ -994,6 +996,7 @@ impl Ath9kCard {
                 active_channel: 1,
                 active_bssid: [0xFF; 6],
                 associated: false,
+                pa_cal_done: false,
                 assoc_aid: 0,
                 last_rssi_dbm: -65,
                 last_rx_chan: 1,
@@ -1046,6 +1049,7 @@ impl Ath9kCard {
             active_channel: 1,
             active_bssid: [0xFF; 6],
             associated: false,
+            pa_cal_done: false,
             assoc_aid: 0,
             last_rssi_dbm: -65,
             last_rx_chan: 1,
@@ -2109,7 +2113,7 @@ impl Ath9kCard {
     }
 
     /// Hiệu chuẩn Carrier Leak (CLC) + PA Offset cho AR9285 và hiệu chuẩn AGC cho AR9280/AR9287 (`ar9002_calib.c:747-890`).
-    fn run_ar9002_init_calibration(&self) {
+    fn run_ar9002_init_calibration(&mut self) {
         if self.chip_9002 == Ar9002Chip::Ar9285 {
             let run_cl_cal = || -> bool {
                 self.set_bit(AR9002_PHY_CL_CAL_CTL, 0x02);
@@ -2167,8 +2171,9 @@ impl Ath9kCard {
                 }
             }
 
-            // `ar9285_hw_pa_cal` (`ar9002_calib.c:541-643`) khi không dùng high-power PA ngoài
-            if self.calib_9002.tx_gain_type != 1 {
+            // `ar9285_hw_pa_cal` (`ar9002_calib.c:541-643`) khi không dùng high-power PA ngoài.
+            // Chỉ chạy 1 lần khi khởi động để tránh ghi đè thanh ghi analog lặp lại mỗi lần đổi kênh.
+            if !self.pa_cal_done && self.calib_9002.tx_gain_type != 1 {
                 let saved_regs: [usize; 7] = [
                     AR9285_AN_TOP3,
                     AR9285_AN_RXTXBB1,
@@ -2224,6 +2229,7 @@ impl Ath9kCard {
                     self.analog_shift_write(r, saved_vals[idx]);
                 }
                 self.analog_shift_rmw(AR9285_AN_RF2G6, 0x0000_7800, 11, ccomp_org);
+                self.pa_cal_done = true;
             }
         } else {
             if self.chip_9002 == Ar9002Chip::Ar9280 {
@@ -2242,16 +2248,16 @@ impl Ath9kCard {
     // Nạp Noise Floor danh định -95 dBm vào AR9002_PHY_CCA và kích hoạt AGC NF calibration
     // (`ar9002_hw_nfcal` / `ar9002_nfcal` trong Linux calib.c + ipxe ath9k_calib.c)
     fn load_and_start_ar9002_nfcal(&self) {
-        // Noise Floor -95 dBm vào field [27:19] của AR9002_PHY_CCA (0x9864)
-        let nf_val: u32 = ((-95i32 as u32) & 0x1FF) << 19;
+        // Noise Floor -95 dBm vào field [28:20] của AR9002_PHY_CCA (0x9864) cho AR9280/AR9285/AR9287
+        let nf_val: u32 = ((-95i32 as u32) & 0x1FF) << 20;
         let mut cca = self.r32(AR9002_PHY_CCA);
-        cca = (cca & !AR9002_PHY_MINCCA_PWR_MASK) | (nf_val & AR9002_PHY_MINCCA_PWR_MASK);
+        cca = (cca & !AR9280_PHY_MINCCA_PWR_MASK) | (nf_val & AR9280_PHY_MINCCA_PWR_MASK);
         self.w32(AR9002_PHY_CCA, cca);
 
         // AR9280/AR9287 có 2 chain -> ghi thêm vào CCA chain 1 (0xA864)
         if self.calib_9002.rx_mask == 0x03 {
             let mut cca2 = self.r32(0xA864);
-            cca2 = (cca2 & !AR9002_PHY_MINCCA_PWR_MASK) | (nf_val & AR9002_PHY_MINCCA_PWR_MASK);
+            cca2 = (cca2 & !AR9280_PHY_MINCCA_PWR_MASK) | (nf_val & AR9280_PHY_MINCCA_PWR_MASK);
             self.w32(0xA864, cca2);
         }
 
@@ -2306,6 +2312,13 @@ impl Ath9kCard {
             return Err("ath9k: trình điều khiển AR928x hiện cấu hình dải 2.4 GHz");
         }
         self.active_channel = channel;
+
+        // Dừng sạch RX/TX DMA trước khi reset RTC để tránh treo bus PCIe khi đổi kênh trên AR9285.
+        self.set_bit(AR_DIAG_SW, AR_DIAG_RX_DIS | AR_DIAG_RX_ABORT);
+        self.w32(AR_CR, AR_CR_RXD);
+        let _ = self.wait_reg(AR_CR, AR_CR_RXE_AR9002, 0, 2000);
+        self.w32(AR_Q_TXD, 0x03FF);
+        let _ = self.wait_reg(AR_Q_TXE, 0x03FF, 0, 2000);
 
         self.w32(AR9002_PHY_ACTIVE, 0);
         self.power_on_and_reset_rtc_ar9002(false)?;
@@ -2464,46 +2477,6 @@ impl Ath9kCard {
         // được đặt đúng (có BCAST + BEACON) để nhận khung Beacon/Probe Response.
         self.clear_bit(AR_DIAG_SW, AR_DIAG_RX_DIS | AR_DIAG_RX_ABORT);
         self.program_mac_addresses_and_filter();
-        log_info!(
-            "[ATH9K] MIB ch{}: TFC={} RFC={} CCC={} FCS={}",
-            channel,
-            self.r32(AR_TFCNT),
-            self.r32(AR_RFCNT),
-            self.r32(AR_CCCNT),
-            self.r32(AR_FCS_FAIL)
-        );
-        log_info!(
-            "[ATH9K] HW ch{}: RXDP={} DMA={} GPIO={} SYNTH={}",
-            channel,
-            self.r32(AR_RXDP),
-            self.dma_phys as u32,
-            self.r32(AR9002_GPIO_IN_OUT),
-            self.r32(AR9002_PHY_SYNTH_CONTROL)
-        );
-        log_info!(
-            "[ATH9K] PHY ch{}: RCC={} CCA=0x{:08X} PCMD=0x{:04X}",
-            channel,
-            self.r32(AR_RCCNT),
-            self.r32(AR9002_PHY_CCA),
-            self.pci_dev.read(0x04) & 0xFFFF
-        );
-
-        // Chẩn đoán lý do TFC=0 (TX DMA có đang kẹt không)
-        if self.dma_virt != 0 {
-            let last_tx_idx = (self.leg_tx_idx + LEGACY_TX_COUNT - 1) % LEGACY_TX_COUNT;
-            let last_tx_off = OFF_LEG_TX_DESCS + last_tx_idx * core::mem::size_of::<Ar5416Desc>();
-            let last_tx_virt = (self.dma_virt + last_tx_off as u64) as *const Ar5416Desc;
-            let last_tx_st9 = unsafe { read_volatile(&(*last_tx_virt).hw[15]) };
-            log_info!(
-                "[ATH9K] TX ch{}: QTXE={} TXDP={} TXST={} ACT={} RFS={}",
-                channel,
-                self.r32(AR_Q_TXE),
-                self.r32(AR_Q0_TXDP),
-                last_tx_st9,
-                self.r32(AR9002_PHY_ACTIVE),
-                self.calib_9002.rf_silent
-            );
-        }
         Ok(())
     }
 
@@ -2556,7 +2529,7 @@ impl Ath9kCard {
             let st1 = unsafe { read_volatile(&(*desc_virt).hw[1]) };
             let st4 = unsafe { read_volatile(&(*desc_virt).hw[4]) };
 
-            log_info!(
+            serial_println!(
                 "[ATH9K] RX desc head={} st8=0x{:08X} st1=0x{:08X}",
                 head, st8, st1
             );
@@ -2569,7 +2542,7 @@ impl Ath9kCard {
             // Atheros đính kèm 4 byte FCS ở cuối khung 802.11 (`raw_len = mpdu_len + 4`)
             if frame_ok && !more && raw_len >= 14 && raw_len <= RX_BUF_STRIDE {
                 let mpdu_len = raw_len - 4;
-                log_info!(
+                serial_println!(
                     "[ATH9K] Frame OK len={} mpdu={} rssi_comb={} rssi_ant0={}",
                     raw_len,
                     mpdu_len,
@@ -2673,6 +2646,11 @@ impl Ath9kCard {
         desc.hw[0] = (tries << 16) | (if is_multicast { 0 } else { 0x0000_8000 });
         // hw[1] = ds_ctl3: XmitRate0 [7:0]
         desc.hw[1] = hw_rate;
+        // hw[2] = ds_ctl4: AR_PacketDur0 [14:0] - thoi gian cho ACK cua khung unicast
+        // (SIFS 10 us + ACK 1M CCK 304 us = 314 us; ACK 6M OFDM khoang 60 us).
+        if !is_multicast {
+            desc.hw[2] = if hw_rate == ATH_RATE_1M_CCK { 314 } else { 60 };
+        }
         // hw[5] = ds_ctl7: ChainSel0 tại bits [4:2]
         desc.hw[5] = chain_sel << 2;
 
@@ -2686,6 +2664,25 @@ impl Ath9kCard {
 
         self.w32(AR_Q0_TXDP, desc_phys);
         self.w32(AR_Q_TXE, 1 << 0);
+
+        // Xác nhận trạng thái phát cho khung Management (Auth / AssocReq / Deauth, không phải ProbeReq).
+        // (dot11_frame[0] & 0x0C) == 0x00 -> type = Management; (dot11_frame[0] & 0xF0) != 0x40 -> không phải Probe Request.
+        let is_mgmt_not_probe = (dot11_frame[0] & 0x0C) == 0x00 && (dot11_frame[0] & 0xF0) != 0x40;
+        if is_mgmt_not_probe {
+            let _ = self.wait_reg(AR_Q_TXE, 1, 0, 15_000);
+            fence(Ordering::SeqCst);
+            let st1 = unsafe { read_volatile(&(*desc_virt).hw[11]) };
+            let st9 = unsafe { read_volatile(&(*desc_virt).hw[19]) };
+            log_info!(
+                "[ATH9K] TX mgmt f0={} QTXE={} TFC={} st1={} st9={}",
+                dot11_frame[0],
+                self.r32(AR_Q_TXE),
+                self.r32(AR_TFCNT),
+                st1,
+                st9
+            );
+        }
+
         Ok(())
     }
 
@@ -3385,6 +3382,16 @@ impl Ath9kCard {
         } else {
             self.fast_tune_ar9485_2g(channel)
         };
+        if self.family == AtherosSiliconFamily::LegacyAr9002 {
+            log_info!(
+                "[ATH9K] ch{}: TFC={} RFC={} GPIO={} CCA={}",
+                channel,
+                self.r32(AR_TFCNT),
+                self.r32(AR_RFCNT),
+                (self.r32(AR9002_GPIO_IN_OUT) >> 12) & 0xFFF,
+                self.r32(AR9002_PHY_CCA)
+            );
+        }
         log_info!(
             "[ATH9K] Sau tune kênh {}: AR_CR=0x{:08X} AR_RX_FILTER=0x{:08X} AR_DIAG_SW=0x{:08X}",
             channel,
