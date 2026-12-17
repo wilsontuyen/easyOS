@@ -238,6 +238,11 @@ const AR9002_PHY_RXGAIN: usize = 0x9848;
 const AR9002_PHY_DESIRED_SZ: usize = 0x9850;
 const AR9002_PHY_AGC_CONTROL: usize = 0x9860;
 const AR9002_PHY_CCA: usize = 0x9864;
+const AR9002_PHY_MINCCA_PWR_MASK: u32 = 0x0FF8_0000; // bits [27:19] của AR9002_PHY_CCA (0x9864)
+const AR_PHY_AGC_CONTROL_NF: u32 = 0x0000_0002;
+const AR_PHY_AGC_CONTROL_ENABLE_NF: u32 = 0x0000_8000;
+const AR_PHY_AGC_CONTROL_NO_UPDATE_NF: u32 = 0x0002_0000;
+const AR_DIAG_FORCE_RX_CLEAR: u32 = 0x0010_0000;
 const AR9002_PHY_SYNTH_CONTROL: usize = 0x9874;
 const AR_PHY_RX_DELAY: usize = 0x9914;
 const AR9002_PHY_TIMING_CTRL4: usize = 0x9920;
@@ -1228,7 +1233,6 @@ impl Ath9kCard {
             raw[i * 2 + 1] = le[1];
         }
 
-        let len_field = u16::from_le_bytes([raw[0], raw[1]]);
         let eep_misc = raw[7];
         let big_endian = (eep_misc & 0x01) != 0;
         let len_field = if big_endian {
@@ -2235,6 +2239,37 @@ impl Ath9kCard {
         }
     }
 
+    // Nạp Noise Floor danh định -95 dBm vào AR9002_PHY_CCA và kích hoạt AGC NF calibration
+    // (`ar9002_hw_nfcal` / `ar9002_nfcal` trong Linux calib.c + ipxe ath9k_calib.c)
+    fn load_and_start_ar9002_nfcal(&self) {
+        // Noise Floor -95 dBm vào field [27:19] của AR9002_PHY_CCA (0x9864)
+        let nf_val: u32 = ((-95i32 as u32) & 0x1FF) << 19;
+        let mut cca = self.r32(AR9002_PHY_CCA);
+        cca = (cca & !AR9002_PHY_MINCCA_PWR_MASK) | (nf_val & AR9002_PHY_MINCCA_PWR_MASK);
+        self.w32(AR9002_PHY_CCA, cca);
+
+        // AR9280/AR9287 có 2 chain -> ghi thêm vào CCA chain 1 (0xA864)
+        if self.calib_9002.rx_mask == 0x03 {
+            let mut cca2 = self.r32(0xA864);
+            cca2 = (cca2 & !AR9002_PHY_MINCCA_PWR_MASK) | (nf_val & AR9002_PHY_MINCCA_PWR_MASK);
+            self.w32(0xA864, cca2);
+        }
+
+        // Bước 1: tắt ENABLE_NF + NO_UPDATE_NF, bật NF, chờ bit NF về 0 (timeout 10 ms)
+        let mut agc = self.r32(AR9002_PHY_AGC_CONTROL);
+        agc &= !(AR_PHY_AGC_CONTROL_ENABLE_NF | AR_PHY_AGC_CONTROL_NO_UPDATE_NF);
+        agc |= AR_PHY_AGC_CONTROL_NF;
+        self.w32(AR9002_PHY_AGC_CONTROL, agc);
+        let _ = self.wait_reg(AR9002_PHY_AGC_CONTROL, AR_PHY_AGC_CONTROL_NF, 0, 10_000);
+
+        // Bước 2: bật lại ENABLE_NF, tắt NO_UPDATE_NF, bật NF lại (không cần chờ xong)
+        agc = self.r32(AR9002_PHY_AGC_CONTROL);
+        agc |= AR_PHY_AGC_CONTROL_ENABLE_NF;
+        agc &= !AR_PHY_AGC_CONTROL_NO_UPDATE_NF;
+        agc |= AR_PHY_AGC_CONTROL_NF;
+        self.w32(AR9002_PHY_AGC_CONTROL, agc);
+    }
+
     fn setup_legacy_rx_ring(&mut self) {
         self.leg_rx_head = 0;
         self.leg_rx_tail = LEGACY_RX_COUNT - 1;
@@ -2369,6 +2404,7 @@ impl Ath9kCard {
         udelay_approx((rx_delay / 10).clamp(200, 3000));
 
         self.run_ar9002_init_calibration();
+        self.load_and_start_ar9002_nfcal();
         if rx_mask == 0x03 {
             self.w32(AR9002_PHY_RX_CHAINMASK, rx_mask);
             self.w32(AR9002_PHY_CAL_CHAINMASK, rx_mask);
@@ -2392,8 +2428,9 @@ impl Ath9kCard {
             return Ok(());
         }
 
-        // Theo `hw.c:1794`, AR9280 PCIe không hỗ trợ fast channel change -> thực hiện reset kênh đầy đủ (~3 ms)
-        if self.chip_9002 == Ar9002Chip::Ar9280 {
+        // Theo `hw.c:1794`, AR9280/AR9285 PCIe không hỗ trợ fast channel change đáng tin cậy
+        // -> thực hiện reset kênh đầy đủ (~3 ms/kênh) để loại trừ sai lệch PLL/PHY/NF/RX ring
+        if self.chip_9002 == Ar9002Chip::Ar9280 || self.chip_9002 == Ar9002Chip::Ar9285 {
             return self
                 .reset_ar9002_to_channel(channel)
                 .map_err(NetError::Hardware);
@@ -2417,6 +2454,9 @@ impl Ath9kCard {
         udelay_approx((rx_delay / 10).clamp(150, 1500));
         self.w32(AR9002_PHY_RFBUS_REQ, 0);
 
+        // Nạp Noise Floor sau khi nhả RFBus (chi cho kênh dùng fast path, AR9280/AR9285 đi qua reset đầy đủ)
+        self.load_and_start_ar9002_nfcal();
+
         self.active_channel = channel;
         self.ensure_legacy_rx_alive();
 
@@ -2439,6 +2479,13 @@ impl Ath9kCard {
             self.dma_phys as u32,
             self.r32(AR9002_GPIO_IN_OUT),
             self.r32(AR9002_PHY_SYNTH_CONTROL)
+        );
+        log_info!(
+            "[ATH9K] PHY ch{}: RCC={} CCA=0x{:08X} PCMD=0x{:04X}",
+            channel,
+            self.r32(AR_RCCNT),
+            self.r32(AR9002_PHY_CCA),
+            self.pci_dev.read(0x04) & 0xFFFF
         );
 
         // Chẩn đoán lý do TFC=0 (TX DMA có đang kẹt không)
