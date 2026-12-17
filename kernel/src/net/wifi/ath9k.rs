@@ -35,12 +35,14 @@ use crate::{
                 AR9485_TX_GAIN_GREEN_SPUR_2G20, AR9485_TX_GAIN_HIGH_OB_DB_2G20,
                 AR9485_TX_GAIN_HIGH_POWER_2G20, AR9485_TX_GAIN_LOW_OB_DB_2G20,
             },
-            mlme::channel_to_freq_mhz,
+            frame::MAX_DOT11_FRAME_LEN,
+            mlme::{channel_to_freq_mhz, parse_beacon_or_probe_resp},
             ScannedNetwork, WifiPhy,
         },
     },
     pci, serial_println,
 };
+use crate::{log_info, log_warn};
 use core::{
     ptr::{copy_nonoverlapping, read_volatile, write_bytes, write_volatile},
     sync::atomic::{fence, Ordering},
@@ -147,6 +149,12 @@ const AR_INTR_ASYNC_ENABLE: usize = 0x403C;
 
 // Khác biệt địa chỉ GPIO / EEPROM Status giữa AR9002 và AR9003 (`reg.h:1177-1260`)
 const AR9002_GPIO_INPUT_EN_VAL: usize = 0x4054;
+const AR9002_GPIO_IN_OUT: usize = 0x4048;
+const AR_FCS_FAIL: usize = 0x8094;
+const AR_TFCNT: usize = 0x80EC;
+const AR_RFCNT: usize = 0x80F0;
+const AR_RCCNT: usize = 0x80F4;
+const AR_CCCNT: usize = 0x80F8;
 const AR9002_EEPROM_STATUS_DATA: usize = 0x407C;
 const AR9002_OBS: usize = 0x4080;
 
@@ -334,6 +342,10 @@ const AR_TX_DONE: u32 = 0x0000_0001;
 const ATH_RATE_1M_CCK: u32 = 0x1B;
 const ATH_RATE_6M_OFDM: u32 = 0x0B;
 
+// Tần số cao nhất của băng tần 2.4 GHz (kênh 14 = 2484 MHz). Kênh >= 5 GHz cần lập trình
+// thanh ghi synthesizor riêng và bảng INI 5 GHz — chưa có trong kho mã này.
+const MAX_2GHZ_FREQ: u16 = 2484;
+
 const AR5416_EEPROM_MAGIC: u16 = 0xA55A;
 const AR9300_BASE_ADDR_4K: i32 = 0x0FFF;
 const AR9300_BASE_ADDR: i32 = 0x03FF;
@@ -509,17 +521,6 @@ pub enum AtherosSiliconFamily {
 }
 
 impl AtherosSiliconFamily {
-    pub const fn classify(device_id: u16) -> Self {
-        match device_id {
-            0x0032 | 0x0037 => Self::Ar9485,
-            0x0030 | 0x0033 | 0x0034 | 0x0036 => Self::Ar9003Other,
-            0x0023 | 0x0024 | 0x0027 | 0x0029 | 0x002A | 0x002B | 0x002C | 0x002D | 0x002E => {
-                Self::LegacyAr9002
-            }
-            _ => Self::QcaAth10k,
-        }
-    }
-
     pub const fn label(self, device_id: u16, chip_9002: Ar9002Chip) -> &'static str {
         match self {
             Self::Ar9485 => match device_id {
@@ -636,6 +637,7 @@ struct Ar9002BoardCalib {
     target_pow2x_cck: u8,
     target_pow2x_ofdm: u8,
     target_pow2x_ht20: u8,
+    rf_silent: u16,
 }
 
 impl Ar9002BoardCalib {
@@ -695,6 +697,7 @@ impl Ar9002BoardCalib {
             target_pow2x_cck: 30,  // 15 dBm
             target_pow2x_ofdm: 30, // 15 dBm
             target_pow2x_ht20: 28, // 14 dBm
+            rf_silent: 0,
         }
     }
 }
@@ -731,6 +734,8 @@ pub struct Ath9kCard {
     assoc_aid: u16,
     last_rssi_dbm: i8,
     last_rx_chan: u8,
+    // Buffer thu nhận khung 802.11 khi quét phần mềm (beacon / probe response), đặt ngoài stack GUI.
+    scan_buf: [u8; MAX_DOT11_FRAME_LEN],
 }
 
 fn map_mmio(
@@ -863,7 +868,6 @@ impl Ath9kCard {
             return Ok(None);
         };
 
-        let mut family = AtherosSiliconFamily::classify(info.device_id);
         let provisional_mac = [
             0x02,
             0x16,
@@ -873,46 +877,8 @@ impl Ath9kCard {
             (info.device_id & 0xFF) as u8,
         ];
 
-        // Dòng QCA 802.11ac (`ath10k`, ví dụ QCA9377/QCA6174) yêu cầu firmware rời: nhận diện sạch không chạm BAR0.
-        if family == AtherosSiliconFamily::QcaAth10k {
-            return Ok(Some(Self {
-                pci_dev: info.dev,
-                vendor_id: info.vendor_id,
-                device_id: info.device_id,
-                srev: 0,
-                mac_version: 0,
-                mac_rev: 0,
-                family,
-                chip_9002: Ar9002Chip::None,
-                stage: AthBringupStage::UnsupportedGeneration(
-                    "Chip Qualcomm QCA 802.11ac (ath10k) cần tệp firmware riêng.",
-                ),
-                rf_kill_blocked: false,
-                mmio: 0,
-                mac: provisional_mac,
-                calib: Ar9485BoardCalib::DEFAULT_H116,
-                calib_9002: Ar9002BoardCalib::default_for(Ar9002Chip::None),
-                eeprom_loaded: false,
-                dma_phys: 0,
-                dma_virt: 0,
-                hp_rx_idx: 0,
-                lp_rx_idx: 0,
-                leg_rx_head: 0,
-                leg_rx_tail: 0,
-                leg_tx_idx: 0,
-                txc_idx: 0,
-                txs_tail: 0,
-                tx_buf_idx: 0,
-                active_channel: 1,
-                active_bssid: [0xFF; 6],
-                associated: false,
-                assoc_aid: 0,
-                last_rssi_dbm: -65,
-                last_rx_chan: 1,
-            }));
-        }
-
-        // Đánh thức PCIe D0, bật Bus Master + Memory Space, ánh xạ BAR0 và giải mã `AR_SREV`
+        // Đánh thức PCIe D0, bật Bus Master + Memory Space, ánh xạ BAR0 và giải mã `AR_SREV`.
+        // Phân loại họ silicon dựa trên thanh ghi định sinh trên MMIO BAR0, KHÔNG dựa trên bảng PCI Device ID cứng.
         wake_pci_d0(info.dev);
         clear_pci_retry_timeout(info.dev);
 
@@ -929,40 +895,60 @@ impl Ath9kCard {
 
         let (mac_version, mac_rev) = decode_ath9k_srev(srev);
         let mut chip_9002 = Ar9002Chip::None;
-        match mac_version {
-            AR_SREV_VERSION_9485 => {
-                family = AtherosSiliconFamily::Ar9485;
-            }
+        let family = match mac_version {
+            AR_SREV_VERSION_9485 => AtherosSiliconFamily::Ar9485,
             AR_SREV_VERSION_9287 => {
-                family = AtherosSiliconFamily::LegacyAr9002;
                 chip_9002 = Ar9002Chip::Ar9287;
+                AtherosSiliconFamily::LegacyAr9002
             }
             AR_SREV_VERSION_9285 => {
-                family = AtherosSiliconFamily::LegacyAr9002;
                 chip_9002 = Ar9002Chip::Ar9285;
+                AtherosSiliconFamily::LegacyAr9002
             }
             AR_SREV_VERSION_9280 => {
-                family = AtherosSiliconFamily::LegacyAr9002;
                 chip_9002 = Ar9002Chip::Ar9280;
+                AtherosSiliconFamily::LegacyAr9002
             }
-            v if v >= AR_SREV_VERSION_9300 => {
-                if family != AtherosSiliconFamily::Ar9485 {
-                    family = AtherosSiliconFamily::Ar9003Other;
-                }
-            }
+            v if v >= AR_SREV_VERSION_9300 => AtherosSiliconFamily::Ar9003Other,
             _ => {
-                if family == AtherosSiliconFamily::LegacyAr9002 {
-                    chip_9002 = match info.device_id {
-                        0x0029 | 0x002A if mac_version >= AR_SREV_VERSION_9280 => {
-                            Ar9002Chip::Ar9280
-                        }
-                        0x002B | 0x002C => Ar9002Chip::Ar9285,
-                        0x002D | 0x002E => Ar9002Chip::Ar9287,
-                        _ => Ar9002Chip::None,
-                    };
-                }
+                return Ok(Some(Self {
+                    pci_dev: info.dev,
+                    vendor_id: info.vendor_id,
+                    device_id: info.device_id,
+                    srev,
+                    mac_version,
+                    mac_rev,
+                    family: AtherosSiliconFamily::Ar9003Other,
+                    chip_9002: Ar9002Chip::None,
+                    stage: AthBringupStage::UnsupportedGeneration(
+                        "Silicon Qualcomm Atheros chưa được ath9k hỗ trợ từ AR_SREV (có thể cần firmware riêng ath10k/ath11k).",
+                    ),
+                    rf_kill_blocked: false,
+                    mmio,
+                    mac: provisional_mac,
+                    calib: Ar9485BoardCalib::DEFAULT_H116,
+                    calib_9002: Ar9002BoardCalib::default_for(Ar9002Chip::None),
+                    eeprom_loaded: false,
+                    dma_phys: 0,
+                    dma_virt: 0,
+                    hp_rx_idx: 0,
+                    lp_rx_idx: 0,
+                    leg_rx_head: 0,
+                    leg_rx_tail: 0,
+                    leg_tx_idx: 0,
+                    txc_idx: 0,
+                    txs_tail: 0,
+                    tx_buf_idx: 0,
+                    active_channel: 1,
+                    active_bssid: [0xFF; 6],
+                    associated: false,
+                    assoc_aid: 0,
+                    last_rssi_dbm: -65,
+                    last_rx_chan: 1,
+                    scan_buf: [0; MAX_DOT11_FRAME_LEN],
+                }));
             }
-        }
+        };
 
         let supported_ar9002 =
             family == AtherosSiliconFamily::LegacyAr9002 && chip_9002 != Ar9002Chip::None;
@@ -1006,6 +992,7 @@ impl Ath9kCard {
                 assoc_aid: 0,
                 last_rssi_dbm: -65,
                 last_rx_chan: 1,
+                scan_buf: [0; MAX_DOT11_FRAME_LEN],
             }));
         }
 
@@ -1057,6 +1044,7 @@ impl Ath9kCard {
             assoc_aid: 0,
             last_rssi_dbm: -65,
             last_rx_chan: 1,
+            scan_buf: [0; MAX_DOT11_FRAME_LEN],
         };
 
         let bringup_res = if supported_ar9002 {
@@ -1117,6 +1105,38 @@ impl Ath9kCard {
         // Khởi động đầy đủ MAC + Baseband + Radio + Legacy RX/TX DMA trên kênh 1 (2412 MHz)
         self.reset_ar9002_to_channel(1)?;
         self.stage = AthBringupStage::RadioReady;
+        log_info!(
+            "[ATH9K] bringup AR9002 done: srev=0x{:08X} eeprom={} PHY_ACTIVE=0x{:08X} SYNTH_CONTROL=0x{:08X} GPIO_IN_OUT=0x{:08X}",
+            self.srev,
+            self.eeprom_loaded,
+            self.r32(AR9002_PHY_ACTIVE),
+            self.r32(AR9002_PHY_SYNTH_CONTROL),
+            self.r32(AR9002_GPIO_IN_OUT)
+        );
+
+        // Kiểm tra RF-Kill từ EEPROM AR9002 (bit0: enabled, bit1: polarity, bits 4:2: GPIO số)
+        if self.calib_9002.rf_silent & 0x0001 != 0 {
+            let polarity = (self.calib_9002.rf_silent >> 1) & 0x0001;
+            let gpio_num = ((self.calib_9002.rf_silent >> 2) & 0x0007) as u32;
+            let gpio_reg = self.r32(AR9002_GPIO_IN_OUT);
+            let gpio_in_val = (gpio_reg >> 12) & 0xFFF;
+            let kill_active = if polarity == 0 {
+                // Active LOW: RF-Kill active khi bit GPIO = 0
+                (gpio_in_val >> gpio_num) & 0x0001 == 0
+            } else {
+                // Active HIGH: RF-Kill active khi bit GPIO = 1
+                (gpio_in_val >> gpio_num) & 0x0001 == 1
+            };
+            if kill_active {
+                log_warn!(
+                    "[ATH9K] RF-Kill chặn: eeprom rf_silent=0x{:04X} GPIO{}={} polarity={}",
+                    self.calib_9002.rf_silent,
+                    gpio_num,
+                    (gpio_in_val >> gpio_num) & 0x0001,
+                    polarity
+                );
+            }
+        }
         Ok(())
     }
 
@@ -1211,6 +1231,11 @@ impl Ath9kCard {
         let len_field = u16::from_le_bytes([raw[0], raw[1]]);
         let eep_misc = raw[7];
         let big_endian = (eep_misc & 0x01) != 0;
+        let len_field = if big_endian {
+            u16::from_be_bytes([raw[0], raw[1]])
+        } else {
+            u16::from_le_bytes([raw[0], raw[1]])
+        };
         let ver_raw = if big_endian {
             u16::from_be_bytes([raw[4], raw[5]])
         } else {
@@ -1251,6 +1276,11 @@ impl Ath9kCard {
         c.eep_rev = ver_raw & 0x0FFF;
         c.rx_mask = (raw[18] & 0x03).max(1);
         c.tx_mask = (raw[19] & 0x03).max(1);
+        c.rf_silent = if big_endian {
+            u16::from_be_bytes([raw[20], raw[21]])
+        } else {
+            u16::from_le_bytes([raw[20], raw[21]])
+        };
 
         match self.chip_9002 {
             Ar9002Chip::Ar9285 => {
@@ -1532,9 +1562,9 @@ impl Ath9kCard {
         } else {
             self.clear_bit(AR9002_PHY_CCK_TX_CTRL, 0x0000_0010);
         }
-        let chan_sel = ar9002_synth_channel_sel_2g(freq_mhz);
+        let chan_sel = ar9002_synth_channel_sel_2g(freq_mhz) & 0x03FF_FFFF;
         let reg32 = (self.r32(AR9002_PHY_SYNTH_CONTROL) & 0xC000_0000)
-            | (1 << 29) // bMode = 1
+            | (1 << 29) // bMode = 1 (2.4 GHz)
             | (1 << 28) // fracMode = 1
             | chan_sel;
         self.w32(AR9002_PHY_SYNTH_CONTROL, reg32);
@@ -2389,6 +2419,44 @@ impl Ath9kCard {
 
         self.active_channel = channel;
         self.ensure_legacy_rx_alive();
+
+        // Đảm bảo RX không bị disable/abort sau mỗi lần đổi kênh, và AR_RX_FILTER
+        // được đặt đúng (có BCAST + BEACON) để nhận khung Beacon/Probe Response.
+        self.clear_bit(AR_DIAG_SW, AR_DIAG_RX_DIS | AR_DIAG_RX_ABORT);
+        self.program_mac_addresses_and_filter();
+        log_info!(
+            "[ATH9K] MIB ch{}: TFC={} RFC={} CCC={} FCS={}",
+            channel,
+            self.r32(AR_TFCNT),
+            self.r32(AR_RFCNT),
+            self.r32(AR_CCCNT),
+            self.r32(AR_FCS_FAIL)
+        );
+        log_info!(
+            "[ATH9K] HW ch{}: RXDP={} DMA={} GPIO={} SYNTH={}",
+            channel,
+            self.r32(AR_RXDP),
+            self.dma_phys as u32,
+            self.r32(AR9002_GPIO_IN_OUT),
+            self.r32(AR9002_PHY_SYNTH_CONTROL)
+        );
+
+        // Chẩn đoán lý do TFC=0 (TX DMA có đang kẹt không)
+        if self.dma_virt != 0 {
+            let last_tx_idx = (self.leg_tx_idx + LEGACY_TX_COUNT - 1) % LEGACY_TX_COUNT;
+            let last_tx_off = OFF_LEG_TX_DESCS + last_tx_idx * core::mem::size_of::<Ar5416Desc>();
+            let last_tx_virt = (self.dma_virt + last_tx_off as u64) as *const Ar5416Desc;
+            let last_tx_st9 = unsafe { read_volatile(&(*last_tx_virt).hw[15]) };
+            log_info!(
+                "[ATH9K] TX ch{}: QTXE={} TXDP={} TXST={} ACT={} RFS={}",
+                channel,
+                self.r32(AR_Q_TXE),
+                self.r32(AR_Q0_TXDP),
+                last_tx_st9,
+                self.r32(AR9002_PHY_ACTIVE),
+                self.calib_9002.rf_silent
+            );
+        }
         Ok(())
     }
 
@@ -2396,7 +2464,12 @@ impl Ath9kCard {
         if self.dma_virt == 0 || self.mmio == 0 {
             return;
         }
-        if (self.r32(AR_CR) & AR_CR_RXE_AR9002) == 0 {
+        let cr = self.r32(AR_CR);
+        if (cr & AR_CR_RXE_AR9002) == 0 {
+            log_warn!(
+                "[ATH9K] AR_CR=0x{:08X} RXE tắt, đang bật lại RX ring",
+                cr
+            );
             let desc_stride = core::mem::size_of::<Ar5416Desc>();
             let head_off = OFF_LEG_RX_DESCS + self.leg_rx_head * desc_stride;
             let head_virt = (self.dma_virt + head_off as u64) as *const Ar5416Desc;
@@ -2406,6 +2479,10 @@ impl Ath9kCard {
                 self.w32(AR_RXDP, head_phys);
             }
             self.w32(AR_CR, AR_CR_RXE_AR9002);
+            log_info!(
+                "[ATH9K] AR_CR sau khi bật RX=0x{:08X}",
+                self.r32(AR_CR)
+            );
         }
     }
 
@@ -2432,6 +2509,11 @@ impl Ath9kCard {
             let st1 = unsafe { read_volatile(&(*desc_virt).hw[1]) };
             let st4 = unsafe { read_volatile(&(*desc_virt).hw[4]) };
 
+            log_info!(
+                "[ATH9K] RX desc head={} st8=0x{:08X} st1=0x{:08X}",
+                head, st8, st1
+            );
+
             let frame_ok = (st8 & AR_RX_FRAME_OK) != 0;
             let more = (st1 & 0x0000_1000) != 0;
             let raw_len = (st1 & 0x0FFF) as usize;
@@ -2440,6 +2522,13 @@ impl Ath9kCard {
             // Atheros đính kèm 4 byte FCS ở cuối khung 802.11 (`raw_len = mpdu_len + 4`)
             if frame_ok && !more && raw_len >= 14 && raw_len <= RX_BUF_STRIDE {
                 let mpdu_len = raw_len - 4;
+                log_info!(
+                    "[ATH9K] Frame OK len={} mpdu={} rssi_comb={} rssi_ant0={}",
+                    raw_len,
+                    mpdu_len,
+                    ((st4 >> 24) & 0xFF) as i8,
+                    (st0 & 0xFF) as i8
+                );
                 if mpdu_len <= out_buf.len() {
                     let rssi_comb = ((st4 >> 24) & 0xFF) as i8;
                     let rssi_ant0 = (st0 & 0xFF) as i8;
@@ -3233,12 +3322,30 @@ impl Ath9kCard {
         Ok(())
     }
 
-    fn tune_channel_2g(&mut self, channel: u8) -> Result<(), NetError> {
-        if self.family == AtherosSiliconFamily::LegacyAr9002 {
+    /// Điều khiển kênh. Hiện tại chỉ lập trình thanh ghi cho băng tần 2.4 GHz; kênh 5 GHz
+    /// được nhận diện nhưng trả lỗi rõ ràng vì chưa có bảng INI / register synthesizor 5 GHz.
+    fn tune_channel(&mut self, channel: u8) -> Result<(), NetError> {
+        let freq = channel_to_freq_mhz(channel).ok_or(NetError::InvalidFrame)?;
+        if freq > MAX_2GHZ_FREQ {
+            log_warn!("[ATH9K] Kênh {} (>2484 MHz) chưa hỗ trợ", channel);
+            return Err(NetError::Hardware(
+                "Kênh 5 GHz chưa lập trình thanh ghi synthesizor ath9k (cần bảng INI 5 GHz).",
+            ));
+        }
+        log_info!("[ATH9K] Chuyển kênh {} ({} MHz)", channel, freq);
+        let res = if self.family == AtherosSiliconFamily::LegacyAr9002 {
             self.fast_tune_ar9002_2g(channel)
         } else {
             self.fast_tune_ar9485_2g(channel)
-        }
+        };
+        log_info!(
+            "[ATH9K] Sau tune kênh {}: AR_CR=0x{:08X} AR_RX_FILTER=0x{:08X} AR_DIAG_SW=0x{:08X}",
+            channel,
+            self.r32(AR_CR),
+            self.r32(AR_RX_FILTER),
+            self.r32(AR_DIAG_SW)
+        );
+        res
     }
 
     fn drain_tx_status_ring(&mut self) {
@@ -3387,7 +3494,8 @@ impl WifiPhy for Ath9kCard {
                 self.assoc_aid = 0;
                 self.active_bssid = [0xFF; 6];
                 self.program_mac_addresses_and_filter();
-                self.tune_channel_2g(1)
+                log_info!("[ATH9K] Bắt đầu quét Wi-Fi, kênh 1");
+                self.tune_channel(1)
             }
             AthBringupStage::UnsupportedGeneration(msg)
             | AthBringupStage::HardwareInitFailed(msg) => Err(NetError::Hardware(msg)),
@@ -3398,6 +3506,45 @@ impl WifiPhy for Ath9kCard {
     }
 
     fn poll_scanned_network(&mut self) -> Option<ScannedNetwork> {
+        if self.stage != AthBringupStage::RadioReady {
+            return None;
+        }
+
+        // Đọc trực tiếp vào self.scan_buf (không cấp phát buffer tạm trên stack) để tránh
+        // tốn ~2.4 KiB stack mỗi lần gọi. Dùng raw pointer để tránh double-borrow giữa
+        // receiver &mut self và argument &mut self.scan_buf.
+        for _ in 0..16 {
+            let dot11_len = {
+                let buf: *mut [u8; MAX_DOT11_FRAME_LEN] = &mut self.scan_buf;
+                match self.receive_80211(unsafe { &mut *buf }) {
+                    Ok(n) => n,
+                    Err(NetError::WouldBlock) => return None,
+                    Err(_) => continue,
+                }
+            };
+            if dot11_len == 0 {
+                continue;
+            }
+
+            let fallback_ch = if self.last_rx_chan != 0 {
+                self.last_rx_chan
+            } else {
+                self.active_channel
+            };
+            log_info!(
+                "[ATH9K] RX frame {} byte, RSSI {} dBm, kênh {}",
+                dot11_len,
+                self.last_rssi_dbm,
+                fallback_ch
+            );
+            if let Some(net) =
+                parse_beacon_or_probe_resp(&self.scan_buf[..dot11_len], fallback_ch, self.last_rssi_dbm)
+            {
+                return Some(net);
+            }
+            // Khung không phải Beacon/Probe Response (Data/Control/ACK do AR_RX_PROM) -> bỏ qua,
+            // đọc khung kế tiếp trong cùng một lượt gọi.
+        }
         None
     }
 
@@ -3405,7 +3552,7 @@ impl WifiPhy for Ath9kCard {
         if self.stage != AthBringupStage::RadioReady {
             return Err(NetError::Hardware("Radio Qualcomm Atheros chưa sẵn sàng."));
         }
-        self.tune_channel_2g(channel)
+        self.tune_channel(channel)
     }
 
     fn last_rx_rssi_dbm(&self) -> i8 {
@@ -3431,7 +3578,7 @@ impl WifiPhy for Ath9kCard {
         self.associated = false;
         self.assoc_aid = 0;
         self.active_bssid = bssid;
-        self.tune_channel_2g(channel)?;
+        self.tune_channel(channel)?;
         self.program_mac_addresses_and_filter();
         Ok(())
     }

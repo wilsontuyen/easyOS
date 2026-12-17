@@ -486,7 +486,7 @@ impl<P: WifiPhy> WifiNetAdapter<P> {
             self.upsert_scanned(net);
             added_or_updated += 1;
         }
-        if self.state == WifiState::Scanning && added_or_updated > 0 && self.scan_chan_idx == 0 {
+        if self.state == WifiState::Scanning && added_or_updated > 0 && self.scan_chan_idx == 0 && self.phy.uses_firmware_scan() {
             self.state = WifiState::Idle;
         }
         added_or_updated
@@ -662,17 +662,26 @@ impl<P: WifiPhy> WifiNetAdapter<P> {
                     }
                     if let Some(ch) = tuned_ch {
                         self.current_channel = ch;
-                        self.scan_next_tick = now_tick.wrapping_add(12); // ~120 ms mỗi kênh (> chu kỳ Beacon 102.4 ms)
+                        // Ở lại mỗi kênh ~450 ms (45 tick PIT 100 Hz) để đủ thời gian gửi
+                        // Probe Request và chờ Beacon / Probe Response từ AP (beacon interval
+                        // thông thường 100 ms, nên cần vài chu kỳ beacon trước khi sang kênh mới).
+                        self.scan_next_tick = now_tick.wrapping_add(45);
                         let mac = self.phy.mac_address();
                         let seq = self.next_seq();
                         SWEEP_CHANNEL_TRIED.fetch_add(1, Ordering::Relaxed);
-                        SWEEP_PROBE_SENT.fetch_add(1, Ordering::Relaxed);
-                        serial_println!(
-                            "[WIFI] Software sweep: tune channel {}, tx Probe Request",
-                            ch
-                        );
-                        if let Some(n) = build_probe_request(mac, None, seq, &mut self.dot11_tx) {
-                            let _ = self.phy.transmit_80211(&self.dot11_tx[..n]);
+                        // Gửi 2 Probe Request trên mỗi kênh để tăng cơ hội nhận phản hồi.
+                        for _ in 0..2 {
+                            SWEEP_PROBE_SENT.fetch_add(1, Ordering::Relaxed);
+                            serial_println!(
+                                "[WIFI] Software sweep: tune channel {}, tx Probe Request",
+                                ch
+                            );
+                            if let Some(n) = build_probe_request(mac, None, seq, &mut self.dot11_tx)
+                            {
+                                let _ = self.phy.transmit_80211(&self.dot11_tx[..n]);
+                            }
+                            #[cfg(not(test))]
+                            let _ = crate::net::device::delay_ms(50);
                         }
                     } else {
                         self.state = WifiState::Idle;

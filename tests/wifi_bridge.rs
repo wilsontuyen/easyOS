@@ -382,6 +382,7 @@ impl WifiPhy for MockWifiPhy {
     }
     fn start_scan(&mut self) -> Result<(), NetError> { Ok(()) }
     fn poll_scanned_network(&mut self) -> Option<ScannedNetwork> { self.scan_queue.pop_front() }
+    fn uses_firmware_scan(&self) -> bool { true }
     fn set_channel(&mut self, channel: u8) -> Result<(), NetError> {
         self.channel = channel;
         Ok(())
@@ -753,6 +754,46 @@ fn mlme_beacon_parses_5ghz_ht_channel_and_wpa2_wpa3_mixed_rsn() {
     assert_eq!(net.channel, 149);
     assert_eq!(net.rssi_dbm, -48);
     assert_eq!(net.security, WifiSecurity::Wpa2Psk);
+}
+
+#[test]
+fn mlme_beacon_parses_2ghz_ds_channel_and_open_security() {
+    let mut b = vec![0u8; 36];
+    let fc: u16 = FC_TYPE_MGMT | ((MGMT_SUBTYPE_BEACON as u16) << FC_SUBTYPE_SHIFT);
+    b[0..2].copy_from_slice(&fc.to_le_bytes());
+    b[4..10].copy_from_slice(&[0xFF; 6]);
+    b[10..16].copy_from_slice(&AP);
+    b[16..22].copy_from_slice(&AP);
+    b[34..36].copy_from_slice(&0x0401u16.to_le_bytes()); // ESS, không Privacy -> Open
+    // SSID = "EasyOS_2G"
+    b.extend_from_slice(&[0, 9]);
+    b.extend_from_slice(b"EasyOS_2G");
+    // IE 3 (DS Parameter Set) -> Kênh 2.4 GHz 6
+    b.extend_from_slice(&[3, 1, 6]);
+
+    let net = parse_beacon_or_probe_resp(&b, 1, -52).unwrap();
+    assert_eq!(net.ssid.as_str(), "EasyOS_2G");
+    assert_eq!(net.channel, 6); // lấy từ IE 3, không phải fallback 1
+    assert_eq!(net.rssi_dbm, -52);
+    assert_eq!(net.security, WifiSecurity::Open);
+}
+
+#[test]
+fn mlme_beacon_parses_2ghz_wep_when_privacy_bit_set() {
+    let mut b = vec![0u8; 36];
+    let fc: u16 = FC_TYPE_MGMT | ((MGMT_SUBTYPE_BEACON as u16) << FC_SUBTYPE_SHIFT);
+    b[0..2].copy_from_slice(&fc.to_le_bytes());
+    b[4..10].copy_from_slice(&[0xFF; 6]);
+    b[10..16].copy_from_slice(&AP);
+    b[16..22].copy_from_slice(&AP);
+    b[34..36].copy_from_slice(&0x0411u16.to_le_bytes()); // ESS + Privacy, không RSN/WPA -> WEP
+    b.extend_from_slice(&[0, 5]);
+    b.extend_from_slice(b"Guest");
+    b.extend_from_slice(&[3, 1, 11]);
+
+    let net = parse_beacon_or_probe_resp(&b, 1, -70).unwrap();
+    assert_eq!(net.channel, 11);
+    assert_eq!(net.security, WifiSecurity::Wep);
 }
 
 /// RFC 3394 AES-128 Key Wrap helper chỉ dùng trong test để đóng vai Router phát EAPOL Msg 3/4.
