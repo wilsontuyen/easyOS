@@ -574,9 +574,10 @@ impl<P: WifiPhy> WifiNetAdapter<P> {
             .map_err(|_| "Không thể cấu hình ngữ cảnh trạm (Station Context) trên card Wi-Fi.")?;
 
         log_info!(
-            "[WIFI] Ket noi ch={} sec={}",
+            "[WIFI] Ket noi ch={} sec={} ssid={}",
             self.current_channel,
-            self.current_security.short_label()
+            self.current_security.short_label(),
+            self.current_ssid.as_str()
         );
 
         self.send_auth_seq1()?;
