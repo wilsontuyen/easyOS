@@ -12,7 +12,9 @@
 
 pub const IWL_TLV_UCODE_MAGIC: u32 = 0x0A4C_5749; // "IWL\n" (little-endian)
 pub const IWL_TLV_HEADER_LEN: usize = 88;
-pub const MAX_FW_SECTIONS: usize = 16;
+/// Số section tối đa trong một tập firmware. Firmware Gen 2 (`-77.ucode`) có
+/// tới 18 section RT, nên 32 (giới hạn cũ của Gen 1) không đủ.
+pub const MAX_FW_SECTIONS: usize = 96;
 
 /// Mã dấu phân tách đặc biệt trong trường `sram_offset` của các section `TLV_SEC_RT` / `TLV_SEC_INIT`:
 /// - Trên firmware thực tế của Intel (`iwlwifi-8265-36.ucode`), vạch ngăn CPU1/CPU2 là `0xFFFF_CCCC`
@@ -89,14 +91,17 @@ pub enum TlvParseError {
 }
 
 /// Mô tả một phân đoạn bộ nhớ (section) của ảnh vi mã trỏ trực tiếp vào buffer gốc (`blob[data_offset..data_offset+data_len]`).
+///
+/// `data_offset` / `data_len` dùng `u32` (không phải `usize`) để giữ `FwSection` nhỏ (16 byte),
+/// giúp `FwSectionSet` với `MAX_FW_SECTIONS = 96` (~1,5 KiB) vẫn an toàn trên stack 16 KiB của syscall/GUI.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct FwSection {
     /// Địa chỉ đích trong SRAM thiết bị (hoặc địa chỉ header Boot ROM Inspector trên 8000/8265).
     pub sram_offset: u32,
     /// Vị trí bắt đầu payload nhị phân bên trong buffer `.ucode`.
-    pub data_offset: usize,
+    pub data_offset: u32,
     /// Độ dài payload nhị phân (byte).
-    pub data_len: usize,
+    pub data_len: u32,
     /// Chỉ số vi xử lý nội bộ trên card Wi-Fi: `0` = CPU1 (LMAC), `1` = CPU2 (UMAC trên AC 8265).
     pub cpu_index: u8,
     /// `true` nếu đây là phân đoạn nằm sau `PAGING_SEPARATOR_SECTION` (giữ trong DRAM host cho UMAC paging).
@@ -114,7 +119,9 @@ impl FwSection {
 
     #[inline]
     pub fn slice<'a>(&self, blob: &'a [u8]) -> &'a [u8] {
-        &blob[self.data_offset..self.data_offset + self.data_len]
+        let start = self.data_offset as usize;
+        let end = start + self.data_len as usize;
+        &blob[start..end]
     }
 }
 
@@ -154,8 +161,8 @@ impl FwSectionSet {
     fn push_raw(
         &mut self,
         sram_offset: u32,
-        data_offset: usize,
-        data_len: usize,
+        data_offset: u32,
+        data_len: u32,
     ) -> Result<(), TlvParseError> {
         if sram_offset == CPU1_CPU2_SEPARATOR_SECTION || sram_offset == ALT_CPU_SEPARATOR {
             self.cpu_cursor = self.cpu_cursor.saturating_add(1);
@@ -268,8 +275,12 @@ pub fn parse_iwl_ucode(blob: &[u8]) -> Result<ParsedIwlFirmware, TlvParseError> 
         rt_img: FwSectionSet::EMPTY,
     };
 
-    let mut legacy_rt = FwSectionSet::EMPTY;
-    let mut legacy_init = FwSectionSet::EMPTY;
+    // Legacy INST/DATA (cố định tối đa 2 mục: INST + DATA) để tránh tốn stack
+    // với FwSectionSet đầy đủ khi xử lý firmware Gen 1 cũ chỉ có INST/DATA.
+    let mut legacy_rt: [FwSection; 2] = [FwSection::EMPTY; 2];
+    let mut legacy_rt_count: usize = 0;
+    let mut legacy_init: [FwSection; 2] = [FwSection::EMPTY; 2];
+    let mut legacy_init_count: usize = 0;
 
     let mut pos = IWL_TLV_HEADER_LEN;
     while pos < blob.len() {
@@ -305,16 +316,52 @@ pub fn parse_iwl_ucode(blob: &[u8]) -> Result<ParsedIwlFirmware, TlvParseError> 
 
         match tlv_type {
             TLV_INST => {
-                legacy_rt.push_raw(LEGACY_INST_SRAM_OFFSET, val_start, val.len())?;
+                if legacy_rt_count < 2 {
+                    legacy_rt[legacy_rt_count] = FwSection {
+                        sram_offset: LEGACY_INST_SRAM_OFFSET,
+                        data_offset: val_start as u32,
+                        data_len: val.len() as u32,
+                        cpu_index: 0,
+                        is_paging: false,
+                    };
+                    legacy_rt_count += 1;
+                }
             }
             TLV_DATA => {
-                legacy_rt.push_raw(LEGACY_DATA_SRAM_OFFSET, val_start, val.len())?;
+                if legacy_rt_count < 2 {
+                    legacy_rt[legacy_rt_count] = FwSection {
+                        sram_offset: LEGACY_DATA_SRAM_OFFSET,
+                        data_offset: val_start as u32,
+                        data_len: val.len() as u32,
+                        cpu_index: 0,
+                        is_paging: false,
+                    };
+                    legacy_rt_count += 1;
+                }
             }
             TLV_INIT => {
-                legacy_init.push_raw(LEGACY_INST_SRAM_OFFSET, val_start, val.len())?;
+                if legacy_init_count < 2 {
+                    legacy_init[legacy_init_count] = FwSection {
+                        sram_offset: LEGACY_INST_SRAM_OFFSET,
+                        data_offset: val_start as u32,
+                        data_len: val.len() as u32,
+                        cpu_index: 0,
+                        is_paging: false,
+                    };
+                    legacy_init_count += 1;
+                }
             }
             TLV_INIT_DATA => {
-                legacy_init.push_raw(LEGACY_DATA_SRAM_OFFSET, val_start, val.len())?;
+                if legacy_init_count < 2 {
+                    legacy_init[legacy_init_count] = FwSection {
+                        sram_offset: LEGACY_DATA_SRAM_OFFSET,
+                        data_offset: val_start as u32,
+                        data_len: val.len() as u32,
+                        cpu_index: 0,
+                        is_paging: false,
+                    };
+                    legacy_init_count += 1;
+                }
             }
             TLV_SEC_RT => {
                 if !parsed.rt_img.is_secured {
@@ -384,11 +431,17 @@ pub fn parse_iwl_ucode(blob: &[u8]) -> Result<ParsedIwlFirmware, TlvParseError> 
         pos = val_start.saturating_add(aligned_len);
     }
 
-    if parsed.rt_img.is_empty() && !legacy_rt.is_empty() {
-        parsed.rt_img = legacy_rt;
+    if parsed.rt_img.is_empty() && legacy_rt_count > 0 {
+        for i in 0..legacy_rt_count {
+            parsed.rt_img.sections[i] = legacy_rt[i];
+        }
+        parsed.rt_img.count = legacy_rt_count;
     }
-    if parsed.init_img.is_empty() && !legacy_init.is_empty() {
-        parsed.init_img = legacy_init;
+    if parsed.init_img.is_empty() && legacy_init_count > 0 {
+        for i in 0..legacy_init_count {
+            parsed.init_img.sections[i] = legacy_init[i];
+        }
+        parsed.init_img.count = legacy_init_count;
     }
 
     // Nếu header không có TLV_NUM_OF_CPU nhưng có vạch chia CPU2 trong RT image thì tự nâng lên 2 CPU.
@@ -441,5 +494,69 @@ fn parse_sec_record(
         });
     }
     let sram_offset = u32::from_le_bytes([val[0], val[1], val[2], val[3]]);
-    target.push_raw(sram_offset, val_start + 4, val.len() - 4)
+    target.push_raw(
+        sram_offset,
+        (val_start + 4) as u32,
+        (val.len() - 4) as u32,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn read_fw(name: &str) -> Vec<u8> {
+        let manifest_dir = env!("CARGO_MANIFEST_DIR");
+        let path = std::path::Path::new(manifest_dir)
+            .join("..")
+            .join("tools")
+            .join("firmware")
+            .join("wifi")
+            .join(name);
+        std::fs::read(&path).unwrap_or_else(|e| panic!("cannot read {:?}: {}", path, e))
+    }
+
+    #[test]
+    fn parse_real_firmware_files() {
+        let names = [
+            "iwlwifi-8265-36.ucode",
+            "iwlwifi-QuZ-a0-hr-b0-77.ucode",
+            "iwlwifi-QuZ-a0-jf-b0-77.ucode",
+        ];
+        for name in names {
+            let blob = read_fw(name);
+            let p = parse_iwl_ucode(&blob).expect(&format!("parse_iwl_ucode({}) thất bại", name));
+
+            let mut n_lmac = 0usize;
+            let mut n_umac = 0usize;
+            let mut n_paging = 0usize;
+            for sec in p.rt_img.active_sections() {
+                if sec.is_paging {
+                    n_paging += 1;
+                } else if sec.cpu_index == 0 {
+                    n_lmac += 1;
+                } else if sec.cpu_index == 1 {
+                    n_umac += 1;
+                }
+            }
+
+            println!(
+                "PARSE_OK {} len={} ver={} build={} cpus={} lmac={} umac={} paging={} init={} phy_sku=0x{:08x} n_scan={}",
+                name,
+                blob.len(),
+                p.version_str(),
+                p.raw_ver,
+                p.num_cpus,
+                n_lmac,
+                n_umac,
+                n_paging,
+                p.init_img.count,
+                p.phy_sku,
+                p.n_scan_channels
+            );
+
+            assert!(p.rt_img.count > 0, "{} không có section RT", name);
+            assert!(p.phy_sku != 0, "{} phy_sku bằng 0", name);
+        }
+    }
 }

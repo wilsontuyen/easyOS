@@ -73,6 +73,10 @@ const DNS_TIMEOUT_TICKS: u64 = 300;       // 3s chờ DNS response
 const DNS_MAX_RETRIES: u8 = 3;            // Tối đa 3 lần gửi lại DNS query
 const DNS_PORT: u16 = 53;                 // Cổng DNS
 
+/// Throttle log `[REMOTE] Start DNS` / `ARP wait`: chỉ in lại khi đổi trạng thái
+/// hoặc mỗi 30 giây (3000 ticks @ 100 Hz) để không làm trôi log boot.
+const REMOTE_LOG_THROTTLE_TICKS: u64 = 3000;
+
 /// Ghi log `[REMOTE]` đồng thời ra serial và SystemLog (không alloc, an toàn stack).
 macro_rules! remote_log {
     ($fmt:literal $(, $args:expr)* $(,)?) => {{
@@ -155,6 +159,14 @@ pub struct SignalingClient {
     dns_retries: u8,
     /// Tick chờ ARP next-hop cho DNS server (~30 ticks = 0.3s).
     arp_wait_tick: u64,
+    /// Tick log `[REMOTE] Start DNS` gần nhất (throttle).
+    last_dns_log_tick: u64,
+    /// Giá trị `dns_retries` lần log DNS gần nhất (dùng để phát hiện đổi trạng thái).
+    last_dns_log_retry: u8,
+    /// Tick log `[REMOTE] ARP wait` gần nhất (throttle).
+    last_arp_log_tick: u64,
+    /// IP mục tiêu lần log ARP gần nhất (dùng để phát hiện đổi trạng thái).
+    last_arp_log_target: [u8; 4],
     our_ip: [u8; 4],
     our_mac: [u8; 6],
     dst_mac: [u8; 6],
@@ -212,6 +224,10 @@ static SIGNALING: Mutex<SignalingClient> = Mutex::new(SignalingClient {
     dns_tick: 0,
     dns_retries: 0,
     arp_wait_tick: 0,
+    last_dns_log_tick: 0,
+    last_dns_log_retry: 0,
+    last_arp_log_tick: 0,
+    last_arp_log_target: [0; 4],
     our_ip: [0; 4],
     our_mac: [0; 6],
     dst_mac: [0xff; 6],
@@ -1440,11 +1456,20 @@ pub fn poll() -> bool {
                     s.error = Some("Chưa có Gateway");
                     drop(s);
                 } else {
-                    remote_log!(
-                        "[REMOTE] ARP wait for {}.{}.{}.{} (gw={}.{}.{}.{})",
-                        arp_target[0], arp_target[1], arp_target[2], arp_target[3],
-                        gateway[0], gateway[1], gateway[2], gateway[3]
-                    );
+                    // Throttle log ARP wait: chỉ in khi đổi mục tiêu hoặc mỗi 30 giây.
+                    let mut s = SIGNALING.lock();
+                    let log_arp = now.saturating_sub(s.last_arp_log_tick) >= REMOTE_LOG_THROTTLE_TICKS
+                        || arp_target != s.last_arp_log_target;
+                    if log_arp {
+                        remote_log!(
+                            "[REMOTE] ARP wait for {}.{}.{}.{} (gw={}.{}.{}.{})",
+                            arp_target[0], arp_target[1], arp_target[2], arp_target[3],
+                            gateway[0], gateway[1], gateway[2], gateway[3]
+                        );
+                        s.last_arp_log_tick = now;
+                        s.last_arp_log_target = arp_target;
+                    }
+                    drop(s);
                     let _ = crate::network::arp_send_request(arp_target);
                 }
             }
@@ -1550,15 +1575,25 @@ pub fn poll() -> bool {
             // Không có DNS server khả dụng: bỏ qua vòng này.
             return changed;
         };
-        remote_log!(
-            "[REMOTE] Start DNS {} via {}.{}.{}.{} (retry={})",
-            hostname_str,
-            dns_server[0],
-            dns_server[1],
-            dns_server[2],
-            dns_server[3],
-            dns_retry_for_query
-        );
+        // Throttle log Start DNS: chỉ in khi đổi lượt thử hoặc mỗi 30 giây.
+        {
+            let mut s = SIGNALING.lock();
+            let log_dns = now.saturating_sub(s.last_dns_log_tick) >= REMOTE_LOG_THROTTLE_TICKS
+                || dns_retry_for_query != s.last_dns_log_retry;
+            if log_dns {
+                remote_log!(
+                    "[REMOTE] Start DNS {} via {}.{}.{}.{} (retry={})",
+                    hostname_str,
+                    dns_server[0],
+                    dns_server[1],
+                    dns_server[2],
+                    dns_server[3],
+                    dns_retry_for_query
+                );
+                s.last_dns_log_tick = now;
+                s.last_dns_log_retry = dns_retry_for_query;
+            }
+        }
         // Tra MAC next-hop cho DNS server (cùng subnet → ARP DNS; khác subnet → gateway).
         if let Some((our_mac, ip_mask, _, _)) = crate::network::status_detail() {
             if let Some((our_ip, mask)) = ip_mask {
@@ -1604,6 +1639,24 @@ pub fn poll() -> bool {
                     );
                     let _ = crate::network::arp_send_request(arp_target);
                     let mut s = SIGNALING.lock();
+                    // Throttle log ARP wait: chỉ in khi đổi mục tiêu hoặc mỗi 30 giây.
+                    let log_arp = now.saturating_sub(s.last_arp_log_tick) >= REMOTE_LOG_THROTTLE_TICKS
+                        || arp_target != s.last_arp_log_target;
+                    if log_arp {
+                        remote_log!(
+                            "[REMOTE] ARP wait for {}.{}.{}.{} (gw={}.{}.{}.{})",
+                            arp_target[0],
+                            arp_target[1],
+                            arp_target[2],
+                            arp_target[3],
+                            gateway[0],
+                            gateway[1],
+                            gateway[2],
+                            gateway[3]
+                        );
+                        s.last_arp_log_tick = now;
+                        s.last_arp_log_target = arp_target;
+                    }
                     s.arp_wait_tick = now + 30; // ~0.3s trước khi tra lại ARP
                     s.dns_tick = 0; // thử DNS lại ngay sau khi hết chờ
                     drop(s);

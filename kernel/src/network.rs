@@ -577,7 +577,10 @@ pub fn init(mapper: &mut OffsetPageTable<'_>) {
                     Ok(None) => {}
                     Err(err) => crate::serial_println!("[IWLWIFI] Probe error: {}", err),
                 },
-                Err(err) => crate::serial_println!("[IWLWIFI-GEN2] Probe error: {}", err),
+                Err(err) => {
+                    crate::log_warn!("[IWL2] probe_fuzzy err: {}", err);
+                    crate::serial_println!("[IWLWIFI-GEN2] Probe error: {}", err);
+                },
             }
         } else if witem.vendor_id == 0x168C || witem.vendor_id == 0x17CB {
             match Ath9kCard::probe_fuzzy(witem, mapper) {

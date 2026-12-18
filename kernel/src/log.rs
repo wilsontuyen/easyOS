@@ -8,7 +8,7 @@ use spin::Mutex;
 /// trước khi ghi xuống file FAT32 một lần duy nhất.
 static EXPORT_BUFFER: Mutex<[u8; 65536]> = Mutex::new([0; 65536]);
 
-pub const LOG_CAPACITY: usize = 256;
+pub const LOG_CAPACITY: usize = 512;
 pub const LOG_MSG_MAX: usize = 96;
 pub const LOG_PAGE_SIZE: usize = 8;
 
@@ -366,7 +366,8 @@ pub fn seed_viewer_test() {
     assert_eq!(page.entries[0].args_len, 94);
     assert!(core::str::from_utf8(&page.entries[0].args_buf[..94]).is_ok());
     let initial = revision();
-    for i in 0..300 {
+    // Điền đủ số entry để làm tròn vòng ring buffer (LOG_CAPACITY = 512) và kiểm tra evict.
+    for i in 0..(LOG_CAPACITY as u64 + 100) {
         match i % 3 {
             0 => log_info!("[TEST] Sự kiện Info cho Nhật ký hệ thống"),
             1 => log_warn!("[TEST] Sự kiện Cảnh báo cho Nhật ký hệ thống"),
@@ -374,13 +375,17 @@ pub fn seed_viewer_test() {
         }
     }
     read_page(None, 0, 6, false, &mut page);
-    assert_eq!(page.total, 256);
-    assert_eq!(page.matching, 256);
-    assert_eq!(page.entries[0].seq, initial + 44);
-    assert_eq!(page.levels, [85, 85, 86]);
-    read_page(None, usize::MAX, 6, true, &mut page);
-    assert_eq!(page.entries[page.count - 1].seq, initial + 299);
-    for (level, count) in [(LogLevel::Info, 85), (LogLevel::Warn, 85), (LogLevel::Error, 86)] {
+    assert_eq!(page.total, LOG_CAPACITY);
+    assert_eq!(page.matching, LOG_CAPACITY);
+    // 100 entry đầu (seq initial..initial+99) đã bị evict, entry đầu còn lại giữ seq initial + 100.
+    assert_eq!(page.entries[0].seq, initial + 100);
+    assert_eq!(
+        page.entries[page.count - 1].seq,
+        initial - 1 + LOG_CAPACITY as u64 + 100
+    );
+    // Vòng 512 entry (i = 100..611): Info=170, Warn=171, Error=171.
+    assert_eq!(page.levels, [170, 171, 171]);
+    for (level, count) in [(LogLevel::Info, 170), (LogLevel::Warn, 171), (LogLevel::Error, 171)] {
         read_page(Some(level), usize::MAX, 6, false, &mut page);
         assert_eq!(page.matching, count);
         assert!(page.entries[..page.count].iter().all(|entry| entry.level == level));
