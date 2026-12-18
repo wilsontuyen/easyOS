@@ -188,6 +188,16 @@ impl IntelSiliconFamily {
             ],
         }
     }
+
+    /// Danh sách firmware ứng viên nhận biết cả `device_id` PCI:
+    /// Với AX201 (`device_id == 0x06F0`), chỉ thử `hr-b0` — KHÔNG fallback sang `jf-b0`
+    /// (vốn dành cho AC 9560 `0x9DF0`/`0xA370` và gây `SW_ERR/HW_ERR` trên AX201).
+    pub const fn firmware_candidates_with_device(self, device_id: u16) -> &'static [&'static str] {
+        match (self, device_id) {
+            (Self::IwlQuZ9560Ax201, 0x06F0) => &["iwlwifi-QuZ-a0-hr-b0-77.ucode"],
+            _ => self.firmware_candidates(),
+        }
+    }
 }
 
 /// Phân họ mờ (Fuzzy) silicon Realtek Wireless PCIe (`rtw88` / `rtw89`).
