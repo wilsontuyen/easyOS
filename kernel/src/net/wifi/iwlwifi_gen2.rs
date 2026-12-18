@@ -53,16 +53,18 @@ const MMIO_IWLWIFI_GEN2_SPAN: u64 = 0x0040_0000;
 const BAR0_GEN2_MAP_BYTES: u64 = 0x0001_0000;
 
 // ---------------------------------------------------------------------------
-// Kích thước vùng DMA liên tục (theo yêu cầu lộ trình)
+// Kích thước vùng DMA liên tục
 // ---------------------------------------------------------------------------
 
 const GEN2_CTX_INFO_PAGES: usize = 1;       // iwl_context_info (align 4 KiB)
 const GEN2_RFH_FREE_BD_PAGES: usize = 1;    // 512 entries * 8B = 4 KiB
-const GEN2_RFH_USED_BD_PAGES: usize = 1;    // 512 entries * 4B = 2 KiB (share page)
+const GEN2_RFH_USED_BD_PAGES: usize = 1;    // 512 entries * 4B = 2 KiB
 const GEN2_RX_STATUS_PAGES: usize = 1;      // 4 KiB
 const GEN2_RX_BUF_PAGES: usize = 32;        // 32 * 4 KiB = 128 KiB
 const GEN2_TFD_CMD_PAGES: usize = 16;       // 256 TFD * 256B = 64 KiB
+const GEN2_CMD_BUF_PAGES: usize = 8;        // 8 slots * 4 KiB = 32 KiB
 const GEN2_TFD_DATA_PAGES: usize = 16;      // 256 TFD * 256B = 64 KiB
+const GEN2_TX_BUF_PAGES: usize = 8;         // 16 slots * 2 KiB = 32 KiB
 const GEN2_FW_STAGING_PAGES: usize = 640;   // 2.5 MiB staging cho các section firmware
 
 // ---------------------------------------------------------------------------
@@ -77,8 +79,8 @@ const CSR_RESET: usize = 0x0020;
 const CSR_GP_CNTRL: usize = 0x0024;
 const CSR_HW_REV: usize = 0x0028;
 const CSR_GIO_REG: usize = 0x003C;
-const CSR_CTXT_INFO_BA: usize = 0x0100;     // low 32-bit của địa chỉ context info
-const CSR_CTXT_INFO_BA_HIGH: usize = 0x0104; // high 32-bit
+const CSR_CTXT_INFO_BA: usize = 0x0040;      // low 32-bit của địa chỉ context info
+const CSR_CTXT_INFO_BA_HIGH: usize = 0x0044; // high 32-bit
 
 const CSR_INT_BIT_ALIVE: u32 = 1 << 0;
 const CSR_INT_BIT_SW_ERR: u32 = 1 << 25;
@@ -89,7 +91,8 @@ const CSR_RESET_MASTER_DISABLED: u32 = 1 << 8;
 const CSR_RESET_STOP_MASTER: u32 = 1 << 9;
 
 const CSR_GP_CNTRL_MAC_CLOCK_READY: u32 = 1 << 0;
-const CSR_GP_CNTRL_INIT_DONE: u32 = 1 << 2;
+const CSR_GP_CNTRL_MAC_ACCESS_REQ: u32 = 1 << 3;
+const CSR_GP_CNTRL_GOING_TO_SLEEP: u32 = 1 << 4;
 const CSR_GP_CNTRL_HW_RF_KILL_SW: u32 = 1 << 27;
 
 // CSR_HW_IF_CONFIG_REG bits (if_iwxreg.h)
@@ -136,8 +139,8 @@ const APMG_PCIDEV_STT_VAL_L1_ACT_DIS: u32 = 1 << 11;
 // UREG (SRAM của vi điều khiển trong card)
 // ---------------------------------------------------------------------------
 
-const UREG_CPU_INIT_RUN: u32 = 0xA05C18;
-const UREG_CPU_INIT_RUN_VAL: u32 = 0x8000_0000;
+const UREG_CPU_INIT_RUN: u32 = 0xA05C44;
+const UREG_CPU_INIT_RUN_VAL: u32 = 1;
 
 // ---------------------------------------------------------------------------
 // Kích thước vòng RFH RX / TFD Gen 2
@@ -174,16 +177,17 @@ const MVM_CMD_MAC_CONTEXT: u8 = 0x28;
 const MVM_CMD_TIME_EVENT: u8 = 0x29;
 const MVM_CMD_PHY_CONFIGURATION: u8 = 0x6A;
 const MVM_CMD_TX_ANT_CFG: u8 = 0x98;
-const MVM_CMD_INIT_EXTENDED_CFG: u8 = 0xA0; // Gen 2 INIT_EXTENDED_CFG_CMD
-const MVM_CMD_NVM_GET_INFO: u8 = 0xB0;      // Gen 2 NVM_GET_INFO
+const MVM_CMD_INIT_EXTENDED_CFG: u8 = 0x03; // SYSTEM_GROUP opcode
+const MVM_CMD_NVM_GET_INFO: u8 = 0x02;      // REGULATORY_AND_NVM_GROUP opcode
 
-const MVM_GROUP_LONG: u8 = 0x01;
+const MVM_GROUP_LONG: u8 = 0x00;
 const MVM_GROUP_SYSTEM: u8 = 0x02;
+const MVM_GROUP_REGULATORY_AND_NVM: u8 = 0x03;
 
 const MVM_REPLY_RX_MPDU: u8 = 0xC1; // Gen 2 RX MPDU
 
-const MVM_NOTIF_SCAN_COMPLETE_UMAC: u8 = 0x20;
-const MVM_NOTIF_SCAN_ITER_COMPLETE_UMAC: u8 = 0x21;
+const MVM_NOTIF_SCAN_COMPLETE_UMAC: u8 = 0x0F;
+const MVM_NOTIF_SCAN_ITER_COMPLETE_UMAC: u8 = 0xB5;
 
 const IWL_ALIVE_STATUS_OK: u16 = 0xCAFE;
 
@@ -203,12 +207,21 @@ struct IwlFwDramSecInfo {
     _pad: u32,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct IwlDramSection {
+    umac_img: [IwlFwDramSecInfo; 8],
+    lmac_img: [IwlFwDramSecInfo; 8],
+    virtual_img: [IwlFwDramSecInfo; 8],
+}
+
 #[repr(C, align(4096))]
 #[derive(Clone, Copy)]
 struct IwlContextInfo {
+    version: u32,
     control: u32,
     config: u32,
-    _pad0: [u32; 2],
+    _pad0: u32,
     free_bd_addr: u64,    // RFH RX free BD ring DMA addr
     used_bd_addr: u64,    // RFH RX used BD ring DMA addr
     sts_addr: u64,        // RX status DMA addr
@@ -220,25 +233,47 @@ struct IwlContextInfo {
     num_sta: u32,
     fw_sec_num: u32,
     _pad1: u32,
+    dram: IwlDramSection,      // umac_img / lmac_img / virtual_img
+    rbd_cfg: [u32; 8],         // RX BD ring config
+    hcmd_cfg: [u32; 8],        // Host command config
     sec_info: [IwlFwDramSecInfo; 16], // tối đa 16 section firmware
 }
 
-// Kích thước của sec_info để tính toán offset
 const CTX_INFO_SEC_INFO_OFFSET: usize = core::mem::size_of::<IwlContextInfo>()
     - core::mem::size_of::<[IwlFwDramSecInfo; 16]>();
 
+const RB_SIZE_4K: u32 = 0x1000;
+const TFD_Q_MAX_TBS: u32 = 256;
+
 // ---------------------------------------------------------------------------
-// Cấu trúc TFD Gen 2 (256 byte)
+// Cấu trúc TFD Gen 2 (256 byte) — struct iwl_tfh_tfd packed
 // ---------------------------------------------------------------------------
 
-#[repr(C, align(256))]
+#[repr(C, packed)]
 #[derive(Clone, Copy)]
-struct IwlTfdGen2 {
-    _pad: [u8; 256],
+struct IwlTfhTb {
+    tb_len: u16,
+    addr: u64,
 }
 
+#[repr(C, packed)]
+#[derive(Clone, Copy)]
+struct IwlTfdGen2 {
+    num_tbs: u16,
+    _pad0: u16,
+    tbs: [IwlTfhTb; 25],
+    _pad1: [u8; 2], // 2 + 2 + 250 + 2 = 256 byte
+}
+
+const _: () = assert!(core::mem::size_of::<IwlTfdGen2>() == 256);
+
 impl IwlTfdGen2 {
-    const ZERO: Self = Self { _pad: [0; 256] };
+    const ZERO: Self = Self {
+        num_tbs: 0,
+        _pad0: 0,
+        tbs: [IwlTfhTb { tb_len: 0, addr: 0 }; 25],
+        _pad1: [0; 2],
+    };
 }
 
 // ---------------------------------------------------------------------------
@@ -255,17 +290,19 @@ struct Gen2RxStatus {
     _pad: [u32; 14], // 64 byte status mở rộng
 }
 
+const _: () = assert!(core::mem::size_of::<Gen2RxStatus>() == 64);
+
 // ---------------------------------------------------------------------------
 // Trạng thái bring-up Gen 2
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum IwlGen2BringupStage {
-    HwInitialized,     // PCI/APM xong, chưa nạp firmware
-    FirmwareStaged,    // các section firmware đã copy vào staging DMA
-    CpuStarted,        // UREG_CPU_INIT_RUN đã kích
-    FirmwareAlive,     // đã nhận ALIVE
-    RuntimeReady,      // INIT_EXTENDED_CFG + NVM_GET_INFO + PHY_CFG xong
+    HwInitialized,
+    FirmwareStaged,
+    CpuStarted,
+    FirmwareAlive,
+    RuntimeReady,
     RfKillBlocked,
     HardwareInitFailed(&'static str),
     FirmwareLoadFailed(&'static str),
@@ -324,8 +361,12 @@ pub struct IwlWifiGen2Card {
     pub rx_buf_base_virt: u64,
     pub tfd_cmd_phys: u64,
     pub tfd_cmd_virt: u64,
+    pub cmd_buf_phys: u64,
+    pub cmd_buf_virt: u64,
     pub tfd_data_phys: u64,
     pub tfd_data_virt: u64,
+    pub tx_buf_phys: u64,
+    pub tx_buf_virt: u64,
     pub fw_staging_phys: u64,
     pub fw_staging_virt: u64,
     pub fw_staging_len: usize,
@@ -339,7 +380,7 @@ pub struct IwlWifiGen2Card {
 }
 
 // ---------------------------------------------------------------------------
-// Ánh xạ MMIO & tiện ích PCI (tái dùng mô hình của iwlwifi.rs)
+// Ánh xạ MMIO & tiện ích PCI
 // ---------------------------------------------------------------------------
 
 fn map_mmio_gen2(
@@ -433,30 +474,25 @@ impl IwlWifiGen2Card {
     // --- PRPH access (giống iwlwifi.rs) ---
 
     fn grab_nic_access(&self) -> bool {
-        self.set_bit(CSR_GP_CNTRL, CSR_GP_CNTRL_MAC_CLOCK_READY);
-        // Gen 2 yêu cầu trễ tối thiểu sau khi bật MAC_CLOCK_READY.
+        self.set_bit(CSR_GP_CNTRL, CSR_GP_CNTRL_MAC_ACCESS_REQ);
         for _ in 0..4 {
-            unsafe {
-                let _ = Port::<u8>::new(0x80).read();
-            }
+            unsafe { let _ = Port::<u8>::new(0x80).read(); }
         }
         for _ in 0..15_000 {
             let val = self.r32(CSR_GP_CNTRL);
             if val != u32::MAX
-                && (val & (CSR_GP_CNTRL_MAC_CLOCK_READY | CSR_GP_CNTRL_INIT_DONE))
+                && (val & (CSR_GP_CNTRL_MAC_CLOCK_READY | CSR_GP_CNTRL_GOING_TO_SLEEP))
                     == CSR_GP_CNTRL_MAC_CLOCK_READY
             {
                 return true;
             }
-            unsafe {
-                let _ = Port::<u8>::new(0x80).read();
-            }
+            unsafe { let _ = Port::<u8>::new(0x80).read(); }
         }
         false
     }
 
     fn release_nic_access(&self) {
-        self.clear_bit(CSR_GP_CNTRL, CSR_GP_CNTRL_MAC_CLOCK_READY);
+        self.clear_bit(CSR_GP_CNTRL, CSR_GP_CNTRL_MAC_ACCESS_REQ);
     }
 
     fn read_prph_no_grab(&self, addr: u32) -> u32 {
@@ -483,14 +519,14 @@ impl IwlWifiGen2Card {
         self.r32(HBUS_TARG_MEM_RDAT)
     }
 
+    /// Ghi TFD write pointer trực tiếp qua MMIO khi đang giữ grab_nic_access().
     fn write_targ_wrptr(&self, qid: usize, wptr: u32) {
         let val = ((qid as u32) << 8) | (wptr & 0xFF);
         if self.grab_nic_access() {
-            self.w32(HBUS_TARG_PRPH_WADDR, HBUS_TARG_WRPTR as u32 | (3 << 24));
-            self.w32(HBUS_TARG_PRPH_WDAT, val);
+            self.w32(HBUS_TARG_WRPTR, val);
             self.release_nic_access();
         } else {
-            self.w32(HBUS_TARG_WRPTR, val); // fallback trực tiếp MMIO nếu không grab được
+            self.w32(HBUS_TARG_WRPTR, val);
         }
     }
 
@@ -507,7 +543,6 @@ impl IwlWifiGen2Card {
         let mut alloc = FRAME_ALLOCATOR.lock();
         let phys = alloc.alloc_contiguous_32bit(count)?;
         let p = phys.as_u64();
-        // Zero region immediately so card never sees DMA garbage.
         unsafe {
             write_bytes((p + phys_offset) as *mut u8, 0, count * 4096);
         }
@@ -543,7 +578,7 @@ impl IwlWifiGen2Card {
 
         let mmio = map_mmio_gen2(mapper, info.dev, mmio_phys, BAR0_GEN2_MAP_BYTES)?;
         let hw_rev = unsafe { read_volatile((mmio + CSR_HW_IF_CONFIG_REG as u64) as *const u32) };
-        let _ = hw_rev; // thực tế đọc CSR_HW_REV ở 0x028; đây chỉ check BAR0 sống
+        let _ = hw_rev; // check BAR0 sống
         let hw_rev = unsafe { read_volatile((mmio + CSR_HW_REV as u64) as *const u32) };
         if hw_rev == u32::MAX {
             return Err("iwlwifi-gen2: BAR0 không phản hồi (0xFFFFFFFF)");
@@ -566,17 +601,11 @@ impl IwlWifiGen2Card {
         let rf_kill_blocked = (gp_cntrl & CSR_GP_CNTRL_HW_RF_KILL_SW) == 0;
 
         let provisional_mac = [
-            0x02,
-            0x80,
-            0x86,
-            info.dev.bus,
-            info.dev.slot,
-            (info.device_id & 0xFF) as u8,
+            0x02, 0x80, 0x86, info.dev.bus, info.dev.slot, (info.device_id & 0xFF) as u8,
         ];
 
         let mut default_chans = [0u8; 51];
-        default_chans[..DEFAULT_SAFE_2G_CHANNELS.len()]
-            .copy_from_slice(&DEFAULT_SAFE_2G_CHANNELS);
+        default_chans[..DEFAULT_SAFE_2G_CHANNELS.len()].copy_from_slice(&DEFAULT_SAFE_2G_CHANNELS);
 
         // --- Cấp phát DMA liên tục ---
         let phys_offset = mapper.phys_offset().as_u64();
@@ -628,8 +657,12 @@ impl IwlWifiGen2Card {
             rx_buf_base_virt: 0,
             tfd_cmd_phys: 0,
             tfd_cmd_virt: 0,
+            cmd_buf_phys: 0,
+            cmd_buf_virt: 0,
             tfd_data_phys: 0,
             tfd_data_virt: 0,
+            tx_buf_phys: 0,
+            tx_buf_virt: 0,
             fw_staging_phys: 0,
             fw_staging_virt: 0,
             fw_staging_len: 0,
@@ -660,25 +693,19 @@ impl IwlWifiGen2Card {
         let (p, v) = alloc_dma(&mut this, GEN2_TFD_CMD_PAGES)?;
         this.tfd_cmd_phys = p;
         this.tfd_cmd_virt = v;
+        let (p, v) = alloc_dma(&mut this, GEN2_CMD_BUF_PAGES)?;
+        this.cmd_buf_phys = p;
+        this.cmd_buf_virt = v;
         let (p, v) = alloc_dma(&mut this, GEN2_TFD_DATA_PAGES)?;
         this.tfd_data_phys = p;
         this.tfd_data_virt = v;
+        let (p, v) = alloc_dma(&mut this, GEN2_TX_BUF_PAGES)?;
+        this.tx_buf_phys = p;
+        this.tx_buf_virt = v;
         let (p, v) = alloc_dma(&mut this, GEN2_FW_STAGING_PAGES)?;
         this.fw_staging_phys = p;
         this.fw_staging_virt = v;
         this.fw_staging_len = GEN2_FW_STAGING_PAGES * 4096;
-
-        // Vùng scratch cho command buffer + TX buffer (cần cho host command & transmit).
-        let cmd_pages = 16; // 16 slots × 4 KiB
-        let tx_pages = 16;
-        {
-            let (p, v) = alloc_dma(&mut this, cmd_pages)?;
-            this.tfd_cmd_phys = p; // tạm: dùng chung tfd_cmd làm cmd_buf; sẽ tách nếu cần
-            this.tfd_cmd_virt = v;
-            let (p, v) = alloc_dma(&mut this, tx_pages)?;
-            this.tfd_data_phys = p;
-            this.tfd_data_virt = v;
-        }
 
         // --- APM init Gen 2 ---
         if this.apm_init().is_err() {
@@ -728,7 +755,7 @@ impl IwlWifiGen2Card {
         self.set_bit(CSR_GIO_REG, CSR_GIO_L0S_ENABLED);
         self.set_bit(CSR_HW_REV_WA_REG, 0x0001_0000);
 
-        self.set_bit(CSR_GP_CNTRL, CSR_GP_CNTRL_INIT_DONE);
+        self.set_bit(CSR_GP_CNTRL, CSR_GP_CNTRL_MAC_ACCESS_REQ);
         let mut clock_ok = false;
         for _ in 0..50 {
             if (self.r32(CSR_GP_CNTRL) & CSR_GP_CNTRL_MAC_CLOCK_READY) != 0 {
@@ -748,7 +775,6 @@ impl IwlWifiGen2Card {
         delay_ms(1);
         let stt = self.read_prph_no_grab(APMG_PCIDEV_STT_REG);
         self.write_prph_no_grab(APMG_PCIDEV_STT_REG, stt | APMG_PCIDEV_STT_VAL_L1_ACT_DIS);
-        // Gen 2 không dùng WFPM dual-CPU loader của dòng 8000; chỉ bật clock DMA.
         self.release_nic_access();
 
         // Tắt/xóa mask ngắt chuẩn Gen 2 (if_iwx: iwx_nic_lock -> clear CSR_INT_MASK/MSIX).
@@ -819,8 +845,6 @@ impl IwlWifiGen2Card {
     fn build_context_info(&mut self, parsed: &ParsedIwlFirmware, blob: &[u8]) -> Result<(), &'static str> {
         let ctx = unsafe { &mut *(self.ctx_info_virt as *mut IwlContextInfo) };
 
-        // Copy section RT vào staging (dst < src luôn đúng vì các section nằm sau header 88B +
-        // TLV headers, nên `ptr::copy` kiểu memmove forward là an toàn).
         let mut staging_off = 0usize;
         let mut sec_count = 0usize;
         for sec in parsed.rt_img.active_sections() {
@@ -828,7 +852,7 @@ impl IwlWifiGen2Card {
                 break;
             }
             if sec.is_paging {
-                continue; // UMAC paging không đưa vào sec_info
+                continue;
             }
             let raw = sec.slice(blob);
             let len = raw.len();
@@ -837,10 +861,7 @@ impl IwlWifiGen2Card {
             }
             let src = raw.as_ptr();
             let dst = (self.fw_staging_virt + staging_off as u64) as *mut u8;
-            // dst < src (invariant trên) -> forward copy an toàn.
-            unsafe {
-                core::ptr::copy(src, dst, len);
-            }
+            unsafe { core::ptr::copy(src, dst, len); }
             let si = &mut ctx.sec_info[sec_count];
             si.offset = sec.sram_offset;
             si.len = len as u32;
@@ -850,7 +871,8 @@ impl IwlWifiGen2Card {
         }
         fence(Ordering::SeqCst);
 
-        ctx.control = 0;
+        ctx.version = 1;
+        ctx.control = RB_SIZE_4K | TFD_Q_MAX_TBS;
         ctx.config = 0;
         ctx.free_bd_addr = self.rfh_free_bd_phys;
         ctx.used_bd_addr = self.rfh_used_bd_phys;
@@ -862,6 +884,17 @@ impl IwlWifiGen2Card {
         ctx.drv_dram_size = self.fw_staging_len as u32;
         ctx.num_sta = 1;
         ctx.fw_sec_num = sec_count as u32;
+
+        // Pre-fill free BD ring với địa chỉ vật lý các RX buffer trước khi kick CPU.
+        let free_bd = self.rfh_free_bd_phys as *mut u64;
+        for i in 0..RFH_RX_FREE_BD_COUNT {
+            let buf_phys = self.rx_buf_base_phys + (i as u64) * RFH_RX_BUF_SIZE as u64;
+            unsafe { write_volatile(free_bd.add(i), buf_phys); }
+        }
+        fence(Ordering::SeqCst);
+
+        // Cấp buffer cho firmware trả ALIVE qua WIDX_TRG.
+        self.w32(0x1C80, RFH_RX_FREE_BD_COUNT as u32); // RFH_Q0_FRBDCB_WIDX_TRG
 
         // Ghi địa chỉ vật lý 64-bit vào CSR_CTXT_INFO_BA (low/hi).
         self.w32(CSR_CTXT_INFO_BA, (self.ctx_info_phys & 0xFFFF_FFFF) as u32);
@@ -876,7 +909,7 @@ impl IwlWifiGen2Card {
         Ok(())
     }
 
-    /// Kích vi điều khiển trong card qua UREG_CPU_INIT_RUN (0xA05C18 = 0x8000_0000).
+    /// Kích vi điều khiển trong card qua UREG_CPU_INIT_RUN (0xA05C44 = 1).
     fn kick_cpu(&self) -> Result<(), &'static str> {
         if !self.grab_nic_access() {
             return Err("iwlwifi-gen2: không grab nic access khi kick CPU");
@@ -894,9 +927,11 @@ impl IwlWifiGen2Card {
             return None;
         }
 
-        // Đơn giản hóa bring-up: quét trực tiếp các buffer RX theo rx_read_idx.
-        // Mỗi buffer 4 KiB bắt đầu bằng len_n_flags (4 byte) như Gen 1.
-        let buf_virt = self.rx_buf_base_virt + (self.rx_read_idx as u64 % RFH_RX_BUF_COUNT as u64) * RFH_RX_BUF_SIZE as u64;
+        let used_bd = self.rfh_used_bd_phys as *const u64;
+        let buf_phys = unsafe { read_volatile(used_bd.add(self.rx_read_idx as usize)) };
+        let buf_virt = self.v(buf_phys);
+
+        // Mỗi buffer bắt đầu bằng len_n_flags (4 byte) như Gen 1.
         let hdr_ptr = buf_virt as *const u8;
         unsafe {
             let len_n_flags = u32::from_le_bytes([*hdr_ptr, *hdr_ptr.add(1), *hdr_ptr.add(2), *hdr_ptr.add(3)]);
@@ -904,6 +939,14 @@ impl IwlWifiGen2Card {
             if mpdu_len < 10 || mpdu_len > RFH_RX_BUF_SIZE {
                 return None;
             }
+
+            // Nạp lại buffer vào free BD ring và cập nhật WIDX_TRG.
+            let free_bd = self.rfh_free_bd_phys as *mut u64;
+            let free_idx = self.rx_read_idx as usize % RFH_RX_FREE_BD_COUNT;
+            unsafe { write_volatile(free_bd.add(free_idx), buf_phys); }
+            fence(Ordering::SeqCst);
+            self.w32(0x1C80, (free_idx + 1) as u32); // RFH_Q0_FRBDCB_WIDX_TRG
+
             self.rx_read_idx = (self.rx_read_idx + 1) & 0x0FFF;
             Some((buf_virt, mpdu_len))
         }
@@ -939,10 +982,7 @@ impl IwlWifiGen2Card {
                     }
                     serial_println!(
                         "[IWLWIFI-GEN2] ALIVE status=0x{:04x} len={} lmac_err=0x{:08x} umac_err=0x{:08x}",
-                        status,
-                        total_bytes,
-                        self.lmac_err_tbl_ptr,
-                        self.umac_err_tbl_ptr
+                        status, total_bytes, self.lmac_err_tbl_ptr, self.umac_err_tbl_ptr
                     );
                     if status == IWL_ALIVE_STATUS_OK {
                         return Ok(());
@@ -957,7 +997,7 @@ impl IwlWifiGen2Card {
         Err("iwlwifi-gen2: hết thời gian chờ gói ALIVE từ card Wi-Fi")
     }
 
-    /// Nạp + khởi động firmware Gen 2 từ blob `.ucode` (gọi từ `load_firmware` / `load_and_boot_from_vfs`).
+    /// Nạp + khởi động firmware Gen 2 từ blob `.ucode`.
     fn boot_ucode(&mut self, image: &[u8]) -> Result<(), &'static str> {
         self.stop_master_and_reset();
         self.apm_init()?;
@@ -989,35 +1029,33 @@ impl IwlWifiGen2Card {
         Ok(())
     }
 
-    /// Gửi INIT_EXTENDED_CFG_CMD (0xA0) nếu firmware yêu cầu.
+    /// Gửi INIT_EXTENDED_CFG_CMD (opcode 0x03, group SYSTEM_GROUP 0x02).
     fn send_init_extended_cfg(&mut self) -> Result<(), &'static str> {
         let payload: [u8; 4] = [0, 0, 0, 0];
-        let ok = self.send_host_cmd_sync(MVM_CMD_INIT_EXTENDED_CFG, MVM_GROUP_LONG, &payload, 100);
+        let ok = self.send_host_cmd_sync(MVM_CMD_INIT_EXTENDED_CFG, MVM_GROUP_SYSTEM, &payload, 100);
         if ok {
             serial_println!("[IWLWIFI-GEN2] INIT_EXTENDED_CFG OK");
         } else {
             serial_println!("[IWLWIFI-GEN2] INIT_EXTENDED_CFG từ chối (có thể bỏ qua)");
         }
-        Ok(()) // không hệ fatal theo if_iwx
-    }
-
-    /// Gửi NVM_GET_INFO (0xB0) để lấy MAC thật + kênh hợp lệ.
-    fn send_nvm_get_info(&mut self) -> Result<(), &'static str> {
-        // struct iwl_nvm_get_info_cmd (Gen 2): section_id u16 + ...
-        let payload: [u8; 4] = [11, 0, 0, 0]; // section 11 = MAC_OVERRIDE
-        let _ok = self.send_host_cmd_sync(MVM_CMD_NVM_GET_INFO, MVM_GROUP_LONG, &payload, 100);
-        // Phản hồi NVM_GET_INFO sẽ parse trong handle_rx_mpdu / send_host_cmd_sync (MAC_OVERRIDE).
         Ok(())
     }
 
-    /// Gửi TX_ANT_CFG (0x98).
+    /// Gửi NVM_GET_INFO (opcode 0x02, group REGULATORY_AND_NVM_GROUP 0x03).
+    fn send_nvm_get_info(&mut self) -> Result<(), &'static str> {
+        let payload: [u8; 4] = [11, 0, 0, 0]; // section 11 = MAC_OVERRIDE
+        let _ok = self.send_host_cmd_sync(MVM_CMD_NVM_GET_INFO, MVM_GROUP_REGULATORY_AND_NVM, &payload, 100);
+        Ok(())
+    }
+
+    /// Gửi TX_ANT_CFG (opcode 0x98, group 0).
     fn send_tx_ant_cfg(&mut self) -> Result<(), &'static str> {
         let payload: [u8; 4] = [0x03, 0x00, 0x00, 0x00]; // ant A+B
         let _ok = self.send_host_cmd_sync(MVM_CMD_TX_ANT_CFG, MVM_GROUP_LONG, &payload, 100);
         Ok(())
     }
 
-    /// Gửi PHY_CFG_CMD (0x6A).
+    /// Gửi PHY_CONFIGURATION (opcode 0x6A, group 0).
     fn send_phy_cfg(&mut self) -> Result<(), &'static str> {
         let payload: [u8; 12] = [0; 12];
         let _ok = self.send_host_cmd_sync(MVM_CMD_PHY_CONFIGURATION, MVM_GROUP_LONG, &payload, 100);
@@ -1033,8 +1071,8 @@ impl IwlWifiGen2Card {
         }
 
         let idx = self.cmd_write_idx as usize;
-        let cmd_buf_virt = self.tfd_cmd_virt + (idx % TFD_CMD_QUEUE_COUNT) as u64 * 4096;
-        let cmd_buf_phys = self.tfd_cmd_phys + (idx % TFD_CMD_QUEUE_COUNT) as u64 * 4096;
+        let cmd_buf_virt = self.cmd_buf_virt + (idx % 8) as u64 * 4096;
+        let cmd_buf_phys = self.cmd_buf_phys + (idx % 8) as u64 * 4096;
         let cmd_buf_ptr = cmd_buf_virt as *mut u8;
 
         unsafe {
@@ -1061,10 +1099,10 @@ impl IwlWifiGen2Card {
         let total_len = hdr_len + payload.len();
         let tfd_ptr = (self.tfd_cmd_virt + (idx % TFD_CMD_QUEUE_COUNT) as u64 * 256) as *mut u32;
         unsafe {
-            write_volatile(tfd_ptr, (cmd_buf_phys & 0xFFFF_FFFF) as u32);            // tb0 addr lo
-            write_volatile(tfd_ptr.add(1), (cmd_buf_phys >> 32) as u32);             // tb0 addr hi
-            write_volatile(tfd_ptr.add(2), total_len as u32 | (1 << 31));            // len + valid
-            write_volatile(tfd_ptr.add(3), 0);                                       // flags/reserved
+            write_volatile(tfd_ptr, (cmd_buf_phys & 0xFFFF_FFFF) as u32);
+            write_volatile(tfd_ptr.add(1), (cmd_buf_phys >> 32) as u32);
+            write_volatile(tfd_ptr.add(2), total_len as u32 | (1 << 31));
+            write_volatile(tfd_ptr.add(3), 0);
         }
         fence(Ordering::SeqCst);
 
@@ -1121,7 +1159,6 @@ impl IwlWifiGen2Card {
                 let r_qid = pkt[7] & 0x7F;
 
                 if r_cmd == MVM_CMD_NVM_GET_INFO && (r_flags & 0x40) == 0 && total_bytes >= 16 {
-                    // NVM_GET_INFO resp: section_id(2) len(2) type(2) status(2) data...
                     let sec_id = u16::from_le_bytes([pkt[8], pkt[9]]);
                     let status = u16::from_le_bytes([pkt[14], pkt[15]]);
                     if sec_id == 11 && status == 0 && total_bytes >= 24 {
@@ -1176,7 +1213,8 @@ impl IwlWifiGen2Card {
         }
     }
 
-    /// Parse RX_MPDU (0xC1) Gen 2: lấy RSSI/channel/khung 802.11 -> scan_queue.
+    /// Parse RX_MPDU (0xC1) Gen 2: bỏ qua iwl_rx_mpdu_desc header (48B v1 / 60B v3 + 8B len_n_flags & cmd_header)
+    /// trước khi parse 802.11 và copy vào buf.
     fn handle_rx_mpdu(&mut self, pkt: &[u8]) -> Option<usize> {
         if pkt.len() < 12 + 10 + 4 {
             return None;
@@ -1187,17 +1225,26 @@ impl IwlWifiGen2Card {
             return None;
         }
 
-        // Gen2 iwl_rx_mpdu_desc v1: byte_count @ offset 8 (u16 LE).
-        let mpdu_len = u16::from_le_bytes([pkt[8], pkt[9]]) as usize;
-        if mpdu_len < 10 || 12 + mpdu_len + 4 > pkt.len() {
+        // Gen2 iwl_rx_mpdu_desc: len_n_flags + cmd_header (8 byte) ở offset 0-7, rồi desc body.
+        // v1: desc body 48 byte, v3: desc body 60 byte. Tổng header = 8 + 48 = 56 (v1) hoặc 8 + 60 = 68 (v3).
+        // Đơn giản hóa: bỏ qua 8 byte len_n_flags/cmd_header + 48 byte desc body = 56 byte trước payload.
+        let desc_header = 8usize;
+        let desc_body_v1 = 48usize;
+        let mpdu_offset = desc_header + desc_body_v1;
+
+        if pkt.len() < mpdu_offset + 10 + 4 {
             return None;
         }
 
-        let st_off = 12 + mpdu_len;
+        let mpdu_len = u16::from_le_bytes([pkt[8], pkt[9]]) as usize;
+        if mpdu_len < 10 || mpdu_offset + mpdu_len + 4 > pkt.len() {
+            return None;
+        }
+
+        let st_off = mpdu_offset + mpdu_len;
         let _rx_status = u32::from_le_bytes([
             pkt[st_off], pkt[st_off + 1], pkt[st_off + 2], pkt[st_off + 3],
         ]);
-        // Gen2 status bit 0 = CRC_OK (giống gen1).
 
         let fb_chan = if self.last_rx_chan != 0 {
             self.last_rx_chan
@@ -1206,9 +1253,9 @@ impl IwlWifiGen2Card {
         };
         crate::net::wifi::RX_MPDU_RECEIVED.fetch_add(1, Ordering::Relaxed);
 
-        // Lấy RSSI từ desc (offset 12-ish tùy phiên bản; đây là heuristic v1/v3).
-        let rssi = if pkt.len() > 14 {
-            let raw = i8::from_le_bytes([pkt[12]]);
+        // Lấy RSSI từ desc (heuristic v1/v3).
+        let rssi = if pkt.len() > mpdu_offset + 2 {
+            let raw = i8::from_le_bytes([pkt[mpdu_offset + 2]]);
             if raw != 0 { raw } else { -60 }
         } else {
             -60
@@ -1216,7 +1263,7 @@ impl IwlWifiGen2Card {
         self.last_rssi_dbm = rssi;
         self.last_rx_chan = fb_chan;
 
-        if let Some(net) = parse_beacon_or_probe_resp(&pkt[12..12 + mpdu_len], fb_chan, rssi) {
+        if let Some(net) = parse_beacon_or_probe_resp(&pkt[mpdu_offset..mpdu_offset + mpdu_len], fb_chan, rssi) {
             self.scan_queue_push(net);
         }
         Some(mpdu_len)
@@ -1408,8 +1455,8 @@ impl WifiPhy for IwlWifiGen2Card {
         }
         // Đưa khung vào TX buffer region của TFD data queue, rồi viết TFD.
         let idx = self.data_tx_write_idx as usize;
-        let tx_buf_virt = self.tfd_data_virt + (idx % TFD_DATA_QUEUE_COUNT) as u64 * 4096;
-        let tx_buf_phys = self.tfd_data_phys + (idx % TFD_DATA_QUEUE_COUNT) as u64 * 4096;
+        let tx_buf_virt = self.tx_buf_virt + (idx % 16) as u64 * 2048;
+        let tx_buf_phys = self.tx_buf_phys + (idx % 16) as u64 * 2048;
         unsafe {
             write_bytes(tx_buf_virt as *mut u8, 0, dot11_frame.len());
             copy_nonoverlapping(dot11_frame.as_ptr(), tx_buf_virt as *mut u8, dot11_frame.len());
