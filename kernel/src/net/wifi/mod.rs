@@ -20,6 +20,8 @@ pub mod frame;
 pub mod iwl_tlv;
 #[cfg(not(test))]
 pub mod iwlwifi;
+#[cfg(not(test))]
+pub mod iwlwifi_gen2;
 pub mod mlme;
 pub mod wpa2;
 
@@ -1204,10 +1206,11 @@ pub const fn decode_ath9k_srev_pair(srev: u32) -> (u32, u32) {
     }
 }
 
-/// Bộ điều hợp phần cứng Wi-Fi PCIe đa hãng (Intel `iwlwifi` + Qualcomm Atheros `ath9k`).
+/// Bộ điều hợp phần cứng Wi-Fi PCIe đa hãng (Intel `iwlwifi` Gen 1/Gen 2 + Qualcomm Atheros `ath9k`).
 #[cfg(not(test))]
 pub enum AnyWifiCard {
     Intel(iwlwifi::IwlWifiCard),
+    IntelGen2(iwlwifi_gen2::IwlWifiGen2Card),
     Atheros(ath9k::Ath9kCard),
 }
 
@@ -1216,6 +1219,7 @@ impl AnyWifiCard {
     pub fn pci_dev(&self) -> PciHandle {
         match self {
             Self::Intel(c) => c.pci_dev,
+            Self::IntelGen2(c) => c.pci_dev,
             Self::Atheros(c) => c.pci_dev,
         }
     }
@@ -1223,6 +1227,7 @@ impl AnyWifiCard {
     pub fn vendor_id(&self) -> u16 {
         match self {
             Self::Intel(c) => c.vendor_id,
+            Self::IntelGen2(c) => c.vendor_id,
             Self::Atheros(c) => c.vendor_id,
         }
     }
@@ -1230,6 +1235,7 @@ impl AnyWifiCard {
     pub fn device_id(&self) -> u16 {
         match self {
             Self::Intel(c) => c.device_id,
+            Self::IntelGen2(c) => c.device_id,
             Self::Atheros(c) => c.device_id,
         }
     }
@@ -1237,6 +1243,7 @@ impl AnyWifiCard {
     pub fn hw_rev(&self) -> u32 {
         match self {
             Self::Intel(c) => c.hw_rev,
+            Self::IntelGen2(c) => c.hw_rev,
             Self::Atheros(c) => c.srev,
         }
     }
@@ -1244,6 +1251,7 @@ impl AnyWifiCard {
     pub fn model_label(&self) -> &'static str {
         match self {
             Self::Intel(c) => c.family.label(),
+            Self::IntelGen2(c) => c.family.label(),
             Self::Atheros(c) => c.model_label(),
         }
     }
@@ -1251,6 +1259,24 @@ impl AnyWifiCard {
     pub fn bringup_stage(&self) -> iwlwifi::IwlBringupStage {
         match self {
             Self::Intel(c) => c.stage,
+            Self::IntelGen2(c) => match c.stage {
+                iwlwifi_gen2::IwlGen2BringupStage::HwInitialized
+                | iwlwifi_gen2::IwlGen2BringupStage::FirmwareStaged
+                | iwlwifi_gen2::IwlGen2BringupStage::CpuStarted => {
+                    iwlwifi::IwlBringupStage::AwaitingFirmware
+                }
+                iwlwifi_gen2::IwlGen2BringupStage::FirmwareAlive
+                | iwlwifi_gen2::IwlGen2BringupStage::RuntimeReady => {
+                    iwlwifi::IwlBringupStage::FirmwareAlive
+                }
+                iwlwifi_gen2::IwlGen2BringupStage::RfKillBlocked => {
+                    iwlwifi::IwlBringupStage::RfKillBlocked
+                }
+                iwlwifi_gen2::IwlGen2BringupStage::HardwareInitFailed(msg)
+                | iwlwifi_gen2::IwlGen2BringupStage::FirmwareLoadFailed(msg) => {
+                    iwlwifi::IwlBringupStage::FirmwareLoadFailed(msg)
+                }
+            },
             Self::Atheros(c) => match c.stage {
                 ath9k::AthBringupStage::RadioReady => iwlwifi::IwlBringupStage::DirectHardwareReady,
                 ath9k::AthBringupStage::RfKillBlocked => iwlwifi::IwlBringupStage::RfKillBlocked,
@@ -1265,6 +1291,7 @@ impl AnyWifiCard {
     pub fn loaded_fw_file(&self) -> &'static str {
         match self {
             Self::Intel(c) => c.loaded_fw_name,
+            Self::IntelGen2(c) => c.loaded_fw_name,
             Self::Atheros(_) => "",
         }
     }
@@ -1272,6 +1299,12 @@ impl AnyWifiCard {
     pub fn expected_fw_file(&self) -> &'static str {
         match self {
             Self::Intel(c) => c
+                .family
+                .firmware_candidates()
+                .first()
+                .copied()
+                .unwrap_or(""),
+            Self::IntelGen2(c) => c
                 .family
                 .firmware_candidates()
                 .first()
@@ -1286,6 +1319,11 @@ impl AnyWifiCard {
             self,
             Self::Intel(c)
                 if c.stage == iwlwifi::IwlBringupStage::AwaitingFirmware && c.loaded_fw_name.is_empty()
+        ) || matches!(
+            self,
+            Self::IntelGen2(c)
+                if c.stage != iwlwifi_gen2::IwlGen2BringupStage::RuntimeReady
+                    && c.loaded_fw_name.is_empty()
         )
     }
 
@@ -1295,6 +1333,7 @@ impl AnyWifiCard {
     ) -> Result<&'static str, &'static str> {
         match self {
             Self::Intel(c) => c.load_and_boot_from_vfs(vfs),
+            Self::IntelGen2(c) => c.load_and_boot_from_vfs(vfs),
             Self::Atheros(c) => match c.stage {
                 ath9k::AthBringupStage::RadioReady => Ok("ath9k"),
                 ath9k::AthBringupStage::RfKillBlocked => {
@@ -1312,6 +1351,7 @@ impl WifiPhy for AnyWifiCard {
     fn driver_name(&self) -> &'static str {
         match self {
             Self::Intel(c) => c.driver_name(),
+            Self::IntelGen2(c) => c.driver_name(),
             Self::Atheros(c) => c.driver_name(),
         }
     }
@@ -1319,6 +1359,7 @@ impl WifiPhy for AnyWifiCard {
     fn mac_address(&self) -> [u8; 6] {
         match self {
             Self::Intel(c) => c.mac_address(),
+            Self::IntelGen2(c) => c.mac_address(),
             Self::Atheros(c) => c.mac_address(),
         }
     }
@@ -1326,6 +1367,7 @@ impl WifiPhy for AnyWifiCard {
     fn needs_firmware(&self) -> bool {
         match self {
             Self::Intel(c) => c.needs_firmware(),
+            Self::IntelGen2(c) => c.needs_firmware(),
             Self::Atheros(c) => c.needs_firmware(),
         }
     }
@@ -1333,6 +1375,7 @@ impl WifiPhy for AnyWifiCard {
     fn firmware_candidates(&self) -> &'static [&'static str] {
         match self {
             Self::Intel(c) => c.firmware_candidates(),
+            Self::IntelGen2(c) => c.firmware_candidates(),
             Self::Atheros(c) => c.firmware_candidates(),
         }
     }
@@ -1340,6 +1383,7 @@ impl WifiPhy for AnyWifiCard {
     fn load_firmware(&mut self, image: &[u8]) -> Result<(), NetError> {
         match self {
             Self::Intel(c) => c.load_firmware(image),
+            Self::IntelGen2(c) => c.load_firmware(image),
             Self::Atheros(c) => c.load_firmware(image),
         }
     }
@@ -1347,6 +1391,7 @@ impl WifiPhy for AnyWifiCard {
     fn start_scan(&mut self) -> Result<(), NetError> {
         match self {
             Self::Intel(c) => c.start_scan(),
+            Self::IntelGen2(c) => c.start_scan(),
             Self::Atheros(c) => c.start_scan(),
         }
     }
@@ -1354,6 +1399,7 @@ impl WifiPhy for AnyWifiCard {
     fn poll_scanned_network(&mut self) -> Option<ScannedNetwork> {
         match self {
             Self::Intel(c) => c.poll_scanned_network(),
+            Self::IntelGen2(c) => c.poll_scanned_network(),
             Self::Atheros(c) => c.poll_scanned_network(),
         }
     }
@@ -1361,6 +1407,7 @@ impl WifiPhy for AnyWifiCard {
     fn set_channel(&mut self, channel: u8) -> Result<(), NetError> {
         match self {
             Self::Intel(c) => c.set_channel(channel),
+            Self::IntelGen2(c) => c.set_channel(channel),
             Self::Atheros(c) => c.set_channel(channel),
         }
     }
@@ -1368,6 +1415,7 @@ impl WifiPhy for AnyWifiCard {
     fn transmit_80211(&mut self, dot11_frame: &[u8]) -> Result<(), NetError> {
         match self {
             Self::Intel(c) => c.transmit_80211(dot11_frame),
+            Self::IntelGen2(c) => c.transmit_80211(dot11_frame),
             Self::Atheros(c) => c.transmit_80211(dot11_frame),
         }
     }
@@ -1375,6 +1423,7 @@ impl WifiPhy for AnyWifiCard {
     fn receive_80211(&mut self, buf: &mut [u8]) -> Result<usize, NetError> {
         match self {
             Self::Intel(c) => c.receive_80211(buf),
+            Self::IntelGen2(c) => c.receive_80211(buf),
             Self::Atheros(c) => c.receive_80211(buf),
         }
     }
@@ -1382,6 +1431,7 @@ impl WifiPhy for AnyWifiCard {
     fn stop_hw(&mut self, dev: PciHandle) {
         match self {
             Self::Intel(c) => c.stop_hw(dev),
+            Self::IntelGen2(c) => c.stop_hw(dev),
             Self::Atheros(c) => c.stop_hw(dev),
         }
     }
@@ -1389,6 +1439,7 @@ impl WifiPhy for AnyWifiCard {
     fn last_rx_rssi_dbm(&self) -> i8 {
         match self {
             Self::Intel(c) => c.last_rx_rssi_dbm(),
+            Self::IntelGen2(c) => c.last_rx_rssi_dbm(),
             Self::Atheros(c) => c.last_rx_rssi_dbm(),
         }
     }
@@ -1396,6 +1447,7 @@ impl WifiPhy for AnyWifiCard {
     fn last_rx_channel(&self) -> u8 {
         match self {
             Self::Intel(c) => c.last_rx_channel(),
+            Self::IntelGen2(c) => c.last_rx_channel(),
             Self::Atheros(c) => c.last_rx_channel(),
         }
     }
@@ -1403,6 +1455,7 @@ impl WifiPhy for AnyWifiCard {
     fn uses_firmware_scan(&self) -> bool {
         match self {
             Self::Intel(c) => c.uses_firmware_scan(),
+            Self::IntelGen2(c) => c.uses_firmware_scan(),
             Self::Atheros(c) => c.uses_firmware_scan(),
         }
     }
@@ -1410,6 +1463,7 @@ impl WifiPhy for AnyWifiCard {
     fn is_firmware_scan_active(&self) -> bool {
         match self {
             Self::Intel(c) => c.is_firmware_scan_active(),
+            Self::IntelGen2(c) => c.is_firmware_scan_active(),
             Self::Atheros(c) => c.is_firmware_scan_active(),
         }
     }
@@ -1417,6 +1471,7 @@ impl WifiPhy for AnyWifiCard {
     fn disable_firmware_scan(&mut self) {
         match self {
             Self::Intel(c) => c.disable_firmware_scan(),
+            Self::IntelGen2(c) => c.disable_firmware_scan(),
             Self::Atheros(c) => c.disable_firmware_scan(),
         }
     }
@@ -1424,6 +1479,7 @@ impl WifiPhy for AnyWifiCard {
     fn restart_umac_scan(&mut self) -> Result<(), NetError> {
         match self {
             Self::Intel(c) => c.restart_umac_scan(),
+            Self::IntelGen2(c) => c.restart_umac_scan(),
             Self::Atheros(c) => c.restart_umac_scan(),
         }
     }
@@ -1431,6 +1487,7 @@ impl WifiPhy for AnyWifiCard {
     fn uses_hw_ccmp(&self) -> bool {
         match self {
             Self::Intel(c) => c.uses_hw_ccmp(),
+            Self::IntelGen2(c) => c.uses_hw_ccmp(),
             Self::Atheros(c) => c.uses_hw_ccmp(),
         }
     }
@@ -1438,6 +1495,7 @@ impl WifiPhy for AnyWifiCard {
     fn prepare_station_context(&mut self, bssid: [u8; 6], channel: u8) -> Result<(), NetError> {
         match self {
             Self::Intel(c) => c.prepare_station_context(bssid, channel),
+            Self::IntelGen2(c) => c.prepare_station_context(bssid, channel),
             Self::Atheros(c) => c.prepare_station_context(bssid, channel),
         }
     }
@@ -1445,6 +1503,7 @@ impl WifiPhy for AnyWifiCard {
     fn on_associated(&mut self, bssid: [u8; 6], aid: u16) {
         match self {
             Self::Intel(c) => c.on_associated(bssid, aid),
+            Self::IntelGen2(c) => c.on_associated(bssid, aid),
             Self::Atheros(c) => c.on_associated(bssid, aid),
         }
     }

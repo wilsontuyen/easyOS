@@ -17,6 +17,7 @@ use crate::{
         wifi::{
             ath9k::Ath9kCard,
             iwlwifi::{IwlBringupStage, IwlWifiCard},
+            iwlwifi_gen2::IwlWifiGen2Card,
             AnyWifiCard, ScannedNetwork, Ssid, WifiNetAdapter, WifiPhy, WifiSecurity, WifiState,
         },
     },
@@ -553,17 +554,30 @@ pub fn init(mapper: &mut OffsetPageTable<'_>) {
         }
         let witem = &wifi_found[i];
         if witem.vendor_id == 0x8086 {
-            match IwlWifiCard::probe_fuzzy(witem, mapper) {
-                Ok(Some(iwl)) => {
-                    let mut adapter = WifiNetAdapter::new(AnyWifiCard::Intel(iwl));
+            // Thử Gen 2 TFH/RFH trước cho các chip có dma_gen != Gen1Fh (9560, AX200/201, AX210/211…).
+            // Nếu không phải Gen 2, IwlWifiGen2Card::probe_fuzzy trả Ok(None) và fallback về Gen 1 FH.
+            match IwlWifiGen2Card::probe_fuzzy(witem, mapper) {
+                Ok(Some(gen2)) => {
+                    let mut adapter = WifiNetAdapter::new(AnyWifiCard::IntelGen2(gen2));
                     adapter.sync_state_after_fw_boot();
                     if !adapter.phy.needs_firmware() && adapter.state() == WifiState::Idle {
                         let _ = adapter.trigger_scan();
                     }
                     probed_wifi = Some(adapter);
                 }
-                Ok(None) => {}
-                Err(err) => crate::serial_println!("[IWLWIFI] Probe error: {}", err),
+                Ok(None) => match IwlWifiCard::probe_fuzzy(witem, mapper) {
+                    Ok(Some(iwl)) => {
+                        let mut adapter = WifiNetAdapter::new(AnyWifiCard::Intel(iwl));
+                        adapter.sync_state_after_fw_boot();
+                        if !adapter.phy.needs_firmware() && adapter.state() == WifiState::Idle {
+                            let _ = adapter.trigger_scan();
+                        }
+                        probed_wifi = Some(adapter);
+                    }
+                    Ok(None) => {}
+                    Err(err) => crate::serial_println!("[IWLWIFI] Probe error: {}", err),
+                },
+                Err(err) => crate::serial_println!("[IWLWIFI-GEN2] Probe error: {}", err),
             }
         } else if witem.vendor_id == 0x168C || witem.vendor_id == 0x17CB {
             match Ath9kCard::probe_fuzzy(witem, mapper) {
