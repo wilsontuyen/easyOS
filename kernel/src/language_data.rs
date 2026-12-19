@@ -35,6 +35,7 @@ pub static ENGLISH: &[(&str, &str)] = &[
     ("<Thư mục chia sẻ>", "<Shared folder>"),
     ("<Thư mục mạng>", "<Network folder>"),
     ("<Thư mục>", "<Folder>"),
+    ("<{}>  {}  |  {} MiB  |  LBA {}", "<{}>  {}  |  {} MiB  |  LBA {}"),
     ("?: Trợ giúp", "?: Help"),
     ("?: Trợ giúp   •   Enter: xác nhận   •   Esc hoặc X: hủy", "?: Help   •   Enter: confirm   •   Esc or X: cancel"),
     ("AHCI: BAR5 không hợp lệ.", "AHCI: invalid BAR5."),
@@ -427,6 +428,7 @@ pub static ENGLISH: &[(&str, &str)] = &[
     ("Nạp Wi-Fi", "Load Wi-Fi"),
     ("Nạp firmware vào chip Wi-Fi thất bại.", "Failed to load firmware into Wi-Fi chip."),
     ("Nội dung", "Message"),
+    ("O dia: {}  |  Ten file: {}  |  Dung luong cu: {} MiB", "Drive: {}  |  File: {}  |  Old size: {} MiB"),
     ("OK", "OK"),
     ("Offset FAT32 bị tràn.", "FAT32 offset overflow."),
     ("Offset RAMFS bị tràn.", "RAMFS offset overflow."),
@@ -891,6 +893,12 @@ macro_rules! tr_write {
             $crate::i18n::Language::English => core::write!($out, " ({} files, {} folders)" $(, $args)*),
         }
     };
+    ($out:expr, "<{}>  {}  |  {} MiB  |  LBA {}" $(, $args:expr)* $(,)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::Vietnamese => core::write!($out, "<{}>  {}  |  {} MiB  |  LBA {}" $(, $args)*),
+            $crate::i18n::Language::English => core::write!($out, "<{}>  {}  |  {} MiB  |  LBA {}" $(, $args)*),
+        }
+    };
     ($out:expr, "Bộ nhớ vòng: {}/{} sự kiện kèm ngày giờ RTC" $(, $args:expr)* $(,)?) => {
         match $crate::i18n::language() {
             $crate::i18n::Language::Vietnamese => core::write!($out, "Bộ nhớ vòng: {}/{} sự kiện kèm ngày giờ RTC" $(, $args)*),
@@ -1015,6 +1023,12 @@ macro_rules! tr_write {
         match $crate::i18n::language() {
             $crate::i18n::Language::Vietnamese => core::write!($out, "Mẫu thiết bị: {}" $(, $args)*),
             $crate::i18n::Language::English => core::write!($out, "Model: {}" $(, $args)*),
+        }
+    };
+    ($out:expr, "O dia: {}  |  Ten file: {}  |  Dung luong cu: {} MiB" $(, $args:expr)* $(,)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::Vietnamese => core::write!($out, "O dia: {}  |  Ten file: {}  |  Dung luong cu: {} MiB" $(, $args)*),
+            $crate::i18n::Language::English => core::write!($out, "Drive: {}  |  File: {}  |  Old size: {} MiB" $(, $args)*),
         }
     };
     ($out:expr, "Phân vùng {}" $(, $args:expr)* $(,)?) => {

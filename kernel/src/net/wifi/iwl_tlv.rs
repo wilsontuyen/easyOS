@@ -45,6 +45,7 @@ const TLV_NUM_OF_CPU: u32 = 27;
 const TLV_API_CHANGES_SET: u32 = 29;
 const TLV_ENABLED_CAPA: u32 = 30;
 const TLV_N_SCAN_CHANNELS: u32 = 31;
+const TLV_CMD_VERSIONS: u32 = 48;
 const CAPA_DQA_SUPPORT_BIT: u32 = 1 << 12;
 pub const DEFAULT_N_SCAN_CHANNELS: u8 = 40;
 pub const MAX_N_SCAN_CHANNELS: u8 = 64;
@@ -188,6 +189,26 @@ impl FwSectionSet {
     }
 }
 
+/// Một bản ghi phiên bản lệnh firmware (`struct iwx_fw_cmd_version` trong if_iwxreg.h).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct IwxFwCmdVersion {
+    pub cmd: u8,
+    pub group: u8,
+    pub cmd_ver: u8,
+    pub notif_ver: u8,
+}
+
+const MAX_CMD_VERSIONS: usize = 64;
+
+impl IwxFwCmdVersion {
+    pub const EMPTY: Self = Self {
+        cmd: 0,
+        group: 0,
+        cmd_ver: 0,
+        notif_ver: 0,
+    };
+}
+
 /// Kết quả bóc tách hoàn chỉnh một tệp `.ucode` của Intel Wireless.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct ParsedIwlFirmware {
@@ -206,6 +227,8 @@ pub struct ParsedIwlFirmware {
     pub init_calib_event: u32,
     pub rt_calib_flow: u32,
     pub rt_calib_event: u32,
+    pub cmd_versions: [IwxFwCmdVersion; MAX_CMD_VERSIONS],
+    pub cmd_versions_count: usize,
     pub init_img: FwSectionSet,
     pub rt_img: FwSectionSet,
 }
@@ -227,6 +250,21 @@ impl ParsedIwlFirmware {
         let word = bit / 32;
         let shift = bit % 32;
         word < 4 && ((self.capa_flags[word] >> shift) & 1) != 0
+    }
+
+    /// Tra cứu phiên bản lệnh firmware (`cmd_ver`) cho cặp (group, cmd) từ TLV_CMD_VERSIONS.
+    /// Trả về `None` nếu không có bản ghi phù hợp.
+    #[inline]
+    pub fn lookup_cmd_ver(&self, group: u8, cmd: u8) -> Option<u8> {
+        let mut i = 0;
+        while i < self.cmd_versions_count {
+            let entry = self.cmd_versions[i];
+            if entry.group == group && entry.cmd == cmd {
+                return Some(entry.cmd_ver);
+            }
+            i += 1;
+        }
+        None
     }
 }
 
@@ -271,6 +309,8 @@ pub fn parse_iwl_ucode(blob: &[u8]) -> Result<ParsedIwlFirmware, TlvParseError> 
         init_calib_event: 0,
         rt_calib_flow: 0,
         rt_calib_event: 0,
+        cmd_versions: [IwxFwCmdVersion::EMPTY; MAX_CMD_VERSIONS],
+        cmd_versions_count: 0,
         init_img: FwSectionSet::EMPTY,
         rt_img: FwSectionSet::EMPTY,
     };
@@ -421,6 +461,21 @@ pub fn parse_iwl_ucode(blob: &[u8]) -> Result<ParsedIwlFirmware, TlvParseError> 
             TLV_N_SCAN_CHANNELS if val.len() >= 4 => {
                 let n = u32::from_le_bytes([val[0], val[1], val[2], val[3]]);
                 parsed.n_scan_channels = n.clamp(1, MAX_N_SCAN_CHANNELS as u32) as u8;
+            }
+            TLV_CMD_VERSIONS => {
+                // Mỗi entry là 4 byte (cmd, group, cmd_ver, notif_ver).
+                let n = val.len() / 4;
+                let limit = parsed.cmd_versions.len().min(n);
+                for i in 0..limit {
+                    let off = i * 4;
+                    parsed.cmd_versions[i] = IwxFwCmdVersion {
+                        cmd: val[off],
+                        group: val[off + 1],
+                        cmd_ver: val[off + 2],
+                        notif_ver: val[off + 3],
+                    };
+                }
+                parsed.cmd_versions_count = limit;
             }
             TLV_SEC_WOWLAN | _ => {
                 // Bỏ qua an toàn các bản ghi WoWLAN hoặc metadata mở rộng khác.
