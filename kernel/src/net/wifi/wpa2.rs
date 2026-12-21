@@ -847,6 +847,13 @@ pub enum EapolStepResult {
     },
     /// Sai mật khẩu Wi-Fi hoặc MIC của Msg 3/4 không khớp.
     Failed(&'static str),
+    /// Đã nhận Group Key Handshake Msg 1/2 (AP đổi khóa nhóm GTK) và dựng xong Msg 2/2.
+    GroupKeyUpdated {
+        reply_eth_len: usize,
+        gtk: [u8; 16],
+        gtk_key_id: u8,
+        has_gtk: bool,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -912,7 +919,7 @@ impl Wpa2Handshake {
         }
 
         let key_info = u16::from_be_bytes([body[1], body[2]]);
-        if (key_info & KEY_INFO_PAIRWISE) == 0 || (key_info & KEY_INFO_ACK) == 0 {
+        if (key_info & KEY_INFO_ACK) == 0 {
             return EapolStepResult::Ignored;
         }
         if (key_info & KEY_INFO_TYPE_MASK) != KEY_INFO_HMAC_SHA1_AES {
@@ -927,6 +934,58 @@ impl Wpa2Handshake {
         }
 
         let has_mic = (key_info & KEY_INFO_MIC) != 0;
+
+        // --- GROUP KEY HANDSHAKE Msg 1/2: Pairwise=0, Ack=1, MIC=1, Secure=1 ---
+        // Nếu không trả lời, AP sẽ Deauth thiết bị sau vài giây.
+        if (key_info & KEY_INFO_PAIRWISE) == 0 {
+            let Some(ptk) = self.ptk else {
+                return EapolStepResult::Ignored;
+            };
+            if !has_mic || !verify_eapol_mic(&ptk.kck, &eapol[..4 + eapol_body_len]) {
+                return EapolStepResult::Ignored;
+            }
+            self.last_replay = Some(replay);
+            let key_data_len = u16::from_be_bytes([body[93], body[94]]) as usize;
+            if 95 + key_data_len > body.len() {
+                return EapolStepResult::Ignored;
+            }
+            let key_data = &body[95..95 + key_data_len];
+            let mut gtk = [0u8; 16];
+            let mut gtk_key_id = 1u8;
+            let mut has_gtk = false;
+            if (key_info & KEY_INFO_ENCRYPTED_DATA) != 0 && key_data_len >= 24 {
+                let mut unwrapped = [0u8; 256];
+                if key_data_len <= unwrapped.len() + 8 {
+                    if let Some(plain_len) = aes_key_unwrap_128(&ptk.kek, key_data, &mut unwrapped) {
+                        if let Some((g, gid)) = extract_gtk_kde(&unwrapped[..plain_len]) {
+                            gtk = g;
+                            gtk_key_id = gid;
+                            has_gtk = true;
+                        }
+                    }
+                }
+            }
+            let reply_info = KEY_INFO_HMAC_SHA1_AES | KEY_INFO_MIC | KEY_INFO_SECURE;
+            let zero_nonce = [0u8; 32];
+            let Some(reply_len) = self.build_eapol_reply(
+                eapol[0],
+                desc_type,
+                reply_info,
+                replay,
+                &zero_nonce,
+                &[],
+                &ptk.kck,
+                tx_eth_out,
+            ) else {
+                return EapolStepResult::Ignored;
+            };
+            return EapolStepResult::GroupKeyUpdated {
+                reply_eth_len: reply_len,
+                gtk,
+                gtk_key_id,
+                has_gtk,
+            };
+        }
 
         if !has_mic {
             // --- MESSAGE 1/4: Pairwise=1, Ack=1, MIC=0 ---

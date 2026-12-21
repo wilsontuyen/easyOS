@@ -88,7 +88,7 @@ use x86_64::structures::paging::{FrameAllocator, Mapper, OffsetPageTable};
 use x86_64::{VirtAddr};
 use crate::context::CpuContext;
 
-use crate::canvas::{GuiCanvas, BACK_BUFFER, CURSOR_H, CURSOR_W};
+use crate::canvas::{GuiCanvas, CURSOR_H, CURSOR_W};
 use crate::vfs::{Vfs, NodeId};
 use crate::ps2::Ps2Controller;
 use crate::window_manager::WindowManager;
@@ -506,6 +506,67 @@ fn panic(info: &PanicInfo) -> ! {
     }
 }
 
+/// Cấp phát back buffer cho `GuiCanvas` với kích thước đầy đủ `MAX_BUFFER_SIZE`
+/// lên 4 KiB, tối đa `MAX_BUFFER_SIZE`), bằng cách cấp từng khung 4 KiB rời rạc từ
+/// `FRAME_ALLOCATOR` rồi dịch qua `physical_memory_offset` của bootloader thành một
+/// slice `&'static mut [u8]` liên tiếp.
+///
+/// Các khung vật lý có thể rời rạc nhưng được map liên tiếp vào vùng VA riêng (`BACK_BUFFER_VA_BASE`)
+/// qua `OffsetPageTable`, nên đủ để dựng thành một slice duy nhất. Không đụng vùng DMA 32-bit
+/// (`alloc_contiguous_32bit`), không dùng kernel heap (chỉ 4 MiB, không đủ cho 1080p/
+/// 1440p) và không gây dồn `.bss` vượt vùng ánh xạ Legacy BIOS stage-4. Các khung không
+/// bao giờ được giải phóng (leak by design) vì buffer sống trọn vòng đời GUI.
+fn allocate_back_buffer(phys_offset: u64) -> &'static mut [u8] {
+    use x86_64::structures::paging::{mapper, Mapper, Page, PageTableFlags};
+    use x86_64::VirtAddr;
+
+    // Luôn cấp đầy đủ MAX_BUFFER_SIZE để mọi độ phân giải tối đa (2560x1440 @32bpp)
+    // có thể được bật sau này qua set_mode() mà không cần map lại.
+    let len = crate::canvas::MAX_BUFFER_SIZE;
+    let num_frames = len / 4096;
+    assert!(num_frames > 0, "back buffer quá nhỏ");
+
+    // Vùng địa chỉ ảo riêng cho back buffer (canonical cao, không bị nhân dùng bởi
+    // kernel: higher-half kernel nằm ở 0x1000_0000_0000.., physical_memory_offset
+    // ở 0x28_0000_0000..).
+    const BACK_BUFFER_VA_BASE: u64 = 0xFFFF_8040_0000_0000;
+    let va_base = VirtAddr::new(BACK_BUFFER_VA_BASE);
+
+    let phys_offset_virt = VirtAddr::new(phys_offset);
+    // Ánh xạ lại bảng trang hiện tại (CR3) để có mapper thêm trang mới.
+    let mut mapper = unsafe { crate::memory::init_offset_page_table(phys_offset_virt) };
+    let flags =
+        PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::NO_EXECUTE;
+
+    {
+        let mut allocator = crate::memory::FRAME_ALLOCATOR.lock();
+        // Cấp từng khung rời rạc (không dùng alloc_contiguous_32bit để tránh vùng
+        // DMA 32-bit của Wi-Fi/PCIe) và map ngay liên tiếp vào vùng VA riêng.
+        for i in 0..num_frames {
+            let frame = match allocator.allocate_frame() {
+                Some(f) => f,
+                None => panic!(
+                    "Không đủ RAM vật lý cấp phát back buffer {} KB",
+                    len / 1024
+                ),
+            };
+            let page = Page::containing_address(va_base + (i as u64) * 4096u64);
+            match unsafe { mapper.map_to(page, frame, flags, &mut *allocator) } {
+                Ok(flush) => flush.flush(),
+                Err(mapper::MapToError::PageAlreadyMapped(_)) => {
+                    panic!("Back buffer VA 0x{:016X} đã được ánh xạ", page.start_address())
+                }
+                Err(_) => panic!("Không thể ánh xạ trang back buffer vào vùng VA riêng"),
+            }
+        }
+    }
+
+    let slice: &'static mut [u8] =
+        unsafe { core::slice::from_raw_parts_mut(va_base.as_mut_ptr(), len) };
+    slice.fill(0);
+    slice
+}
+
 /// Chạy Easy Explorer GUI sau khi hết thread (Hướng 2).
 /// Hàm này không bao giờ trả về (vòng lặp PS/2 vô hạn).
 pub fn run_gui(boot_info: &'static mut BootInfo) -> ! {
@@ -540,7 +601,20 @@ pub fn run_gui(boot_info: &'static mut BootInfo) -> ! {
     let vram = display::canvas_vram(fb_ptr, fb_len);
     let vram_ptr = vram.as_ptr();
 
-    let back_buf = unsafe { &mut *core::ptr::addr_of_mut!(BACK_BUFFER) };
+    // Cấp phát back buffer động với kích thước đầy đủ MAX_BUFFER_SIZE thay vì mảng
+    // 14.74 MB tĩnh trong `.bss` — tránh tràn vùng ánh xạ Legacy BIOS stage-4 (buffer
+    // nằm ngoài ELF kernel image, cấp tại runtime sau khi memory::init đã sẵn sàng).
+    // Các khung được map liên tiếp vào một vùng VA riêng (không qua physical_memory_offset
+    // 1:1), đủ để `set_mode()` sau này tăng độ phân giải (1080p/1440p) mà không gây
+    // `#PF` hay cắt khung hình. Hoạt động trên cả Legacy BIOS và UEFI.
+    let phys_offset = boot_info
+        .physical_memory_offset
+        .into_option()
+        .expect("Bootloader chưa ánh xạ bộ nhớ vật lý");
+    let back_buf = allocate_back_buffer(phys_offset);
+    // Lấy con trỏ trước khi `back_buf` được chuyển (mut borrow) vào canvas, để
+    // các lời gọi set_framebuffer_info sau này vẫn có thể dùng con trỏ này.
+    let back_buf_ptr = back_buf.as_ptr();
     let mut canvas = GuiCanvas::new(vram, back_buf, info);
     // Đường khẩn (panic/exception) in trực tiếp lên framebuffer từ giờ.
     display::arm_emergency_screen(vram_ptr, info);
@@ -583,7 +657,7 @@ pub fn run_gui(boot_info: &'static mut BootInfo) -> ! {
         canvas.info.bytes_per_pixel,
     );
     remote_session::set_framebuffer_info(
-        core::ptr::addr_of!(BACK_BUFFER) as *const u8,
+        back_buf_ptr,
         canvas.info.width,
         canvas.info.height,
         canvas.info.stride,
@@ -738,7 +812,7 @@ pub fn run_gui(boot_info: &'static mut BootInfo) -> ! {
                         canvas.info.bytes_per_pixel,
                     );
                     remote_session::set_framebuffer_info(
-                        core::ptr::addr_of!(BACK_BUFFER) as *const u8,
+                        back_buf_ptr,
                         canvas.info.width,
                         canvas.info.height,
                         canvas.info.stride,
@@ -819,7 +893,7 @@ pub fn run_gui(boot_info: &'static mut BootInfo) -> ! {
                     canvas.info.bytes_per_pixel,
                 );
                 remote_session::set_framebuffer_info(
-                    core::ptr::addr_of!(BACK_BUFFER) as *const u8,
+                    back_buf_ptr,
                     canvas.info.width,
                     canvas.info.height,
                     canvas.info.stride,

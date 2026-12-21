@@ -1,7 +1,8 @@
 use bootloader_api::info::{FrameBufferInfo, PixelFormat};
 
+/// Kích thước tối đa cho back buffer (1440p @ 32 bpp). Chỉ dùng làm giới hạn
+/// an toàn khi cấp phát động — BACK_BUFFER không còn là mảng tĩnh trong `.bss`.
 pub const MAX_BUFFER_SIZE: usize = 2560 * 1440 * 4;
-pub static mut BACK_BUFFER: [u8; MAX_BUFFER_SIZE] = [0; MAX_BUFFER_SIZE];
 
 type Rgb = crate::theme::Rgb;
 

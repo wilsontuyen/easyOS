@@ -5,7 +5,10 @@
 #![allow(dead_code)]
 
 use super::{
-    frame::{FC_PROTOCOL_MASK, FC_SUBTYPE_MASK, FC_SUBTYPE_SHIFT, FC_TYPE_MASK, FC_TYPE_MGMT},
+    frame::{
+        DATA_SUBTYPE_NODATA_BIT, FC_PROTOCOL_MASK, FC_SUBTYPE_MASK, FC_SUBTYPE_SHIFT, FC_TO_DS,
+        FC_TYPE_DATA, FC_TYPE_MASK, FC_TYPE_MGMT,
+    },
     wpa2::WPA2_RSN_IE_CCMP_PSK,
     ScannedNetwork, Ssid, WifiSecurity,
 };
@@ -368,4 +371,28 @@ pub fn build_deauth(
     write_mgmt_header(MGMT_SUBTYPE_DEAUTH, bssid, sta_mac, bssid, seq_num, out);
     out[24..26].copy_from_slice(&reason.to_le_bytes());
     Some(26)
+}
+
+/// Dựng khung `802.11 Null Data (To-DS, PM=0)` 24 byte không mã hóa để giữ kết nối (Keep-Alive)
+/// và báo trạng thái luôn thức (Active Mode) với Access Point / hệ thống Wi-Fi Mesh.
+pub fn build_null_data(
+    sta_mac: [u8; 6],
+    bssid: [u8; 6],
+    seq_num: u16,
+    out: &mut [u8],
+) -> Option<usize> {
+    if out.len() < 24 {
+        return None;
+    }
+    let fc: u16 = FC_TYPE_DATA
+        | ((DATA_SUBTYPE_NODATA_BIT as u16) << FC_SUBTYPE_SHIFT)
+        | FC_TO_DS;
+    let seq_ctrl: u16 = (seq_num & 0x0FFF) << 4;
+    out[0..2].copy_from_slice(&fc.to_le_bytes());
+    out[2..4].copy_from_slice(&0u16.to_le_bytes());
+    out[4..10].copy_from_slice(&bssid);
+    out[10..16].copy_from_slice(&sta_mac);
+    out[16..22].copy_from_slice(&bssid);
+    out[22..24].copy_from_slice(&seq_ctrl.to_le_bytes());
+    Some(24)
 }

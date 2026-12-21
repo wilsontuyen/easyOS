@@ -1485,41 +1485,61 @@ fn emergency_pixel(fb: &EmergencyFb, x: usize, y: usize, r: u8, g: u8, b: u8) {
     }
 }
 
-/// Vẽ tối đa 4 dòng thông báo khẩn trong khung tối góc trái trên. Dùng đúng
-/// kích thước glyph của font UI (`FONT_WIDTH` x `FONT_HEIGHT`, mỗi glyph là
-/// `FONT_WIDTH * FONT_HEIGHT` byte cường độ, hàng liên tiếp) và `stride` thật.
+/// Vẽ tối đa 4 dòng thông báo khẩn trong khung góc trái trên màn hình.
+/// Mỗi điểm glyph vẽ thành khối 2x2 pixel, có letter-spacing và line-height
+/// để chữ dễ đọc khi chụp ảnh máy thật. Nền khung màu xanh đậm (#102A43) thay
+/// vì đen thuần để chống lóa. Dùng đúng `stride` (tính bằng pixel) và
+/// `bytes_per_pixel` thật của framebuffer qua `emergency_pixel`.
 pub fn emergency_screen(lines: [&str; 4]) {
     let Some(fb) = EMERGENCY_FB.try_lock() else { return };
     let Some(fb) = fb.as_ref() else { return };
-    let cw = crate::text::FONT_WIDTH;
-    let ch = crate::text::FONT_HEIGHT;
-    // Khung nền tối phủ vùng chữ + viền.
-    let band_h = ch * lines.len() + 24;
-    let band_w = fb.width.min(96 * cw + 48);
+
+    const SCALE: usize = 2;            // mỗi điểm glyph = khối 2x2 pixel
+    const LETTER_SPACING: usize = 3;   // khoảng cách giữa các ký tự (px)
+    const LINE_SPACING: usize = 6;     // khoảng cách giữa các dòng (px)
+
+    let cw = crate::text::FONT_WIDTH;  // 8
+    let ch = crate::text::FONT_HEIGHT; // 14
+    let cell_w = cw * SCALE + LETTER_SPACING;  // 19
+    let cell_h = ch * SCALE + LINE_SPACING;    // 34
+
+    let start_x = 24;
+    let start_y = 16;
+
+    // Kích thước khung nền (bao viền 3px xung quanh).
+    let band_h = start_y + lines.len() * cell_h + 16;
+    let band_w = fb.width.min(start_x + 96 * cell_w + 48);
+
+    let bg = (0x10u8, 0x2A, 0x43);   // xanh đậm #102A43
+    let border = (0xE8u8, 0x8A, 0x3A); // cam viền
+    let fg = (0xF2u8, 0xF2, 0xF2);   // trắng chữ
+
+    // Tô nền khung + vẽ viền.
     for y in 0..band_h.min(fb.height) {
         for x in 0..band_w {
-            let border = y < 2 || y + 3 >= band_h || x < 2 || x + 3 >= band_w;
-            let (r, g, b) = if border { (0xE8, 0x8A, 0x3A) } else { (0x14, 0x12, 0x18) };
+            let is_border = y < 3 || y + 3 >= band_h || x < 3 || x + 3 >= band_w;
+            let (r, g, b) = if is_border { border } else { bg };
             emergency_pixel(fb, x, y, r, g, b);
         }
     }
-    let max_cols = band_w.saturating_sub(48) / cw;
+
+    // Vẽ chữ (tối đa 4 dòng), mỗi điểm glyph thành khối 2x2.
+    let max_cols = band_w.saturating_sub(start_x + 48) / cell_w;
     for (row, line) in lines.iter().enumerate() {
-        // `cells` gộp ký tự + dấu thành một ô, đúng như canvas.draw_text.
+        let base_y = start_y + row * cell_h;
         for (col, c) in crate::text::cells(line).take(max_cols).enumerate() {
             let glyph = crate::text::font_glyph(c).or_else(|| crate::text::font_glyph('?'));
             let Some(glyph) = glyph else { continue };
+            let base_x = start_x + col * cell_w;
             for (glyph_row, pixels) in glyph.chunks_exact(cw).enumerate() {
+                let y = base_y + glyph_row * SCALE;
                 for (bit, &intensity) in pixels.iter().enumerate() {
                     if intensity > 0 {
-                        emergency_pixel(
-                            fb,
-                            24 + col * cw + bit,
-                            12 + row * ch + glyph_row,
-                            0xF2,
-                            0xF2,
-                            0xF2,
-                        );
+                        let x = base_x + bit * SCALE;
+                        emergency_pixel(fb, x, y, fg.0, fg.1, fg.2);
+                        emergency_pixel(fb, x + 1, y, fg.0, fg.1, fg.2);
+                        emergency_pixel(fb, x, y + 1, fg.0, fg.1, fg.2);
+                        emergency_pixel(fb, x + 1, y + 1, fg.0, fg.1, fg.2);
                     }
                 }
             }

@@ -319,6 +319,58 @@ extern "x86-interrupt" fn machine_check_handler(f: InterruptStackFrame) -> ! {
     freeze_common("#MC MACHINE CHECK (Lỗi phần cứng)", &f, None, false)
 }
 
+/// Format u64 thành hex "0xXXXX_XXXX_XXXX_XXXX" (gạch dưới mỗi 4 chữ số) vào
+/// buffer do caller cung cấp, trả về &str của buffer. Không cấp phát bộ nhớ,
+/// thích hợp dùng trong exception handler trên máy thật.
+fn hex_u64_grouped<'a>(buf: &'a mut [u8; 24], val: u64) -> &'a str {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut pos = 0usize;
+    buf[pos] = b'0';
+    pos += 1;
+    buf[pos] = b'x';
+    pos += 1;
+    for i in (0..16usize).rev() {
+        if i != 0 && i % 4 == 0 {
+            buf[pos] = b'_';
+            pos += 1;
+        }
+        let nibble = ((val >> (i * 4)) & 0xF) as usize;
+        buf[pos] = HEX[nibble];
+        pos += 1;
+    }
+    core::str::from_utf8(&buf[..pos]).expect("hex ascii")
+}
+
+/// Mô tả ngắn cờ PageFaultErrorCode dưới dạng các chữ cái P/W/U/I (chỉ in
+/// cái nào đang bật): P=Present, W=Write, U=User, I=Instruction Fetch.
+/// Không cấp phát bộ nhớ, dùng mảng byte cố định.
+fn format_pf_flags(error_code: PageFaultErrorCode) -> &'static str {
+    // Lưu vào static buf — handler dừng hệ thống ngay sau khi in, không cần reentrant.
+    static mut BUF: [u8; 16] = [0; 16];
+    unsafe {
+        let mut pos = 0usize;
+        let mut first = true;
+        macro_rules! emit {
+            ($cond:expr, $letter:expr) => {
+                if $cond {
+                    if !first {
+                        BUF[pos] = b' ';
+                        pos += 1;
+                    }
+                    BUF[pos] = $letter;
+                    pos += 1;
+                    first = false;
+                }
+            };
+        }
+        emit!(error_code.contains(PageFaultErrorCode::PROTECTION_VIOLATION), b'P');
+        emit!(error_code.contains(PageFaultErrorCode::CAUSED_BY_WRITE), b'W');
+        emit!(error_code.contains(PageFaultErrorCode::USER_MODE), b'U');
+        emit!(error_code.contains(PageFaultErrorCode::INSTRUCTION_FETCH), b'I');
+        core::str::from_utf8_unchecked(&BUF[..pos])
+    }
+}
+
 /// Handler xử lý Page Fault (#PF)
 /// Đọc địa chỉ tuyến tính gây lỗi từ thanh ghi CR2 và phân tích mã cờ PageFaultErrorCode.
 extern "x86-interrupt" fn page_fault_handler(
@@ -329,16 +381,46 @@ extern "x86-interrupt" fn page_fault_handler(
     use crate::emergency_println as serial_println;
     crate::crash_log::capture(format_args!("PAGE FAULT code={:#x} CR2={:#x} RIP={:#x} RSP={:#x}",
         error_code.bits(), fault_addr_raw, stack_frame.instruction_pointer.as_u64(), stack_frame.stack_pointer.as_u64()));
-    fatal_screen(
-        "#PF PAGE FAULT (Hệ thống dừng lại)",
 
-        format_args!(
-            "CR2={:#x} RIP={:#x} code={:#x}",
-            fault_addr_raw,
-            stack_frame.instruction_pointer.as_u64(),
-            error_code.bits()
-        ),
-    );
+    // Vẽ màn hình khẩn với CR2 / RIP / CODE trên các dòng riêng, hex có dấu
+    // gạch dưới mỗi 4 chữ số để đọc rõ 100% khi chụp ảnh máy thật.
+    let mut cr2_buf = [0u8; 24];
+    let mut rip_buf = [0u8; 24];
+    let mut code_buf = [0u8; 24];
+    let cr2 = hex_u64_grouped(&mut cr2_buf, fault_addr_raw);
+    let rip = hex_u64_grouped(&mut rip_buf, stack_frame.instruction_pointer.as_u64());
+    let code = hex_u64_grouped(&mut code_buf, error_code.bits() as u64);
+    // Chuỗi cờ P/W/U/I (chỉ in cái đang bật): P=Present, W=Write, U=User, I=Instruction Fetch.
+    let flags = format_pf_flags(error_code);
+    // Viết dòng chi tiết vào buffer cố định (emergency_screen cần &str, không phải Arguments).
+    let mut detail_buf = [0u8; 64];
+    let detail_len = {
+        struct DetailW<'a>(&'a mut [u8], usize);
+        impl<'a> core::fmt::Write for DetailW<'a> {
+            fn write_str(&mut self, s: &str) -> core::fmt::Result {
+                let b = s.as_bytes();
+                let n = b.len().min(self.0.len() - self.1);
+                self.0[self.1..self.1 + n].copy_from_slice(&b[..n]);
+                self.1 += n;
+                Ok(())
+            }
+        }
+        let mut w = DetailW(&mut detail_buf, 0);
+        if flags.is_empty() {
+            let _ = core::fmt::Write::write_fmt(&mut w, format_args!("CODE={} P=0 W=0 U=0 I=0", code));
+        } else {
+            let _ = core::fmt::Write::write_fmt(&mut w, format_args!("CODE={} [{}]", code, flags));
+        }
+        w.1
+    };
+    let detail = core::str::from_utf8(&detail_buf[..detail_len]).unwrap_or("CODE=?");
+
+    crate::display::emergency_screen([
+        "#PF PAGE FAULT (Hệ thống dừng lại)",
+        cr2,
+        rip,
+        detail,
+    ]);
 
     serial_println!("-------------------------------------------------------------");
     serial_println!("--------------- [EXCEPTION #PF: PAGE FAULT] -----------------");

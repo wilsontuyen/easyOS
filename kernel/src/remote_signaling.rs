@@ -994,28 +994,6 @@ pub fn on_udp_frame(
 }
 
 // ============================================================================
-// Hash nhanh (FNV-1a mẫu mỗi 4 byte) để phát hiện màn hình không đổi.
-// ============================================================================
-
-#[allow(dead_code)]
-fn frame_hash(w: usize, h: usize, stride: usize, bpp: usize) -> u64 {
-    unsafe {
-        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-        let bb = crate::canvas::BACK_BUFFER;
-        let row_pix = w * bpp;
-        for y in 0..h {
-            let row_off = y * stride;
-            let mut x = 0usize;
-            while x < row_pix {
-                hash ^= bb.get(row_off + x).copied().unwrap_or(0) as u64;
-                hash = hash.wrapping_mul(0x100000001b3);
-                x += 4;
-            }
-        }
-        hash
-    }
-}
-
 /// Chụp màn hình và gửi qua TCP nếu màn hình đã đổi và ở trạng thái Registered.
 pub fn capture_and_send() -> bool {
     false

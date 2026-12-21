@@ -32,10 +32,10 @@ use self::{
         ETH_MAX_FRAME_LEN, ETH_P_PAE, MAX_DOT11_FRAME_LEN,
     },
     mlme::{
-        build_assoc_request, build_auth_open_seq1, build_deauth, build_probe_request,
-        parse_assoc_response, parse_auth_seq2, parse_beacon_or_probe_resp, DUAL_BAND_SCAN_CHANNELS,
-        MGMT_SUBTYPE_ASSOC_RESP, MGMT_SUBTYPE_AUTH, MGMT_SUBTYPE_BEACON, MGMT_SUBTYPE_DEAUTH,
-        MGMT_SUBTYPE_DISASSOC, MGMT_SUBTYPE_PROBE_RESP,
+        build_assoc_request, build_auth_open_seq1, build_deauth, build_null_data,
+        build_probe_request, parse_assoc_response, parse_auth_seq2, parse_beacon_or_probe_resp,
+        DUAL_BAND_SCAN_CHANNELS, MGMT_SUBTYPE_ASSOC_RESP, MGMT_SUBTYPE_AUTH, MGMT_SUBTYPE_BEACON,
+        MGMT_SUBTYPE_DEAUTH, MGMT_SUBTYPE_DISASSOC, MGMT_SUBTYPE_PROBE_RESP,
     },
     wpa2::{
         ccmp_decrypt_dot11, ccmp_encrypt_dot11, pbkdf2_wpa2_pmk, EapolStepResult, Wpa2Handshake,
@@ -333,6 +333,7 @@ pub struct WifiNetAdapter<P: WifiPhy> {
     ccmp_tx_pn: u64,
     mlme_deadline_tick: u64,
     mlme_retries_left: u8,
+    keepalive_next_tick: u64,
     // Các bộ đệm khung tĩnh (không cấp phát trên stack khi poll)
     dot11_tx: [u8; MAX_DOT11_FRAME_LEN],
     dot11_tx_ccmp: [u8; MAX_DOT11_FRAME_LEN],
@@ -374,6 +375,7 @@ impl<P: WifiPhy> WifiNetAdapter<P> {
             ccmp_tx_pn: 1,
             mlme_deadline_tick: 0,
             mlme_retries_left: 0,
+            keepalive_next_tick: 0,
             dot11_tx: [0; MAX_DOT11_FRAME_LEN],
             dot11_tx_ccmp: [0; MAX_DOT11_FRAME_LEN],
             dot11_rx: [0; MAX_DOT11_FRAME_LEN],
@@ -583,6 +585,7 @@ impl<P: WifiPhy> WifiNetAdapter<P> {
             self.disconnect();
         }
         self.mlme_deadline_tick = 0;
+        self.keepalive_next_tick = 0;
 
         // Log sớm để dễ đối chiếu với log máy thật.
         log_info!(
@@ -788,6 +791,24 @@ impl<P: WifiPhy> WifiNetAdapter<P> {
                         WifiState::Failed("Quá thời gian bắt tay mật khẩu WPA2 (4-Way Handshake).");
                 }
             }
+            WifiState::Connected => {
+                // Phát khung 802.11 Null Data (PM=0) mỗi ~5 giây (500 tick PIT 100 Hz)
+                // để giữ phiên Associated luôn sống trên các hệ thống Router / Wi-Fi Mesh.
+                if self.keepalive_next_tick == 0 {
+                    self.keepalive_next_tick = now_tick.wrapping_add(500);
+                } else if now_tick >= self.keepalive_next_tick {
+                    self.keepalive_next_tick = now_tick.wrapping_add(500);
+                    if self.current_bssid != [0; 6] {
+                        let mac = self.phy.mac_address();
+                        let seq = self.next_seq();
+                        if let Some(n) =
+                            build_null_data(mac, self.current_bssid, seq, &mut self.dot11_tx)
+                        {
+                            let _ = self.phy.transmit_80211(&self.dot11_tx[..n]);
+                        }
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -873,7 +894,15 @@ impl<P: WifiPhy> WifiNetAdapter<P> {
                 ) && len >= 16
                     && self.dot11_rx[10..16] == self.current_bssid
                 {
-                    log_warn!("[WIFI] Nhan Deauth/Disassoc tu AP, bo ngat ket noi");
+                    let reason = if len >= 26 {
+                        u16::from_le_bytes([self.dot11_rx[24], self.dot11_rx[25]])
+                    } else {
+                        0
+                    };
+                    log_warn!(
+                        "[WIFI] Nhan Deauth/Disassoc tu AP reason={}, bo ngat ket noi",
+                        reason
+                    );
                     self.wpa2_hs = None;
                     self.wpa2_keys = None;
                     self.state = WifiState::Failed("Access Point đã ngắt kết nối (Deauth).");
@@ -1005,9 +1034,53 @@ impl<P: WifiPhy> WifiNetAdapter<P> {
                     let _ = self.phy.transmit_80211(&self.dot11_tx[..dlen]);
                 }
                 log_info!("[WIFI] EAPOL Msg 4/4 xong, ket noi WPA2 da duoc");
+                // Msg 3/4 phát lại (retransmit): KHÔNG đặt lại PN CCMP, nếu không AP sẽ
+                // coi các gói kế tiếp là replay và bỏ (DHCP ACK không bao giờ về).
+                if self.wpa2_keys.is_none() {
+                    self.ccmp_tx_pn = 1;
+                }
                 self.wpa2_keys = Some(keys);
-                self.ccmp_tx_pn = 1;
                 self.state = WifiState::Connected;
+            }
+            EapolStepResult::GroupKeyUpdated {
+                reply_eth_len,
+                gtk,
+                gtk_key_id,
+                has_gtk,
+            } => {
+                log_info!("[WIFI] Group Key Handshake: cap nhat GTK id={}", gtk_key_id);
+                if let Some(k) = self.wpa2_keys.as_mut() {
+                    if has_gtk {
+                        k.gtk = gtk;
+                        k.gtk_key_id = gtk_key_id;
+                        k.has_gtk = true;
+                    }
+                }
+                let seq = self.next_seq();
+                if let Ok(dlen) = ether_to_dot11(
+                    &self.eapol_tx_eth[..reply_eth_len],
+                    self.current_bssid,
+                    seq,
+                    self.qos_tid,
+                    &mut self.dot11_tx,
+                ) {
+                    // Group Msg 2/2 phải được mã hóa CCMP bằng PTK (PTK đã cài xong).
+                    if let (Some(keys), false) = (self.wpa2_keys.as_ref(), self.phy.uses_hw_ccmp()) {
+                        let pn = self.ccmp_tx_pn;
+                        if let Ok(enc) = ccmp_encrypt_dot11(
+                            &keys.ptk.tk,
+                            pn,
+                            0,
+                            &self.dot11_tx[..dlen],
+                            &mut self.dot11_tx_ccmp,
+                        ) {
+                            let _ = self.phy.transmit_80211(&self.dot11_tx_ccmp[..enc]);
+                            self.ccmp_tx_pn = pn.wrapping_add(1);
+                        }
+                    } else {
+                        let _ = self.phy.transmit_80211(&self.dot11_tx[..dlen]);
+                    }
+                }
             }
             EapolStepResult::Failed(reason) => {
                 log_warn!("[WIFI] EAPOL that bai: {}", reason);
@@ -1066,6 +1139,7 @@ impl<P: WifiPhy> WifiNetAdapter<P> {
         self.qos_tid = None;
         self.wpa2_hs = None;
         self.wpa2_keys = None;
+        self.keepalive_next_tick = 0;
         if !self.phy.needs_firmware() {
             self.state = WifiState::Idle;
         }
