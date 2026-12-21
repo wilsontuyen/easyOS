@@ -266,6 +266,21 @@ impl ParsedIwlFirmware {
         }
         None
     }
+
+    /// Tra cứu phiên bản thông báo (`notif_ver`) cho cặp (group, cmd) từ TLV_CMD_VERSIONS.
+    /// Dùng để biết phiên bản phản hồi của lệnh (ví dụ `TX_CMD` để chọn định dạng rate_n_flags).
+    #[inline]
+    pub fn lookup_notif_ver(&self, group: u8, cmd: u8) -> Option<u8> {
+        let mut i = 0;
+        while i < self.cmd_versions_count {
+            let entry = self.cmd_versions[i];
+            if entry.group == group && entry.cmd == cmd {
+                return Some(entry.notif_ver);
+            }
+            i += 1;
+        }
+        None
+    }
 }
 
 /// Phân tích toàn bộ tệp `.ucode` trong `blob` mà không cấp phát động hay sao chép payload.

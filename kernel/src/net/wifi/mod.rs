@@ -302,6 +302,9 @@ pub trait WifiPhy {
 
     /// Hook thông báo đã nhận `Association Response` thành công với `aid`.
     fn on_associated(&mut self, _bssid: [u8; 6], _aid: u16) {}
+
+    /// Dọn toàn bộ ngữ cảnh trạm/PHY/MAC/STA cũ khi ngắt kết nối (mặc định không làm gì).
+    fn clear_station_context(&mut self) {}
 }
 
 /// Bộ điều hợp bọc `WifiPhy` thành `trait NetDevice` chuẩn (`802.3` Ethernet II).
@@ -488,9 +491,9 @@ impl<P: WifiPhy> WifiNetAdapter<P> {
             self.upsert_scanned(net);
             added_or_updated += 1;
         }
-        if self.state == WifiState::Scanning && added_or_updated > 0 && self.scan_chan_idx == 0 && self.phy.uses_firmware_scan() {
-            self.state = WifiState::Idle;
-        }
+        // KHÔNG tự chuyển Idle ở đây khi uses_firmware_scan(); để poll_mlme() quyết định
+        // kết thúc Scanning chỉ khi !is_firmware_scan_active() (đã nhận SCAN_COMPLETE 0x0F)
+        // hoặc hết timeout scan_next_tick.
         added_or_updated
     }
 
@@ -568,19 +571,46 @@ impl<P: WifiPhy> WifiNetAdapter<P> {
         self.current_security = effective_sec;
         self.qos_tid = None;
 
-        self.phy
-            .set_channel(self.current_channel)
-            .map_err(|_| "Không thể chuyển kênh tần số trên card Wi-Fi.")?;
-        self.phy
-            .prepare_station_context(self.current_bssid, self.current_channel)
-            .map_err(|_| "Không thể cấu hình ngữ cảnh trạm (Station Context) trên card Wi-Fi.")?;
+        // Nếu đang ở trạng thái kết nối cũ, dọn sạch ngữ cảnh trạm trước khi bắt đầu mới.
+        if matches!(
+            self.state,
+            WifiState::Authenticating
+                | WifiState::Associating
+                | WifiState::HandshakingWpa2
+                | WifiState::Connected
+        ) {
+            self.disconnect();
+        }
+        self.mlme_deadline_tick = 0;
 
+        // Log sớm để dễ đối chiếu với log máy thật.
         log_info!(
             "[WIFI] Ket noi ch={} sec={} ssid={}",
             self.current_channel,
             self.current_security.short_label(),
             self.current_ssid.as_str()
         );
+
+        // prepare_station_context() đã tự gọi program_radio_channel() để đổi kênh,
+        // nên KHÔNG gọi set_channel() trùng ở đây (tránh hai lần PHY_CONTEXT gây crash LMAC).
+        // Với PHY không tự đổi kênh (ath9k), prepare_station_context() là no-op nên vẫn cần set_channel().
+        if !self.phy.uses_firmware_scan() {
+            self.phy
+                .set_channel(self.current_channel)
+                .map_err(|_| "Không thể chuyển kênh tần số trên card Wi-Fi.")?;
+        }
+        match self.phy.prepare_station_context(self.current_bssid, self.current_channel) {
+            Ok(()) => {}
+            Err(NetError::Hardware(msg)) => {
+                self.state = WifiState::Failed(msg);
+                return Err(msg);
+            }
+            Err(_) => {
+                let msg = "Không thể cấu hình ngữ cảnh trạm (Station Context) trên card Wi-Fi.";
+                self.state = WifiState::Failed(msg);
+                return Err(msg);
+            }
+        }
 
         self.send_auth_seq1()?;
         self.state = WifiState::Authenticating;
@@ -596,7 +626,10 @@ impl<P: WifiPhy> WifiNetAdapter<P> {
             .ok_or("Lỗi tạo khung 802.11 Auth.")?;
         self.phy
             .transmit_80211(&self.dot11_tx[..len])
-            .map_err(|_| "Card Wi-Fi đang bận, không gửi được 802.11 Auth.")
+            .map_err(|e| match e {
+                NetError::Hardware(msg) => msg,
+                _ => "Card Wi-Fi đang bận, không gửi được 802.11 Auth.",
+            })
     }
 
     fn send_assoc_req(&mut self) -> Result<(), &'static str> {
@@ -617,7 +650,10 @@ impl<P: WifiPhy> WifiNetAdapter<P> {
         .ok_or("Lỗi tạo khung 802.11 Association Request.")?;
         self.phy
             .transmit_80211(&self.dot11_tx[..len])
-            .map_err(|_| "Card Wi-Fi không gửi được 802.11 Assoc Request.")
+            .map_err(|e| match e {
+                NetError::Hardware(msg) => msg,
+                _ => "Card Wi-Fi không gửi được 802.11 Assoc Request.",
+            })
     }
 
     /// Tiến trình nền gọi ở mỗi chu kỳ `network::poll` để nhảy kênh quét sóng và xử lý timeout Auth/Assoc/WPA2.
@@ -626,9 +662,9 @@ impl<P: WifiPhy> WifiNetAdapter<P> {
         // RX ring và vứt mọi thứ không phải Beacon/ProbeResp — nên KHÔNG bao giờ gọi
         // `drain_scan_results()` khi đang Authenticating / Associating / HandshakingWpa2 /
         // Connected / Idle, vì nó sẽ nuốt mất khung Auth/Assoc/EAPOL/Data mà `receive()`
-        // cần xử lý cho chuỗi kết nối. Chỉ gọi khi đang quét (Scanning), hoặc khi PHY tự
-        // quét bằng vi mã (Intel UMAC) và không đọc khung dữ liệu của `receive()`.
-        if self.state == WifiState::Scanning || self.phy.uses_firmware_scan() {
+        // Chỉ drain_scan_results() khi đang Scanning; KHÔNG gọi khi Authenticating/Associating/
+        // Connected để tránh nuốt mất khung Auth/Assoc/EAPOL mà receive() cần xử lý.
+        if self.state == WifiState::Scanning {
             let _ = self.drain_scan_results();
         }
 
@@ -720,8 +756,11 @@ impl<P: WifiPhy> WifiNetAdapter<P> {
                 if self.mlme_deadline_tick != 0 && now_tick >= self.mlme_deadline_tick {
                     if self.mlme_retries_left > 0 {
                         self.mlme_retries_left -= 1;
-                        let _ = self.send_auth_seq1();
-                        self.mlme_deadline_tick = now_tick.wrapping_add(80);
+                        if let Err(e) = self.send_auth_seq1() {
+                            self.state = WifiState::Failed(e);
+                        } else {
+                            self.mlme_deadline_tick = now_tick.wrapping_add(80);
+                        }
                     } else {
                         self.state = WifiState::Failed("Quá thời gian chờ phản hồi 802.11 Auth.");
                     }
@@ -731,8 +770,11 @@ impl<P: WifiPhy> WifiNetAdapter<P> {
                 if self.mlme_deadline_tick != 0 && now_tick >= self.mlme_deadline_tick {
                     if self.mlme_retries_left > 0 {
                         self.mlme_retries_left -= 1;
-                        let _ = self.send_assoc_req();
-                        self.mlme_deadline_tick = now_tick.wrapping_add(80);
+                        if let Err(e) = self.send_assoc_req() {
+                            self.state = WifiState::Failed(e);
+                        } else {
+                            self.mlme_deadline_tick = now_tick.wrapping_add(80);
+                        }
                     } else {
                         self.state =
                             WifiState::Failed("Quá thời gian chờ phản hồi 802.11 Association.");
@@ -850,6 +892,10 @@ impl<P: WifiPhy> WifiNetAdapter<P> {
             let dot11_len = match self.phy.receive_80211(&mut self.dot11_rx) {
                 Ok(n) => n,
                 Err(NetError::WouldBlock) => return,
+                Err(NetError::Hardware(msg)) => {
+                    self.state = WifiState::Failed(msg);
+                    return;
+                }
                 Err(_) => continue,
             };
             let kind = classify_dot11(&self.dot11_rx[..dot11_len]);
@@ -997,6 +1043,8 @@ impl<P: WifiPhy> WifiNetAdapter<P> {
 
     /// Ngắt kết nối khỏi Access Point hiện tại (phát khung Deauth lịch sự nếu đang kết nối).
     pub fn disconnect(&mut self) {
+        // Phát khung Deauth TRƯỚC khi dọn ngữ cảnh trạm (theo if_iwx.c iwx_deauth):
+        // cần ngữ cảnh trạm/PHY/MAC/STA còn hoạt động để truyền khung đi.
         if matches!(
             self.state,
             WifiState::Connected | WifiState::HandshakingWpa2 | WifiState::Associating
@@ -1008,6 +1056,9 @@ impl<P: WifiPhy> WifiNetAdapter<P> {
                 let _ = self.phy.transmit_80211(&self.dot11_tx[..n]);
             }
         }
+        // Sau khi đã gửi Deauth (nếu có), dọn ngữ cảnh trạm/PHY/MAC/STA cũ.
+        self.phy.clear_station_context();
+
         self.current_bssid = [0; 6];
         self.current_ssid = Ssid::EMPTY;
         self.current_channel = 0;
@@ -1505,6 +1556,14 @@ impl WifiPhy for AnyWifiCard {
             Self::Intel(c) => c.on_associated(bssid, aid),
             Self::IntelGen2(c) => c.on_associated(bssid, aid),
             Self::Atheros(c) => c.on_associated(bssid, aid),
+        }
+    }
+
+    fn clear_station_context(&mut self) {
+        match self {
+            Self::Intel(c) => c.clear_station_context(),
+            Self::IntelGen2(c) => c.clear_station_context(),
+            Self::Atheros(c) => c.clear_station_context(),
         }
     }
 }
