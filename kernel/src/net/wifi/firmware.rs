@@ -165,8 +165,8 @@ impl IntelSiliconFamily {
             ],
             Self::Iwl9260 => &["iwl-9260-46.ucode", "iwl-9260.ucode"],
             Self::IwlQuZ9560Ax201 => &[
-                // AC 9560 đời đầu (PCI ID 0x9DF0 / 0xA370): ưu tiên bản 9000-pu-b0-jf-b0-46 nếu có.
-                "iwlwifi-9000-pu-b0-jf-b0-46.ucode",
+                // AC 9560 đời đầu (PCI ID 0x9DF0 / 0xA370): tên rút gọn <= 32 byte cho VFS.
+                "iwl-9000-pu-b0-jf-b0-46.ucode",
                 "iwlwifi-QuZ-a0-hr-b0-77.ucode",
                 "iwlwifi-QuZ-a0-jf-b0-77.ucode",
                 "iwl-ax201.ucode",

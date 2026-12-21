@@ -198,7 +198,7 @@ pub struct IwxFwCmdVersion {
     pub notif_ver: u8,
 }
 
-const MAX_CMD_VERSIONS: usize = 64;
+const MAX_CMD_VERSIONS: usize = 256;
 
 impl IwxFwCmdVersion {
     pub const EMPTY: Self = Self {
@@ -577,12 +577,21 @@ mod tests {
 
     fn read_fw(name: &str) -> Vec<u8> {
         let manifest_dir = env!("CARGO_MANIFEST_DIR");
-        let path = std::path::Path::new(manifest_dir)
-            .join("..")
+        let direct = std::path::Path::new(manifest_dir)
             .join("tools")
             .join("firmware")
             .join("wifi")
             .join(name);
+        let path = if direct.exists() {
+            direct
+        } else {
+            std::path::Path::new(manifest_dir)
+                .join("..")
+                .join("tools")
+                .join("firmware")
+                .join("wifi")
+                .join(name)
+        };
         std::fs::read(&path).unwrap_or_else(|e| panic!("cannot read {:?}: {}", path, e))
     }
 
@@ -627,6 +636,27 @@ mod tests {
 
             assert!(p.rt_img.count > 0, "{} không có section RT", name);
             assert!(p.phy_sku != 0, "{} phy_sku bằng 0", name);
+        }
+    }
+
+    #[test]
+    fn parse_gen2_cmd_versions_includes_rlc_and_tlc() {
+        for name in [
+            "iwlwifi-QuZ-a0-hr-b0-77.ucode",
+            "iwlwifi-QuZ-a0-jf-b0-77.ucode",
+        ] {
+            let blob = read_fw(name);
+            let p = parse_iwl_ucode(&blob).expect("parse_iwl_ucode Gen 2");
+            assert!(
+                p.cmd_versions_count > 64,
+                "{}: cmd_versions_count ({}) bị cắt cụt ở 64",
+                name,
+                p.cmd_versions_count
+            );
+            assert_eq!(p.lookup_cmd_ver(0x01, 0x08), Some(4), "{}: PHY_CONTEXT ver", name);
+            assert_eq!(p.lookup_cmd_ver(0x05, 0x08), Some(2), "{}: RLC_CONFIG ver", name);
+            assert_eq!(p.lookup_cmd_ver(0x05, 0x0F), Some(4), "{}: TLC_MNG_CONFIG ver", name);
+            assert_eq!(p.lookup_cmd_ver(0x05, 0x17), Some(3), "{}: SCD_QUEUE_CFG_V3 ver", name);
         }
     }
 }

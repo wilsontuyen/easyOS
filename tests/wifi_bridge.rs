@@ -435,6 +435,7 @@ fn adapter_scan_dedup_and_keeps_strongest() {
     a.trigger_scan().unwrap();
     assert_eq!(a.state(), WifiState::Scanning);
     assert_eq!(a.drain_scan_results(), 3);
+    a.poll_mlme(10);
     assert_eq!(a.state(), WifiState::Idle);
     let list = a.scanned_networks();
     assert_eq!(list.len(), 2);
