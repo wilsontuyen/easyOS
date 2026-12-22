@@ -378,7 +378,7 @@ pub struct EasyExplorer {
     /// quản lý chọn dòng, cuộn và thanh cuộn thay cho `list_start`/`file_scroll` thủ công.
     file_list: ListView,
     part_scroll: crate::scrollbar::ScrollState,
-    network_view: bool,
+    pub(crate) network_view: bool,
     net_level: NetLevel,
     net_peer_ip: [u8; 4],
     net_peer_name: [u8; 32],
@@ -425,6 +425,7 @@ pub struct EasyExplorer {
     pub(crate) system_log: Option<SystemLog>,
     pub(crate) is_setup: bool,
     pub(crate) setup_power: Option<Action>,
+    pub network_settings: Option<crate::network_settings::NetworkSettings>,
     item_menu: Option<(usize, usize, bool, usize)>,
     drive_menu: Option<(usize, usize, crate::drive_manager::Drive, usize)>,
     net_menu: Option<(usize, usize, NetMenuTarget, usize)>,
@@ -645,6 +646,7 @@ impl EasyExplorer {
             system_log: None,
             is_setup: false,
             setup_power: None,
+            network_settings: None,
             item_menu: None,
             drive_menu: None,
             net_menu: None,
@@ -924,24 +926,98 @@ impl EasyExplorer {
         need_input_only_redraw: &mut bool,
         _need_cursor_redraw: &mut bool,
     ) {
-        // Quản lý ProgressDialog cho quét ổ nền: hiển thị khi đang quét,
-        // cập nhật % mỗi sự kiện, đóng khi quét xong / chưa bắt đầu.
-        let scan = crate::drive_manager::scan_state();
-        match scan {
-            crate::drive_manager::ScanState::Scanning { part_done, part_total, .. } => {
-                let pct = if part_total > 0 { (part_done * 100) / part_total } else { 0 };
-                if !self.scan_progress_shown {
-                    ctx.show_progress("Đang quét ổ đĩa", "Đang quét phân vùng…");
-                    self.scan_progress_shown = true;
+        // Quản lý ProgressDialog cho quét ổ nền (chỉ áp dụng cho cửa sổ Máy tính / Explorer,
+        // không áp dụng cho Cài đặt, Nhật ký, Mạng hay Ghi chú).
+        if !self.is_setup
+            && self.system_log.is_none()
+            && self.network_settings.is_none()
+            && self.notepad.is_none()
+        {
+            let scan = crate::drive_manager::scan_state();
+            match scan {
+                crate::drive_manager::ScanState::Scanning { part_done, part_total, .. } => {
+                    let pct = if part_total > 0 { (part_done * 100) / part_total } else { 0 };
+                    if !self.scan_progress_shown {
+                        ctx.show_progress("Đang quét ổ đĩa", "Đang quét phân vùng…");
+                        self.scan_progress_shown = true;
+                    }
+                    ctx.set_progress(pct as u32);
                 }
-                ctx.set_progress(pct as u32);
-            }
-            _ => {
-                if self.scan_progress_shown {
-                    ctx.close_progress();
-                    self.scan_progress_shown = false;
+                _ => {
+                    if self.scan_progress_shown {
+                        ctx.close_progress();
+                        self.scan_progress_shown = false;
+                    }
                 }
             }
+        }
+
+        // Cửa sổ "Mạng" (Kind::Network): xử lý độc lập như cửa sổ thường (KHÔNG modal).
+        // Bỏ qua click trái/phải trên thanh tiêu đề (my < self.win_y + 34) để WindowManager
+        // xử lý kéo thả và các nút _ / □ / X; luôn return để không bao giờ rơi xuống cây ổ đĩa ẩn.
+        if let Some(dlg) = self.network_settings.as_mut() {
+            if matches!(
+                event,
+                InputEvent::MouseLeftClick(_, my) | InputEvent::MouseRightClick(_, my)
+                    if my < self.win_y + 34
+            ) {
+                return;
+            }
+            let action = dlg.handle(
+                event,
+                self.win_x,
+                self.win_y + crate::theme::TITLE_BAR_H,
+                self.win_w,
+                self.win_h.saturating_sub(crate::theme::TITLE_BAR_H),
+                fs,
+            );
+            match action {
+                crate::network_settings::Action::Close => {
+                    self.network_settings = None;
+                    *need_window_redraw = true;
+                }
+                crate::network_settings::Action::Browse => {
+                    self.open_my_network_pub();
+                    self.network_settings = None;
+                    *need_window_redraw = true;
+                }
+                crate::network_settings::Action::OpenWifi => {
+                    let msg = match crate::network::try_load_wifi_firmware(fs) {
+                        Ok(_fw) => match crate::network::wifi_ensure_scan_on_open() {
+                            Ok(true) => "Đang quét các mạng Wi-Fi 2.4 GHz & 5 GHz...",
+                            Ok(false) => "",
+                            Err(err) => err,
+                        },
+                        Err(err) => err,
+                    };
+                    dlg.enter_wifi_view();
+                    dlg.set_notice(msg);
+                    *need_window_redraw = true;
+                }
+                crate::network_settings::Action::RescanWifi => {
+                    let msg = match crate::network::try_load_wifi_firmware(fs) {
+                        Ok(_fw) => match crate::network::wifi_start_scan() {
+                            Ok(()) => "Đang quét các mạng Wi-Fi 2.4 GHz & 5 GHz...",
+                            Err(err) => err,
+                        },
+                        Err(err) => err,
+                    };
+                    dlg.enter_wifi_view();
+                    dlg.set_notice(msg);
+                    *need_window_redraw = true;
+                }
+                crate::network_settings::Action::None => {
+                    if matches!(
+                        event,
+                        InputEvent::Key(_)
+                            | InputEvent::MouseLeftClick(_, _)
+                            | InputEvent::MouseWheel(_, _, _)
+                    ) {
+                        *need_window_redraw = true;
+                    }
+                }
+            }
+            return;
         }
 
         if self.properties.is_some()
@@ -1727,6 +1803,16 @@ impl EasyExplorer {
         else if let Some(ref notepad) = self.notepad {
             notepad.render(canvas);
         }
+        // 2a. Nếu cửa sổ "Mạng" (NetworkSettings) đang mở: vẽ nội dung trong vùng client.
+        else if let Some(ref dlg) = self.network_settings {
+            dlg.render(
+                canvas,
+                self.win_x,
+                self.win_y + crate::theme::TITLE_BAR_H,
+                self.win_w,
+                self.win_h.saturating_sub(crate::theme::TITLE_BAR_H),
+            );
+        }
         // 4. Xem o dia / phan vung (Easy Explorer - Quan ly o dia)
         else if self.view_type != ExplorerView::Files && self.is_visible {
             self.sync_smb_state(fs);
@@ -1858,7 +1944,11 @@ impl EasyExplorer {
         if self.disk_details_open { self.render_disk_details(canvas); }
         // Lớp phủ tiến độ quét / hộp thoại tổng kết — vẽ sau cùng để đè lên
         // mọi nội dung; chỉ cho cửa sổ Explorer thật (không phải Setup/Log/Notepad).
-        if !self.is_setup && self.notepad.is_none() && self.system_log.is_none() {
+        if !self.is_setup
+            && self.notepad.is_none()
+            && self.system_log.is_none()
+            && self.network_settings.is_none()
+        {
             self.drives.render_scan_status(canvas, self.win_x, self.win_y, self.win_w, self.win_h);
         }
     }
@@ -2120,6 +2210,10 @@ impl EasyExplorer {
     }
 
     pub fn modal(&self) -> bool {
+        // Cửa sổ "Mạng" (Kind::Network) là cửa sổ chuẩn, KHÔNG phải hộp thoại modal.
+        if self.network_settings.is_some() {
+            return false;
+        }
         self.drives.modal()
             || self.net_login_open
             || self.net_login_error_open
@@ -2166,7 +2260,7 @@ impl EasyExplorer {
     }
 
     pub fn poll_hover_scroll(&mut self, fs: &mut Vfs) -> bool {
-        if self.is_setup {
+        if self.is_setup || self.network_settings.is_some() {
             return false;
         }
         if let Some(ref mut viewer) = self.system_log {

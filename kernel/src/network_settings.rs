@@ -1,8 +1,12 @@
 //! Allocation-free network diagnostics and actions for the System menu.
+//! Bây giờ chạy bên trong một cửa sổ chuẩn (Kind::Network) thay vì hộp thoại modal
+//! đặc biệt. Vẽ và hit-test đều dùng tọa độ đối với vùng client (client_x/client_y
+//! là gốc), WindowManager::decorate() lo thanh tiêu đề, bo góc, bóng đổ và kéo thả.
 use crate::canvas::GuiCanvas;
 use crate::net::wifi::iwlwifi::IwlBringupStage;
 use crate::network::{self, IpMode};
 use crate::ps2::{InputEvent, KeyEvent};
+use crate::vfs::Vfs;
 use crate::wifi_dialog::{WifiManagerView, WifiUiAction};
 use core::fmt::{self, Write};
 
@@ -19,11 +23,6 @@ pub enum Action {
 }
 
 pub struct NetworkSettings {
-    /// Vị trí (x, y) của hộp thoại. `None` lần đầu mở → canh giữa màn hình;
-    /// sau khi kéo hoặc đổi độ phân giải, `dialog_rect` kẹp giá trị vào vùng hiển thị.
-    pos: Option<(usize, usize)>,
-    /// Offset `(mx - x, my - y)` khi đang nhấn giữ thanh tiêu đề; `None` khi không kéo.
-    dragging: Option<(usize, usize)>,
     selected: usize,
     notice: &'static str,
     rescue: bool,
@@ -62,8 +61,6 @@ impl NetworkSettings {
     pub fn new(rescue: bool) -> Self {
         crate::serial_println!("[NETWORK SETTINGS] opened");
         Self {
-            pos: None,
-            dragging: None,
             selected: 0,
             notice: "",
             rescue,
@@ -80,36 +77,6 @@ impl NetworkSettings {
 
     pub fn enter_wifi_view(&mut self) {
         self.in_wifi_view = true;
-    }
-
-    /// Có đang nhấn giữ thanh tiêu đề để kéo cửa sổ hay không.
-    pub fn is_dragging(&self) -> bool {
-        self.dragging.is_some()
-    }
-
-    /// Vị trí (x, y) hiện tại của khung hộp thoại (`None` nếu chưa từng đặt).
-    pub fn pos(&self) -> Option<(usize, usize)> {
-        self.pos
-    }
-
-    /// Khung `(x, y, w, h)` của hộp thoại, đã kẹp vào trong vùng hiển thị
-    /// (không vượt qua ranh giới màn hình, nằm trên taskbar).
-    /// Dùng chung cho `render()` và `handle()` để vùng vẽ và vùng bấm luôn khớp.
-    fn dialog_rect(&self, screen_w: usize, screen_h: usize) -> (usize, usize, usize, usize) {
-        let (sw, sh) = if self.rescue {
-            (screen_w.min(800), screen_h.min(600))
-        } else {
-            (screen_w, screen_h)
-        };
-        let (mut x, mut y) = self.pos.unwrap_or_else(|| {
-            (
-                sw.saturating_sub(WIDTH) / 2,
-                sh.saturating_sub(32 + HEIGHT) / 2,
-            )
-        });
-        x = x.min(sw.saturating_sub(WIDTH));
-        y = y.min(sh.saturating_sub(crate::theme::TASKBAR_H + HEIGHT));
-        (x, y, WIDTH, HEIGHT)
     }
 
     /// Kiểm tra xem tầng mạng/Wi-Fi nền có thay đổi (thêm mạng quét được, tiến triển WPA2, cấp DHCP...) để vẽ lại trực tiếp.
@@ -148,28 +115,33 @@ impl NetworkSettings {
         Action::None
     }
 
-    pub fn handle(&mut self, event: InputEvent, w: usize, h: usize) -> Action {
+    /// Xử lý sự kiện trong vùng client của cửa sổ. `client_x`/`client_y` là góc
+    /// trên-trái của vùng client trên màn hình; `client_w`/`client_h` là kích
+    /// thước vùng client. Tọa độ chuột `mx`/`my` là tuyệt đối, chuyển sang đối
+    /// với vùng client trước khi hit-test.
+    pub fn handle(
+        &mut self,
+        event: InputEvent,
+        client_x: usize,
+        client_y: usize,
+        _client_w: usize,
+        _client_h: usize,
+        fs: &mut Vfs,
+    ) -> Action {
         if self.in_wifi_view {
-            return match self.wifi_view.handle(event, w, h, self.rescue) {
+            return match self.wifi_view.handle(event, _client_w, _client_h, self.rescue) {
                 WifiUiAction::None => Action::None,
                 WifiUiAction::BackToOverview => {
                     self.in_wifi_view = false;
                     Action::None
                 }
-                WifiUiAction::CloseAll => {
-                    self.dragging = None;
-                    Action::Close
-                }
+                WifiUiAction::CloseAll => Action::Close,
                 WifiUiAction::EnsureFirmwareAndScan => Action::RescanWifi,
             };
         }
         let n_btns = BUTTONS.len();
-        let (x, y, _, _) = self.dialog_rect(w, h);
         match event {
-            InputEvent::Key(KeyEvent::Esc | KeyEvent::AltF4) => {
-                self.dragging = None;
-                return Action::Close;
-            }
+            InputEvent::Key(KeyEvent::Esc | KeyEvent::AltF4) => return Action::Close,
             InputEvent::Key(KeyEvent::Left | KeyEvent::Up) => {
                 self.selected = (self.selected + n_btns - 1) % n_btns
             }
@@ -182,67 +154,43 @@ impl NetworkSettings {
                 return self.activate(self.selected)
             }
             InputEvent::MouseLeftClick(mx, my) => {
-                // Nút đóng (X) ở góc trên phải luôn được kiểm tra trước.
-                if (x + WIDTH - 30..x + WIDTH - 6).contains(&mx) && (y + 5..y + 29).contains(&my) {
-                    self.dragging = None;
-                    return Action::Close;
-                }
-                // Nhấn giữ thanh tiêu đề (không trúng nút X) → bắt đầu kéo.
-                if (y..y + 42).contains(&my) && (x..x + WIDTH).contains(&mx) {
-                    self.dragging = Some((mx - x, my - y));
-                    return Action::None;
-                }
+                // Chuyển tọa độ chuột tuyệt đối sang tọa độ đối với vùng client.
+                let lx = mx.saturating_sub(client_x);
+                let ly = my.saturating_sub(client_y);
                 for i in 0..n_btns {
-                    let bx = x + 18 + i * 114;
-                    if (bx..bx + 106).contains(&mx) && (y + 424..y + 456).contains(&my) {
+                    let bx = 18 + i * 114;
+                    if (bx..bx + 106).contains(&lx) && (424..456).contains(&ly) {
                         return self.activate(i);
                     }
                 }
-            }
-            InputEvent::MouseMove(mx, my) => {
-                if let Some((ox, oy)) = self.dragging {
-                    let (sw, sh) = if self.rescue {
-                        (w.min(800), h.min(600))
-                    } else {
-                        (w, h)
-                    };
-                    let mut nx = mx.saturating_sub(ox);
-                    let mut ny = my.saturating_sub(oy);
-                    nx = nx.min(sw.saturating_sub(WIDTH));
-                    ny = ny.min(sh.saturating_sub(crate::theme::TASKBAR_H + HEIGHT));
-                    if self.pos != Some((nx, ny)) {
-                        self.pos = Some((nx, ny));
-                    }
-                }
-            }
-            InputEvent::MouseLeftUp(_, _) => {
-                self.dragging = None;
             }
             _ => {}
         }
         Action::None
     }
 
-    pub fn render(&self, canvas: &mut GuiCanvas) {
+    /// Vẽ nội dung cửa sổ bên trong vùng client. `client_x`/`client_y` là gốc
+    /// vẽ trên màn hình; `client_w`/`client_h` là kích thước vùng client.
+    /// Không vẽ khung tiêu đề, nút X hay bo góc — WindowManager::decorate() lo
+    /// phần đó.
+    pub fn render(&self, canvas: &mut GuiCanvas, client_x: usize, client_y: usize, _client_w: usize, _client_h: usize) {
         if self.in_wifi_view {
             self.wifi_view.render(canvas, self.rescue);
             return;
         }
-        let (x, y, _, _) = self.dialog_rect(canvas.info.width, canvas.info.height);
         let bg = crate::theme::FLYOUT_BG;
         let fg = crate::theme::NEUTRAL_100;
         let muted = crate::theme::NEUTRAL_400;
-        canvas.draw_dialog_card(
-            x,
-            y,
-            WIDTH,
-            HEIGHT,
-            crate::theme::FLYOUT_DEEP,
+        let x = client_x;
+        let y = client_y;
+        // Tô nền vùng client trước khi vẽ nội dung, tránh để lại vestiges từ cửa sổ phía sau.
+        canvas.fill_rect(client_x, client_y, _client_w, _client_h, bg);
+        canvas.draw_text(
+            x + 18,
+            y + 44,
+            crate::i18n::tr("Trạng thái mạng"),
             fg,
             bg,
-            crate::theme::NEUTRAL_600,
-            crate::i18n::tr("Mạng"),
-            true,
         );
         let d = network::diagnostics();
         let status = match d.mode {
@@ -253,7 +201,7 @@ impl NetworkSettings {
         };
         canvas.draw_text(
             x + 18,
-            y + 44,
+            y + 66,
             crate::i18n::tr(status),
             if d.link_up {
                 crate::theme::ACCENT_LIGHT
@@ -263,7 +211,7 @@ impl NetworkSettings {
             bg,
         );
         let mut row = |index: usize, label: &str, value: &str| {
-            let ry = y + 72 + index * 22;
+            let ry = y + 96 + index * 22;
             canvas.draw_text(x + 18, ry, crate::i18n::tr(label), muted, bg);
             canvas.draw_text(x + 200, ry, value, fg, bg);
         };
@@ -326,7 +274,7 @@ impl NetworkSettings {
         }
         row(9, "Máy trong LAN:", line.text());
 
-        // Hàng 10 & 11: Thông tin phần cứng Wi-Fi PCIe trên laptop (ví dụ Intel Wireless-AC 8265)
+        // Hàng 10 & 11: Thông tin phần cứng Wi-Fi PCIe trên laptop
         line.len = 0;
         if d.wifi_present {
             if let Some((vid, did)) = d.wifi_pci_ids {

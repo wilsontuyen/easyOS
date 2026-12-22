@@ -44,6 +44,7 @@ enum Kind {
     Explorer,
     Notepad,
     Log,
+    Network,
     Setup,
 }
 impl Kind {
@@ -52,6 +53,7 @@ impl Kind {
             Self::Explorer => crate::i18n::tr("Máy tính"),
             Self::Notepad => crate::i18n::tr("Ghi chú"),
             Self::Log => crate::i18n::tr("Nhật ký hệ thống"),
+            Self::Network => crate::i18n::tr("Mạng"),
             Self::Setup => crate::i18n::tr("Cài đặt Easy OS"),
         }
     }
@@ -61,6 +63,7 @@ impl Kind {
             Self::Explorer => "My System",
             Self::Notepad => "Easy Note",
             Self::Log => "System Log",
+            Self::Network => "Network",
             Self::Setup => "Easy OS Setup",
         }
     }
@@ -127,7 +130,6 @@ pub struct WindowManager {
     clock_marker: u8,
     last_tray: (bool, bool, crate::pcnet::ActivityLed),
     display_open: bool,
-    network_settings: Option<crate::network_settings::NetworkSettings>,
     display_rescue: bool,
     display_selected: usize,
     display_request: Option<(usize, usize)>,
@@ -179,7 +181,6 @@ impl WindowManager {
             clock_marker: 255,
             last_tray: (false, false, crate::pcnet::ActivityLed::Idle),
             display_open: false,
-            network_settings: None,
             display_rescue: false,
             display_selected: 0,
             display_request: None,
@@ -219,6 +220,16 @@ impl WindowManager {
                 return;
             }
         }
+        if kind == Kind::Network {
+            if let Some(existing) = self
+                .windows
+                .iter()
+                .position(|w| w.as_ref().map_or(false, |w| w.kind == Kind::Network))
+            {
+                self.focus(existing);
+                return;
+            }
+        }
         let Some(slot) = self.windows.iter().position(Option::is_none) else {
             if let Some(source) = source {
                 self.windows[source].as_mut().unwrap().app.notepad = None;
@@ -240,6 +251,40 @@ impl WindowManager {
             Kind::Setup => {
                 installer_gui::open_singleton();
                 app.is_setup = true;
+            }
+            Kind::Network => {
+                let mut dlg = crate::network_settings::NetworkSettings::new(false);
+                if crate::network::diagnostics().wifi_stage
+                    == Some(crate::net::wifi::iwlwifi::IwlBringupStage::AwaitingFirmware)
+                {
+                    let msg = match crate::network::try_load_wifi_firmware(fs) {
+                        Ok(_fw) => "Đã nạp firmware Wi-Fi thành công (ALIVE).",
+                        Err(err) => err,
+                    };
+                    dlg.set_notice(msg);
+                }
+                let net_w = 600usize;
+                let net_h = 472 + theme::TITLE_BAR_H;
+                let nx = self.screen_w.saturating_sub(net_w) / 2;
+                let ny = self.screen_h.saturating_sub(theme::TASKBAR_H + net_h) / 2;
+                app.set_rect(nx, ny, net_w, net_h);
+                crate::log_info!(
+                    "[WM-NET-OPEN] x={} y={} w={} h={} sw={} sh={}",
+                    app.win_x,
+                    app.win_y,
+                    app.win_w,
+                    app.win_h,
+                    self.screen_w,
+                    self.screen_h
+                );
+                crate::log_info!(
+                    "[WM-NET-SIZE] ee={} ns={} stack_ok={} gen={}",
+                    core::mem::size_of::<EasyExplorer>(),
+                    core::mem::size_of::<crate::network_settings::NetworkSettings>(),
+                    crate::syscall::gui_stack_intact(),
+                    crate::network::generation()
+                );
+                app.network_settings = Some(dlg);
             }
             Kind::Notepad => {
                 app.notepad = if let Some(source) = source {
@@ -345,7 +390,7 @@ impl WindowManager {
         if self.dialogs.cancel_owner(match kind {
             Kind::Explorer => DialogOwner::Explorer,
             Kind::Log => DialogOwner::SystemLog,
-            Kind::Notepad | Kind::Setup => DialogOwner::System,
+            Kind::Notepad | Kind::Network | Kind::Setup => DialogOwner::System,
         }) {
             self.repaint_all = true;
         }
@@ -969,8 +1014,11 @@ impl WindowManager {
             panic!("CRASH-SELF-TEST: deliberate panic for disk recovery test");
         }
         fs.clear_mount_pins();
+        let net_open = self
+            .windows
+            .iter()
+            .any(|w| w.as_ref().is_some_and(|w| w.kind == Kind::Network));
         if matches!(event, InputEvent::Key(KeyEvent::SystemMenuRescue)) {
-            self.network_settings = None;
             self.display_open = false;
             self.display_rescue = false;
             self.power_dialog_open = false;
@@ -1015,72 +1063,43 @@ impl WindowManager {
                     }
                 }
             }
-            return;
-        }
-        // Hop thoai cai dat man hinh la modal: PHAI kiem tra TRUOC xu ly cua so/menu
-        // de chuan su an toan bo su kien chuot/ban phim khi hop thoai dang mo.
-        if let Some(dialog) = self.network_settings.as_mut() {
-            let was_dragging = dialog.is_dragging();
-            let old_pos = dialog.pos();
-            let action = dialog.handle(event, self.screen_w, self.screen_h);
-            if matches!(event, InputEvent::MouseMove(_, _)) {
-                *cursor = true;
-            } else if !matches!(event, InputEvent::MouseLeftUp(_, _) | InputEvent::MouseWheel(_, _, _)) {
-                self.repaint_all = true;
-                *full = true;
-            }
-            // Kéo thả hộp thoại bằng thanh tiêu đề: vẽ lại ngay khi vị trí
-            // thay đổi hoặc trạng thái nhấn giữ bật/tắt, nhưng không vẽ lại
-            // liên tục khi chỉ rê chuột trên hộp thoại (tránh lag di chuột).
-            if dialog.pos() != old_pos || dialog.is_dragging() != was_dragging {
-                self.repaint_all = true;
-                *full = true;
-            }
-            match action {
-                crate::network_settings::Action::None => {},
-                crate::network_settings::Action::Close => {
-                    self.network_settings = None;
-                    crate::serial_println!("[NETWORK SETTINGS] closed");
-                },
-                crate::network_settings::Action::Browse => {
-                    self.network_settings = None;
-                    self.open_network(fs);
-                },
-                crate::network_settings::Action::OpenWifi => {
-                    let msg = match crate::network::try_load_wifi_firmware(fs) {
-                        Ok(_fw) => match crate::network::wifi_ensure_scan_on_open() {
-                            Ok(true) => "Đang quét các mạng Wi-Fi 2.4 GHz & 5 GHz...",
-                            Ok(false) => "",
-                            Err(err) => err,
-                        },
-                        Err(err) => err,
-                    };
-                    if let Some(d) = self.network_settings.as_mut() {
-                        d.enter_wifi_view();
-                        d.set_notice(msg);
-                    }
-                },
-                crate::network_settings::Action::RescanWifi => {
-                    let msg = match crate::network::try_load_wifi_firmware(fs) {
-                        Ok(_fw) => match crate::network::wifi_start_scan() {
-                            Ok(()) => "Đang quét các mạng Wi-Fi 2.4 GHz & 5 GHz...",
-                            Err(err) => err,
-                        },
-                        Err(err) => err,
-                    };
-                    if let Some(d) = self.network_settings.as_mut() {
-                        d.enter_wifi_view();
-                        d.set_notice(msg);
-                    }
-                },
+            if net_open {
+                if let InputEvent::MouseLeftClick(mx, my) = &event {
+                    crate::log_info!(
+                        "[WM-GATE] x={} y={} g=dialogs mv={}",
+                        mx,
+                        my,
+                        self.menu.visible()
+                    );
+                }
             }
             return;
         }
         if self.display_open {
+            if net_open {
+                if let InputEvent::MouseLeftClick(mx, my) = &event {
+                    crate::log_info!(
+                        "[WM-GATE] x={} y={} g=display mv={}",
+                        mx,
+                        my,
+                        self.menu.visible()
+                    );
+                }
+            }
             self.handle_display_event(event, fs, full, input, cursor);
             return;
         }
         if self.power_dialog_open {
+            if net_open {
+                if let InputEvent::MouseLeftClick(mx, my) = &event {
+                    crate::log_info!(
+                        "[WM-GATE] x={} y={} g=power mv={}",
+                        mx,
+                        my,
+                        self.menu.visible()
+                    );
+                }
+            }
             self.handle_power_dialog_event(event, full, cursor);
             return;
         }
@@ -1095,6 +1114,16 @@ impl WindowManager {
                 self.progress = Some(progress);
             } else {
                 self.progress = None;
+            }
+            if net_open {
+                if let InputEvent::MouseLeftClick(mx, my) = &event {
+                    crate::log_info!(
+                        "[WM-GATE] x={} y={} g=progress mv={}",
+                        mx,
+                        my,
+                        self.menu.visible()
+                    );
+                }
             }
             return;
         }
@@ -1124,6 +1153,16 @@ impl WindowManager {
             } else {
                 self.input_dialog = Some((owner, tag, dlg));
             }
+            if net_open {
+                if let InputEvent::MouseLeftClick(mx, my) = &event {
+                    crate::log_info!(
+                        "[WM-GATE] x={} y={} g=input mv={}",
+                        mx,
+                        my,
+                        self.menu.visible()
+                    );
+                }
+            }
             return;
         }
         for window in self.windows.iter().flatten() {
@@ -1140,6 +1179,16 @@ impl WindowManager {
                 window.app.handle_event(event, fs, &mut self.app_ctx, full, input, cursor);
                 Self::apply_app_requests(self, full);
                 *full = true;
+                if net_open {
+                    if let InputEvent::MouseLeftClick(mx, my) = &event {
+                        crate::log_info!(
+                            "[WM-GATE] x={} y={} g=app_modal mv={}",
+                            mx,
+                            my,
+                            self.menu.visible()
+                        );
+                    }
+                }
                 return;
             }
         }
@@ -1208,6 +1257,16 @@ impl WindowManager {
             return;
         }
         if ctx_consumed {
+            if net_open {
+                if let InputEvent::MouseLeftClick(mx, my) = &event {
+                    crate::log_info!(
+                        "[WM-GATE] x={} y={} g=ctx_menu mv={}",
+                        mx,
+                        my,
+                        self.menu.visible()
+                    );
+                }
+            }
             return;
         }
 
@@ -1245,17 +1304,16 @@ impl WindowManager {
             match command {
                 Some(Command::Computer) => self.open(Kind::Explorer, None, fs),
                 Some(Command::NetworkSettings) => {
-                    let mut dlg = crate::network_settings::NetworkSettings::new(was_rescue);
-                    if crate::network::diagnostics().wifi_stage
-                        == Some(crate::net::wifi::iwlwifi::IwlBringupStage::AwaitingFirmware)
-                    {
-                        let msg = match crate::network::try_load_wifi_firmware(fs) {
-                            Ok(_fw) => "Đã nạp firmware Wi-Fi thành công (ALIVE).",
-                            Err(err) => err,
-                        };
-                        dlg.set_notice(msg);
+                    // Cửa sổ "Mạng" là singleton (giống Kind::Setup): nếu đã có
+                    // cửa sổ thì focus lại, không tạo cửa sổ mới.
+                    let existing = self
+                        .windows
+                        .iter()
+                        .position(|w| w.as_ref().map_or(false, |w| w.kind == Kind::Network));
+                    match existing {
+                        Some(slot) => self.focus(slot),
+                        None => self.open(Kind::Network, None, fs),
                     }
-                    self.network_settings = Some(dlg);
                 },
                 Some(Command::Notepad) => self.open(Kind::Notepad, None, fs),
                 Some(Command::Logs) => self.open(Kind::Log, None, fs),
@@ -1285,6 +1343,16 @@ impl WindowManager {
                     *full = true;
                 }
                 None => {}
+            }
+            if net_open {
+                if let InputEvent::MouseLeftClick(mx, my) = &event {
+                    crate::log_info!(
+                        "[WM-GATE] x={} y={} g=menu mv={}",
+                        mx,
+                        my,
+                        self.menu.visible()
+                    );
+                }
             }
             return;
         }
@@ -1369,6 +1437,16 @@ impl WindowManager {
                 return;
             }
             InputEvent::MouseLeftClick(mx, my) => {
+                let hit_i = self.hit_window(mx, my).map_or(-1isize, |v| v as isize);
+                let foc_i = self.focused.map_or(-1isize, |v| v as isize);
+                crate::log_info!(
+                    "[WM-CLICK] x={} y={} hit={} foc={} mv={}",
+                    mx,
+                    my,
+                    hit_i,
+                    foc_i,
+                    self.menu.visible()
+                );
                 if my >= self.screen_h.saturating_sub(theme::TASKBAR_H) {
                     if mx >= self.screen_w.saturating_sub(NET_ICON_WIDTH) {
                         self.open_network(fs);
@@ -1408,6 +1486,17 @@ impl WindowManager {
                     self.focus(slot);
                     let window = self.windows[slot].as_ref().unwrap();
                     let app = &window.app;
+                    if window.kind == Kind::Network {
+                        let res_i = if window.restore_rect.is_some() { 1u8 } else { 0u8 };
+                        crate::log_info!(
+                            "[WM-NET-DRAG] act={} x={} y={} wy={} max={}",
+                            "title_hit",
+                            mx,
+                            my,
+                            app.win_y,
+                            res_i
+                        );
+                    }
                     if my < app.win_y + 34 {
                         if let Some(ctrl) = self.caption_control_at(slot, mx, my) {
                             self.caption_hover = None;
@@ -1533,14 +1622,20 @@ impl WindowManager {
         let closed = match window.kind {
             Kind::Notepad => window.app.notepad.is_none(),
             Kind::Log => window.app.system_log.is_none(),
+            Kind::Network => window.app.network_settings.is_none(),
             Kind::Setup => !window.app.is_setup,
             Kind::Explorer => !window.app.is_visible,
         };
+        let open_lan_after_close =
+            window.kind == Kind::Network && closed && window.app.network_view;
         // Pass a source slot instead of copying the editor through this event frame.
         // GUI runs on a 16 KiB syscall stack; multiple by-value editor temporaries overflow it.
         let pending = window.kind == Kind::Explorer && window.app.notepad.is_some();
         if closed {
             self.close(slot);
+            if open_lan_after_close {
+                self.open_network(fs);
+            }
             *full = true;
         }
         if pending {
@@ -1560,12 +1655,6 @@ impl WindowManager {
         if self.toast.tick() {
             dirty = true;
             self.repaint_all = true;
-        }
-        if let Some(net_dlg) = self.network_settings.as_mut() {
-            if net_dlg.poll_live_updates() {
-                dirty = true;
-                self.repaint_all = true;
-            }
         }
         let mut pending_note_from = None;
         let menus_open = self.menu.visible() || self.ctx_menu.visible();
@@ -1599,6 +1688,13 @@ impl WindowManager {
                             pending_note_from = Some(slot);
                         }
                     }
+                    if window.kind == Kind::Network {
+                        if let Some(ref mut net_dlg) = window.app.network_settings {
+                            if net_dlg.poll_live_updates() {
+                                w = true;
+                            }
+                        }
+                    }
                     // Quét ổ nền DÙNG CHUNG (lõi trong drive_manager): mỗi khung
                     // quét thêm một đĩa vật lý; Setup cũng bước cùng lõi này qua
                     // installer poll nên kết quả quét chia sẻ cho cả hai chương
@@ -1606,6 +1702,7 @@ impl WindowManager {
                     if !window.app.is_setup
                         && window.app.notepad.is_none()
                         && window.app.system_log.is_none()
+                        && window.app.network_settings.is_none()
                     {
                         w |= window.app.poll_drive_scan();
                     }
@@ -1874,17 +1971,14 @@ impl WindowManager {
         self.repaint_all
     }
 
-    /// Cài đặt mạng đang mở (để main.rs có thể kiểm tra không truy cập trường riêng).
-    pub fn network_settings_open(&self) -> bool {
-        self.network_settings.is_some()
-    }
-
     /// Có cửa sổ hoặc hộp thoại nào đang hiển thị trên Desktop (không phải Desktop trống).
     pub fn has_visible_windows_or_dialogs(&self) -> bool {
         self.count > 0
             || self.dialogs.len() > 0
             || self.power_dialog_open
-            || self.network_settings.is_some()
+            || self.windows.iter().any(|w| {
+                w.as_ref().map_or(false, |w| w.kind == Kind::Network)
+            })
             || self.display_open
             || self.progress.is_some()
             || self.input_dialog.is_some()
@@ -2024,6 +2118,12 @@ impl WindowManager {
                 canvas.fill_rect(gx + 4, gy + 5, 8, 1, crate::theme::WHITE);
                 canvas.fill_rect(gx + 4, gy + 8, 8, 1, crate::theme::WHITE);
                 canvas.fill_rect(gx + 4, gy + 11, 5, 1, crate::theme::WHITE);
+            }
+            Kind::Network => {
+                canvas.fill_round_rect(gx + 1, gy + 1, 14, 15, 2, crate::theme::ACCENT_MID);
+                canvas.fill_rect(gx + 3, gy + 4, 4, 2, crate::theme::WHITE);
+                canvas.fill_rect(gx + 8, gy + 4, 4, 2, crate::theme::WHITE);
+                canvas.fill_rect(gx + 5, gy + 9, 6, 2, crate::theme::WHITE);
             }
             Kind::Log => {
                 canvas.fill_round_rect(gx + 1, gy + 1, 14, 15, 2, crate::theme::NEUTRAL_700);
@@ -2222,7 +2322,6 @@ impl WindowManager {
             || self.menu.visible()
             || self.ctx_menu.visible()
             || self.display_open
-            || self.network_settings.is_some()
             || self.power_dialog_open
             || self.dialogs.len() > 0
             || self.progress.is_some()
@@ -2256,8 +2355,6 @@ impl WindowManager {
                 .iter()
                 .flatten()
                 .any(|w| w.app.notepad.as_ref().map_or(false, |n| n.is_modified));
-            self.menu
-                .render(canvas, canvas.info.width, canvas.info.height, unsaved);
             self.ctx_menu
                 .render(canvas, canvas.info.width, canvas.info.height, fs);
             if self.display_open {
@@ -2269,9 +2366,10 @@ impl WindowManager {
                     self.display_rescue,
                 );
             }
-            if let Some(dialog) = &self.network_settings {
-                dialog.render(canvas);
-            }
+            // Menu he thong (Start Menu) luon duoc ve SAU cua so "Mangan" de
+            // hien tren cung (khong bi che khuat) khi cung cung mo.
+            self.menu
+                .render(canvas, canvas.info.width, canvas.info.height, unsaved);
             if self.power_dialog_open {
                 Self::render_power_dialog(
                     canvas,

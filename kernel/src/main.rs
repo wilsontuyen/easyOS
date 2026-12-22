@@ -919,6 +919,16 @@ pub fn run_gui(boot_info: &'static mut BootInfo) -> ! {
                     || (remote::desktop::is_visible()
                         && !remote::desktop::is_minimized()
                         && remote::desktop::frame_rect().contains(mx, my)));
+            if remote_mouse_hit {
+                if matches!(event, InputEvent::MouseLeftClick(_, _)) {
+                    crate::log_info!(
+                        "[WM-GATE] x={} y={} g=remote drag={}",
+                        mx,
+                        my,
+                        remote::desktop::is_dragging()
+                    );
+                }
+            }
             if !remote_mouse_hit {
                 explorer.handle_event(
                     event,
@@ -933,13 +943,27 @@ pub fn run_gui(boot_info: &'static mut BootInfo) -> ! {
             if matches!(event, InputEvent::MouseMove(_, _)) {
                 need_cursor_redraw = true;
             }
-            if remote::desktop::is_initialized()
-                && remote::desktop::handle_event(event, screen_w, screen_h)
-            {
-                // Chi bật need_window_redraw khi cua so Remote vua di chuyen (drag),
-                // dong, thu nho hoac dong dialog/popup. Cac truong hop khac (hover,
-                // nhap nut…) chi can ve lai panel Remote, khong full repaint man hinh.
-                need_remote_redraw = true;
+            if remote::desktop::is_initialized() {
+                let before_ui = remote::desktop::ui_snapshot();
+                let before_overlay = remote::desktop::has_overlay();
+                if remote::desktop::handle_event(event, screen_w, screen_h) {
+                    let after_ui = remote::desktop::ui_snapshot();
+                    let after_overlay = remote::desktop::has_overlay();
+                    if after_ui.frame != before_ui.frame
+                        || after_ui.visible != before_ui.visible
+                        || after_ui.minimized != before_ui.minimized
+                        || before_overlay || after_overlay
+                    {
+                        // Cửa sổ di chuyển (drag), mở/đóng, thu nhỏ/khôi phục, hoặc
+                        // có popup/dialog nổi → cần vẽ lại toàn màn hình để không
+                        // để lại vệt chồng lấp ở vị trí cũ khi kéo.
+                        need_window_redraw = true;
+                    } else {
+                        // Chỉ hover nút / nhấn sao chép trong cùng khung cố định:
+                        // chỉ vẽ lại panel Remote, không full repaint.
+                        need_remote_redraw = true;
+                    }
+                }
             }
             if let Some((width, height)) = explorer.take_display_request() {
                 canvas.restore_cursor_bg();
@@ -991,6 +1015,16 @@ pub fn run_gui(boot_info: &'static mut BootInfo) -> ! {
                         || (remote::desktop::is_visible()
                             && !remote::desktop::is_minimized()
                             && remote::desktop::frame_rect().contains(mx, my)));
+                if remote_mouse_hit {
+                    if matches!(event, InputEvent::MouseLeftClick(_, _)) {
+                        crate::log_info!(
+                            "[WM-GATE] x={} y={} g=remote drag={}",
+                            mx,
+                            my,
+                            remote::desktop::is_dragging()
+                        );
+                    }
+                }
                 if !remote_mouse_hit {
                     explorer.handle_event(
                         event,
@@ -1005,10 +1039,22 @@ pub fn run_gui(boot_info: &'static mut BootInfo) -> ! {
                 if matches!(event, InputEvent::MouseMove(_, _)) {
                     need_cursor_redraw = true;
                 }
-                if remote::desktop::is_initialized()
-                    && remote::desktop::handle_event(event, screen_w, screen_h)
-                {
-                    need_window_redraw = true;
+                if remote::desktop::is_initialized() {
+                    let before_ui = remote::desktop::ui_snapshot();
+                    let before_overlay = remote::desktop::has_overlay();
+                    if remote::desktop::handle_event(event, screen_w, screen_h) {
+                        let after_ui = remote::desktop::ui_snapshot();
+                        let after_overlay = remote::desktop::has_overlay();
+                        if after_ui.frame != before_ui.frame
+                            || after_ui.visible != before_ui.visible
+                            || after_ui.minimized != before_ui.minimized
+                            || before_overlay || after_overlay
+                        {
+                            need_window_redraw = true;
+                        } else {
+                            need_remote_redraw = true;
+                        }
+                    }
                 }
                 if let Some((width, height)) = explorer.take_display_request() {
                     canvas.restore_cursor_bg();
@@ -1082,6 +1128,16 @@ pub fn run_gui(boot_info: &'static mut BootInfo) -> ! {
                         || (remote::desktop::is_visible()
                             && !remote::desktop::is_minimized()
                             && remote::desktop::frame_rect().contains(mx, my)));
+                if remote_mouse_hit {
+                    if matches!(event, InputEvent::MouseLeftClick(_, _)) {
+                        crate::log_info!(
+                            "[WM-GATE] x={} y={} g=remote drag={}",
+                            mx,
+                            my,
+                            remote::desktop::is_dragging()
+                        );
+                    }
+                }
                 if !remote_mouse_hit {
                     explorer.handle_event(
                         event,
@@ -1094,23 +1150,36 @@ pub fn run_gui(boot_info: &'static mut BootInfo) -> ! {
                 if matches!(event, InputEvent::MouseMove(_, _)) {
                     need_cursor_redraw = true;
                 }
-                if remote::desktop::is_initialized()
-                    && remote::desktop::handle_event(event, screen_w, screen_h)
-                {
-                    need_window_redraw = true;
+                if remote::desktop::is_initialized() {
+                    let before_ui = remote::desktop::ui_snapshot();
+                    let before_overlay = remote::desktop::has_overlay();
+                    if remote::desktop::handle_event(event, screen_w, screen_h) {
+                        let after_ui = remote::desktop::ui_snapshot();
+                        let after_overlay = remote::desktop::has_overlay();
+                        if after_ui.frame != before_ui.frame
+                            || after_ui.visible != before_ui.visible
+                            || after_ui.minimized != before_ui.minimized
+                            || before_overlay || after_overlay
+                        {
+                            need_window_redraw = true;
+                        } else {
+                            need_remote_redraw = true;
+                        }
+                    }
                 }
             }
         }
-        if explorer.poll_background(ps2.mouse_x, ps2.mouse_y, fs) || net_changed || sig_changed || sess_changed {
+        let bg_dirty = explorer.poll_background(ps2.mouse_x, ps2.mouse_y, fs);
+        if bg_dirty || net_changed || sig_changed || sess_changed {
             // net_changed: trên Desktop trống chỉ cần cập nhật biểu tượng khay (tray_changed
             // bên dưới sẽ bật need_net_tray_redraw), không vẽ lại toàn màn hình.
             let net_needs_full = net_changed
-                && (explorer.has_visible_windows_or_dialogs() || explorer.network_settings_open());
+                && explorer.has_visible_windows_or_dialogs();
             // sig_changed/sess_changed: chỉ vẽ lại toàn màn hình khi Remote Desktop đang hiển thị.
             let remote_needs_full = (sig_changed || sess_changed)
                 && remote::desktop::is_visible()
                 && !remote::desktop::is_minimized();
-            if explorer.poll_background(ps2.mouse_x, ps2.mouse_y, fs) || net_needs_full || remote_needs_full {
+            if bg_dirty || net_needs_full || remote_needs_full {
                 need_window_redraw = true;
             }
         }
@@ -1137,6 +1206,16 @@ pub fn run_gui(boot_info: &'static mut BootInfo) -> ! {
                     || (remote::desktop::is_visible()
                         && !remote::desktop::is_minimized()
                         && remote::desktop::frame_rect().contains(mx, my)));
+            if remote_mouse_hit {
+                if matches!(event, InputEvent::MouseLeftClick(_, _)) {
+                    crate::log_info!(
+                        "[WM-GATE] x={} y={} g=remote drag={}",
+                        mx,
+                        my,
+                        remote::desktop::is_dragging()
+                    );
+                }
+            }
             if !remote_mouse_hit {
                 explorer.handle_event(
                     event,
@@ -1151,13 +1230,27 @@ pub fn run_gui(boot_info: &'static mut BootInfo) -> ! {
             if matches!(event, InputEvent::MouseMove(_, _)) {
                 need_cursor_redraw = true;
             }
-            if remote::desktop::is_initialized()
-                && remote::desktop::handle_event(event, screen_w, screen_h)
-            {
-                // Chi bật need_window_redraw khi cua so Remote vua di chuyen (drag),
-                // dong, thu nho hoac dong dialog/popup. Cac truong hop khac (hover,
-                // nhap nut…) chi can ve lai panel Remote, khong full repaint man hinh.
-                need_remote_redraw = true;
+            if remote::desktop::is_initialized() {
+                let before_ui = remote::desktop::ui_snapshot();
+                let before_overlay = remote::desktop::has_overlay();
+                if remote::desktop::handle_event(event, screen_w, screen_h) {
+                    let after_ui = remote::desktop::ui_snapshot();
+                    let after_overlay = remote::desktop::has_overlay();
+                    if after_ui.frame != before_ui.frame
+                        || after_ui.visible != before_ui.visible
+                        || after_ui.minimized != before_ui.minimized
+                        || before_overlay || after_overlay
+                    {
+                        // Cửa sổ di chuyển (drag), mở/đóng, thu nhỏ/khôi phục, hoặc
+                        // có popup/dialog nổi → cần vẽ lại toàn màn hình để không
+                        // để lại vệt chồng lấp ở vị trí cũ khi kéo.
+                        need_window_redraw = true;
+                    } else {
+                        // Chỉ hover nút / nhấn sao chép trong cùng khung cố định:
+                        // chỉ vẽ lại panel Remote, không full repaint.
+                        need_remote_redraw = true;
+                    }
+                }
             }
             if let Some((width, height)) = explorer.take_display_request() {
                 canvas.restore_cursor_bg();
@@ -1218,6 +1311,7 @@ pub fn run_gui(boot_info: &'static mut BootInfo) -> ! {
             && !need_clock_redraw
             && !need_net_tray_redraw
             && !need_cursor_redraw
+            && !need_remote_redraw
         {
             unsafe { x86_64::instructions::interrupts::enable(); }
             x86_64::instructions::hlt();
@@ -1282,6 +1376,7 @@ pub fn run_gui(boot_info: &'static mut BootInfo) -> ! {
             need_clock_redraw = false;
             need_net_tray_redraw = false;
             need_cursor_redraw = false;
+            need_remote_redraw = false;
         } else if need_input_only_redraw {
             // CHI ve lai dung o nhap chu hoac khung van ban khi dang go phim!
             x86_64::instructions::interrupts::without_interrupts(|| {
@@ -1380,6 +1475,7 @@ pub fn run_gui(boot_info: &'static mut BootInfo) -> ! {
                 ps2.mouse_x,
                 ps2.mouse_y
             );
+            crate::log_warn!("[GUI] stack guard broken x={} y={}", ps2.mouse_x, ps2.mouse_y);
         }
         if let Some(action) = explorer.take_power_request() {
             assert!(syscall::gui_stack_intact(), "GUI stack overflow before power request");

@@ -275,10 +275,13 @@ const MENU_SEP_H: usize = 10;
 const MENU_PAD: usize = 5;
 
 fn menu_height() -> usize {
-    MENU_ACTIONS
-        .iter()
-        .map(|a| if a.is_some() { MENU_ROW_H } else { MENU_SEP_H })
-        .sum()
+    // MENU_PAD trên đầu và cuối menu: render() và menu_item_at() đều bắt đầu từ
+    // menu_y + MENU_PAD, nên tổng chiều cao phải tính cả đệm trên/dưới.
+    MENU_PAD * 2
+        + MENU_ACTIONS
+            .iter()
+            .map(|a| if a.is_some() { MENU_ROW_H } else { MENU_SEP_H })
+            .sum::<usize>()
 }
 
 /// Tên mục menu (key tiếng Việt, tra bản dịch qua ilt khi vẽ).
@@ -889,10 +892,8 @@ impl DiskSetup {
             return;
         }
         let selected = rows[self.selected_row];
-        let RowKind::Partition { index: target_part } = selected else {
-            self.status = ilt("Hãy chọn một phân vùng để cài đặt.");
-            return;
-        };
+        // Bấm "Cài đặt" trên dòng "Vùng trống" = tạo phân vùng mới từ vùng trống đó rồi cài luôn.
+        let just_created = matches!(selected, RowKind::Unallocated { .. });
         self.backup_plan = Some(self.plan);
         match self.plan.prepare_install(selected) {
             Ok(target_part) => {
@@ -900,6 +901,7 @@ impl DiskSetup {
                     if let Some(prev) = self.backup_plan.take() {
                         self.plan = prev;
                     }
+                    serial_println!("[SETUP] begin_confirm_install: validate_for_commit lỗi: {}", err);
                     self.status = err;
                     return;
                 }
@@ -910,12 +912,14 @@ impl DiskSetup {
                 {
                     self.selected_row = pos;
                 }
-                // Phân vùng vừa tạo mới (chưa từng có dữ liệu) → cài luôn, không cần xác nhận XÓA BỎ.
-                // Phân vùng đã có dữ liệu (existing_fat32) → yêu cầu gõ XÓA BỎ trước khi ghi đè.
-                if !self.plan.partitions[target_part].existing_fat32 {
-                    self.backup_plan = None;
+                // Phân vùng vừa tạo mới từ vùng trống (chưa có dữ liệu trên đĩa) → cài luôn,
+                // không cần hộp thoại xác nhận XÓA BỎ.
+                // Phân vùng cũ — kể cả NTFS/EXT/Btrfs/RAW có dữ liệu
+                // (existing_fat32 == false) — phải qua bước xác nhận trước khi ghi đè.
+                if just_created {
                     self.input.fill(0);
                     self.input_len = 0;
+                    // backup_plan giữ nguyên cho đến khi Job::new thành công (xem start_install_now).
                     self.start_install_now(target_part);
                     return;
                 }
@@ -941,13 +945,17 @@ impl DiskSetup {
     }
 
     /// Bắt đầu ghi cài đặt ngay lập tức (dùng khi phân vùng đích vừa tạo mới, không mất dữ liệu).
+    /// `backup_plan` chỉ bị xóa sau khi `Job::new` trả `Ok`; nếu `Err`, `self.plan` (đã bị
+    /// `prepare_install` sửa) được khôi phục từ bản sao lưu trước đó.
     fn start_install_now(&mut self, target_part: usize) {
         let Some(image) = installer_image() else {
             self.status = ilt("Không tìm thấy payload cài đặt ESSETUP1.");
+            serial_println!("[SETUP] start_install_now: không tìm thấy payload ESSETUP1.");
             return;
         };
         let Some(disk) = self.current_disk() else {
             self.status = ilt("Ổ đĩa đã ngắt kết nối.");
+            serial_println!("[SETUP] start_install_now: ổ đĩa đã ngắt kết nối.");
             return;
         };
         match Job::new(image, self.plan, target_part) {
@@ -965,6 +973,10 @@ impl DiskSetup {
                 self.status = ilt("Đang cài đặt Easy OS... Vui lòng không tắt máy.");
             }
             Err(err) => {
+                if let Some(prev) = self.backup_plan.take() {
+                    self.plan = prev;
+                }
+                serial_println!("[SETUP] start_install_now: Job::new lỗi: {}", err);
                 self.status = err;
             }
         }
@@ -1016,7 +1028,7 @@ impl DiskSetup {
         };
         let typed = core::str::from_utf8(&self.input[..self.input_len]).unwrap_or("");
         let required = match target {
-            WipeTarget::Mbr => confirm_phrase(ConfirmKind::Install),
+            WipeTarget::Mbr => confirm_phrase(ConfirmKind::MbrWipe),
             WipeTarget::Quick => confirm_phrase(ConfirmKind::QuickWipe),
             WipeTarget::WholeDisk => confirm_phrase(ConfirmKind::WipeAll),
         };
@@ -1471,7 +1483,7 @@ impl DiskSetup {
                 // Dialog chọn ngôn ngữ: hai nút dưới dạng (dx+20, dy+96, w=250) và (dx+290, dy+96, w=250), cao 28.
                 // mx, my là tọa độ toàn màn hình; dx, dy cũng là tọa độ toàn màn hình vì x, y là toạ độ cửa sổ.
                 let (dw, dh) = (560, 200);
-                let (dx, dy) = (x + (w - dw) / 2, y + (h - dh) / 2);
+                let (dx, dy) = (x + w.saturating_sub(dw) / 2, y + h.saturating_sub(dh) / 2);
                 let btn_y_top = dy + 96;
                 let btn_y_bottom = btn_y_top + 28;
                 if (btn_y_top..btn_y_bottom).contains(&my) {
@@ -1694,7 +1706,7 @@ impl DiskSetup {
             return;
         }
         let (dw, dh) = (560, 200);
-        let (dx, dy) = (x + (w - dw) / 2, y + (h - dh) / 2);
+        let (dx, dy) = (x + w.saturating_sub(dw) / 2, y + h.saturating_sub(dh) / 2);
         let btn_y_top = dy + 96;
         let btn_y_bottom = btn_y_top + 28;
         let new_hover = if (btn_y_top..btn_y_bottom).contains(&my) {
@@ -2183,7 +2195,7 @@ impl DiskSetup {
                     WipeTarget::Mbr => (
                         ilt("XÓA MBR / BỘ NẬP BIOS"),
                         ilt("Sector 0 (bảng phân vùng + bộ nạp BIOS) sẽ bị xóa. Dữ liệu phân vùng còn lại nhưng ổ sẽ không khởi động cho đến khi tạo bảng mới."),
-                        confirm_phrase(ConfirmKind::Install),
+                        confirm_phrase(ConfirmKind::MbrWipe),
                     ),
                     WipeTarget::Quick => (
                         ilt("XÓA NHANH (QUICK WIPE)"),
@@ -2261,7 +2273,7 @@ impl DiskSetup {
             }
             Mode::SelectLanguage => {
                 let (dw, dh) = (560, 200);
-                let (dx, dy) = (x + (w - dw) / 2, y + (h - dh) / 2);
+                let (dx, dy) = (x + w.saturating_sub(dw) / 2, y + h.saturating_sub(dh) / 2);
                 canvas.draw_dialog_card(
                     dx,
                     dy,

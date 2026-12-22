@@ -454,6 +454,11 @@ pub fn is_dragging() -> bool {
     REMOTE_DRAG.lock().is_some()
 }
 
+/// Cửa sổ có menu popup hoặc dialog nổi (vẽ tràn ra ngoài `ui.frame`) không.
+pub fn has_overlay() -> bool {
+    REMOTE_MENU.lock().is_open() || REMOTE_DLG.lock().open
+}
+
 /// Vùng cửa sổ hiện tại (snapshot).
 pub fn frame_rect() -> Rect {
     REMOTE_UI.lock().frame
@@ -1219,10 +1224,19 @@ pub fn handle_event(event: InputEvent, screen_w: usize, screen_h: usize) -> bool
                     let offset = (*ox, *oy); // copy ra, rồi thả lock REMOTE_DRAG
                     drop(drag);
                     let mut ui = REMOTE_UI.lock();
-                    ui.frame.x = mx.saturating_sub(offset.0).min(screen_w.saturating_sub(frame.w));
-                    ui.frame.y = my.saturating_sub(offset.1).min(screen_h.saturating_sub(frame.h));
+                    let nx = mx.saturating_sub(offset.0).min(screen_w.saturating_sub(frame.w));
+                    let ny = my.saturating_sub(offset.1).min(screen_h.saturating_sub(frame.h));
+                    // Chỉ vẽ lại khi cửa sổ thực sự dịch vị trí. Kéo đụng mép màn
+                    // hình mà vị trí không đổi thì trả false để tránh vẽ lại thừa
+                    // mỗi pixel (không để lại vệt chồng lấp trên nền Desktop).
+                    if nx != ui.frame.x || ny != ui.frame.y {
+                        ui.frame.x = nx;
+                        ui.frame.y = ny;
+                        drop(ui);
+                        return true;
+                    }
                     drop(ui);
-                    return true;
+                    return false;
                 }
             }
 

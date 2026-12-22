@@ -40,6 +40,10 @@ pub fn confirm_phrase(kind: ConfirmKind) -> &'static str {
             InstallLang::Vietnamese => "XOA BO",
             InstallLang::English => "ERASE",
         },
+        ConfirmKind::MbrWipe => match lang() {
+            InstallLang::Vietnamese => "XOA MBR",
+            InstallLang::English => "ERASE MBR",
+        },
         ConfirmKind::WipeAll => match lang() {
             InstallLang::Vietnamese => "XOA TAT CA",
             InstallLang::English => "ERASE ALL",
@@ -54,6 +58,8 @@ pub fn confirm_phrase(kind: ConfirmKind) -> &'static str {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConfirmKind {
     Install,
+    /// Xóa MBR (sector 0): cụm từ xác nhận riêng "XOA MBR", khác với cài đặt ("XOA BO").
+    MbrWipe,
     WipeAll,
     QuickWipe,
 }
