@@ -1089,11 +1089,22 @@ fn merge_nodes_recursive(primary: &mut Vec<FatNode>, secondary: Vec<FatNode>) {
     for sec_node in secondary {
         match sec_node {
             FatNode::File { name, data } => {
-                let exists = primary.iter().any(|p| match p {
-                    FatNode::File { name: pname, .. }
-                    | FatNode::Dir { name: pname, .. } => pname.eq_ignore_ascii_case(&name),
-                });
-                if !exists {
+                // Tệp trùng tên (không phân biệt hoa/thường): phải byte-identical,
+                // giữ bản của primary; nếu khác bytes thì báo rõ thay vì bỏ qua âm thầm.
+                if let Some(pos) = primary.iter().position(|p| match p {
+                    FatNode::File { name: pname, .. } => pname.eq_ignore_ascii_case(&name),
+                    _ => false,
+                }) {
+                    if let FatNode::File { data: pdata, .. } = &primary[pos] {
+                        if pdata != &data {
+                            panic!(
+                                "merge_fat_images: tệp trùng tên '{name}' khác bytes giữa hai ảnh FAT \
+                                 (BIOS vs UEFI); không thể gộp an toàn"
+                            );
+                        }
+                    }
+                    // Giữ bản của primary, bỏ qua bản secondary trùng tên
+                } else {
                     primary.push(FatNode::File { name, data });
                 }
             }
@@ -1115,6 +1126,54 @@ fn merge_nodes_recursive(primary: &mut Vec<FatNode>, secondary: Vec<FatNode>) {
             }
         }
     }
+}
+
+/// Xác nhận ảnh FAT `fat` chứa các tệp bắt buộc sau khi gộp (không phân biệt hoa/thường):
+/// `efi/boot/bootx64.efi` (UEFI), `kernel-x86_64` (BIOS kernel), và ít nhất một tệp
+/// boot BIOS (`boot-stage-3` / `boot-stage-4`). Trả về `true` nếu tất cả có mặt.
+pub fn verify_merged_fat_contents(fat: &[u8]) -> bool {
+    let fs = match FatFs::parse(fat) {
+        Some(fs) => fs,
+        None => return false,
+    };
+    let root = fs.read_root();
+
+    let mut paths: HashSet<String> = HashSet::new();
+
+    fn collect(nodes: &[FatNode], prefix: &str, paths: &mut HashSet<String>) {
+        for node in nodes {
+            match node {
+                FatNode::File { name, .. } => {
+                    let full = if prefix.is_empty() {
+                        name.clone()
+                    } else {
+                        format!("{}/{}", prefix, name)
+                    };
+                    paths.insert(full.to_ascii_lowercase());
+                }
+                FatNode::Dir { name, children } => {
+                    let full = if prefix.is_empty() {
+                        name.clone()
+                    } else {
+                        format!("{}/{}", prefix, name)
+                    };
+                    collect(children, &full, paths);
+                }
+            }
+        }
+    }
+
+    collect(&root, "", &mut paths);
+
+    let required = ["efi/boot/bootx64.efi", "kernel-x86_64"];
+    for &req in &required {
+        if !paths.contains(req) {
+            return false;
+        }
+    }
+
+    // Có ít nhất một tệp boot BIOS (tên có chứa stage-3 / stage-4).
+    paths.iter().any(|p| p.contains("stage-3") || p.contains("stage-4"))
 }
 
 // ============================================================================
@@ -2189,5 +2248,73 @@ mod tests {
         );
 
         fs::remove_dir_all(&base_dir).unwrap();
+    }
+
+    #[test]
+    fn merge_fat_images_contains_required_files_and_clean_83_names() {
+        // Ảnh FAT kiểu BIOS: boot-stage-3/4 + kernel-x86_64 trong thư mục gốc
+        let bios_nodes = vec![
+            FatNode::File {
+                name: "STAGE-3".to_string(),
+                data: b"stage3 payload".to_vec(),
+            },
+            FatNode::File {
+                name: "STAGE-4".to_string(),
+                data: b"stage4 payload".to_vec(),
+            },
+            FatNode::File {
+                name: "KERNEL-X86_64".to_string(),
+                data: b"kernel payload".to_vec(),
+            },
+        ];
+        let bios_fat = build_compact_fat_esp(&bios_nodes, 16).unwrap().image;
+
+        // Ảnh FAT kiểu UEFI: EFI/BOOT/BOOTX64.EFI
+        let uefi_nodes = vec![FatNode::Dir {
+            name: "EFI".to_string(),
+            children: vec![FatNode::Dir {
+                name: "BOOT".to_string(),
+                children: vec![FatNode::File {
+                    name: "BOOTX64.EFI".to_string(),
+                    data: b"efi payload".to_vec(),
+                }],
+            }],
+        }];
+        let uefi_fat = build_compact_fat_esp(&uefi_nodes, 16).unwrap().image;
+
+        // Gộp: UEFI làm primary, BIOS làm secondary
+        let merged = merge_fat_images(&uefi_fat, &bios_fat, 4096).unwrap();
+
+        // Xác nhận có đủ tệp bắt buộc
+        assert!(
+            verify_merged_fat_contents(&merged),
+            "Merged FAT thiếu tệp bắt buộc (efi/boot/bootx64.efi, kernel-x86_64, boot-stage-3/4)"
+        );
+
+        // Xác nhận tên 8.3 không bị đổi thành ~1
+        let fs = FatFs::parse(&merged).unwrap();
+        let root = fs.read_root();
+        let mut names: Vec<String> = Vec::new();
+
+        fn collect_names(nodes: &[FatNode], out: &mut Vec<String>) {
+            for node in nodes {
+                match node {
+                    FatNode::File { name, .. } => out.push(name.clone()),
+                    FatNode::Dir { name, children } => {
+                        out.push(name.clone());
+                        collect_names(children, out);
+                    }
+                }
+            }
+        }
+
+        collect_names(&root, &mut names);
+        for name in &names {
+            assert!(!name.contains('~'), "Tên 8.3 không được chứa ~: {name}");
+        }
+        assert!(names.iter().any(|n| n.eq_ignore_ascii_case("stage-3")));
+        assert!(names.iter().any(|n| n.eq_ignore_ascii_case("stage-4")));
+        assert!(names.iter().any(|n| n.eq_ignore_ascii_case("kernel-x86_64")));
+        assert!(names.iter().any(|n| n.eq_ignore_ascii_case("bootx64.efi")));
     }
 }

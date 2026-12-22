@@ -2,7 +2,7 @@
 use crate::{
     ata,
     block::{BlockDevice, Sector},
-    pci, serial_println, usb_msd,
+    pci, usb_msd,
 };
 use core::{
     ptr,
@@ -67,8 +67,8 @@ impl AhciDisk {
     fn write_reg(self, offset: u64, value: u32) {
         unsafe { write(self.reg(offset), value) }
     }
-    fn wait(self, offset: u64, mask: u32, value: u32) -> Result<(), &'static str> {
-        wait(|| self.read_reg(offset) & mask == value)
+    fn wait(self, offset: u64, mask: u32, value: u32, timeout_ticks: u64) -> Result<(), &'static str> {
+        wait(|| self.read_reg(offset) & mask == value, timeout_ticks)
     }
     fn stop(self) -> Result<(), &'static str> {
         // Phần cứng đời mới không có ổ SATA: PxTFD đọc 0xFF (bus lơ) hoặc 0x00,
@@ -78,9 +78,9 @@ impl AhciDisk {
             return Ok(());
         }
         self.write_reg(CMD, self.read_reg(CMD) & !ST);
-        self.wait(CMD, 1 << 15, 0)?; // CR, not ST: wait for the engine to actually stop.
+        self.wait(CMD, 1 << 15, 0, 100)?; // CR, not ST: wait for the engine to actually stop (~1s).
         self.write_reg(CMD, self.read_reg(CMD) & !FRE);
-        self.wait(CMD, 1 << 14, 0) // FR must clear before changing FB.
+        self.wait(CMD, 1 << 14, 0, 100) // FR must clear before changing FB (~1s).
     }
     fn execute(self, command: u8, lba: u64, data: bool, writing: bool) -> Result<(), &'static str> {
         if FAILED.load(Ordering::Relaxed) & (1 << self.port) != 0 {
@@ -96,12 +96,22 @@ impl AhciDisk {
         if self.read_reg(TFD) == 0xFF {
             return Err("AHCI: không có thiết bị trên cổng (floating bus).");
         }
-        self.wait(TFD, 0x88, 0)?;
+        self.wait(TFD, 0x88, 0, 100)?; // Wait for device not busy (~1s).
         unsafe {
             ptr::write_bytes((self.virt + TABLE) as *mut u8, 0, 256);
             ptr::write_bytes(self.virt as *mut u8, 0, 32);
             let header = self.virt as *mut u32;
-            ptr::write_volatile(header, 5 | ((writing as u32) << 6) | ((data as u32) << 16));
+            let prdt_len: u32 = if data { 1 } else { 0 };
+            // Intel AHCI 1.3.1 Command Header DW0:
+            //   [4:0]  = FIS length (5 DWORDS for H2D)
+            //   [6]    = Write (1 = host→device)
+            //   [31:16]= PRDTL (số entry PRDT, KHÔNG phải số byte)
+            // Bỏ prdt_len << 13 (ghi nhầm PMP bits [15:12]) và prdt_bytes << 16
+            // (khai báo 512 entry, tràn workspace 4 KiB).
+            ptr::write_volatile(
+                header,
+                5 | ((writing as u32) << 6) | (prdt_len << 16),
+            );
             ptr::write_volatile(header.add(2), (self.phys + TABLE) as u32);
             ptr::write_volatile(header.add(3), ((self.phys + TABLE) >> 32) as u32);
             let fis = (self.virt + TABLE) as *mut u8;
@@ -128,21 +138,49 @@ impl AhciDisk {
         self.write_reg(0x10, u32::MAX);
         fence(Ordering::SeqCst);
         self.write_reg(CI, 1);
-        let result = wait(|| self.read_reg(CI) & 1 == 0 || self.read_reg(0x10) & ERRORS != 0);
+        // Timer PIT = 100 Hz → 1 tick = 10 ms. FLUSH CACHE EXT (0xEA) flush write
+        // cache của ổ về đĩa, có thể mất hàng giây; các lệnh đọc/ghi/identify
+        // chỉ cần vài giây. Timeout cũ (1 giây) bị FLUSH chạm ngưỡng gây lỗi #58.
+        let cmd_timeout_ticks = match command {
+            0xea => 3000, // ~30 giây cho FLUSH CACHE EXT
+            _ => 1000,    // ~10 giây cho đọc/ghi/identify
+        };
+        let result = wait(
+            || self.read_reg(CI) & 1 == 0 || self.read_reg(0x10) & ERRORS != 0,
+            cmd_timeout_ticks,
+        );
         fence(Ordering::SeqCst);
         // Errors must be checked even if CI cleared in the same completion.
-        if result.is_err() || self.read_reg(0x10) & ERRORS != 0 || self.read_reg(TFD) & 0x21 != 0 {
+        let is = self.read_reg(0x10);
+        let tfd = self.read_reg(TFD);
+        let serr = self.read_reg(0x30);
+        if result.is_err() || is & ERRORS != 0 || tfd & 0x21 != 0 {
             FAILED.fetch_or(1 << self.port, Ordering::Relaxed);
-            crate::emergency_println!(
-                "[AHCI] I/O error port={} cmd={:#x} lba={} IS={:#x} TFD={:#x}",
+            let is_timeout = result.is_err();
+            let reason = if is_timeout {
+                "lệnh hết thời gian chờ"
+            } else {
+                "lỗi thanh ghi AHCI (IS/TFD)"
+            };
+            // Ghi vào Nhật ký hệ thống (RAM), KHÔNG xuất serial. Lock thứ tự IO→LOGGER
+            // là an toàn vì LOGGER không bao giờ nhờ IO; push_entry chỉ dùng RTC + ring buffer.
+            crate::log_error!(
+                "[AHCI] I/O error port={} cmd={:#x} lba={} reason={} SERR={:#x} IS={:#x} TFD={:#x}",
                 self.port,
                 command,
                 lba,
-                self.read_reg(0x10),
-                self.read_reg(TFD)
+                reason,
+                serr,
+                is,
+                tfd
             );
+            let err = if is_timeout {
+                "AHCI: lệnh hết thời gian chờ; cần khởi động lại."
+            } else {
+                "AHCI: lỗi thanh ghi AHCI; cần khởi động lại."
+            };
             let _ = self.stop();
-            return Err("AHCI: lệnh thất bại hoặc hết thời gian chờ; cần khởi động lại.");
+            return Err(err);
         }
         if data && unsafe { ptr::read_volatile((self.virt + 4) as *const u32) } != 512 {
             FAILED.fetch_or(1 << self.port, Ordering::Relaxed);
@@ -273,15 +311,17 @@ unsafe fn read(addr: u64) -> u32 {
 unsafe fn write(addr: u64, value: u32) {
     ptr::write_volatile(addr as *mut u32, value);
 }
-/// Chờ điều kiện phần cứng AHCI. Giới hạn 1 giây (100 ticks PIT) để tránh treo
-/// 30 giây trên cổng không có ổ (floating bus đọc 0xFF, BSY không bao giờ xóa).
-fn wait(mut ready: impl FnMut() -> bool) -> Result<(), &'static str> {
+/// Chờ điều kiện phần cứng AHCI. `timeout_ticks` là số tick PIT (1 tick = 10 ms,
+/// 100 Hz, xem `crate::timer::TIMER_FREQUENCY_HZ`). Trả về `Err(...)` nếu quá hạn.
+/// Vòng lặp có giới hạn an toàn để không treo vĩnh viễn nếu `ticks()` không tiến
+/// về phía trước (ví dụ trước khi bật ngắt timer).
+fn wait(mut ready: impl FnMut() -> bool, timeout_ticks: u64) -> Result<(), &'static str> {
     let start = crate::timer::ticks();
     for _ in 0..100_000_000 {
         if ready() {
             return Ok(());
         }
-        if crate::timer::ticks().wrapping_sub(start) >= 100 {
+        if crate::timer::ticks().wrapping_sub(start) >= timeout_ticks {
             break;
         }
         core::hint::spin_loop();
@@ -307,7 +347,7 @@ pub fn scan_disks() -> [Option<DiskSource>; 4] {
 }
 pub fn init(mapper: &mut OffsetPageTable<'static>) {
     if let Err(e) = init_controller(mapper) {
-        serial_println!("[AHCI] init failed: {}", e);
+        crate::log_error!("[AHCI] init failed: {}", e);
     }
 }
 fn init_controller(mapper: &mut OffsetPageTable<'static>) -> Result<(), &'static str> {
@@ -345,13 +385,13 @@ fn init_controller(mapper: &mut OffsetPageTable<'static>) -> Result<(), &'static
     unsafe {
         if read(abar + 0x24) & 1 != 0 {
             write(abar + 0x28, (read(abar + 0x28) & !8) | 2);
-            wait(|| read(abar + 0x28) & 0x11 == 0)?; // BIOS ownership + BIOS busy
+            wait(|| read(abar + 0x28) & 0x11 == 0, 100)?; // BIOS ownership + BIOS busy (~1s).
         }
         write(abar + 4, (read(abar + 4) | 1 << 31) & !2); // GHC.AE, interrupts off
     }
     let cap = unsafe { read(abar) };
     let ports = unsafe { read(abar + 0x0c) };
-    serial_println!("[AHCI] ABAR={:#x} CAP={:#x} PI={:#x}", phys, cap, ports);
+    crate::log_info!("[AHCI] ABAR={:#x} CAP={:#x} PI={:#x}", phys, cap, ports);
     let mut found = 0;
     for port in 0..32u8 {
         if ports & (1 << port) == 0 {
@@ -376,7 +416,7 @@ fn init_controller(mapper: &mut OffsetPageTable<'static>) -> Result<(), &'static
         let det = ssts & 0xf;
         let ipm = (ssts >> 8) & 0xf;
         if det != 3 || ipm != 1 {
-            serial_println!(
+            crate::log_info!(
                 "[AHCI] port={} skipped (no device, PxSSTS={:#x})",
                 port,
                 ssts
@@ -412,18 +452,18 @@ fn init_controller(mapper: &mut OffsetPageTable<'static>) -> Result<(), &'static
         if disk.read_reg(0x28) & 15 == 0 {
             continue;
         }
-        if disk.wait(0x28, 0xf0f, 0x103).is_err() {
+        if disk.wait(0x28, 0xf0f, 0x103, 100).is_err() {
             continue;
         }
         device.command(device.read(4) as u16 | 0x406);
         fence(Ordering::SeqCst);
         disk.write_reg(CMD, disk.read_reg(CMD) | ST);
-        if disk.wait(TFD, 0x88, 0).is_err() {
+        if disk.wait(TFD, 0x88, 0, 100).is_err() {
             let _ = disk.stop();
             continue;
         }
         if disk.read_reg(0x24) != 0x0000_0101 {
-            serial_println!(
+            crate::log_warn!(
                 "[AHCI] port={} skipped non-ATA signature={:#x}",
                 port,
                 disk.read_reg(0x24)
@@ -433,7 +473,7 @@ fn init_controller(mapper: &mut OffsetPageTable<'static>) -> Result<(), &'static
         }
         match disk.identify() {
             Ok(disk) if found < 4 => {
-                serial_println!(
+                crate::log_info!(
                     "[AHCI] disk={} port={} model={} sectors={} sector_size=512",
                     disk.index(),
                     port,
@@ -449,7 +489,7 @@ fn init_controller(mapper: &mut OffsetPageTable<'static>) -> Result<(), &'static
                 let _ = disk.stop();
             }
             Err(e) => {
-                serial_println!("[AHCI] port={} rejected: {}", port, e);
+                crate::log_warn!("[AHCI] port={} rejected: {}", port, e);
                 let _ = disk.stop();
             }
         }
@@ -457,7 +497,7 @@ fn init_controller(mapper: &mut OffsetPageTable<'static>) -> Result<(), &'static
     unsafe {
         write(abar + 8, u32::MAX);
     }
-    serial_println!("[AHCI] {} SATA disk(s) detected", found);
+    crate::log_info!("[AHCI] {} SATA disk(s) detected", found);
     Ok(())
 }
 fn find_controller() -> Option<pci::Device> {

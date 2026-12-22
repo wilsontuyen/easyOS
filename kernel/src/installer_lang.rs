@@ -169,7 +169,7 @@ pub static ENGLISH: &[(&str, &str)] = &[
     ("Xung đột", "Conflict"),
     ("XÁC NHẬN GHI VÀ ĐỊNH DẠNG FAT32", "CONFIRM WRITE & FAT32 FORMAT"),
     ("XÓA MBR / BỘ NẬP BIOS", "WIPE MBR / BOOTLOADER"),
-    ("XÓA MBR: xóa sector 0 (bảng phân vùng + bộ nạp BIOS). Dữ liệu phân vùng còn lại nhưng ổ không khởi động. Gõ XOA MBR để xác nhận.", "WIPE MBR: wipes sector 0 (partition table + bootloader). Partition data remains but disk won't boot. Type ERASE to confirm."),
+    ("XÓA MBR: xóa sector 0 (bảng phân vùng + bộ nạp BIOS). Dữ liệu phân vùng còn lại nhưng ổ không khởi động. Gõ XOA MBR để xác nhận.", "WIPE MBR: wipes sector 0 (partition table + bootloader). Partition data remains but disk won't boot. Type ERASE MBR to confirm."),
     ("XÓA NHANH (QUICK WIPE)", "QUICK ERASE"),
     ("XÓA NHANH: xóa MBR và sector boot của mỗi phân vùng. Dữ liệu cũ vẫn còn trong ổ (có thể khôi phục). Gõ XOA NHANH để xác nhận.", "QUICK ERASE: wipes MBR and boot sector of each partition. Old data remains on disk (can be recovered). Type QUICK ERASE to confirm."),
     ("XÓA TOÀN BỘ Ổ ĐĨA", "WIPE ENTIRE DISK"),

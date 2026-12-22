@@ -15,7 +15,6 @@ use crate::installer_lang::{self, confirm_phrase, ilt, ConfirmKind, InstallLang}
 use crate::log::LogLevel;
 use crate::power::Action;
 use crate::ps2::KeyEvent;
-use crate::serial_println;
 
 static INSTALLER_IMAGE: Mutex<Option<&'static [u8]>> = Mutex::new(None);
 static SETUP_COMPLETED_HIDDEN: AtomicBool = AtomicBool::new(false);
@@ -54,7 +53,7 @@ fn resolve_gpt_synology_volume(disk: &mut DiskSource, plan: &mut PartitionPlan) 
                 crate::ext::volume_label(disk, lv.start, &mut utf8_label).unwrap_or(0),
             ),
         };
-        serial_println!(
+        crate::log_info!(
             "[SETUP] GPT md/LVM volume: member_start={} start={} sectors={} {} label_len={}",
             p.start,
             lv.start,
@@ -132,7 +131,7 @@ pub fn open_singleton() {
             setup.mode = Mode::Browse;
         }
         let disk_count = setup.disks.iter().flatten().count();
-        serial_println!("[SETUP] opened disks={} language_picked={}", disk_count, LANGUAGE_PICKED.load(Ordering::Relaxed));
+        crate::log_info!("[SETUP] opened disks={} language_picked={}", disk_count, LANGUAGE_PICKED.load(Ordering::Relaxed));
         crate::log_info!("Trình cài đặt Easy OS đã mở");
     }
 }
@@ -150,11 +149,11 @@ pub fn set_installer_image(image: Option<&'static [u8]>) {
     *INSTALLER_IMAGE.lock() = image;
     match image {
         Some(bytes) => {
-            serial_println!("[SETUP] payload ready bytes={}", bytes.len());
+            crate::log_info!("[SETUP] payload ready bytes={}", bytes.len());
             crate::log_info!("Setup payload ESSETUP1 đã sẵn sàng trong ramdisk");
         }
         None => {
-            serial_println!("[SETUP] no payload (disk boot) - setup hidden");
+            crate::log_info!("[SETUP] no payload (disk boot) - setup hidden");
         }
     }
 }
@@ -520,7 +519,7 @@ impl DiskSetup {
                             resolve_gpt_synology_volume(&mut disk, &mut plan);
                         }
                         self.plans[idx] = Some(plan);
-                        serial_println!(
+                        crate::log_info!(
                             "[SETUP] scanned disk {} parts={} gpt_readonly={}",
                             idx + 1,
                             plan.count,
@@ -529,7 +528,7 @@ impl DiskSetup {
                     }
                     Err(err) => {
                         self.plans[idx] = None;
-                        serial_println!("[SETUP] scan disk {} failed: {}", idx + 1, err);
+                        crate::log_info!("[SETUP] scan disk {} failed: {}", idx + 1, err);
                     }
                 }
                 if idx == self.selected_disk {
@@ -562,7 +561,7 @@ impl DiskSetup {
                         self.lang_sel = true;
                     }
                     self.finish_scan_select();
-                    serial_println!("[SETUP] scan done disks={} parts={}", disks, partitions);
+                    crate::log_info!("[SETUP] scan done disks={} parts={}", disks, partitions);
                 }
                 _ => {
                     self.disks = crate::drive_manager::scan_devices_snapshot();
@@ -599,7 +598,7 @@ impl DiskSetup {
             if let Some(disk) = self.current_disk() {
                 // Log cùng định dạng reload_selected_disk để kiểm thử (ahci_probe)
                 // nhận biết đĩa được chọn bất kể bảng đến từ cache hay đọc trực tiếp.
-                serial_println!(
+                crate::log_info!(
                     "[SETUP] disk={} model={} sectors={} parts={} boot_installed={}",
                     disk.index(),
                     disk.model_text(),
@@ -659,7 +658,7 @@ impl DiskSetup {
                 } else {
                     shortcut_guide()
                 };
-                serial_println!(
+                crate::log_info!(
                     "[SETUP] disk={} model={} sectors={} parts={} boot_installed={}",
                     disk.index(),
                     disk.model_text(),
@@ -788,7 +787,7 @@ impl DiskSetup {
                     self.selected_row = pos;
                 }
                 let p = &self.plan.partitions[part_idx];
-                serial_println!(
+                crate::log_info!(
                     "[SETUP] created part={} start={} sectors={} mib={}",
                     part_idx,
                     p.start,
@@ -822,7 +821,7 @@ impl DiskSetup {
         let deleted_lba = self.plan.partitions[index].start;
         match self.plan.delete_partition(index) {
             Ok(()) => {
-                serial_println!("[SETUP] deleted part={}", index);
+                crate::log_info!("[SETUP] deleted part={}", index);
                 let new_len = self.fill_rows(&mut rows);
                 if let Some(pos) = rows[..new_len].iter().position(|&r| match r {
                     RowKind::Unallocated { start, sectors } => {
@@ -868,7 +867,7 @@ impl DiskSetup {
         };
         match self.plan.format_partition(index) {
             Ok(()) => {
-                serial_println!("[SETUP] format_marked part={}", index);
+                crate::log_info!("[SETUP] format_marked part={}", index);
                 self.status = ilt("Đã đánh dấu định dạng nhanh FAT32 cho phân vùng.");
             }
             Err(err) => self.status = err,
@@ -901,7 +900,7 @@ impl DiskSetup {
                     if let Some(prev) = self.backup_plan.take() {
                         self.plan = prev;
                     }
-                    serial_println!("[SETUP] begin_confirm_install: validate_for_commit lỗi: {}", err);
+                    crate::log_error!("[SETUP] begin_confirm_install: validate_for_commit lỗi: {}", err);
                     self.status = err;
                     return;
                 }
@@ -928,7 +927,7 @@ impl DiskSetup {
                 self.mode = Mode::ConfirmErase { target_part };
                 self.status = ilt("Kiểm tra kỹ thông tin và gõ XOA BO để bắt đầu ghi xuống ổ đĩa.");
                 if let Some(disk) = self.current_disk() {
-                    serial_println!(
+                    crate::log_info!(
                         "[SETUP] confirm target_disk={} target_part={}",
                         disk.index(),
                         target_part
@@ -950,17 +949,17 @@ impl DiskSetup {
     fn start_install_now(&mut self, target_part: usize) {
         let Some(image) = installer_image() else {
             self.status = ilt("Không tìm thấy payload cài đặt ESSETUP1.");
-            serial_println!("[SETUP] start_install_now: không tìm thấy payload ESSETUP1.");
+            crate::log_error!("[SETUP] start_install_now: không tìm thấy payload ESSETUP1.");
             return;
         };
         let Some(disk) = self.current_disk() else {
             self.status = ilt("Ổ đĩa đã ngắt kết nối.");
-            serial_println!("[SETUP] start_install_now: ổ đĩa đã ngắt kết nối.");
+            crate::log_error!("[SETUP] start_install_now: ổ đĩa đã ngắt kết nối.");
             return;
         };
         match Job::new(image, self.plan, target_part) {
             Ok(job) => {
-                serial_println!(
+                crate::log_info!(
                     "[SETUP] install started disk={} target_part={} parts={}",
                     disk.index(),
                     target_part,
@@ -976,7 +975,7 @@ impl DiskSetup {
                 if let Some(prev) = self.backup_plan.take() {
                     self.plan = prev;
                 }
-                serial_println!("[SETUP] start_install_now: Job::new lỗi: {}", err);
+                crate::log_error!("[SETUP] start_install_now: Job::new lỗi: {}", err);
                 self.status = err;
             }
         }
@@ -990,7 +989,7 @@ impl DiskSetup {
         self.mode = Mode::Browse;
         self.input_len = 0;
         self.status = ilt("Đã hủy xác nhận. Không có byte nào bị ghi xuống ổ đĩa.");
-        serial_println!("[SETUP] canceled");
+        crate::log_info!("[SETUP] canceled");
     }
 
     fn confirm_wipe(&mut self, target: WipeTarget) {
@@ -1009,15 +1008,15 @@ impl DiskSetup {
         match target {
             WipeTarget::Mbr => {
                 self.status = ilt("XÓA MBR: xóa sector 0 (bảng phân vùng + bộ nạp BIOS). Dữ liệu phân vùng còn lại nhưng ổ không khởi động. Gõ XOA MBR để xác nhận.");
-                serial_println!("[SETUP] confirm wipe_mbr disk={} {} MiB", disk.index(), mib);
+                crate::log_info!("[SETUP] confirm wipe_mbr disk={} {} MiB", disk.index(), mib);
             }
             WipeTarget::Quick => {
                 self.status = ilt("XÓA NHANH: xóa MBR và sector boot của mỗi phân vùng. Dữ liệu cũ vẫn còn trong ổ (có thể khôi phục). Gõ XOA NHANH để xác nhận.");
-                serial_println!("[SETUP] confirm wipe_quick disk={} {} MiB", disk.index(), mib);
+                crate::log_info!("[SETUP] confirm wipe_quick disk={} {} MiB", disk.index(), mib);
             }
             WipeTarget::WholeDisk => {
                 self.status = ilt("XÓA TOÀN BỘ Ổ: ghi 0 vào mọi sector. KHÔNG thể khôi phục dữ liệu. Gõ XOA TAT CA để xác nhận.");
-                serial_println!("[SETUP] confirm wipe_whole_disk disk={} {} MiB", disk.index(), mib);
+                crate::log_info!("[SETUP] confirm wipe_whole_disk disk={} {} MiB", disk.index(), mib);
             }
         }
     }
@@ -1053,7 +1052,7 @@ impl DiskSetup {
                     target_count: 1,
                 };
                 self.status = ilt("Đang xóa MBR / bộ nạp BIOS...");
-                serial_println!("[SETUP] wipe started disk={} target={:?} total=1", disk.index(), target);
+                crate::log_info!("[SETUP] wipe started disk={} target={:?} total=1", disk.index(), target);
             }
             WipeTarget::Quick => {
                 let mut targets = [0u64; 32];
@@ -1074,7 +1073,7 @@ impl DiskSetup {
                     target_count: count,
                 };
                 self.status = ilt("Đang xóa MBR và sector boot của các phân vùng...");
-                serial_println!(
+                crate::log_info!(
                     "[SETUP] wipe started disk={} target={:?} total={}",
                     disk.index(),
                     target,
@@ -1091,7 +1090,7 @@ impl DiskSetup {
                     target_count: 0,
                 };
                 self.status = ilt("Đang xóa toàn bộ ổ đĩa...");
-                serial_println!(
+                crate::log_info!(
                     "[SETUP] wipe started disk={} target={:?} total={}",
                     disk.index(),
                     target,
@@ -1145,7 +1144,7 @@ impl DiskSetup {
                     self.job = None;
                     self.mode = Mode::Done;
                     self.status = ilt("Cài đặt thành công! Hãy tháo đĩa ISO và khởi động lại.");
-                    serial_println!(
+                    crate::log_info!(
                         "[SETUP] install complete disk={} target_part={} parts={}",
                         disk.index(),
                         target_part,
@@ -1156,7 +1155,15 @@ impl DiskSetup {
                 true
             }
             Err(err) => {
-                serial_println!("[SETUP] install error: {}", err);
+                let job = self.job.as_ref().unwrap();
+                crate::log_error!(
+                    "[SETUP] install error: phase={} cursor={} completed={}/total={} err={}",
+                    job.phase,
+                    job.cursor,
+                    job.completed,
+                    job.total,
+                    err
+                );
                 crate::log::log_raw(LogLevel::Error, err);
                 self.job = None;
                 self.mode = Mode::Browse;
@@ -1224,7 +1231,7 @@ impl DiskSetup {
                 WipeTarget::WholeDisk => self.status = ilt("Đã xóa toàn bộ ổ đĩa (mọi sector = 0)."),
             }
             self.reload_selected_disk();
-            serial_println!("[SETUP] wipe complete target={:?}", target);
+            crate::log_info!("[SETUP] wipe complete target={:?}", target);
             return true;
         }
         self.mode = Mode::Wiping {
@@ -1276,7 +1283,7 @@ impl DiskSetup {
                 }
                 KeyEvent::Esc => {
                     SETUP_COMPLETED_HIDDEN.store(true, Ordering::Relaxed);
-                    serial_println!("[SETUP] removed after install");
+                    crate::log_info!("[SETUP] removed after install");
                     SetupOutcome::Close
                 }
                 _ => SetupOutcome::Continue,
@@ -1353,7 +1360,7 @@ impl DiskSetup {
                         self.mode = Mode::Browse;
                         self.input_len = 0;
                         self.status = "Đã hủy xóa ổ. Không có byte nào bị ghi xuống ổ đĩa.";
-                        serial_println!("[SETUP] canceled wipe");
+                        crate::log_info!("[SETUP] canceled wipe");
                     }
                     KeyEvent::Enter => self.start_wipe(),
                     KeyEvent::Backspace => {
@@ -1509,7 +1516,7 @@ impl DiskSetup {
                 if (dy + 158..dy + 190).contains(&ry) {
                     if (dx + 20..dx + 224).contains(&rx) {
                         SETUP_COMPLETED_HIDDEN.store(true, Ordering::Relaxed);
-                        serial_println!("[SETUP] removed after install");
+                        crate::log_info!("[SETUP] removed after install");
                         return SetupOutcome::Close;
                     } else if (dx + 246..dx + 460).contains(&rx) {
                         SETUP_COMPLETED_HIDDEN.store(true, Ordering::Relaxed);

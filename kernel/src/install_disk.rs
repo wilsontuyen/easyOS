@@ -137,6 +137,7 @@ pub fn validate_image(image: &[u8]) -> Result<(), &'static str> {
         || image.len() % 512 != 0
         || image.get(510..512) != Some(&[0x55, 0xaa])
         || image[450] != 0x20
+        || (image[466] != 0xef && image[466] != 0x0c && image[466] != 0x0e)
     {
         return Err("Ảnh cài đặt không hợp lệ.");
     }
@@ -366,7 +367,7 @@ impl PartitionPlan {
             if t1 == 0x20
                 && s1 == 1
                 && n1 > 0
-                && matches!(t2, 0x0c | 0xef)
+                && matches!(t2, 0x0c | 0x0e | 0xef)
                 && s2 == s1.saturating_add(n1)
                 && n2 > 0
             {
@@ -958,6 +959,16 @@ pub enum WipeTarget {
     WholeDisk,
 }
 
+impl core::fmt::Display for WipeTarget {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            WipeTarget::Mbr => f.write_str("Mbr"),
+            WipeTarget::Quick => f.write_str("Quick"),
+            WipeTarget::WholeDisk => f.write_str("WholeDisk"),
+        }
+    }
+}
+
 /// Xóa sector 0 (MBR / bảng phân vùng và bộ nạp BIOS). Dữ liệu phân vùng còn lại
 /// trên ổ nhưng ổ sẽ không thể khởi động cho đến khi tạo bảng phân vùng mới.
 pub fn wipe_mbr(disk: &mut impl BlockDevice) -> Result<(), &'static str> {
@@ -998,14 +1009,33 @@ pub enum Phase {
     Done,
 }
 
+impl core::fmt::Display for Phase {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Phase::Invalidate => f.write_str("Invalidate"),
+            Phase::CopyBoot => f.write_str("CopyBoot"),
+            Phase::FormatReserved(idx) => write!(f, "FormatReserved({})", idx),
+            Phase::FormatFats(idx) => write!(f, "FormatFats({})", idx),
+            Phase::FormatRoot(idx) => write!(f, "FormatRoot({})", idx),
+            Phase::WriteEbr(idx) => write!(f, "WriteEbr({})", idx),
+            Phase::WipeTail => f.write_str("WipeTail"),
+            Phase::VerifyBoot => f.write_str("VerifyBoot"),
+            Phase::VerifyPartition(idx) => write!(f, "VerifyPartition({})", idx),
+            Phase::VerifyEbr(idx) => write!(f, "VerifyEbr({})", idx),
+            Phase::CommitMbr => f.write_str("CommitMbr"),
+            Phase::Done => f.write_str("Done"),
+        }
+    }
+}
+
 pub struct Job {
     pub plan: PartitionPlan,
     pub target_index: usize,
     image: &'static [u8],
     pub phase: Phase,
-    cursor: u64,
-    completed: u64,
-    total: u64,
+    pub(crate) cursor: u64,
+    pub(crate) completed: u64,
+    pub(crate) total: u64,
     wipe_tail: bool,
 }
 
@@ -1144,6 +1174,10 @@ impl Job {
                 Phase::Invalidate => {
                     disk.write(0, &buffer)?;
                     disk.flush()?;
+                    crate::log_info!(
+                        "[SETUP] phase=Invalidate cursor={} wiped sector 0",
+                        self.cursor
+                    );
                     self.next(Phase::CopyBoot);
                 }
                 Phase::CopyBoot => {
@@ -1153,6 +1187,15 @@ impl Job {
                     disk.write(sector, &buffer)?;
                     self.cursor += 1;
                     if self.cursor + 1 >= self.image.len() as u64 / 512 {
+                        // Flush vùng khởi động về ổ trước khi rời phase, tránh dữ liệu
+                        // còn lunte trong write cache gây verify đọc lại lệch trên AHCI
+                        // (VirtualBox SATA/AHCI nghiêm ngặt về cache coherency).
+                        disk.flush()?;
+                        crate::log_info!(
+                            "[SETUP] CopyBoot done cursor={} image_sectors={}",
+                            self.cursor,
+                            self.image.len() as u64 / 512
+                        );
                         let next_phase = self.next_format_from(0);
                         self.next(next_phase);
                     }
@@ -1222,6 +1265,10 @@ impl Job {
                     self.cursor += 1;
                     if self.cursor == 2 * layout.cluster_sectors as u64 {
                         disk.flush()?;
+                        crate::log_info!(
+                            "[SETUP] phase=FormatRoot idx={} cursor={} done",
+                            idx, self.cursor
+                        );
                         let next_phase = self.next_format_from(idx + 1);
                         self.next(next_phase);
                     }
@@ -1231,6 +1278,10 @@ impl Job {
                     let lba = self.plan.partitions[idx].start - u64::from(SECTORS_PER_MIB);
                     disk.write(lba, &ebr)?;
                     disk.flush()?;
+                    crate::log_info!(
+                        "[SETUP] phase=WriteEbr idx={} lba={} cursor={}",
+                        idx, lba, self.cursor
+                    );
                     if idx + 1 < self.plan.count {
                         self.next(Phase::WriteEbr(idx + 1));
                     } else if self.wipe_tail {
@@ -1245,6 +1296,11 @@ impl Job {
                     self.cursor += 1;
                     if self.cursor == 33 {
                         disk.flush()?;
+                        crate::log_info!(
+                            "[SETUP] phase=WipeTail cursor={} disk_sectors={} done",
+                            self.cursor,
+                            self.plan.disk_sectors
+                        );
                         self.next(Phase::VerifyBoot);
                     }
                 }
@@ -1252,10 +1308,18 @@ impl Job {
                     let sector = c + 1;
                     disk.read(sector, &mut buffer)?;
                     if buffer != self.image[sector as usize * 512..(sector as usize + 1) * 512] {
+                        crate::log_error!(
+                            "[SETUP] phase=VerifyBoot FAIL sector={} cursor={}",
+                            sector, self.cursor
+                        );
                         return Err("Dữ liệu vùng khởi động đọc lại không khớp.");
                     }
                     self.cursor += 1;
                     if self.cursor + 1 >= self.image.len() as u64 / 512 {
+                        crate::log_info!(
+                            "[SETUP] phase=VerifyBoot done cursor={}",
+                            self.cursor
+                        );
                         let next_phase = self.next_verify_from(0);
                         self.next(next_phase);
                     }
@@ -1281,10 +1345,18 @@ impl Job {
                     };
                     disk.read(lba, &mut buffer)?;
                     if buffer != expected {
+                        crate::log_error!(
+                            "[SETUP] phase=VerifyPartition idx={} c={} lba={} cursor={} FAIL",
+                            idx, c, lba, self.cursor
+                        );
                         return Err("Dữ liệu FAT32 đọc kiểm tra không khớp.");
                     }
                     self.cursor += 1;
                     if self.cursor == 6 {
+                        crate::log_info!(
+                            "[SETUP] phase=VerifyPartition idx={} done",
+                            idx
+                        );
                         let next_phase = self.next_verify_from(idx + 1);
                         self.next(next_phase);
                     }
@@ -1294,8 +1366,16 @@ impl Job {
                     let lba = self.plan.partitions[idx].start - u64::from(SECTORS_PER_MIB);
                     disk.read(lba, &mut buffer)?;
                     if buffer != expected {
+                        crate::log_error!(
+                            "[SETUP] phase=VerifyEbr idx={} lba={} cursor={} FAIL",
+                            idx, lba, self.cursor
+                        );
                         return Err("Bảng phân vùng mở rộng EBR đọc lại không khớp.");
                     }
+                    crate::log_info!(
+                        "[SETUP] phase=VerifyEbr idx={} lba={} cursor={} ok",
+                        idx, lba, self.cursor
+                    );
                     if idx + 1 < self.plan.count {
                         self.next(Phase::VerifyEbr(idx + 1));
                     } else {
@@ -1309,7 +1389,11 @@ impl Job {
                             * SECTORS_PER_MIB as u64;
                         if tail_ebr < self.plan.disk_sectors {
                             buffer.fill(0);
-                            let _ = disk.write(tail_ebr, &buffer);
+                            disk.write(tail_ebr, &buffer)?;
+                            crate::log_info!(
+                                "[SETUP] phase=CommitMbr tail_ebr={} disk_sectors={} wiped",
+                                tail_ebr, self.plan.disk_sectors
+                            );
                         }
                     }
                     let expected = self.plan.build_mbr(&self.image[..512]);
@@ -1317,8 +1401,16 @@ impl Job {
                     disk.flush()?;
                     disk.read(0, &mut buffer)?;
                     if buffer != expected {
+                        crate::log_error!(
+                            "[SETUP] phase=CommitMbr FAIL MBR readback mismatch cursor={}",
+                            self.cursor
+                        );
                         return Err("MBR đọc kiểm tra lại không khớp.");
                     }
+                    crate::log_info!(
+                        "[SETUP] phase=CommitMbr done disk_sectors={}",
+                        self.plan.disk_sectors
+                    );
                     self.plan.boot_installed = true;
                     for i in 0..self.plan.count {
                         if self.plan.partitions[i].needs_format {

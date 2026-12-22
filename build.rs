@@ -75,25 +75,49 @@ fn main() {
     let uefi_bytes = std::fs::read(&hdd_uefi_path).expect("Could not read hdd_uefi.img");
 
     // LBA b: vị trí bắt đầu của Slot 1 (phân vùng FAT, offset 462) trong MBR của bios.img.
+    // LBA n1: số sector của Slot 1 (offset 474) — Slot 2 phải bắt đầu ngay sau Slot 1 (s2 == s1 + n1).
     let b = u32::from_le_bytes(bios_bytes[470..474].try_into().expect("bios.img quá ngắn")) as u64;
+    let s1 = u32::from_le_bytes(bios_bytes[454..458].try_into().expect("bios.img quá ngắn"));
+    let n1 = u32::from_le_bytes(bios_bytes[458..462].try_into().expect("bios.img quá ngắn"));
+    assert_eq!(
+        b as u32,
+        s1.saturating_add(n1),
+        "MBR Slot 2 start phải bằng Slot 1 start + Slot 1 sectors (s2 == s1 + n1)"
+    );
 
-    // Trích xuất phân vùng FAT từ cả hai ảnh.
-    let bios_fat = read_bios_fat_partition(&bios_bytes).expect("Could not extract FAT partition from bios.img");
+    // Trích xuất phân vùng FAT từ cả hai ảnh theo MBR Slot 1.
+    let bios_fat =
+        read_bios_fat_partition(&bios_bytes).expect("Could not extract FAT partition from bios.img");
     let uefi_fat = iso::read_uefi_fat_esp(&uefi_bytes).expect("Could not extract FAT ESP from hdd_uefi.img");
 
-    // Gộp hai phân vùng FAT thành một: có cả tệp BIOS (boot-stage-3/4) lẫn UEFI
+    // Gộp hai phân vùng FAT thành một: có cả tệp BIOS (boot-stage-3/4, kernel-x86_64) lẫn UEFI
     // (efi/boot/bootx64.efi). min_clusters = 4096 để luôn sinh FAT16 (không rơi vào FAT12).
     let merged_fat = iso::merge_fat_images(uefi_fat, bios_fat, 4096)
         .expect("Could not merge FAT images");
+    assert_eq!(
+        merged_fat.len() % 512,
+        0,
+        "merged_fat phải là bội số của 512 byte"
+    );
+    assert!(
+        iso::verify_merged_fat_contents(&merged_fat),
+        "Phân vùng FAT gộp thiếu tệp bắt buộc (efi/boot/bootx64.efi, kernel-x86_64, boot-stage-3/4)"
+    );
 
     // Ghép dual_hdd.img: giữ phần đầu của bios.img từ LBA 0 đến hết Slot 0 (0..b*512),
     // rồi nối phân vùng FAT đã gộp vào LBA b.
     let mut dual = bios_bytes[..(b as usize) * 512].to_vec();
     dual.extend_from_slice(&merged_fat);
+    assert!(
+        dual.len() <= 64 * 1024 * 1024,
+        "dual_hdd.img vượt quá 64 MiB"
+    );
 
-    // Cập nhật MBR Slot 1 (offset 462..478): loại 0x0c (FAT32), start LBA = b,
-    // số sector = merged_fat.len() / 512.
-    dual[466] = 0x0c;
+    // Cập nhật MBR Slot 1 (offset 462..478): loại 0x0E (FAT16 LBA, nhất quán với BPB FAT16
+    // do build_compact_fat_esp sinh ra), start LBA = b, số sector = merged_fat.len() / 512.
+    dual[466] = 0x0e;
+    dual[463..466].copy_from_slice(&[0xfe, 0xff, 0xff]); // CHS start
+    dual[467..470].copy_from_slice(&[0xfe, 0xff, 0xff]); // CHS end
     put32(&mut dual, 470, b as u32);
     put32(&mut dual, 474, (merged_fat.len() / 512) as u32);
 
@@ -125,6 +149,7 @@ fn main() {
     // Ảnh đĩa BIOS kèm installer ramdisk cho ISO
     let iso_bios_path = out_dir.join("iso_bios.img");
     let mut iso_boot = bootloader::BiosBoot::new(&kernel);
+    iso_boot.set_boot_config(&boot_config);
     iso_boot.set_ramdisk(&ramdisk_path);
     iso_boot
         .create_disk_image(&iso_bios_path)
