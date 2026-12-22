@@ -366,9 +366,15 @@ impl Ps2Controller {
 
             // Reset chuột/touchpad PS/2 (0xFF -> 0xFA, 0xAA, 0x00)
             self.write_mouse(0xFF);
-            let _ = self.try_read_data(); // 0xFA (ACK)
-            let _ = self.try_read_data(); // 0xAA (Self-test passed)
-            let _ = self.try_read_data(); // 0x00 (Device ID)
+            let ack = self.try_read_data();      // 0xFA (ACK)
+            let self_test = self.try_read_data(); // 0xAA (Self-test passed)
+            let device_id = self.try_read_data(); // 0x00 (Device ID)
+            crate::log_info!(
+                "[MOUSE] AUX init: ACK={} self_test={} device_id={} (0 = timeout, no PS/2 device responded)",
+                ack.unwrap_or(0),
+                self_test.unwrap_or(0),
+                device_id.unwrap_or(0)
+            );
 
             self.write_mouse(0xF6);
             let reset_reply = self.read_data();

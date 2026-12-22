@@ -53,6 +53,17 @@ pub enum ContextAction {
     DisplaySettings,
 }
 
+/// Mức độ vẽ lại cần thiết cho menu chuột phải sau một sự kiện.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CtxRedraw {
+    /// Không cần vẽ lại gì (chỉ consume sự kiện).
+    None,
+    /// Vẽ lại chỉ các dòng trong khung menu (x, y, w, h).
+    RowsOnly(usize, usize, usize, usize),
+    /// Vẽ lại toàn màn hình (mở/đóng menu, dialog, lệnh…).
+    Full,
+}
+
 pub struct DesktopContextMenu {
     target: Option<ContextTarget>,
     x: usize,
@@ -108,6 +119,11 @@ impl DesktopContextMenu {
         }
     }
 
+    /// Khung cua menu chuot phai (neu dang mo), dung de kiem tra giao voi vung taskbar.
+    pub fn frame_rect(&self) -> Option<(usize, usize, usize, usize)> {
+        self.target.map(|_| (self.x, self.y, MENU_W, MENU_H))
+    }
+
     fn row_y(menu_y: usize, row: usize, is_icon: bool) -> usize {
         menu_y + 38 + row * 34 + if is_icon && row >= 2 { 8 } else { 0 }
     }
@@ -142,19 +158,19 @@ impl DesktopContextMenu {
         }
     }
 
-    /// Returns `(consumed, needs_redraw, action)`.
+    /// Returns `(consumed, ctx_redraw, action)`.
     pub fn handle(
         &mut self,
         event: InputEvent,
         screen_w: usize,
         screen_h: usize,
-    ) -> (bool, bool, Option<ContextAction>) {
+    ) -> (bool, CtxRedraw, Option<ContextAction>) {
         if self.properties.is_some() {
             let (px, py) = Self::prop_rect(screen_w, screen_h);
             match event {
                 InputEvent::Key(KeyEvent::Enter | KeyEvent::Esc) => {
                     self.properties = None;
-                    return (true, true, None);
+                    return (true, CtxRedraw::Full, None);
                 }
                 InputEvent::MouseLeftClick(mx, my) => {
                     let close_top = (px + PROP_W - 30..px + PROP_W - 6).contains(&mx)
@@ -164,49 +180,65 @@ impl DesktopContextMenu {
                     if close_top || close_btn {
                         self.properties = None;
                     }
-                    return (true, true, None);
+                    return (true, CtxRedraw::Full, None);
                 }
-                InputEvent::MouseMove(_, _) => return (false, false, None),
+                InputEvent::MouseMove(_, _) => return (false, CtxRedraw::None, None),
                 InputEvent::MouseRightClick(_, _) => {
                     self.properties = None;
-                    return (false, true, None);
+                    return (false, CtxRedraw::Full, None);
                 }
-                _ => return (true, false, None),
+                _ => return (true, CtxRedraw::None, None),
             }
         }
 
         let Some(target) = self.target else {
-            return (false, false, None);
+            return (false, CtxRedraw::None, None);
         };
         let is_icon = matches!(target, ContextTarget::Icon(_));
 
         match event {
             InputEvent::Key(KeyEvent::Esc | KeyEvent::AltTab | KeyEvent::SystemMenu) => {
                 self.target = None;
-                (true, true, None)
+                (true, CtxRedraw::Full, None)
             }
             InputEvent::Key(KeyEvent::Down) => {
                 let row_count = if is_icon { 4 } else { 5 };
                 self.selected = (self.selected + 1) % row_count;
-                (true, true, None)
+                (
+                    true,
+                    CtxRedraw::RowsOnly(self.x, self.y, MENU_W, MENU_H),
+                    None,
+                )
             }
             InputEvent::Key(KeyEvent::Up) => {
                 let row_count = if is_icon { 4 } else { 5 };
                 self.selected = (self.selected + row_count - 1) % row_count;
-                (true, true, None)
+                (
+                    true,
+                    CtxRedraw::RowsOnly(self.x, self.y, MENU_W, MENU_H),
+                    None,
+                )
             }
             InputEvent::Key(KeyEvent::Home) => {
                 self.selected = 0;
-                (true, true, None)
+                (
+                    true,
+                    CtxRedraw::RowsOnly(self.x, self.y, MENU_W, MENU_H),
+                    None,
+                )
             }
             InputEvent::Key(KeyEvent::End) => {
                 let row_count = if is_icon { 4 } else { 5 };
                 self.selected = row_count - 1;
-                (true, true, None)
+                (
+                    true,
+                    CtxRedraw::RowsOnly(self.x, self.y, MENU_W, MENU_H),
+                    None,
+                )
             }
             InputEvent::Key(KeyEvent::Enter) => {
                 let action = self.activate(target, self.selected);
-                (true, true, action)
+                (true, CtxRedraw::Full, action)
             }
             InputEvent::MouseMove(mx, my) => {
                 if (self.x..self.x + MENU_W).contains(&mx)
@@ -217,11 +249,15 @@ impl DesktopContextMenu {
                         let ry = Self::row_y(self.y, row, is_icon);
                         if (ry..ry + 30).contains(&my) && self.selected != row {
                             self.selected = row;
-                            return (false, true, None);
+                            return (
+                                false,
+                                CtxRedraw::RowsOnly(self.x, self.y, MENU_W, MENU_H),
+                                None,
+                            );
                         }
                     }
                 }
-                (false, false, None)
+                (false, CtxRedraw::None, None)
             }
             InputEvent::MouseLeftClick(mx, my) => {
                 if (self.x..self.x + MENU_W).contains(&mx)
@@ -232,21 +268,21 @@ impl DesktopContextMenu {
                         let ry = Self::row_y(self.y, row, is_icon);
                         if (ry..ry + 30).contains(&my) {
                             let action = self.activate(target, row);
-                            return (true, true, action);
+                            return (true, CtxRedraw::Full, action);
                         }
                     }
-                    (true, false, None)
+                    (true, CtxRedraw::None, None)
                 } else {
                     self.target = None;
-                    (true, true, None)
+                    (true, CtxRedraw::Full, None)
                 }
             }
             InputEvent::MouseRightClick(_, _) => {
                 // Let WindowManager re-open the context menu at the new right-click coordinates.
                 self.target = None;
-                (false, true, None)
+                (false, CtxRedraw::Full, None)
             }
-            _ => (true, false, None),
+            _ => (true, CtxRedraw::None, None),
         }
     }
 
@@ -258,6 +294,68 @@ impl DesktopContextMenu {
             DesktopIcon::InstallSetup => crate::i18n::tr("Cài đặt"),
             DesktopIcon::RemoteSupport => crate::i18n::tr("Hỗ trợ từ xa"),
             DesktopIcon::None => crate::i18n::tr("Màn hình nền"),
+        }
+    }
+
+    /// Chi ve lai cac hang (dong) trong khung menu chuot phải,
+    /// KHONG goi drop_shadow / fill_round_rect khung ngoai va khong ve lai nen Desktop.
+    /// Dung cho Dirty-Rect khi chi thay doi dong hover.
+    pub fn render_rows_only(&self, canvas: &mut GuiCanvas, _width: usize, _height: usize, _fs: &Vfs) {
+        let Some(target) = self.target else {
+            return;
+        };
+        let is_icon = matches!(target, ContextTarget::Icon(_));
+        let panel = crate::theme::FLYOUT_BG;
+        let white = crate::theme::NEUTRAL_100;
+        let accent = crate::theme::ACCENT_LIGHT;
+
+        let items: &[&str] = match target {
+            ContextTarget::Icon(DesktopIcon::MySystem) => &[
+                crate::i18n::tr("Mở"),
+                crate::i18n::tr("Mở cửa sổ mới"),
+                crate::i18n::tr("Tên máy"),
+                crate::i18n::tr("Thuộc tính..."),
+            ],
+            ContextTarget::Icon(_) => &[
+                crate::i18n::tr("Mở"),
+                crate::i18n::tr("Mở cửa sổ mới"),
+                crate::i18n::tr("Bỏ chọn"),
+                crate::i18n::tr("Thuộc tính..."),
+            ],
+            ContextTarget::Desktop => &[
+                crate::i18n::tr("Mở máy tính"),
+                crate::i18n::tr("Mở ghi chú"),
+                crate::i18n::tr("Mở nhật ký hệ thống"),
+                crate::i18n::tr("Cài đặt màn hình..."),
+                crate::i18n::tr("Làm mới màn hình nền"),
+            ],
+        };
+
+        if is_icon {
+            let sep_y = Self::row_y(self.y, 1, true) + 33;
+            canvas.fill_rect(self.x + 12, sep_y, MENU_W - 24, 1, crate::theme::NEUTRAL_700);
+        }
+
+        for (row, label) in items.iter().enumerate() {
+            let ry = Self::row_y(self.y, row, is_icon);
+            let bg = if row == self.selected {
+                crate::theme::FLYOUT_HOVER
+            } else {
+                panel
+            };
+            canvas.fill_round_rect(self.x + 6, ry, MENU_W - 12, 30, crate::theme::RADIUS_CONTROL, bg);
+            canvas.draw_text(
+                self.x + 18,
+                ry + 7, crate::i18n::tr(label),
+                if row == self.selected {
+                    crate::theme::WHITE
+                } else if is_icon && row == 0 {
+                    crate::theme::SKY_300
+                } else {
+                    white
+                },
+                bg,
+            );
         }
     }
 

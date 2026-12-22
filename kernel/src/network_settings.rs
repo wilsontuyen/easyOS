@@ -19,6 +19,11 @@ pub enum Action {
 }
 
 pub struct NetworkSettings {
+    /// Vị trí (x, y) của hộp thoại. `None` lần đầu mở → canh giữa màn hình;
+    /// sau khi kéo hoặc đổi độ phân giải, `dialog_rect` kẹp giá trị vào vùng hiển thị.
+    pos: Option<(usize, usize)>,
+    /// Offset `(mx - x, my - y)` khi đang nhấn giữ thanh tiêu đề; `None` khi không kéo.
+    dragging: Option<(usize, usize)>,
     selected: usize,
     notice: &'static str,
     rescue: bool,
@@ -57,6 +62,8 @@ impl NetworkSettings {
     pub fn new(rescue: bool) -> Self {
         crate::serial_println!("[NETWORK SETTINGS] opened");
         Self {
+            pos: None,
+            dragging: None,
             selected: 0,
             notice: "",
             rescue,
@@ -75,6 +82,36 @@ impl NetworkSettings {
         self.in_wifi_view = true;
     }
 
+    /// Có đang nhấn giữ thanh tiêu đề để kéo cửa sổ hay không.
+    pub fn is_dragging(&self) -> bool {
+        self.dragging.is_some()
+    }
+
+    /// Vị trí (x, y) hiện tại của khung hộp thoại (`None` nếu chưa từng đặt).
+    pub fn pos(&self) -> Option<(usize, usize)> {
+        self.pos
+    }
+
+    /// Khung `(x, y, w, h)` của hộp thoại, đã kẹp vào trong vùng hiển thị
+    /// (không vượt qua ranh giới màn hình, nằm trên taskbar).
+    /// Dùng chung cho `render()` và `handle()` để vùng vẽ và vùng bấm luôn khớp.
+    fn dialog_rect(&self, screen_w: usize, screen_h: usize) -> (usize, usize, usize, usize) {
+        let (sw, sh) = if self.rescue {
+            (screen_w.min(800), screen_h.min(600))
+        } else {
+            (screen_w, screen_h)
+        };
+        let (mut x, mut y) = self.pos.unwrap_or_else(|| {
+            (
+                sw.saturating_sub(WIDTH) / 2,
+                sh.saturating_sub(32 + HEIGHT) / 2,
+            )
+        });
+        x = x.min(sw.saturating_sub(WIDTH));
+        y = y.min(sh.saturating_sub(crate::theme::TASKBAR_H + HEIGHT));
+        (x, y, WIDTH, HEIGHT)
+    }
+
     /// Kiểm tra xem tầng mạng/Wi-Fi nền có thay đổi (thêm mạng quét được, tiến triển WPA2, cấp DHCP...) để vẽ lại trực tiếp.
     pub fn poll_live_updates(&mut self) -> bool {
         let cur = network::generation();
@@ -84,18 +121,6 @@ impl NetworkSettings {
         } else {
             false
         }
-    }
-
-    fn origin(&self, w: usize, h: usize) -> (usize, usize) {
-        let (w, h) = if self.rescue {
-            (w.min(800), h.min(600))
-        } else {
-            (w, h)
-        };
-        (
-            w.saturating_sub(WIDTH) / 2,
-            h.saturating_sub(32 + HEIGHT) / 2,
-        )
     }
 
     fn activate(&mut self, button: usize) -> Action {
@@ -131,13 +156,20 @@ impl NetworkSettings {
                     self.in_wifi_view = false;
                     Action::None
                 }
-                WifiUiAction::CloseAll => Action::Close,
+                WifiUiAction::CloseAll => {
+                    self.dragging = None;
+                    Action::Close
+                }
                 WifiUiAction::EnsureFirmwareAndScan => Action::RescanWifi,
             };
         }
         let n_btns = BUTTONS.len();
+        let (x, y, _, _) = self.dialog_rect(w, h);
         match event {
-            InputEvent::Key(KeyEvent::Esc | KeyEvent::AltF4) => return Action::Close,
+            InputEvent::Key(KeyEvent::Esc | KeyEvent::AltF4) => {
+                self.dragging = None;
+                return Action::Close;
+            }
             InputEvent::Key(KeyEvent::Left | KeyEvent::Up) => {
                 self.selected = (self.selected + n_btns - 1) % n_btns
             }
@@ -150,9 +182,15 @@ impl NetworkSettings {
                 return self.activate(self.selected)
             }
             InputEvent::MouseLeftClick(mx, my) => {
-                let (x, y) = self.origin(w, h);
+                // Nút đóng (X) ở góc trên phải luôn được kiểm tra trước.
                 if (x + WIDTH - 30..x + WIDTH - 6).contains(&mx) && (y + 5..y + 29).contains(&my) {
+                    self.dragging = None;
                     return Action::Close;
+                }
+                // Nhấn giữ thanh tiêu đề (không trúng nút X) → bắt đầu kéo.
+                if (y..y + 42).contains(&my) && (x..x + WIDTH).contains(&mx) {
+                    self.dragging = Some((mx - x, my - y));
+                    return Action::None;
                 }
                 for i in 0..n_btns {
                     let bx = x + 18 + i * 114;
@@ -160,6 +198,25 @@ impl NetworkSettings {
                         return self.activate(i);
                     }
                 }
+            }
+            InputEvent::MouseMove(mx, my) => {
+                if let Some((ox, oy)) = self.dragging {
+                    let (sw, sh) = if self.rescue {
+                        (w.min(800), h.min(600))
+                    } else {
+                        (w, h)
+                    };
+                    let mut nx = mx.saturating_sub(ox);
+                    let mut ny = my.saturating_sub(oy);
+                    nx = nx.min(sw.saturating_sub(WIDTH));
+                    ny = ny.min(sh.saturating_sub(crate::theme::TASKBAR_H + HEIGHT));
+                    if self.pos != Some((nx, ny)) {
+                        self.pos = Some((nx, ny));
+                    }
+                }
+            }
+            InputEvent::MouseLeftUp(_, _) => {
+                self.dragging = None;
             }
             _ => {}
         }
@@ -171,7 +228,7 @@ impl NetworkSettings {
             self.wifi_view.render(canvas, self.rescue);
             return;
         }
-        let (x, y) = self.origin(canvas.info.width, canvas.info.height);
+        let (x, y, _, _) = self.dialog_rect(canvas.info.width, canvas.info.height);
         let bg = crate::theme::FLYOUT_BG;
         let fg = crate::theme::NEUTRAL_100;
         let muted = crate::theme::NEUTRAL_400;

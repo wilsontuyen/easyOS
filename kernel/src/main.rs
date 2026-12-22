@@ -35,6 +35,7 @@ mod theme;
 mod i18n;
 mod text;
 mod ps2;
+mod i2c_hid;
 mod usb;
 mod xhci;
 mod usbhid;
@@ -105,6 +106,82 @@ fn boot_perf_ms(label: &str, start_ms: u64) -> u64 {
     serial_println!("[BOOT-PERF] {}: {} ms", label, elapsed);
     crate::log_info!("[BOOT-PERF] {}: {} ms", label, elapsed);
     now
+}
+
+const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
+
+/// Format `v` (u8) thanh chuoi "XX" (2 chu so hex, khong tien to) luu vao `out` (2 byte), tra &str.
+fn fmt_u8_hex(out: &mut [u8; 2], v: u8) -> &str {
+    out[0] = HEX_DIGITS[(v >> 4) as usize];
+    out[1] = HEX_DIGITS[(v & 0x0F) as usize];
+    core::str::from_utf8(out).expect("u8 hex luon la ASCII")
+}
+
+/// Format `v` (u16) thanh chuoi "0xXXXX" luu vao `out` (6 byte), tra &str.
+fn fmt_u16_hex(out: &mut [u8; 6], v: u16) -> &str {
+    out[0] = b'0';
+    out[1] = b'x';
+    for i in 0..4usize {
+        out[2 + i] = HEX_DIGITS[((v >> (12 - 4 * i)) & 0x0F) as usize];
+    }
+    core::str::from_utf8(out).expect("u16 hex luon la ASCII")
+}
+
+/// Format `v` (u32) thanh chuoi "0xXXXXXXXX" luu vao `out` (10 byte), tra &str.
+fn fmt_u32_hex(out: &mut [u8; 10], v: u32) -> &str {
+    out[0] = b'0';
+    out[1] = b'x';
+    for i in 0..8usize {
+        out[2 + i] = HEX_DIGITS[((v >> (28 - 4 * i)) & 0x0F) as usize];
+    }
+    core::str::from_utf8(out).expect("u32 hex luon la ASCII")
+}
+
+/// Ghi 1 dong chuan `[I2C-PROBE] ...` cho mot thiet bo PCI (serial + log ring buffer).
+/// Dung de chuan doan phan cung touchpad (Intel I2C-HID qua LPSS / Serial IO).
+fn probe_i2c_device(dev: pci::Device) {
+    let ids = dev.read(0);
+    let vendor = ids as u16;
+    let device_id = (ids >> 16) as u16;
+    let bar0 = dev.read_bar(0x10);
+    let bar1 = dev.read_bar(0x14);
+    let irq = dev.irq_line();
+
+    serial_println!(
+        "[I2C-PROBE] {:02x}:{:02x}.{} cls={:02x}:{:02x} {:04x}:{:04x} bar0=0x{:08x} bar1=0x{:08x} irq={}",
+        dev.bus,
+        dev.slot,
+        dev.function,
+        dev.class_code(),
+        dev.subclass_code(),
+        vendor,
+        device_id,
+        bar0,
+        bar1,
+        irq
+    );
+
+    let mut ob = [0u8; 2];
+    let mut os = [0u8; 2];
+    let mut oc = [0u8; 2];
+    let mut osub = [0u8; 2];
+    let mut ov = [0u8; 6];
+    let mut od = [0u8; 6];
+    let mut o0 = [0u8; 10];
+    let mut o1 = [0u8; 10];
+    crate::log_info!(
+        "[I2C-PROBE] {}:{}.{} cls={}:{} {}:{} bar0={} bar1={} irq={}",
+        fmt_u8_hex(&mut ob, dev.bus),
+        fmt_u8_hex(&mut os, dev.slot),
+        dev.function,
+        fmt_u8_hex(&mut oc, dev.class_code()),
+        fmt_u8_hex(&mut osub, dev.subclass_code()),
+        fmt_u16_hex(&mut ov, vendor),
+        fmt_u16_hex(&mut od, device_id),
+        fmt_u32_hex(&mut o0, bar0),
+        fmt_u32_hex(&mut o1, bar1),
+        irq
+    );
 }
 
 use crate::canvas::{GuiCanvas, CURSOR_H, CURSOR_W};
@@ -316,6 +393,16 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
             }
         }
     }
+
+    // Chẩn đoán phần cứng touchpad laptop Asus Vivobook A510U (nghi dùng Intel
+    // I2C-HID qua LPSS I2C class 0x0C/0x80, hoặc Intel Serial IO class 0x11).
+    // Gọi sau khi module pci và log đã sẵn sàng.
+    pci::for_each_class(0x0C, Some(0x80), probe_i2c_device);
+    pci::for_each_class(0x11, None, probe_i2c_device);
+
+    // Khởi tạo driver I2C-HID polling (touchpad Intel LPSS I2C, v.v.).
+    // Gọi sau xHCI, khi timer::ticks() đã chạy.
+    unsafe { i2c_hid::init(&mut mapper, phys_offset_virt); }
 
     // 5. Khởi chạy thử nghiệm Task 03B: IA-32e Compatibility Mode (Ring 3 32-bit)
 
@@ -743,6 +830,7 @@ pub fn run_gui(boot_info: &'static mut BootInfo) -> ! {
     let mut screen_w = canvas.info.width;
     let mut screen_h = canvas.info.height;
     hid_set_screen_size(screen_w, screen_h);
+    i2c_hid::set_screen_size(screen_w, screen_h);
 
     // Cung cấp thông tin màn hình & con trỏ BACK_BUFFER (RAM) cho Remote Desktop
     // sau khi đã khôi phục độ phân giải thực tế.
@@ -912,6 +1000,11 @@ pub fn run_gui(boot_info: &'static mut BootInfo) -> ! {
                         &mut need_cursor_redraw,
                     );
                 }
+                // Luôn đặt need_cursor_redraw khi di chuot USB, neu ctx_consumed
+                // hoac remote_mouse_hit bo qua explorer.handle_event (con tro khong bi khung).
+                if matches!(event, InputEvent::MouseMove(_, _)) {
+                    need_cursor_redraw = true;
+                }
                 if remote::desktop::is_initialized()
                     && remote::desktop::handle_event(event, screen_w, screen_h)
                 {
@@ -930,6 +1023,7 @@ pub fn run_gui(boot_info: &'static mut BootInfo) -> ! {
                     screen_h = canvas.info.height;
                     ps2.set_screen_size(screen_w, screen_h);
                     hid_set_screen_size(screen_w, screen_h);
+                    i2c_hid::set_screen_size(screen_w, screen_h);
                     let fb_is_bgr = !matches!(
                         canvas.info.pixel_format,
                         bootloader_api::info::PixelFormat::Rgb
@@ -967,6 +1061,45 @@ pub fn run_gui(boot_info: &'static mut BootInfo) -> ! {
             tray_changed = explorer.poll_net_tray();
             sig_changed = remote::signaling::poll();
             sess_changed = remote::session::poll(poll_tick);
+
+            // Poll sự kiện từ I2C-HID (touchpad Intel LPSS I2C, v.v.), tối đa 1 lần/tick PIT (10 ms).
+            if let Some(event) = i2c_hid::poll(ps2.mouse_x, ps2.mouse_y) {
+                had_event = true;
+                let (mx, my) = match event {
+                    InputEvent::MouseMove(m, n)
+                    | InputEvent::MouseLeftClick(m, n)
+                    | InputEvent::MouseLeftUp(m, n)
+                    | InputEvent::MouseRightClick(m, n)
+                    | InputEvent::MouseWheel(m, n, _) => (m, n),
+                    _ => (usize::MAX, usize::MAX),
+                };
+                if mx != usize::MAX {
+                    ps2.mouse_x = mx;
+                    ps2.mouse_y = my;
+                }
+                let remote_mouse_hit = remote::desktop::is_initialized()
+                    && (remote::desktop::is_dragging()
+                        || (remote::desktop::is_visible()
+                            && !remote::desktop::is_minimized()
+                            && remote::desktop::frame_rect().contains(mx, my)));
+                if !remote_mouse_hit {
+                    explorer.handle_event(
+                        event,
+                        fs,
+                        &mut need_window_redraw,
+                        &mut need_input_only_redraw,
+                        &mut need_cursor_redraw,
+                    );
+                }
+                if matches!(event, InputEvent::MouseMove(_, _)) {
+                    need_cursor_redraw = true;
+                }
+                if remote::desktop::is_initialized()
+                    && remote::desktop::handle_event(event, screen_w, screen_h)
+                {
+                    need_window_redraw = true;
+                }
+            }
         }
         if explorer.poll_background(ps2.mouse_x, ps2.mouse_y, fs) || net_changed || sig_changed || sess_changed {
             // net_changed: trên Desktop trống chỉ cần cập nhật biểu tượng khay (tray_changed

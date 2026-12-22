@@ -3,7 +3,7 @@
 use crate::theme;
 use crate::canvas::GuiCanvas;
 use crate::log::LogLevel;
-use crate::context_menu::{ContextAction, ContextTarget, DesktopContextMenu};
+use crate::context_menu::{ContextAction, ContextTarget, CtxRedraw, DesktopContextMenu};
 use crate::desktop_menu::{Command, DesktopMenu, MenuRedraw, STATUS_WIDTH, TASK_START};
 use crate::dialog::{ActiveDialog, Dialog, DialogButtons, DialogIcon, DialogOwner, DialogQueue, DialogResult, MessageBoxParams};
 use crate::explorer::{draw_desktop, DesktopIcon, EasyExplorer, EasyNotepad};
@@ -119,6 +119,9 @@ pub struct WindowManager {
     /// Khung dirty rect cua menu chi can ve lai cac hang (khong full repaint).
     /// `None` khi can ve toan man hinh hoac khong co menu dirty.
     menu_dirty_rect: Option<(usize, usize, usize, usize)>,
+    /// Khung dirty rect cua menu chuot phai chi can ve lai cac hang (khong full repaint).
+    /// `None` khi can ve toan man hinh hoac khong co ctx_menu dirty.
+    ctx_dirty_rect: Option<(usize, usize, usize, usize)>,
     power_request: Option<Action>,
     clock: crate::rtc::DateTime,
     clock_marker: u8,
@@ -170,6 +173,7 @@ impl WindowManager {
             menu: DesktopMenu::new(),
             ctx_menu: DesktopContextMenu::new(),
             menu_dirty_rect: None,
+            ctx_dirty_rect: None,
             power_request: None,
             clock: crate::rtc::DateTime::empty(),
             clock_marker: 255,
@@ -1016,10 +1020,19 @@ impl WindowManager {
         // Hop thoai cai dat man hinh la modal: PHAI kiem tra TRUOC xu ly cua so/menu
         // de chuan su an toan bo su kien chuot/ban phim khi hop thoai dang mo.
         if let Some(dialog) = self.network_settings.as_mut() {
+            let was_dragging = dialog.is_dragging();
+            let old_pos = dialog.pos();
             let action = dialog.handle(event, self.screen_w, self.screen_h);
             if matches!(event, InputEvent::MouseMove(_, _)) {
                 *cursor = true;
             } else if !matches!(event, InputEvent::MouseLeftUp(_, _) | InputEvent::MouseWheel(_, _, _)) {
+                self.repaint_all = true;
+                *full = true;
+            }
+            // Kéo thả hộp thoại bằng thanh tiêu đề: vẽ lại ngay khi vị trí
+            // thay đổi hoặc trạng thái nhấn giữ bật/tắt, nhưng không vẽ lại
+            // liên tục khi chỉ rê chuột trên hộp thoại (tránh lag di chuột).
+            if dialog.pos() != old_pos || dialog.is_dragging() != was_dragging {
                 self.repaint_all = true;
                 *full = true;
             }
@@ -1132,9 +1145,22 @@ impl WindowManager {
         }
         let (ctx_consumed, ctx_redraw, ctx_action) =
             self.ctx_menu.handle(event, self.screen_w, self.screen_h);
-        if ctx_redraw {
-            self.repaint_all = true;
-            *full = true;
+        if ctx_consumed && matches!(event, InputEvent::MouseMove(_, _)) {
+            *cursor = true;
+        }
+        match ctx_redraw {
+            CtxRedraw::Full => {
+                self.repaint_all = true;
+                self.ctx_dirty_rect = None;
+                *full = true;
+            }
+            CtxRedraw::RowsOnly(rx, ry, rw, rh) => {
+                // Chi thay doi hang highlight cua menu chuot phai -> dirty rect nho,
+                // khong ep full repaint toan man hinh.
+                self.ctx_dirty_rect = Some((rx, ry, rw, rh));
+                *full = true;
+            }
+            CtxRedraw::None => {}
         }
         if let Some(action) = ctx_action {
             match action {
@@ -1832,10 +1858,14 @@ impl WindowManager {
             return false;
         }
         self.clock = now;
-        // Menu hệ thống và hộp thoại cài đặt mạng không che khuất đồng hồ góc phải
-        // dưới của taskbar → không cần vẽ lại toàn màn hình chỉ vì đồng hồ đổi giây.
-        if self.ctx_menu.visible() {
-            self.repaint_all = true;
+        // Menu chuot phai che khuat vung taskbar (dong ho / den TX/RX) -> can ve lai toan man hinh.
+        // Chi bat repaint_all neu khung ctx_menu giao voi vung taskbar (y >= screen_h - TASKBAR_H),
+        // tranh den TX/RX va dong ho ep full repaint 1920x1080 lien tuc khi mo menu chuot phai.
+        if let Some((cx, cy, cw, ch)) = self.ctx_menu.frame_rect() {
+            let taskbar_y = self.screen_h.saturating_sub(theme::TASKBAR_H);
+            if cy + ch > taskbar_y {
+                self.repaint_all = true;
+            }
         }
         true
     }
@@ -1868,8 +1898,12 @@ impl WindowManager {
             return false;
         }
         self.last_tray = current;
-        if self.ctx_menu.visible() {
-            self.repaint_all = true;
+        // Menu chuot phai che khuat vung taskbar (den TX/RX) -> can ve lai toan man hinh.
+        if let Some((cx, cy, cw, ch)) = self.ctx_menu.frame_rect() {
+            let taskbar_y = self.screen_h.saturating_sub(theme::TASKBAR_H);
+            if cy + ch > taskbar_y {
+                self.repaint_all = true;
+            }
         }
         true
     }
@@ -2165,6 +2199,21 @@ impl WindowManager {
                     self.menu.render_rows_only(canvas, canvas.info.width, canvas.info.height);
                 }
                 return (mx, my, mw, mh);
+            }
+        }
+        // Fast-path: chi can ve lai cac hang menu chuot phai (khong full repaint)
+        // khi co ctx_dirty_rect duoc dat boi handle_event va khong co repaint_all.
+        if !self.repaint_all {
+            if let Some((rx, ry, rw, rh)) = self.ctx_dirty_rect.take() {
+                if self.ctx_menu.visible() {
+                    self.ctx_menu.render_rows_only(
+                        canvas,
+                        canvas.info.width,
+                        canvas.info.height,
+                        fs,
+                    );
+                }
+                return (rx, ry, rw, rh);
             }
         }
 

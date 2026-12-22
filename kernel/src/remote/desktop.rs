@@ -265,16 +265,32 @@ fn fnv1a_64(data: &[u8]) -> u64 {
     hash
 }
 
-/// Tạo ID 12 số từ phần cứng (MAC + CPU brand).
+/// Tạo ID 12 số từ phần cứng (danh sách MAC của tất cả card + CPU brand).
+/// `macs`: danh sách MAC từ `network::all_macs()` (tối đa 4 MAC = 24 byte),
+/// đã được lọc trùng và sắp xếp tăng dần, nên thứ tự truyền vào không ảnh hưởng.
+/// Nếu `macs` rỗng, băm với `[0; 6]` + `cpu_brand` như cũ.
 /// Không đưa tick vào hash, nên ID ổn định trên cùng 1 máy giữa các lần reboot.
-fn generate_hardware_id(mac: &[u8; 6], cpu_brand: Option<[u8; 48]>) -> [u8; 12] {
-    let mut data = [0u8; 64];
-    data[..6].copy_from_slice(mac);
-    if let Some(brand) = cpu_brand {
-        data[6..54].copy_from_slice(&brand);
+fn generate_hardware_id(macs: &[[u8; 6]], cpu_brand: Option<[u8; 48]>) -> [u8; 12] {
+    const MAX_MAC: usize = 4; // 4 MAC × 6 byte = 24 byte
+    let mut data = [0u8; 96];
+    let mut len = 0usize;
+
+    if macs.is_empty() {
+        data[..6].copy_from_slice(&[0u8; 6]);
+        len = 6;
+    } else {
+        let n = macs.len().min(MAX_MAC);
+        for m in &macs[..n] {
+            data[len..len + 6].copy_from_slice(m);
+            len += 6;
+        }
     }
-    // data[54..62] để toàn 0 — không còn dùng tick vào hash ID.
-    let hash = fnv1a_64(&data);
+    if let Some(brand) = cpu_brand {
+        data[len..len + 48].copy_from_slice(&brand);
+        len += 48;
+    }
+    // data[len..] để toàn 0 — không còn dùng tick vào hash ID.
+    let hash = fnv1a_64(&data[..len]);
     let mut val = (hash % 900_000_000_000) + 100_000_000_000;
     let mut id = [b'0'; 12];
     for i in (0..12).rev() {
@@ -311,7 +327,10 @@ pub fn init() {
 
     let brand = cpu_brand(); // Đã dùng để vào hash ID
     let tick = timer::ticks(); // Giữ lại cho PRNG seed và last_tick, không vào hash ID.
-    let id = generate_hardware_id(&mac, brand);
+    let id = {
+        let (macs, mac_count) = network::all_macs();
+        generate_hardware_id(&macs[..mac_count], brand)
+    };
 
     // Trộn đủ 6 byte MAC vào seed PRNG (không chỉ 2 byte đầu).
     let mut rng = XorShift64::new(tick.wrapping_add(u64::from_le_bytes([

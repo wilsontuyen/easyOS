@@ -227,6 +227,37 @@ pub fn enable_upstream_bus_master(dev: Device) {
     }
 }
 
+/// Quét toàn bus PCI và gọi `cb` với mỗi thiết bị có `class_code == class` và
+/// (khi `subclass` là `Some`) `subclass_code` khớp. Dùng để liệt kê các thiết bị
+/// điều khiển Chuẩn Serial (0x0C/0x80 - Intel LPSS I2C) và Serial IO (0x11).
+pub fn for_each_class(class: u8, subclass: Option<u8>, mut cb: impl FnMut(Device)) {
+    for bus in 0..=255 {
+        for slot in 0..32 {
+            let first = Device { bus, slot, function: 0 };
+            if first.read(0) as u16 == 0xffff {
+                continue;
+            }
+            let functions = if first.read(12) & 0x0080_0000 != 0 {
+                8
+            } else {
+                1
+            };
+            for function in 0..functions {
+                let device = Device { bus, slot, function };
+                if device.class_code() != class {
+                    continue;
+                }
+                if let Some(s) = subclass {
+                    if device.subclass_code() != s {
+                        continue;
+                    }
+                }
+                cb(device);
+            }
+        }
+    }
+}
+
 /// Tắt MSI / MSI-X của thiết bị để dùng thanh ghi ngắt cũ (INTx / CSR_INT).
 pub fn disable_msi_msix(dev: Device) {
     if (dev.read(0x04) >> 16) & 0x0010 == 0 {

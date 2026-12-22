@@ -271,6 +271,10 @@ struct State {
     arp_probe_sent: bool,
     raw_rx_logged: u8,
     last_link_up: bool,
+    /// MAC của tất cả card mạng phần cứng đã probe (LAN + Wi-Fi) trong `init()`,
+    /// dùng để sinh ID cứng cho module điều khiển từ xa (không phụ thuộc card nào đang active).
+    net_macs: [[u8; 6]; 4],
+    net_mac_count: usize,
 }
 
 static STATE: Mutex<State> = Mutex::new(State {
@@ -303,6 +307,8 @@ static STATE: Mutex<State> = Mutex::new(State {
     arp_probe_sent: false,
     raw_rx_logged: 0,
     last_link_up: false,
+    net_macs: [[0; 6]; 4],
+    net_mac_count: 0,
 });
 
 impl State {
@@ -486,6 +492,49 @@ fn activate_backend(item: &PciNetInfo, mut backend: NicBackend, link_up: bool, i
     );
 }
 
+/// Thử probes một ứng viên card Wi-Fi PCIe với mọi trình điều khiển có hỗ trợ.
+/// Trả về adapter đã probe thành công (chưa nạp firmware / chưa chọn làm chính),
+/// hoặc `None` nếu không trình điều khiển nào khớp phần cứng này.
+fn probe_wifi_candidate(
+    item: &PciNetInfo,
+    mapper: &mut OffsetPageTable<'_>,
+) -> Option<WifiNetAdapter<AnyWifiCard>> {
+    if item.vendor_id == 0x8086 {
+        match IwlWifiGen2Card::probe_fuzzy(item, mapper) {
+            Ok(Some(gen2)) => {
+                return Some(WifiNetAdapter::new(AnyWifiCard::IntelGen2(gen2)));
+            }
+            Ok(None) => match IwlWifiCard::probe_fuzzy(item, mapper) {
+                Ok(Some(iwl)) => {
+                    return Some(WifiNetAdapter::new(AnyWifiCard::Intel(iwl)));
+                }
+                Ok(None) => return None,
+                Err(err) => {
+                    crate::serial_println!("[IWLWIFI] Probe error: {}", err);
+                    return None;
+                }
+            },
+            Err(err) => {
+                crate::log_warn!("[IWL2] probe_fuzzy err: {}", err);
+                crate::serial_println!("[IWLWIFI-GEN2] Probe error: {}", err);
+                return None;
+            }
+        }
+    } else if item.vendor_id == 0x168C || item.vendor_id == 0x17CB {
+        match Ath9kCard::probe_fuzzy(item, mapper) {
+            Ok(Some(ath)) => {
+                return Some(WifiNetAdapter::new(AnyWifiCard::Atheros(ath)));
+            }
+            Ok(None) => return None,
+            Err(err) => {
+                crate::serial_println!("[ATH9K] Probe error: {}", err);
+                return None;
+            }
+        }
+    }
+    None
+}
+
 pub fn init(mapper: &mut OffsetPageTable<'_>) {
     let mut found = [PciNetInfo::empty(); MAX_PCI_NET_DEVICES];
     let count = pci_scan_network(&mut found);
@@ -547,77 +596,35 @@ pub fn init(mapper: &mut OffsetPageTable<'_>) {
         );
     }
 
+    // Đọc MAC của TẤT CẢ ứng viên Wi-Fi (không chỉ card đầu tiên probe thành công)
+    // để `all_macs()` trả về danh sách cố định, không phụ thuộc card nào đang active.
+    // Chỉ giữ lại ứng viên đầu tiên probe thành công làm kết nối Wi-Fi chính.
     let mut probed_wifi: Option<WifiNetAdapter<AnyWifiCard>> = None;
+    let mut wifi_macs: [[u8; 6]; MAX_WIFI_CANDIDATES] = [[0; 6]; MAX_WIFI_CANDIDATES];
+    let mut wifi_mac_count = 0usize;
     for i in 0..wifi_total {
-        if probed_wifi.is_some() {
-            break;
-        }
         let witem = &wifi_found[i];
-        if witem.vendor_id == 0x8086 {
-            // Thử Gen 2 TFH/RFH trước cho các chip có dma_gen != Gen1Fh (9560, AX200/201, AX210/211…).
-            // Nếu không phải Gen 2, IwlWifiGen2Card::probe_fuzzy trả Ok(None) và fallback về Gen 1 FH.
-            match IwlWifiGen2Card::probe_fuzzy(witem, mapper) {
-                Ok(Some(gen2)) => {
-                    let mut adapter = WifiNetAdapter::new(AnyWifiCard::IntelGen2(gen2));
-                    adapter.sync_state_after_fw_boot();
-                    if !adapter.phy.needs_firmware() && adapter.state() == WifiState::Idle {
-                        let _ = adapter.trigger_scan();
-                    }
-                    probed_wifi = Some(adapter);
-                }
-                Ok(None) => match IwlWifiCard::probe_fuzzy(witem, mapper) {
-                    Ok(Some(iwl)) => {
-                        let mut adapter = WifiNetAdapter::new(AnyWifiCard::Intel(iwl));
-                        adapter.sync_state_after_fw_boot();
-                        if !adapter.phy.needs_firmware() && adapter.state() == WifiState::Idle {
-                            let _ = adapter.trigger_scan();
-                        }
-                        probed_wifi = Some(adapter);
-                    }
-                    Ok(None) => {}
-                    Err(err) => crate::serial_println!("[IWLWIFI] Probe error: {}", err),
-                },
-                Err(err) => {
-                    crate::log_warn!("[IWL2] probe_fuzzy err: {}", err);
-                    crate::serial_println!("[IWLWIFI-GEN2] Probe error: {}", err);
-                },
+        if let Some(mut adapter) = probe_wifi_candidate(witem, mapper) {
+            let mac = adapter.phy.mac_address();
+            if mac != [0; 6] && wifi_mac_count < wifi_macs.len() {
+                wifi_macs[wifi_mac_count] = mac;
+                wifi_mac_count += 1;
             }
-        } else if witem.vendor_id == 0x168C || witem.vendor_id == 0x17CB {
-            match Ath9kCard::probe_fuzzy(witem, mapper) {
-                Ok(Some(ath)) => {
-                    let mut adapter = WifiNetAdapter::new(AnyWifiCard::Atheros(ath));
-                    adapter.sync_state_after_fw_boot();
-                    if !adapter.phy.needs_firmware() && adapter.state() == WifiState::Idle {
-                        let _ = adapter.trigger_scan();
-                    }
-                    probed_wifi = Some(adapter);
+            if probed_wifi.is_none() {
+                adapter.sync_state_after_fw_boot();
+                if !adapter.phy.needs_firmware() && adapter.state() == WifiState::Idle {
+                    let _ = adapter.trigger_scan();
                 }
-                Ok(None) => {}
-                Err(err) => crate::serial_println!("[ATH9K] Probe error: {}", err),
-            }
-        }
-    }
-
-    {
-        let mut state = STATE.lock();
-        state.wifi_candidates = wifi_found;
-        state.wifi_candidate_count = wifi_total;
-        state.wifi = probed_wifi;
-        if eth_total == 0 {
-            let wifi_pci = state.wifi.as_ref().map(|w| {
-                let d = w.phy.pci_dev();
-                ((d.bus, d.slot, d.function), (w.phy.vendor_id(), w.phy.device_id()))
-            });
-            if let Some((slot, ids)) = wifi_pci {
-                state.wifi_selected = true;
-                state.pci_slot = Some(slot);
-                state.pci_ids = Some(ids);
-                HAS_ADAPTER.store(true, Ordering::Relaxed);
+                probed_wifi = Some(adapter);
             }
         }
     }
 
     let mut fallback_idx: Option<usize> = None;
+    let mut eth_macs: [[u8; 6]; MAX_PCI_NET_DEVICES] = [[0; 6]; MAX_PCI_NET_DEVICES];
+    let mut eth_mac_count = 0usize;
+    // Card Ethernet đầu tiên có link-up sẽ được kích hoạt sau khi đã dò hết (đã thu MAC mọi card).
+    let mut chosen: Option<(PciNetInfo, NicBackend)> = None;
 
     for i in 0..count {
         let item = &found[i];
@@ -626,6 +633,13 @@ pub fn init(mapper: &mut OffsetPageTable<'_>) {
         }
         match probe_candidate(item, mapper) {
             Ok(Some(mut backend)) => {
+                // Ghi lại MAC của card Ethernet đã probe (dùng cho all_macs()).
+                let mac = backend.as_dev().mac_address();
+                if mac != [0; 6] && eth_mac_count < eth_macs.len() {
+                    eth_macs[eth_mac_count] = mac;
+                    eth_mac_count += 1;
+                }
+
                 // Chờ ~220ms để PHY ổn định (hoặc tới 1800ms cho card rời kế tiếp nếu vừa tự đàm phán Gigabit;
                 // trả về ngay ở 0ms nếu BIOS đã có link=UP sẵn!).
                 let settle_ms = if eth_total > 1 && fallback_idx.is_some() {
@@ -681,14 +695,18 @@ pub fn init(mapper: &mut OffsetPageTable<'_>) {
                 }
 
                 if link_up {
-                    activate_backend(item, backend, true, false);
-                    return;
-                }
-
-                // Card chưa cắm dây (link=DOWN): tắt ngay RE/TE & Bus Master để tiếp tục dò card PCI kế tiếp!
-                backend.as_dev_mut().stop(item.dev);
-                if fallback_idx.is_none() {
-                    fallback_idx = Some(i);
+                    if chosen.is_none() {
+                        chosen = Some((*item, backend));
+                    } else {
+                        // Đã có card đang active: dừng card này để tránh hai card tác động cùng lúc.
+                        backend.as_dev_mut().stop(item.dev);
+                    }
+                } else {
+                    // Card chưa cắm dây (link=DOWN): tắt ngay RE/TE & Bus Master để tiếp tục dò card PCI kế tiếp!
+                    backend.as_dev_mut().stop(item.dev);
+                    if fallback_idx.is_none() {
+                        fallback_idx = Some(i);
+                    }
                 }
             }
             Ok(None) => {
@@ -705,14 +723,87 @@ pub fn init(mapper: &mut OffsetPageTable<'_>) {
         }
     }
 
-    // Nếu không có card nào cắm dây lúc khởi động, bật lại card hợp lệ đầu tiên làm dự phòng (chờ cắm cáp sau).
-    if let Some(fb) = fallback_idx {
+    // Kích hoạt card Ethernet đầu tiên có link-up; nếu không có card nào link-up,
+    // bật lại card hợp lệ đầu tiên làm dự phòng (chờ cắm cáp sau).
+    if let Some((item, backend)) = chosen {
+        activate_backend(&item, backend, true, false);
+    } else if let Some(fb) = fallback_idx {
         let item = &found[fb];
         if let Ok(Some(backend)) = probe_candidate(item, mapper) {
             let link_up = backend.as_dev().is_link_up();
             activate_backend(item, backend, link_up, true);
         }
     }
+
+    {
+        let mut state = STATE.lock();
+        state.wifi_candidates = wifi_found;
+        state.wifi_candidate_count = wifi_total;
+        state.wifi = probed_wifi;
+        if eth_total == 0 {
+            let wifi_pci = state.wifi.as_ref().map(|w| {
+                let d = w.phy.pci_dev();
+                ((d.bus, d.slot, d.function), (w.phy.vendor_id(), w.phy.device_id()))
+            });
+            if let Some((slot, ids)) = wifi_pci {
+                state.wifi_selected = true;
+                state.pci_slot = Some(slot);
+                state.pci_ids = Some(ids);
+                HAS_ADAPTER.store(true, Ordering::Relaxed);
+            }
+        }
+        // Gộp MAC LAN + Wi-Fi vào bảng tra cứu của all_macs() (tối đa 4 mục).
+        let mut total = 0usize;
+        for m in eth_macs.iter().take(eth_mac_count) {
+            if total < state.net_macs.len() {
+                state.net_macs[total] = *m;
+                total += 1;
+            }
+        }
+        for m in wifi_macs.iter().take(wifi_mac_count) {
+            if total < state.net_macs.len() {
+                state.net_macs[total] = *m;
+                total += 1;
+            }
+        }
+        state.net_mac_count = total;
+    }
+}
+
+/// Trả về MAC của tất cả card mạng phần cứng đã phát hiện (LAN + Wi-Fi):
+/// đã bỏ qua `[0; 6]`, lọc trùng và sắp xếp tăng dần theo thứ tự byte.
+/// Kết quả cố định không phụ thuộc thứ tự probe hay card đang active.
+/// Không dùng `alloc`.
+pub fn all_macs() -> ([[u8; 6]; 4], usize) {
+    let state = STATE.lock();
+    let mut macs = [[0u8; 6]; 4];
+    let n = state.net_mac_count.min(macs.len());
+    macs[..n].copy_from_slice(&state.net_macs[..n]);
+    drop(state);
+
+    // Bỏ qua [0; 6] và lọc trùng.
+    let mut uniq: [[u8; 6]; 4] = [[0u8; 6]; 4];
+    let mut k = 0usize;
+    for m in macs.iter().take(n) {
+        if *m == [0u8; 6] {
+            continue;
+        }
+        let mut dup = false;
+        for u in uniq.iter().take(k) {
+            if *u == *m {
+                dup = true;
+                break;
+            }
+        }
+        if dup {
+            continue;
+        }
+        uniq[k] = *m;
+        k += 1;
+    }
+    // Sắp xếp tăng dần theo từng byte → kết quả cố định bất kể thứ tự probe.
+    uniq[..k].sort_unstable();
+    (uniq, k)
 }
 
 pub fn summary(out: &mut [u8; 48]) -> Option<(&str, bool)> {

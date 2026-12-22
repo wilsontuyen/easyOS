@@ -46,7 +46,7 @@ use self::{
 #[cfg(not(test))]
 use crate::net::device::{NetDevice, NetError};
 #[cfg(not(test))]
-use crate::{log_info, log_warn, serial_println};
+use crate::{log_info, log_warn, pcnet, serial_println};
 use core::sync::atomic::{AtomicUsize, Ordering};
 #[cfg(not(test))]
 pub type PciHandle = crate::pci::Device;
@@ -1195,6 +1195,7 @@ impl<P: WifiPhy> NetDevice for WifiNetAdapter<P> {
         }
 
         self.tx_ok += 1;
+        pcnet::note_tx();
         Ok(())
     }
 
@@ -1277,6 +1278,9 @@ impl<P: WifiPhy> NetDevice for WifiNetAdapter<P> {
                             }
                             eth_out[..eth_len].copy_from_slice(&self.rx_eth_scratch[..eth_len]);
                             self.rx_ok += 1;
+                            if self.is_link_up() {
+                                pcnet::note_rx();
+                            }
                             return Ok(eth_len);
                         }
                         Err(FrameConvertError::NullDataFrame | FrameConvertError::BssidMismatch) => {
