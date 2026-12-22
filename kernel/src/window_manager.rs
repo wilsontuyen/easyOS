@@ -1516,28 +1516,43 @@ impl WindowManager {
             self.hit_window(mouse_x, mouse_y)
         };
 
+        // Ket qua buoc 2 xuat nhat ky (hoan tat o khung nay) duoc xu ly sau
+        // khoi trong bo, de tranh vay mu self cua `window` va cua `self` cung
+        // luc (close_progress / show_toast).
+        let mut log_export_done: Option<Result<(), &'static str>> = None;
+
         for slot in 0..MAX_WINDOWS {
             if let Some(window) = self.windows[slot].as_mut() {
                 if window.minimized {
                     continue;
                 }
-                let mut win_dirty = window.app.poll_system_log();
-                if window.kind == Kind::Explorer {
-                    win_dirty |= window.app.sync_smb_state(fs);
-                    if window.app.notepad.is_some() {
-                        pending_note_from = Some(slot);
+                let mut win_dirty = if window.kind == Kind::Log {
+                    // Buoc 2 xuat nhat ky chay o khung ke tiep sau ProgressDialog:
+                    // dong hop thoai tien trinh va hien thi ket qua (toast / dialog ghi de).
+                    let poll = window.app.poll_system_log();
+                    log_export_done = poll.export_done;
+                    poll.dirty
+                } else {
+                    let mut w = window.app.poll_system_log().dirty;
+                    if window.kind == Kind::Explorer {
+                        w |= window.app.sync_smb_state(fs);
+                        if window.app.notepad.is_some() {
+                            pending_note_from = Some(slot);
+                        }
                     }
-                }
-                // Quét ổ nền DÙNG CHUNG (lõi trong drive_manager): mỗi khung
-                // quét thêm một đĩa vật lý; Setup cũng bước cùng lõi này qua
-                // installer poll nên kết quả quét chia sẻ cho cả hai chương
-                // trình, ai mở trước cũng được.
-                if !window.app.is_setup
-                    && window.app.notepad.is_none()
-                    && window.app.system_log.is_none()
-                {
-                    win_dirty |= window.app.poll_drive_scan();
-                }
+                    // Quét ổ nền DÙNG CHUNG (lõi trong drive_manager): mỗi khung
+                    // quét thêm một đĩa vật lý; Setup cũng bước cùng lõi này qua
+                    // installer poll nên kết quả quét chia sẻ cho cả hai chương
+                    // trình, ai mở trước cũng được.
+                    if !window.app.is_setup
+                        && window.app.notepad.is_none()
+                        && window.app.system_log.is_none()
+                    {
+                        w |= window.app.poll_drive_scan();
+                    }
+                    w
+                };
+                // Cua so Nhat ky cung can xu ly cuon / hover thanh cuon khi chuot o tren no.
                 if Some(slot) == top_hover {
                     win_dirty |= window.app.poll_hover_scroll(fs);
                 } else if !window.app.is_dragging_scrollbar() && window.app.clear_all_hovers() {
@@ -1550,6 +1565,14 @@ impl WindowManager {
                         self.repaint_all = true;
                     }
                 }
+            }
+        }
+
+        if let Some(result) = log_export_done {
+            self.close_progress();
+            match result {
+                Ok(()) => self.show_toast("Da xuat nhat ky ra o da chon.", 3),
+                Err(e) => self.show_toast(e, 5),
             }
         }
         if let Some(src_slot) = pending_note_from {

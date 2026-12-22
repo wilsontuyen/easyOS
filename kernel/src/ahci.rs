@@ -71,6 +71,12 @@ impl AhciDisk {
         wait(|| self.read_reg(offset) & mask == value)
     }
     fn stop(self) -> Result<(), &'static str> {
+        // Phần cứng đời mới không có ổ SATA: PxTFD đọc 0xFF (bus lơ) hoặc 0x00,
+        // không có engine để dừng → bỏ qua ngay, không chờ BSY/CR/FR.
+        let tfd = self.read_reg(TFD);
+        if tfd == 0xFF || tfd == 0x00 {
+            return Ok(());
+        }
         self.write_reg(CMD, self.read_reg(CMD) & !ST);
         self.wait(CMD, 1 << 15, 0)?; // CR, not ST: wait for the engine to actually stop.
         self.write_reg(CMD, self.read_reg(CMD) & !FRE);
@@ -85,6 +91,10 @@ impl AhciDisk {
         }
         if self.read_reg(CI) != 0 || self.read_reg(0x34) != 0 {
             return Err("AHCI: lệnh vẫn đang chạy.");
+        }
+        // Không có ổ trên cổng: PxTFD = 0xFF (bus lơ), BSY không bao giờ xóa.
+        if self.read_reg(TFD) == 0xFF {
+            return Err("AHCI: không có thiết bị trên cổng (floating bus).");
         }
         self.wait(TFD, 0x88, 0)?;
         unsafe {
@@ -263,14 +273,15 @@ unsafe fn read(addr: u64) -> u32 {
 unsafe fn write(addr: u64, value: u32) {
     ptr::write_volatile(addr as *mut u32, value);
 }
+/// Chờ điều kiện phần cứng AHCI. Giới hạn 1 giây (100 ticks PIT) để tránh treo
+/// 30 giây trên cổng không có ổ (floating bus đọc 0xFF, BSY không bao giờ xóa).
 fn wait(mut ready: impl FnMut() -> bool) -> Result<(), &'static str> {
     let start = crate::timer::ticks();
-    // 30 s when timer IRQs run; finite polling also when IRQs are masked.
     for _ in 0..100_000_000 {
         if ready() {
             return Ok(());
         }
-        if crate::timer::ticks().wrapping_sub(start) >= 3000 {
+        if crate::timer::ticks().wrapping_sub(start) >= 100 {
             break;
         }
         core::hint::spin_loop();
@@ -358,6 +369,21 @@ fn init_controller(mapper: &mut OffsetPageTable<'static>) -> Result<(), &'static
         if dma_phys & 4095 != 0 || (cap & (1 << 31) == 0 && dma_phys + 4095 > u32::MAX as u64) {
             return Err("AHCI: địa chỉ DMA không được hỗ trợ.");
         }
+        // Bỏ qua cổng không có thiết bị hiện diện (PxSSTS.DET != 3 hoặc IPM != 1)
+        // trước khi gọi stop() / execute() tránh chờ BSY trên bus lơ.
+        let port_base = abar + 0x100 + port as u64 * 0x80;
+        let ssts = unsafe { read(port_base + 0x28) };
+        let det = ssts & 0xf;
+        let ipm = (ssts >> 8) & 0xf;
+        if det != 3 || ipm != 1 {
+            serial_println!(
+                "[AHCI] port={} skipped (no device, PxSSTS={:#x})",
+                port,
+                ssts
+            );
+            continue;
+        }
+
         let disk = AhciDisk {
             port,
             sector_count: 0,

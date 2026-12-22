@@ -542,6 +542,14 @@ fn format_ts(seconds: u64, buf: &mut [u8; 32]) -> &str {
     core::str::from_utf8(&buf[..pos]).unwrap_or("")
 }
 
+/// Ket qua mot lan quet nen cua he thong nhat ky (tra ve boi poll_system_log).
+pub struct SystemLogPoll {
+    pub dirty: bool,
+    /// Ket qua xuat nhat ky neu buoc 2 hoan tat o khung nay (None neu chua
+    /// co yeu cau xuat, hoac dang cho xac nhan ghi de).
+    pub export_done: Option<Result<(), &'static str>>,
+}
+
 impl EasyExplorer {
     pub fn new(screen_w: usize, screen_h: usize) -> Self {
         let win_w = 760.min(screen_w.saturating_sub(40));
@@ -1144,6 +1152,12 @@ impl EasyExplorer {
                 }
                 _ => false,
             };
+            // Buoc 1 cua xuat nhat ky: yeu cau da luu o SystemLog -> hien
+            // ProgressDialog ngay de UI ve duoc truoc khi I/O o USB chay o buoc 2
+            // (WindowManager::poll_background -> poll_system_log).
+            if viewer.export_requested() {
+                ctx.show_progress(crate::i18n::tr("Xuất nhật ký"), "Đang ghi ra ổ USB...");
+            }
             if close { self.system_log = None; }
             *need_window_redraw = true;
             return;
@@ -2215,14 +2229,28 @@ impl EasyExplorer {
         dirty
     }
 
-    pub fn poll_system_log(&mut self) -> bool {
+    pub fn poll_system_log(&mut self) -> SystemLogPoll {
         let log_dirty = self.system_log.as_ref().map_or(false, |viewer| viewer.poll());
         let setup_dirty = if self.is_setup {
             installer_gui::singleton_mut().poll()
         } else {
             false
         };
-        log_dirty || setup_dirty
+        let mut poll = SystemLogPoll {
+            dirty: log_dirty || setup_dirty,
+            export_done: None,
+        };
+        // Buoc 2 cua xuat nhat ky: thuc thi yeu cau da luu o buoc 1, dong
+        // ProgressDialog va bao ket qua (hoac mo dialog xac nhan ghi de).
+        if let Some(result) = self
+            .system_log
+            .as_mut()
+            .and_then(|viewer| viewer.run_pending_export())
+        {
+            poll.dirty = true;
+            poll.export_done = Some(result);
+        }
+        poll
     }
 }
 

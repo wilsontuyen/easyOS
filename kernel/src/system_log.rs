@@ -9,6 +9,24 @@ use crate::ps2::KeyEvent;
 use crate::ui::geom::Rect;
 use crate::ui::widgets::{Button, ButtonKind, ButtonState};
 
+/// Yêu cầu xuất nhật ký đã được lưu ở bước 1 (dialog chọn ổ); bước 2 thực thi
+/// ở khung hình kế tiếp qua SystemLog::run_pending_export, để ProgressDialog
+/// có thời gian vẽ trước khi I/O ổ USB bắt đầu (GUI không bị đóng băng).
+struct ExportPending {
+    disk: DiskSource,
+    part_start: u64,
+    part_sectors: u64,
+    /// Mã ổ (ví dụ "A1"), kết thúc bằng '\0'.
+    drive_code: [u8; 8],
+    drive_code_len: usize,
+}
+
+impl ExportPending {
+    fn drive_code_str(&self) -> &str {
+        core::str::from_utf8(&self.drive_code[..self.drive_code_len]).unwrap_or("")
+    }
+}
+
 /// Trạng thái chọn ổ xuất log (hiện khi nhấn X / nút "Xuất [X]").
 struct DrivePicker {
     drives: [Option<Drive>; 64],
@@ -96,6 +114,7 @@ pub struct SystemLog {
     export_msg: Option<&'static str>,       // Thong bao ket qua xuat nhat ky (hien tam tren man hinh)
     export_picker: Option<DrivePicker>,     // Dialog chon o xuat (None = chua mo)
     export_confirm: Option<ExportConfirmInfo>, // Dialog xac nhan ghi de file ton tai
+    export_pending: Option<ExportPending>,  // Yeu cau xuat o buoc 1, thuc thi o buoc 2 (poll_system_log)
 }
 
 const BTN_COUNT: usize = 4; // Chi trong 4 nut loc: Tat ca / Tin / Bao / Loi
@@ -113,6 +132,7 @@ impl SystemLog {
             export_msg: None,
             export_picker: None,
             export_confirm: None,
+            export_pending: None,
         }
     }
 
@@ -129,6 +149,58 @@ impl SystemLog {
         #[cfg(feature = "log-self-test")]
         log::test_live_update();
         self.seen_revision != log::revision()
+    }
+
+    /// Tra true neu buoc 1 da luu yeu cau xuat (o dialog chon o), can hien
+    /// ProgressDialog o khung hien tai truoc khi buoc 2 chay I/O.
+    pub fn export_requested(&self) -> bool {
+        self.export_pending.is_some()
+    }
+
+    /// Thuc thi yeu cau xuat da luu (buoc 2): goi export_log_to_file_ex, luu
+    /// ket qua vao export_msg hoac mo dialog xac nhan ghi de neu FileExists.
+    /// Tra ket qua de WindowManager dong ProgressDialog / hien toast.
+    pub(crate) fn run_pending_export(&mut self) -> Option<Result<(), &'static str>> {
+        let pending = self.export_pending.take()?;
+        let result = (|| {
+            let mut disk = pending.disk;
+            crate::log::export_log_to_file_ex(
+                &mut disk,
+                pending.part_start,
+                pending.part_sectors,
+                pending.drive_code_str(),
+                false, // chua ghi de; xac nang nguoi dung qua dialog export_confirm
+            )
+        })();
+        match result {
+            ExportResult::Ok => {
+                self.export_msg = Some("Da xuat nhat ky ra o da chon.");
+                Some(Ok(()))
+            }
+            ExportResult::Error(e) => {
+                self.export_msg = Some(e);
+                Some(Err(e))
+            }
+            ExportResult::FileExists {
+                drive_code,
+                drive_code_len,
+                filename,
+                filename_len,
+                size_mib,
+            } => {
+                self.export_confirm = Some(ExportConfirmInfo {
+                    disk: pending.disk,
+                    part_start: pending.part_start,
+                    part_sectors: pending.part_sectors,
+                    drive_code,
+                    drive_code_len,
+                    filename,
+                    filename_len,
+                    size_mib,
+                });
+                None
+            }
+        }
     }
 
     pub fn handle_key(&mut self, key: KeyEvent, width: usize, height: usize) -> bool {
@@ -188,40 +260,27 @@ impl SystemLog {
                 KeyEvent::Enter => {
                     if let Some(picker) = self.export_picker.take() {
                         if let Some(drive) = picker.selected_drive() {
-                            let mut disk = drive.disk;
                             let part_start = drive.partition.start;
                             let drive_code = drive.code.text();
                             match drive.fs {
                                 DriveFs::Fat32 => {
+                                    // Buoc 1: luu yeu cau xuat, hien ProgressDialog o khung
+                                    // ke tiep (poll_background) truoc khi I/O ổ USB bat dau.
                                     let part_sectors = drive.partition.sectors;
-                                    match crate::log::export_log_to_file_ex(
-                                        &mut disk, part_start, part_sectors, drive_code, false,
-                                    ) {
-                                        ExportResult::Ok => {
-                                            self.export_msg = Some("Da xuat nhat ky ra o FAT32 duoc chon.");
-                                        }
-                                        ExportResult::FileExists {
-                                            drive_code,
-                                            drive_code_len,
-                                            filename,
-                                            filename_len,
-                                            size_mib,
-                                        } => {
-                                            self.export_confirm = Some(ExportConfirmInfo {
-                                                disk: drive.disk,
-                                                part_start,
-                                                part_sectors,
-                                                drive_code,
-                                                drive_code_len,
-                                                filename,
-                                                filename_len,
-                                                size_mib,
-                                            });
-                                        }
-                                        ExportResult::Error(e) => self.export_msg = Some(e),
-                                    }
+                                    let mut code_buf = [0u8; 8];
+                                    let code_bytes = drive_code.as_bytes();
+                                    let n = code_bytes.len().min(8);
+                                    code_buf[..n].copy_from_slice(&code_bytes[..n]);
+                                    self.export_pending = Some(ExportPending {
+                                        disk: drive.disk,
+                                        part_start,
+                                        part_sectors,
+                                        drive_code: code_buf,
+                                        drive_code_len: n,
+                                    });
                                 }
                                 DriveFs::Ntfs => {
+                                    let mut disk = drive.disk;
                                     let mut log_buf = [0u8; 4096];
                                     let written = crate::log::format_log_entries(&mut log_buf);
                                     match ntfs_export_log(

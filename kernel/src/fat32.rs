@@ -120,6 +120,10 @@ pub struct Volume {
     clusters: u32,
     pub root: u32,
     id: u32,
+    /// Sector cua bang FSInfo (gia tri o trong phan vulg), hoac 0 neu khong co/hong.
+    fsinfo: u32,
+    /// Ghep de cap phat cluster: chi so cluster bat dau quet lan sau, duoc doc tu FSInfo.nxt_free.
+    alloc_hint: u32,
 }
 
 impl Volume {
@@ -167,6 +171,24 @@ impl Volume {
         {
             return Err("Cấu trúc FAT32 không hợp lệ.");
         }
+        // Doc FSInfo (truong +48 trong BPB chi so sector) de lay nxt_free (+492)
+        // thanh ghep de cap phat cluster; khong lam phien lam chuc nang neu hong.
+        let mut fsinfo = 0u32;
+        let mut alloc_hint = 2u32;
+        let info = u16_at(&b, 48) as u32;
+        if info > 0 && info < reserved {
+            let mut info_buf = [0; 512];
+            if disk.read(start as u64 + info as u64, &mut info_buf).is_ok()
+                && u32_at(&info_buf, 0) == 0x4161_5252
+                && u32_at(&info_buf, 484) == 0x6141_7272
+            {
+                let nxt = u32_at(&info_buf, 492);
+                if (2..clusters + 2).contains(&nxt) {
+                    alloc_hint = nxt;
+                }
+                fsinfo = info;
+            }
+        }
         let volume = Self {
             start: start32,
             sectors,
@@ -177,6 +199,8 @@ impl Volume {
             clusters,
             root,
             id: u32_at(&b, 67),
+            fsinfo,
+            alloc_hint,
         };
         if volume.fat(disk, root)? < 2 {
             return Err("Gốc FAT32 không hợp lệ.");
@@ -291,9 +315,11 @@ impl Volume {
         }
         Ok(value)
     }
+    /// Ghi gia tri vao FAT0 (va FAT1 neu co 2 bang). Doc truc tiep sector FAT,
+    /// bo buoc doc `self.fat()` truoc do: hai bang duoc ghi cung mot gia tri nen
+    /// luon cung khop, va writable() da xac nhan bo vung truoc khi cap phat.
     fn set_fat(&self, disk: &mut impl BlockDevice, cluster: u32, value: u32) -> Result<()> {
         self.valid_cluster(cluster)?;
-        self.fat(disk, cluster)?;
         let mut b = [0; 512];
         for copy in 0..self.fats {
             let sector = self.reserved + copy * self.fat_sectors + cluster / 128;
@@ -302,6 +328,29 @@ impl Volume {
             let high = u32_at(&b, offset) & 0xf000_0000;
             put32(&mut b, offset, high | (value & 0x0fff_ffff));
             self.write(disk, sector, &b)?;
+        }
+        Ok(())
+    }
+
+    /// Ghi lai nxt_free cua FSInfo sau khi cap phat, giu free_count (+488) la
+    /// 0xffff_ffff (chua bao gia tri thuc) nhu writable() da lam; cap nhat cung
+    /// bang sao chuan neu co.
+    fn save_fsinfo_hint(&self, disk: &mut impl BlockDevice, hint: u32) -> Result<()> {
+        if self.fsinfo == 0 {
+            return Ok(());
+        }
+        let mut b = [0; 512];
+        self.read(disk, 0, &mut b)?;
+        let backup = u16_at(&b, 50) as u32;
+        let mut info = [0; 512];
+        self.read(disk, self.fsinfo, &mut info)?;
+        if u32_at(&info, 0) == 0x4161_5252 && u32_at(&info, 484) == 0x6141_7272 {
+            put32(&mut info, 488, 0xffff_ffff);
+            put32(&mut info, 492, hint);
+            self.write(disk, self.fsinfo, &info)?;
+            if backup > 0 && backup.checked_add(self.fsinfo).is_some_and(|n| n < self.sectors) {
+                self.write(disk, backup + self.fsinfo, &info)?;
+            }
         }
         Ok(())
     }
@@ -349,6 +398,51 @@ impl Volume {
                     self.write(disk, start + s, &zero)?;
                 }
                 return Ok(c);
+            }
+        }
+        Err("Phân vùng FAT32 đã hết chỗ.")
+    }
+
+    /// Cap phat cluster bat dau quet tu `*hint` (toi da self.clusters buoc),
+    /// cap nhat `*hint = c + 1` (quay vong ve 2 khi cham cuoi) de lan cap phat
+    /// sau khong qua chua dau bang FAT lai. Chi ghi zero toan bo cluster neu
+    /// `zero_data` = true (dung khi du lieu se duoc ghi de ngay sau do).
+    fn allocate_from(
+        &self,
+        disk: &mut impl BlockDevice,
+        hint: &mut u32,
+        zero_data: bool,
+    ) -> Result<u32> {
+        let mut c = *hint;
+        if c < 2 || c > self.clusters + 1 {
+            c = 2;
+        }
+        let mut b = [0; 512];
+        let mut cached_sector = u32::MAX;
+        for _ in 0..self.clusters {
+            let sector = self.reserved + c / 128;
+            if cached_sector != sector {
+                self.read(disk, sector, &mut b)?;
+                cached_sector = sector;
+            }
+            if u32_at(&b, (c % 128 * 4) as usize) & 0x0fff_ffff == 0 {
+                self.set_fat(disk, c, 0x0fff_ffff)?;
+                if zero_data {
+                    let zero = [0; 512];
+                    let start = self.cluster_sector(c)?;
+                    for s in 0..self.spc {
+                        self.write(disk, start + s, &zero)?;
+                    }
+                }
+                *hint = c + 1;
+                if *hint > self.clusters + 1 {
+                    *hint = 2;
+                }
+                return Ok(c);
+            }
+            c += 1;
+            if c > self.clusters + 1 {
+                c = 2;
             }
         }
         Err("Phân vùng FAT32 đã hết chỗ.")
@@ -430,6 +524,8 @@ impl Volume {
         self.write(disk, sector, &b)
     }
 
+    /// Duyet thu muc theo chuoi cluster, doc tung sector 512 byte mot lan cho
+    /// ca 16 muc tai day (thay vie goi raw_entry doc lai 16 lan/mot sector).
     pub fn list(
         &self,
         disk: &mut impl BlockDevice,
@@ -440,13 +536,31 @@ impl Volume {
         let mut remaining = 0u8;
         let mut count = 0u8;
         let mut sum = 0;
-        for index in 0..4096 {
-            let Some(raw) = self.raw_entry(disk, directory, index)? else {
-                return Ok(());
-            };
-            if raw[0] == 0 {
-                return Ok(());
+        let mut index: u32 = 0;
+        let mut c = directory;
+        let mut visited = 0u32;
+        loop {
+            if visited >= self.clusters {
+                return Err("Thu muc FAT32 bi hong.");
             }
+            visited += 1;
+            let start = self.cluster_sector(c)?;
+            for s in 0..self.spc {
+                if index >= 4096 {
+                    return Err("Thu muc FAT32 vuot gioi han 4096 muc.");
+                }
+                let mut b = [0; 512];
+                self.read(disk, start + s, &mut b)?;
+                for ei in 0..16u32 {
+                    if index >= 4096 {
+                        return Err("Thu muc FAT32 vuot gioi han 4096 muc.");
+                    }
+                    let raw: [u8; 32] = b[ei as usize * 32..ei as usize * 32 + 32].try_into().unwrap();
+                    if raw[0] == 0 {
+                        return Ok(());
+                    }
+                    let entry_index = index;
+                    index += 1;
             if raw[0] == 0xe5 {
                 remaining = 0;
                 count = 0;
@@ -487,7 +601,7 @@ impl Volume {
                 cluster: ((u16_at(&raw, 20) as u32) << 16) | u16_at(&raw, 26) as u32,
                 size: u32_at(&raw, 28),
                 parent: directory,
-                slot: index,
+                slot: entry_index,
                 lfn_slots: 0,
                 created: 0,
                 accessed: 0,
@@ -549,9 +663,17 @@ impl Volume {
                 self.valid_cluster(entry.cluster)?;
             }
             visit(entry)?;
+            index += 1;
         }
-        Err("Thư mục FAT32 vượt giới hạn 4096 mục.")
+        }
+        let next = self.fat(disk, c)?;
+        if next >= EOC {
+            return Ok(());
+        }
+        c = next;
+        self.valid_cluster(c)?;
     }
+}
 
     pub fn read_file(
         &self,
@@ -642,8 +764,9 @@ impl Volume {
         let mut first = 0;
         let mut last = 0;
         let mut position = 0u64;
+        let mut hint = self.alloc_hint;
         while position < size {
-            let cluster = self.allocate(disk)?;
+            let cluster = self.allocate_from(disk, &mut hint, false)?;
             if first == 0 {
                 first = cluster;
             }
@@ -672,7 +795,8 @@ impl Volume {
                 position += n as u64;
             }
         }
-        disk.flush()?;
+        // Luu nxt_free vao FSInfo sau khi cap phat xong (ghep de mount lan sau).
+        let _ = self.save_fsinfo_hint(disk, hint);
         put16(&mut raw, 20, (first >> 16) as u16);
         put16(&mut raw, 26, first as u16);
         put32(&mut raw, 28, size as u32);
@@ -680,11 +804,15 @@ impl Volume {
         put16(&mut raw, 22, time);
         put16(&mut raw, 24, date);
         self.write_entry(disk, entry.parent, entry.slot, &raw)?;
-        disk.flush()?;
         let old = entry.cluster;
         entry.cluster = first;
         entry.size = size as u32;
         entry.modified = crate::timestamp::from_fat(date, time);
+        // Chi flush truoc khi xoa chuoi cluster cu neu xoa thuc su (old != 0);
+        // tao file moi (old == 0) bo qua lan flush thua.
+        if old != 0 {
+            disk.flush()?;
+        }
         self.free_chain(disk, old)?;
         disk.flush()
     }
@@ -725,48 +853,39 @@ impl Volume {
         }
         Ok(())
     }
-    fn alias(&self, disk: &mut impl BlockDevice, parent: u32, name: &str) -> Result<[u8; 11]> {
-        let (base, ext) = name.rsplit_once('.').unwrap_or((name, ""));
-        for number in 1..100u8 {
-            let mut alias = [b' '; 11];
-            let digits = if number < 10 { 1 } else { 2 };
-            let mut n = 0;
-            for c in base.bytes().filter(|c| c.is_ascii_alphanumeric()) {
-                if n >= 7 - digits {
-                    break;
-                }
-                alias[n] = c.to_ascii_uppercase();
-                n += 1;
+    /// Dinh hoa ten ngan 8.3 cho `name` voi so hieu `number` (1..=99): ky tu
+    /// alnum cua ten, `~`, so, con trong la khoang trang, mo rong o vi tri 8..11.
+    fn make_alias(base: &str, ext: &str, number: u8) -> [u8; 11] {
+        let mut alias = [b' '; 11];
+        let digits = if number < 10 { 1 } else { 2 };
+        let mut n = 0;
+        for c in base.bytes().filter(|c| c.is_ascii_alphanumeric()) {
+            if n >= 7 - digits {
+                break;
             }
-            if n == 0 {
-                alias[0] = b'_';
-                n = 1;
-            }
-            alias[n] = b'~';
+            alias[n] = c.to_ascii_uppercase();
             n += 1;
-            if digits == 2 {
-                alias[n] = b'0' + number / 10;
-                n += 1;
-            }
-            alias[n] = b'0' + number % 10;
-            for (i, c) in ext
-                .bytes()
-                .filter(|c| c.is_ascii_alphanumeric())
-                .take(3)
-                .enumerate()
-            {
-                alias[8 + i] = c.to_ascii_uppercase();
-            }
-            let mut exists = false;
-            self.list(disk, parent, |e| {
-                exists |= e.short == alias;
-                Ok(())
-            })?;
-            if !exists {
-                return Ok(alias);
-            }
         }
-        Err("Không tạo được tên ngắn FAT32.")
+        if n == 0 {
+            alias[0] = b'_';
+            n = 1;
+        }
+        alias[n] = b'~';
+        n += 1;
+        if digits == 2 {
+            alias[n] = b'0' + number / 10;
+            n += 1;
+        }
+        alias[n] = b'0' + number % 10;
+        for (i, c) in ext
+            .bytes()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .take(3)
+            .enumerate()
+        {
+            alias[8 + i] = c.to_ascii_uppercase();
+        }
+        alias
     }
     pub fn create(
         &self,
@@ -776,39 +895,106 @@ impl Volume {
         directory: bool,
     ) -> Result<Entry> {
         Self::valid_name(name)?;
+
+        let (base, ext) = name.rsplit_once('.').unwrap_or((name, ""));
+        // Duyet thu muc 1 lan list(): phat hien ten trung va luu cac ten ngan
+        // ~1..~99 da su dung vao bitmask u128 (bo vong lap goi list() nhieu lan).
+        let mut aliases = [[0u8; 11]; 99];
+        let mut n = 0;
+        while n < 99 {
+            aliases[n] = Self::make_alias(base, ext, (n + 1) as u8);
+            n += 1;
+        }
+        let mut used_mask: u128 = 0;
+
+        let mut utf16 = [0u16; NAME_LEN];
+        let mut utf16_len = 0;
+        for unit in name.encode_utf16() {
+            utf16[utf16_len] = unit;
+            utf16_len += 1;
+        }
+        let lfn_slots = utf16_len.div_ceil(13) as u8;
+        let needed = lfn_slots as u32 + 1;
+
         let mut duplicate = false;
         self.list(disk, parent, |e| {
-            duplicate |= e.name().eq_ignore_ascii_case(name);
+            if e.name().eq_ignore_ascii_case(name) {
+                duplicate = true;
+            }
+            for (n, cand) in aliases.iter().enumerate() {
+                if e.short == *cand {
+                    used_mask |= 1u128 << n;
+                }
+            }
             Ok(())
         })?;
         if duplicate {
             return Err("Tên tệp/thư mục đã tồn tại.");
         }
-        let short = self.alias(disk, parent, name)?;
+        let short = (0..99)
+            .find(|&n| used_mask & (1u128 << n) == 0)
+            .map(|n| aliases[n])
+            .ok_or("Không tạo được tên ngắn FAT32.")?;
         self.writable(disk)?;
-        let mut utf16 = [0u16; NAME_LEN];
-        let mut utf16_len = 0;
-        for unit in name.encode_utf16() { utf16[utf16_len] = unit; utf16_len += 1; }
-        let lfn_slots = utf16_len.div_ceil(13) as u8;
-        let needed = lfn_slots as u32 + 1;
-        let mut run = 0;
-        let mut first = 0;
+
+        // Quet cac slot trong bo trong lien tiep theo tung sector 512 byte
+        // (thay vie goi raw_entry tung index mot).
+        let mut first: u32 = 0;
+        let mut run: u32 = 0;
         let mut ended = false;
-        for index in 0..4096u32 {
-            let raw = self.raw_entry(disk, parent, index)?;
-            ended |= raw.is_none_or(|r| r[0] == 0);
-            let free = ended || raw.is_some_and(|r| r[0] == 0xe5);
-            if free {
-                if run == 0 {
-                    first = index;
-                }
-                run += 1;
-                if run == needed {
-                    break;
-                }
-            } else {
-                run = 0;
+        let mut index: u32 = 0;
+        let mut c = parent;
+        let mut visited = 0u32;
+        'scan: loop {
+            if visited >= self.clusters {
+                return Err("Thu muc FAT32 bi hong.");
             }
+            visited += 1;
+            let start = self.cluster_sector(c)?;
+            for s in 0..self.spc {
+                if index >= 4096 {
+                    break 'scan;
+                }
+                let mut b = [0; 512];
+                self.read(disk, start + s, &mut b)?;
+                for ei in 0..16u32 {
+                    if index >= 4096 {
+                        break 'scan;
+                    }
+                    let byte0 = b[ei as usize * 32];
+                    let free = ended || byte0 == 0xe5 || byte0 == 0;
+                    if free {
+                        if run == 0 {
+                            first = index;
+                        }
+                        run += 1;
+                        if run == needed {
+                            break 'scan;
+                        }
+                    } else {
+                        run = 0;
+                    }
+                    if byte0 == 0 {
+                        ended = true;
+                    }
+                    index += 1;
+                }
+            }
+            let next = self.fat(disk, c)?;
+            if next >= EOC {
+                break;
+            }
+            c = next;
+            self.valid_cluster(c)?;
+        }
+        // Het chuoi cluster: tat ca slot con lai toi gioi han 4096 deu trong bo trong.
+        while index < 4096 && run < needed {
+            if run == 0 {
+                first = index;
+            }
+            run += 1;
+            index += 1;
+            ended = true;
         }
         if run != needed {
             return Err("Thư mục FAT32 đầy.");

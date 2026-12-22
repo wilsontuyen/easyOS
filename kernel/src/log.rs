@@ -6,10 +6,12 @@ use spin::Mutex;
 
 /// Buffer tĩnh (không tốn stack GUI 16 KiB) để ghép header + toàn bộ log entries + footer
 /// trước khi ghi xuống file FAT32 một lần duy nhất.
-static EXPORT_BUFFER: Mutex<[u8; 65536]> = Mutex::new([0; 65536]);
+/// Kich thuoc du bo duong den LOG_CAPACITY entry (moi entry khoang 256 byte) boi duong footer.
+pub const EXPORT_BUF_SIZE: usize = LOG_CAPACITY * 256 + 128;
+static EXPORT_BUFFER: Mutex<[u8; EXPORT_BUF_SIZE]> = Mutex::new([0; EXPORT_BUF_SIZE]);
 
-pub const LOG_CAPACITY: usize = 512;
-pub const LOG_MSG_MAX: usize = 96;
+pub const LOG_CAPACITY: usize = 4096;
+pub const LOG_MSG_MAX: usize = 160;
 pub const LOG_PAGE_SIZE: usize = 8;
 
 /// Mức độ nhật ký
@@ -359,14 +361,24 @@ pub fn log_flush() {
 pub fn seed_viewer_test() {
     // Check a UTF-8 message that is longer than the byte limit before wrapping
     // it out of the ring. All fixtures exist only in the test image.
-    log_raw(LogLevel::Info, concat!("éééééééééééééééééééééééééééééé", "éééééééééééééééééééééééééééééé"));
+    // Chuoi dai hon LOG_MSG_MAX - 1 byte de kiem tra cat boi gioi han va
+    // lua ran cuoi ky tu UTF-8 (124 e = 248 byte > 159 byte, luu 158 byte hop le).
+    log_raw(
+        LogLevel::Info,
+        concat!(
+            "ééééééééééééééééééééééééééééééé",
+            "ééééééééééééééééééééééééééééééé",
+            "ééééééééééééééééééééééééééééééé",
+            "ééééééééééééééééééééééééééééééé",
+        ),
+    );
     let mut page = const { LogPage::empty() };
     read_page(None, 0, 1, true, &mut page);
     assert_eq!(page.entries[0].template, "");
-    assert_eq!(page.entries[0].args_len, 94);
-    assert!(core::str::from_utf8(&page.entries[0].args_buf[..94]).is_ok());
+    assert_eq!(page.entries[0].args_len, 158);
+    assert!(core::str::from_utf8(&page.entries[0].args_buf[..158]).is_ok());
     let initial = revision();
-    // Điền đủ số entry để làm tròn vòng ring buffer (LOG_CAPACITY = 512) và kiểm tra evict.
+    // Điền đủ số entry để làm tròn vòng ring buffer (LOG_CAPACITY = 4096) và kiểm tra evict.
     for i in 0..(LOG_CAPACITY as u64 + 100) {
         match i % 3 {
             0 => log_info!("[TEST] Sự kiện Info cho Nhật ký hệ thống"),
@@ -383,9 +395,13 @@ pub fn seed_viewer_test() {
         page.entries[page.count - 1].seq,
         initial - 1 + LOG_CAPACITY as u64 + 100
     );
-    // Vòng 512 entry (i = 100..611): Info=170, Warn=171, Error=171.
-    assert_eq!(page.levels, [170, 171, 171]);
-    for (level, count) in [(LogLevel::Info, 170), (LogLevel::Warn, 171), (LogLevel::Error, 171)] {
+    // Vòng 4096 entry (i = 100..4195): Info=1365, Warn=1366, Error=1365.
+    assert_eq!(page.levels, [1365, 1366, 1365]);
+    for (level, count) in [
+        (LogLevel::Info, 1365),
+        (LogLevel::Warn, 1366),
+        (LogLevel::Error, 1365),
+    ] {
         read_page(Some(level), usize::MAX, 6, false, &mut page);
         assert_eq!(page.matching, count);
         assert!(page.entries[..page.count].iter().all(|entry| entry.level == level));
@@ -504,44 +520,9 @@ fn create_log_file_exact<'a>(
     }
 }
 
-/// Ghi header, tat ca entry hien co cua nhat ky va footer vao file FAT32 `entry` da tao.
-/// Tra (so entry, so byte ghi cho entry, khong tinh header/footer).
-fn write_log_entries(
-    vol: &crate::fat32::Volume,
-    disk: &mut impl crate::block::BlockDevice,
-    entry: &mut crate::fat32::Entry,
-) -> Result<(usize, u64), ExportResult> {
-    let logger = LOGGER.lock();
-    let mut count = 0usize;
-    let mut written: u64 = 0;
-    for i in 0..logger.count {
-        let idx = (logger.head + i) % LOG_CAPACITY;
-        let e = logger.entries[idx];
-        let mut msg_buf = LogBuf([0; 256], 0);
-        let _ = e.render_into(&mut msg_buf);
-        let msg = msg_buf.text();
-        let t = e.timestamp;
-        let mut line_buf = LogBuf([0; 256], 0);
-        let _ = write!(line_buf,
-            "[{:04}-{:02}-{:02} {:02}:{:02}:{:02}] [#{}] {}: {}\r\n",
-            t.year, t.month, t.day, t.hour, t.minute, t.second,
-            e.seq, e.level.as_str(), msg
-        );
-        let line = core::str::from_utf8(&line_buf.0[..line_buf.1]).unwrap_or("");
-        vol.write_file(disk, entry, line.as_bytes())
-            .map_err(|e| {
-                crate::log_warn!("[LOG] write_file entry that bai: err={}", e);
-                ExportResult::Error("Ghi entry thất bại")
-            })?;
-        count += 1;
-        written += line.len() as u64;
-    }
-    Ok((count, written))
-}
-
 /// Xuat toan bo nhat ky ra file tren o FAT32 (dung cho debug thuc te).
 /// `disk` phai la o FAT32 da mount (bat ki BlockDevice: AHCI/ATA, USB mass storage sau khi co driver).
-/// Tao file `EASYOS_LOG_YYYYMMDD_HHMMSS.TXT`.
+/// Tao file `LOG_YYYYMMDD_HHMMSS.TXT`.
 /// Neu `overwrite` = false va file da ton tai, tra FileExists de giao dien xac nhan ghi de.
 /// Neu `overwrite` = true va file da ton tai, ghi de noi dung file cu.
 pub fn export_log_to_file_ex<B: BlockDevice>(
@@ -553,32 +534,31 @@ pub fn export_log_to_file_ex<B: BlockDevice>(
 ) -> ExportResult {
     use crate::fat32::Volume;
 
-    // Format tat ca log vao buffer tĩnh (khong tain stack GUI 16 KiB)
-    let mut export_buf = EXPORT_BUFFER.lock();
-    let used = format_log_entries(&mut *export_buf);
-
     let header = b"=== EASY OS SYSTEM LOG EXPORT ===\r\n";
     let footer = b"=== END LOG EXPORT ===\r\n";
-    let total_len = header.len() + used + footer.len();
-    if total_len > export_buf.len() {
-        return ExportResult::Error("Buffer xuat log qua nho.");
-    }
 
-    // Dịch entries sang phải để chèn header vào đầu
-    for i in (0..used).rev() {
-        export_buf[header.len() + i] = export_buf[i];
-    }
-    // Copy header vào đầu
+    // Ghép HEADER + toàn bộ entries + FOOTER vào EXPORT_BUFFER một lần duy nhất,
+    // không tốn stack GUI 16 KiB và không cần dịch byte sang phải. Kích thước
+    // buffer là LOG_CAPACITY * 256 + 128 nên luôn đủ chứa toàn bộ nhật ký, không
+    // bao giờ trả lỗi "Buffer xuat log qua nho.".
+    let mut export_buf = EXPORT_BUFFER.lock();
+    let max_body = export_buf
+        .len()
+        .saturating_sub(header.len() + footer.len());
+    let used = format_log_entries(&mut export_buf[header.len()..header.len() + max_body]);
+    let total_len = header.len() + used + footer.len();
     for (i, &b) in header.iter().enumerate() {
         export_buf[i] = b;
     }
-    // Copy footer vào cuối
     for (i, &b) in footer.iter().enumerate() {
         export_buf[header.len() + used + i] = b;
     }
 
     let vol = match Volume::mount(disk, part_start, part_sectors) {
-        Ok(v) => v,
+        Ok(v) => {
+            crate::serial_println!("[LOG] mount FAT32 OK lba={} sec={}", part_start, part_sectors);
+            v
+        }
         Err(e) => {
             crate::log_warn!(
                 "[LOG] mount FAT32 loi: lba={} sec={} err={}",
@@ -593,45 +573,51 @@ pub fn export_log_to_file_ex<B: BlockDevice>(
     let dt = rtc::now();
     let mut name_buf = LogBuf([0; 256], 0);
     let filename = log_filename(&mut name_buf, dt, None);
-    // Copy ten file vao buffer khac (sống suốt ham) de filename_owned khong borrows stack.
+    // Copy ten file vao buffer khac (sống suốt hàm) để filename_owned không mượn stack.
     let mut name_buf_2 = LogBuf([0; 256], 0);
     let _ = write!(name_buf_2, "{}", filename);
     let filename_owned = name_buf_2.text();
 
-    // Kiem tra file da ton tai chua
-    if let Some((entry, size)) = find_existing_log_file(&vol, disk, vol.root, filename_owned) {
-        if !overwrite {
-            let mut code_buf = [0u8; 8];
-            let code_bytes = drive_code.as_bytes();
-            let n = code_bytes.len().min(8);
-            code_buf[..n].copy_from_slice(&code_bytes[..n]);
-            let mut name_buf2 = [0u8; 32];
-            let name_bytes = filename_owned.as_bytes();
-            let n2 = name_bytes.len().min(32);
-            name_buf2[..n2].copy_from_slice(&name_bytes[..n2]);
-            return ExportResult::FileExists {
-                drive_code: code_buf,
-                drive_code_len: n,
-                filename: name_buf2,
-                filename_len: n2,
-                size_mib: size / 1024 / 1024,
-            };
-        }
-        // Ghi de file toan bo noi dung (header + entries + footer) mot lan duy nhat.
-        let mut entry = entry;
-        if let Err(e) = vol.write_file(disk, &mut entry, &export_buf[..total_len]) {
-            crate::log_warn!("[LOG] write_file loi: file={} len={} err={}", filename_owned, total_len, e);
-            return ExportResult::Error(e);
-        }
-        let _ = disk.flush();
-        crate::log_info!("[LOG] da ghi {} byte vao {}", total_len, filename_owned);
-        serial_println!("[LOG] Ghi de {} byte vao {}", total_len, filename_owned);
-        return ExportResult::Ok;
-    }
-
-    // Chua ton tai: tao file moi.
+    // Tao file voi ten chinh xac dau tien (mot lan quet thu muc goc qua create).
+    // Chi quet lai tim file cu neu ten da bi tram ton tai.
     let (mut entry, _) = match create_log_file_exact(&vol, disk, vol.root, dt, &mut name_buf) {
-        Ok(r) => r,
+        Ok(r) => {
+            crate::serial_println!("[LOG] create file={}", filename_owned);
+            r
+        }
+        Err("Tên tệp/thư mục đã tồn tại.") => match find_existing_log_file(
+            &vol,
+            disk,
+            vol.root,
+            filename_owned,
+        ) {
+            Some((existing, size)) => {
+                crate::serial_println!(
+                    "[LOG] file da ton tai file={} size={}",
+                    filename_owned,
+                    size
+                );
+                if !overwrite {
+                    let mut code_buf = [0u8; 8];
+                    let code_bytes = drive_code.as_bytes();
+                    let n = code_bytes.len().min(8);
+                    code_buf[..n].copy_from_slice(&code_bytes[..n]);
+                    let mut name_buf2 = [0u8; 32];
+                    let name_bytes = filename_owned.as_bytes();
+                    let n2 = name_bytes.len().min(32);
+                    name_buf2[..n2].copy_from_slice(&name_bytes[..n2]);
+                    return ExportResult::FileExists {
+                        drive_code: code_buf,
+                        drive_code_len: n,
+                        filename: name_buf2,
+                        filename_len: n2,
+                        size_mib: size / 1024 / 1024,
+                    };
+                }
+                (existing, filename_owned)
+            }
+            None => return ExportResult::Error("Tên tệp/thư mục đã tồn tại."),
+        },
         Err(e) => {
             crate::log_warn!("[LOG] create_log_file_exact that bai: file={} err={}", filename_owned, e);
             return ExportResult::Error(e);
@@ -642,9 +628,11 @@ pub fn export_log_to_file_ex<B: BlockDevice>(
         crate::log_warn!("[LOG] write_file loi: file={} len={} err={}", filename_owned, total_len, e);
         return ExportResult::Error(e);
     }
+    crate::serial_println!("[LOG] write_file {} byte vao {}", total_len, filename_owned);
     let _ = disk.flush();
+    crate::serial_println!("[LOG] flush xong");
     crate::log_info!("[LOG] da ghi {} byte vao {}", total_len, filename_owned);
-    serial_println!("[LOG] Xuat {} byte vao {}", total_len, filename_owned);
+    serial_println!("[LOG] Xuat {} byte vao {} da hoan tat", total_len, filename_owned);
     ExportResult::Ok
 }
 

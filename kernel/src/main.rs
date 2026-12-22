@@ -88,6 +88,29 @@ use x86_64::structures::paging::{FrameAllocator, Mapper, OffsetPageTable};
 use x86_64::{VirtAddr};
 use crate::context::CpuContext;
 
+/// Đọc TSC (Time Stamp Counter) — dùng cho đo thời gian giai đoạn pre-STI
+/// (chưa có timer IRQ). Trả về số cycles CPU, chưa đổi sang ms vì chưa biết
+/// tần số CPU thực.
+#[inline]
+fn rdtsc() -> u64 {
+    let lo: u64;
+    let hi: u64;
+    unsafe {
+        core::arch::asm!("rdtsc", out("rax") lo, out("rdx") hi);
+    }
+    (hi << 32) | lo
+}
+
+/// In thời gian boot perf (ms) và lưu vào log. `start_ms` là mốc ticks*10 trước bước.
+/// Trả về mốc ticks*10 hiện tại để dùng làm `start_ms` cho bước tiếp theo.
+fn boot_perf_ms(label: &str, start_ms: u64) -> u64 {
+    let now = crate::timer::ticks() * 10; // PIT 100 Hz => 1 tick = 10 ms
+    let elapsed = now.saturating_sub(start_ms);
+    serial_println!("[BOOT-PERF] {}: {} ms", label, elapsed);
+    crate::log_info!("[BOOT-PERF] {}: {} ms", label, elapsed);
+    now
+}
+
 use crate::canvas::{GuiCanvas, CURSOR_H, CURSOR_W};
 use crate::vfs::{Vfs, NodeId};
 use crate::ps2::Ps2Controller;
@@ -186,12 +209,13 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     serial_println!("[DEBUG] Syscall init xong");
     crate::log_info!("MSR System Call (IA32_EFER/STAR/LSTAR/FMASK) đã thiết lập");
 
-    // 4. Khởi tạo hệ thống bộ nhớ ảo, bảng phân trang 4 cấp, ánh xạ Higher-Half và Frame Allocator
+    // 4. memory::init + display::init + draw_boot_logo (pre-STI, đo bằng rdtsc cycles)
+    let boot_t_mem_display_start = rdtsc();
     let phys_mem_offset = boot_info.physical_memory_offset.into_option();
     let mut mapper = memory::init(&boot_info.memory_regions, phys_mem_offset);
+    display::init(boot_info, &mut mapper);
     serial_println!("[DEBUG] Memory init xong");
     crate::log_info!("Hệ thống bộ nhớ ảo + Frame Allocator đã khởi tạo");
-    display::init(boot_info, &mut mapper);
 
     // Hiển thị logo Easy OS khi boot
     if let Some(fb) = boot_info.framebuffer.as_mut() {
@@ -200,18 +224,38 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
         display::arm_emergency_screen(fb.buffer().as_ptr(), fb.info());
         serial_println!("[OK] Đã vẽ logo Easy OS");
     }
+    let boot_t_mem_display_end = rdtsc();
+    let cycles_mem_display = boot_t_mem_display_end.saturating_sub(boot_t_mem_display_start);
+    serial_println!(
+        "[BOOT-PERF] memory+display+logo: {} cycles (pre-STI)",
+        cycles_mem_display
+    );
+    crate::log_info!(
+        "[BOOT-PERF] memory+display+logo: {} cycles (pre-STI)",
+        cycles_mem_display
+    );
+
     // Bật ngắt CPU sớm để timer IRQ (100 Hz) tự động chạy hiệu ứng 3 chấm loading
     // và hiệu ứng hô hấp logo trong lúc khởi tạo power/network/ahci/xhci.
     // (timer_rust_handler bỏ qua Ring 0 nên không gây chuyển luồng sớm).
     unsafe { x86_64::instructions::interrupts::enable(); }
 
+    // Boot perf post-STI baseline (ms = ticks * 10)
+    let mut boot_ticks = crate::timer::ticks() * 10;
+
+    // power::init
     power::init(boot_info);
+    boot_ticks = boot_perf_ms("power::init", boot_ticks);
     display::advance_boot_loading_step();
 
+    // network::init
     network::init(&mut mapper);
+    boot_ticks = boot_perf_ms("network::init", boot_ticks);
     display::advance_boot_loading_step();
 
+    // ahci::init
     ahci::init(&mut mapper);
+    boot_ticks = boot_perf_ms("ahci::init", boot_ticks);
     display::advance_boot_loading_step();
 
     // Lien ket phys_offset_virt truoc khi dung cho xHCI va cac khoi tao sau nay.
@@ -226,20 +270,50 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     // 4b. Khoi tao USB xHCI (USB 3.0 / 2.0 / 1.1) cho ban phim + chuot USB.
     //     xHCI chay o che do polling (khong can IRQ ngay luc dau), nen co the
     //     khoi tao truoc khi bat ngat CPU (STI).
+    let boot_t_xhci_start = crate::timer::ticks() * 10;
     unsafe {
         match crate::xhci::start(&mut mapper, phys_offset_virt) {
             Ok(mut xhci) => {
+                let boot_t_xhci_started = crate::timer::ticks() * 10;
+                serial_println!(
+                    "[BOOT-PERF] xhci::start: {} ms",
+                    boot_t_xhci_started - boot_t_xhci_start
+                );
+                crate::log_info!(
+                    "[BOOT-PERF] xhci::start: {} ms",
+                    boot_t_xhci_started - boot_t_xhci_start
+                );
                 let ctrl_count = xhci.controller_count();
                 display::advance_boot_loading_step();
                 // Enumerate USB devices (keyboard, mouse) and register HID
+                let boot_t_enum_start = crate::timer::ticks() * 10;
                 let count = crate::xhci::enumerate_usb_devices(&mut xhci);
-                display::advance_boot_loading_step();
+                let boot_t_enum_end = crate::timer::ticks() * 10;
+                serial_println!(
+                    "[BOOT-PERF] xhci::enumerate: {} ms",
+                    boot_t_enum_end - boot_t_enum_start
+                );
+                crate::log_info!(
+                    "[BOOT-PERF] xhci::enumerate: {} ms",
+                    boot_t_enum_end - boot_t_enum_start
+                );
+                boot_ticks = boot_t_enum_end;
                 serial_println!("[xHCI] enumerated {} USB device(s)", count);
                 crate::log_info!("[xHCI] OK: {} ctrl, {} USB dev", ctrl_count, count);
                 XHCI = Some(xhci);
                 serial_println!("[xHCI] USB stack đã khởi tạo.");
             }
             Err(e) => {
+                let boot_t_xhci_failed = crate::timer::ticks() * 10;
+                serial_println!(
+                    "[BOOT-PERF] xhci::start failed: {} ms",
+                    boot_t_xhci_failed - boot_t_xhci_start
+                );
+                crate::log_info!(
+                    "[BOOT-PERF] xhci::start failed: {} ms",
+                    boot_t_xhci_failed - boot_t_xhci_start
+                );
+                boot_ticks = boot_t_xhci_failed;
                 display::advance_boot_loading_step();
                 serial_println!("[xHCI] Khởi tạo thất bại: {} (bàn phím/chuột PS/2 vẫn hoạt động)", e);
                 crate::log_warn!("[xHCI] Khoi tao that bai: {}", e);
@@ -254,7 +328,8 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
         context_self_test::run(boot_info, &mut mapper, phys_offset_virt);
     }
 
-        // 6. Khởi động đa luồng preemptive: tạo các thread mẫu và bắt đầu qua switch_to_user
+        // 6. Khởi động đa luồng preemptive + PE test (đo thời gian)
+        let boot_t_threads_pe_start = crate::timer::ticks() * 10;
         extern "C" {
             fn user_sample_code_start();
             fn user_sample_code_end();
@@ -460,6 +535,17 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
             serial_println!("[DEBUG] CPU interrupts enabled (STI)");
             crate::log_info!("CPU ngắt được bật (STI), timer có thể ngắt tiến trình");
 
+            // Boot perf: threads + pe_loader (post-STI, ms)
+            let boot_t_threads_pe_end = crate::timer::ticks() * 10;
+            serial_println!(
+                "[BOOT-PERF] user_threads+pe_loader: {} ms",
+                boot_t_threads_pe_end - boot_t_threads_pe_start
+            );
+            crate::log_info!(
+                "[BOOT-PERF] user_threads+pe_loader: {} ms",
+                boot_t_threads_pe_end - boot_t_threads_pe_start
+            );
+
             serial_println!("[THREAD] Bắt đầu chạy thread 0 qua switch_to_user...");
             crate::log_info!("Bắt đầu chuyển ngang đến thread 0 (switch_to_user)");
             // switch_to_user la noreturn, se khong quay lai day neu thanh cong
@@ -575,10 +661,17 @@ pub fn run_gui(boot_info: &'static mut BootInfo) -> ! {
     // Bật lại ngắt CPU (vì syscall tắt IF) để 3 chấm loading tiếp tục chạy mượt
     // trong lúc nạp VFS, quét ổ đĩa cấu hình màn hình và dựng Desktop.
     unsafe { x86_64::instructions::interrupts::enable(); }
+
+    // Boot perf cho giai đoạn GUI (post-STI, ms = ticks * 10)
+    let mut gui_ticks = crate::timer::ticks() * 10;
+
+    // init_vfs
+    let gui_t_init_vfs_start = gui_ticks;
     // Khoi tao VFS va du lieu RAMFS mac dinh.
     init_vfs();
     #[cfg(feature = "log-self-test")]
     log::seed_viewer_test();
+    gui_ticks = boot_perf_ms("run_gui::init_vfs", gui_t_init_vfs_start);
 
     let installer_image = match boot_info.ramdisk_addr.into_option() {
         Some(addr) if boot_info.ramdisk_len > 0 => {
@@ -613,7 +706,9 @@ pub fn run_gui(boot_info: &'static mut BootInfo) -> ! {
         .physical_memory_offset
         .into_option()
         .expect("Bootloader chưa ánh xạ bộ nhớ vật lý");
+    let gui_t_alloc_start = gui_ticks;
     let back_buf = allocate_back_buffer(phys_offset);
+    gui_ticks = boot_perf_ms("run_gui::allocate_back_buffer", gui_t_alloc_start);
     // Lấy con trỏ trước khi `back_buf` được chuyển (mut borrow) vào canvas, để
     // các lời gọi set_framebuffer_info sau này vẫn có thể dùng con trỏ này.
     let back_buf_ptr = back_buf.as_ptr();
@@ -624,8 +719,11 @@ pub fn run_gui(boot_info: &'static mut BootInfo) -> ! {
     let fs = vfs();
 
     // Dừng hiệu ứng boot loading (fade-out logo) trước khi set_mode có thể xóa trắng VRAM.
+    let gui_t_stop_start = gui_ticks;
     display::stop_boot_loading();
+    gui_ticks = boot_perf_ms("run_gui::stop_boot_loading", gui_t_stop_start);
 
+    let gui_t_load_mode_start = gui_ticks;
     if let Some((saved_w, saved_h)) = display::load_saved_mode() {
         if (saved_w, saved_h) != (canvas.info.width, canvas.info.height) {
             match display::set_mode(&mut canvas, saved_w, saved_h) {
@@ -643,6 +741,7 @@ pub fn run_gui(boot_info: &'static mut BootInfo) -> ! {
             }
         }
     }
+    gui_ticks = boot_perf_ms("run_gui::load_saved_mode+set_mode", gui_t_load_mode_start);
 
     // Luon lay kich thuoc SAU KHI khôi phuc che do man hinh de con tro chuot va Taskbar dong bo 100%!
     let mut screen_w = canvas.info.width;
@@ -680,12 +779,26 @@ pub fn run_gui(boot_info: &'static mut BootInfo) -> ! {
 
     let explorer = unsafe { &mut *core::ptr::addr_of_mut!(DESKTOP) };
     syscall::init_gui_stack_guard();
+    let gui_t_explorer_init_start = gui_ticks;
     explorer.init(screen_w, screen_h, fs);
+    gui_ticks = boot_perf_ms("run_gui::explorer.init", gui_t_explorer_init_start);
     assert!(syscall::gui_stack_intact(), "GUI stack overflow during desktop initialization");
 
     // Ve toan canh Desktop & Window lan dau va day len toan bo VRAM
+    let gui_t_render_start = gui_ticks;
     explorer.render_scene(&mut canvas, fs);
     canvas.present_full();
+    gui_ticks = boot_perf_ms("run_gui::render_scene+present_full", gui_t_render_start);
+
+    // [BOOT-PERF] Tổng kết toàn bộ thời gian boot
+    serial_println!(
+        "[BOOT-PERF] TONG KET: gui_setup={} ms",
+        gui_ticks.saturating_sub(gui_t_init_vfs_start)
+    );
+    crate::log_info!(
+        "[BOOT-PERF] TONG KET: gui_setup={} ms",
+        gui_ticks.saturating_sub(gui_t_init_vfs_start)
+    );
 
     // Tao PS/2 controller sau khi render xong
     let mut ps2 = Ps2Controller::new(screen_w, screen_h);

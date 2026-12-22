@@ -279,12 +279,14 @@ fn blit_boot_logo_inner(splash: &BootSplashFb, halo_alpha: u8, do_flush: bool) {
             for lx in 0..w {
                 let off = (ly * LOGO_SIZE + lx) * 3;
                 // Màu vòng sáng: blend(NEUTRAL_900, HALO_CACHE) theo halo_alpha.
+                // Dùng chia 255 có làm tròn để (bg*255+bg*0+127)/255 = bg chính xác,
+                // tránh hụt -1 ở 4 góc ngoài vòng tròn (sr == bg vẫn ra bg-1 với >> 8).
                 let hr = HALO_CACHE[off];
                 let hg = HALO_CACHE[off + 1];
                 let hb = HALO_CACHE[off + 2];
-                let sr = ((bg.0 as u32 * hav + hr as u32 * ha) >> 8) as u8;
-                let sg = ((bg.1 as u32 * hav + hg as u32 * ha) >> 8) as u8;
-                let sb = ((bg.2 as u32 * hav + hb as u32 * ha) >> 8) as u8;
+                let sr = ((bg.0 as u32 * hav + hr as u32 * ha + 127) / 255) as u8;
+                let sg = ((bg.1 as u32 * hav + hg as u32 * ha + 127) / 255) as u8;
+                let sb = ((bg.2 as u32 * hav + hb as u32 * ha + 127) / 255) as u8;
 
                 // Màu hoa: FLOWER_CACHE là RGBA thô, không blend với nền.
                 let foff = (ly * LOGO_SIZE + lx) * 4;
@@ -298,13 +300,13 @@ fn blit_boot_logo_inner(splash: &BootSplashFb, halo_alpha: u8, do_flush: bool) {
                 } else if fa == 0 {
                     (sr, sg, sb)
                 } else {
-                    // 0 < fa < 255: trộn hoa lên trên màu vòng sáng.
+                    // 0 < fa < 255: trộn hoa lên trên màu vòng sáng (chia 255 làm tròn).
                     let fav = fa as u32;
                     let favi = 255u32 - fav;
                     (
-                        ((sr as u32 * favi + fr as u32 * fav) >> 8) as u8,
-                        ((sg as u32 * favi + fg as u32 * fav) >> 8) as u8,
-                        ((sb as u32 * favi + fb_ as u32 * fav) >> 8) as u8,
+                        ((sr as u32 * favi + fr as u32 * fav + 127) / 255) as u8,
+                        ((sg as u32 * favi + fg as u32 * fav + 127) / 255) as u8,
+                        ((sb as u32 * favi + fb_ as u32 * fav + 127) / 255) as u8,
                     )
                 };
 
@@ -371,7 +373,10 @@ fn build_logo_cache(circle_x: usize, circle_y: usize) {
                     let base_r = (0xE8u32 as f32 * (1.0 - t) + 0x0Bu32 as f32 * t) as u8;
                     let base_g = (0x6Cu32 as f32 * (1.0 - t) + 0x1Eu32 as f32 * t) as u8;
                     let base_b = (0x9Au32 as f32 * (1.0 - t) + 0x3Fu32 as f32 * t) as u8;
-                    let blended = blend(NEUTRAL_900, (base_r, base_g, base_b), 80);
+                    // Alpha giảm dần về 0 ở rìa (t=1.0) để quầng sáng tan mượt vào nền,
+                    // không lộ mép tròn xung quanh logo.
+                    let edge_alpha = ((1.0 - t) * (1.0 - t) * 96.0) as u8;
+                    let blended = blend(NEUTRAL_900, (base_r, base_g, base_b), edge_alpha);
                     let off = (ly * LOGO_SIZE + lx) * 3;
                     HALO_CACHE[off] = blended.0;
                     HALO_CACHE[off + 1] = blended.1;
