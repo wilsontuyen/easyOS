@@ -299,14 +299,31 @@ impl<'a> BitWriter<'a> {
 // ============================================================================
 
 /// Áp dụng 1D DCT-II lên mảng 8 phần tử (fixed-point Q14, shift >>28 cho kết quả chuẩn).
+/// He so DCT duoc toan bo tinh toan luc compile time: COSINE[u][x] * C_FIXED[u] >> 14,
+/// loai bo phep nhan `sum * cu` trong vong lap noi.
+const fn compute_dct_coef() -> [[i32; 8]; 8] {
+    let mut coef = [[0i32; 8]; 8];
+    let mut u = 0;
+    while u < 8 {
+        let mut x = 0;
+        while x < 8 {
+            coef[u][x] = ((COSINE[u][x] as i64 * C_FIXED[u] as i64 + (1 << 13)) >> 14) as i32;
+            x += 1;
+        }
+        u += 1;
+    }
+    coef
+}
+
+const DCT_COEF: [[i32; 8]; 8] = compute_dct_coef();
+
 fn dct_1d(input: &[i32; 8], output: &mut [i32; 8]) {
     for u in 0..8 {
         let mut sum: i64 = 0;
-        let cu = C_FIXED[u] as i64;
         for x in 0..8 {
-            sum += (input[x] as i64) * (COSINE[u][x] as i64);
+            sum += (input[x] as i64) * (DCT_COEF[u][x] as i64);
         }
-        output[u] = ((sum * cu) >> 28) as i32;
+        output[u] = (sum >> 14) as i32;
     }
 }
 
@@ -349,23 +366,35 @@ fn quantize_and_zigzag(
     qtable: &[u16; 64],
     zigzag_out: &mut [i32; 64],
 ) -> usize {
+    // Bieu nghich dao co dinh: inv_q[zi] = (1<<16) / qtable[zi].
+    // Thay phep chia nguyen coef / q bang nhan va dich bit >> 16.
+    let mut inv_q = [0i32; 64];
+    let mut i = 0;
+    while i < 64 {
+        let q = qtable[i] as i32;
+        inv_q[i] = ((1i64 << 16) / q as i64) as i32;
+        i += 1;
+    }
+
     let mut nz = 0usize;
-    for i in 0..64 {
+    i = 0;
+    while i < 64 {
         let zi = ZIGZAG[i];
         let y = zi / 8;
         let x = zi % 8;
-        let q = qtable[zi] as i32;
-        // Lượng tử hóa: round(coef / q)
+        let inv = inv_q[zi];
         let coef = block[y][x];
+        // Lượng tử hóa: round(coef / q) ≈ (coef * inv_q + (1<<15)) >> 16
         let qcoef = if coef >= 0 {
-            ((coef + q / 2) / q) as i32
+            ((coef as i64 * inv as i64 + (1 << 15)) >> 16) as i32
         } else {
-            -(((-coef) + q / 2) / q) as i32
+            -(((-coef as i64) * inv as i64 + (1 << 15)) >> 16) as i32
         };
         zigzag_out[i] = qcoef;
         if qcoef != 0 {
             nz = i + 1;
         }
+        i += 1;
     }
     nz
 }

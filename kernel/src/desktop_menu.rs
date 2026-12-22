@@ -48,7 +48,7 @@ pub enum Command {
     Power(Action),
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 enum Group {
     System,
     Notes,
@@ -62,6 +62,17 @@ impl Group {
             Self::Notes => &NOTES,
         }
     }
+}
+
+/// Mức độ vẽ lại cần thiết cho menu sau một sự kiện.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum MenuRedraw {
+    /// Không cần vẽ lại gì (chỉ consume sự kiện).
+    None,
+    /// Vẽ lại chỉ các dòng/menu con trong khung (x, y, w, h).
+    RowsOnly(usize, usize, usize, usize),
+    /// Vẽ lại toàn màn hình (mở/đóng menu, dialog, lệnh…).
+    Full,
 }
 
 #[derive(Clone, Copy)]
@@ -172,6 +183,13 @@ impl DesktopMenu {
             (6, Self::menu_y(height))
         }
     }
+    /// Khung bao gồm tất cả các hàng của menu chính (trừ submenu), dùng cho
+    /// `RowsOnly` khi chỉ thay đổi dòng highlight. Trả (x, y, w, h).
+    fn main_menu_rect(width: usize, height: usize, _selected: usize) -> (usize, usize, usize, usize) {
+        let mh = Self::menu_height();
+        let (mx, y) = (6, Self::menu_y(height));
+        (mx, y, MENU_WIDTH, mh)
+    }
     /// Toa do y cua hang row (dem theo index trong rows, gom ca Group).
     fn row_y(y: usize, row: usize) -> usize {
         let mut cy = y + MENU_TOP_PADDING;
@@ -262,83 +280,138 @@ impl DesktopMenu {
         event: InputEvent,
         width: usize,
         height: usize,
-    ) -> (bool, Option<Command>) {
+    ) -> (bool, MenuRedraw, Option<Command>) {
+        let mut consumed = false;
+        let mut redraw: MenuRedraw = MenuRedraw::None;
+        let mut command: Option<Command> = None;
+
         if self.language_open {
             let (x, y) = Self::language_rect(width, height);
             let mut apply = false;
             match event {
-                InputEvent::Key(KeyEvent::Esc | KeyEvent::SystemMenu | KeyEvent::AltTab) => self.language_open = false,
-                InputEvent::Key(KeyEvent::Up | KeyEvent::Down | KeyEvent::Left | KeyEvent::Right) => self.language_selected ^= 1,
+                InputEvent::Key(KeyEvent::Esc | KeyEvent::SystemMenu | KeyEvent::AltTab) => {
+                    self.language_open = false;
+                    consumed = true;
+                    redraw = MenuRedraw::Full;
+                }
+                InputEvent::Key(KeyEvent::Up | KeyEvent::Down | KeyEvent::Left | KeyEvent::Right) => {
+                    self.language_selected ^= 1;
+                    consumed = true;
+                    redraw = MenuRedraw::Full;
+                }
                 InputEvent::Key(KeyEvent::Enter) => apply = true,
                 InputEvent::MouseLeftClick(mx, my) => {
+                    let mut changed = false;
                     if (x + 20..x + 440).contains(&mx) {
                         for row in 0..2 {
                             if (y + 68 + row * 42..y + 106 + row * 42).contains(&my) {
-                                self.language_selected = row;
+                                if self.language_selected != row {
+                                    self.language_selected = row;
+                                    changed = true;
+                                }
                             }
                         }
                     }
                     if (y + 190..y + 222).contains(&my) {
                         if (x + 20..x + 220).contains(&mx) { apply = true; }
-                        if (x + 240..x + 440).contains(&mx) { self.language_open = false; }
+                        if (x + 240..x + 440).contains(&mx) {
+                            self.language_open = false;
+                            changed = true;
+                        }
                     }
                     if (x + 424..x + 454).contains(&mx) && (y + 6..y + 32).contains(&my) {
                         self.language_open = false;
+                        changed = true;
+                    }
+                    consumed = true;
+                    if changed {
+                        redraw = MenuRedraw::Full;
                     }
                 }
                 _ => {}
             }
             if apply {
-                let language = if self.language_selected == 0 { crate::i18n::Language::Vietnamese } else { crate::i18n::Language::English };
+                let language = if self.language_selected == 0 {
+                    crate::i18n::Language::Vietnamese
+                } else {
+                    crate::i18n::Language::English
+                };
                 crate::i18n::set_language(language);
                 self.language_open = false;
                 crate::serial_println!("[LANG] changed code={}", if language == crate::i18n::Language::English { "en" } else { "vi" });
-                return (true, Some(Command::LanguageChanged));
+                command = Some(Command::LanguageChanged);
+                consumed = true;
+                redraw = MenuRedraw::Full;
             }
-            return (true, None);
+            return (consumed, redraw, command);
         }
         if self.error.is_some() {
+            let was_error = self.error.is_some();
             match event {
                 InputEvent::Key(KeyEvent::Enter | KeyEvent::Esc)
                 | InputEvent::MouseLeftClick(_, _) => self.error = None,
                 _ => {}
             }
-            return (true, None);
+            consumed = true;
+            if was_error {
+                redraw = MenuRedraw::Full;
+            }
+            return (consumed, redraw, None);
         }
         if let Some(action) = self.confirmation {
             let (x, y) = Self::dialog(width, height);
             let mut confirm = false;
+            let prev_confirm_yes = self.confirm_yes;
+            let had_confirmation = self.confirmation.is_some();
             match event {
-                InputEvent::Key(KeyEvent::Esc | KeyEvent::SystemMenu) => self.confirmation = None,
-                InputEvent::Key(KeyEvent::Left) => self.confirm_yes = false,
-                InputEvent::Key(KeyEvent::Right) => self.confirm_yes = true,
+                InputEvent::Key(KeyEvent::Esc | KeyEvent::SystemMenu) => {
+                    self.confirmation = None;
+                    consumed = true;
+                    redraw = MenuRedraw::Full;
+                }
+                InputEvent::Key(KeyEvent::Left) => {
+                    self.confirm_yes = false;
+                    consumed = true;
+                    if prev_confirm_yes {
+                        redraw = MenuRedraw::Full;
+                    }
+                }
+                InputEvent::Key(KeyEvent::Right) => {
+                    self.confirm_yes = true;
+                    consumed = true;
+                    if !prev_confirm_yes {
+                        redraw = MenuRedraw::Full;
+                    }
+                }
                 InputEvent::Key(KeyEvent::Enter) => {
                     confirm = self.confirm_yes;
                     self.confirmation = None;
+                    consumed = true;
+                    redraw = MenuRedraw::Full;
                 }
                 InputEvent::MouseLeftClick(mx, my) if (y + 156..y + 190).contains(&my) => {
                     if (x + 24..x + 216).contains(&mx) {
                         self.confirmation = None;
+                        consumed = true;
+                        redraw = MenuRedraw::Full;
                     }
                     if (x + 240..x + 432).contains(&mx) {
                         confirm = true;
                         self.confirmation = None;
+                        consumed = true;
+                        redraw = MenuRedraw::Full;
                     }
                 }
                 _ => {}
             }
-            return (
-                true,
-                if confirm {
-                    Some(Command::Power(action))
-                } else {
-                    None
-                },
-            );
+            command = if confirm { Some(Command::Power(action)) } else { None };
+            consumed = true;
+            return (consumed, redraw, command);
         }
         let toggle = matches!(event, InputEvent::Key(KeyEvent::SystemMenu))
             || matches!(event, InputEvent::MouseLeftClick(x, y) if (6..98).contains(&x) && y >= height.saturating_sub(32));
         if toggle {
+            let was_open = self.open;
             self.open = !self.open;
             self.rescue_anchor = false;
             self.selected = 0;
@@ -348,62 +421,133 @@ impl DesktopMenu {
                 "[SYSTEM MENU] {}",
                 if self.open { "opened" } else { "closed" }
             );
-            return (true, None);
+            if was_open != self.open {
+                redraw = MenuRedraw::Full;
+            }
+            return (true, redraw, None);
         }
         if !self.open {
-            return (false, None);
+            return (false, MenuRedraw::None, None);
         }
         let rows = Self::rows();
         let menu_h = Self::menu_height();
         if self.selected >= rows.len() {
             self.selected = rows.len() - 1;
+            redraw = MenuRedraw::Full;
         }
         let (menu_x, y) = self.menu_pos(width, height);
         match event {
             InputEvent::Key(KeyEvent::Esc) if self.submenu.is_some() => {
                 self.submenu = None;
                 self.submenu_focused = false;
+                consumed = true;
+                redraw = MenuRedraw::Full;
             }
             InputEvent::Key(KeyEvent::Esc | KeyEvent::AltTab) => {
+                let was_open = self.open;
                 self.open = false;
                 self.rescue_anchor = false;
                 self.submenu = None;
                 self.submenu_focused = false;
+                consumed = true;
+                if was_open {
+                    redraw = MenuRedraw::Full;
+                }
             }
-            InputEvent::Key(KeyEvent::Down) => self.move_selection(true),
-            InputEvent::Key(KeyEvent::Up) => self.move_selection(false),
+            InputEvent::Key(KeyEvent::Down) => {
+                self.move_selection(true);
+                consumed = true;
+                if !self.submenu_focused && self.submenu.is_none() {
+                    // Chỉ thay đổi hàng được highlight trên menu chính.
+                    let (rx, ry, rw, rh) = Self::main_menu_rect(width, height, self.selected);
+                    redraw = MenuRedraw::RowsOnly(rx, ry, rw, rh);
+                } else {
+                    redraw = MenuRedraw::Full;
+                }
+            }
+            InputEvent::Key(KeyEvent::Up) => {
+                self.move_selection(false);
+                consumed = true;
+                if !self.submenu_focused && self.submenu.is_none() {
+                    let (rx, ry, rw, rh) = Self::main_menu_rect(width, height, self.selected);
+                    redraw = MenuRedraw::RowsOnly(rx, ry, rw, rh);
+                } else {
+                    redraw = MenuRedraw::Full;
+                }
+            }
             InputEvent::Key(KeyEvent::Right) => {
                 if let MenuRow::Group(_, group) = rows[self.selected] {
                     if !self.submenu_focused {
                         self.open_submenu(group, true);
+                        redraw = MenuRedraw::Full;
                     }
                 }
+                consumed = true;
             }
             InputEvent::Key(KeyEvent::Left) => {
-                self.submenu = None;
-                self.submenu_focused = false;
+                if self.submenu.is_some() || self.submenu_focused {
+                    self.submenu = None;
+                    self.submenu_focused = false;
+                    redraw = MenuRedraw::Full;
+                }
+                consumed = true;
             }
             InputEvent::Key(KeyEvent::Home) => {
                 if self.submenu_focused {
-                    self.submenu_selected = 0;
+                    if self.submenu_selected != 0 {
+                        self.submenu_selected = 0;
+                        redraw = MenuRedraw::Full;
+                    }
                 } else {
+                    let was_selected = self.selected;
                     self.selected = 0;
                     self.submenu = None;
+                    if was_selected != 0 || self.submenu.is_some() {
+                        redraw = MenuRedraw::Full;
+                    } else {
+                        let (rx, ry, rw, rh) = Self::main_menu_rect(width, height, 0);
+                        redraw = MenuRedraw::RowsOnly(rx, ry, rw, rh);
+                    }
                 }
+                consumed = true;
             }
             InputEvent::Key(KeyEvent::End) => {
                 if self.submenu_focused {
-                    self.submenu_selected = self.submenu.unwrap().rows().len() - 1;
+                    let last = self.submenu.unwrap().rows().len() - 1;
+                    if self.submenu_selected != last {
+                        self.submenu_selected = last;
+                        redraw = MenuRedraw::Full;
+                    }
                 } else {
+                    let was_selected = self.selected;
                     self.selected = rows.len() - 1;
                     self.submenu = None;
+                    if was_selected != self.selected || self.submenu.is_some() {
+                        redraw = MenuRedraw::Full;
+                    } else {
+                        let (rx, ry, rw, rh) = Self::main_menu_rect(width, height, self.selected);
+                        redraw = MenuRedraw::RowsOnly(rx, ry, rw, rh);
+                    }
                 }
+                consumed = true;
             }
-            InputEvent::Key(KeyEvent::Enter) => return (true, self.choose()),
+            InputEvent::Key(KeyEvent::Enter) => {
+                consumed = true;
+                command = self.choose();
+                redraw = MenuRedraw::Full;
+            }
             InputEvent::MouseMove(mx, my) | InputEvent::MouseLeftClick(mx, my) => {
                 let click = matches!(event, InputEvent::MouseLeftClick(_, _));
                 let moving_toward_submenu = mx > self.last_mouse_x;
                 self.last_mouse_x = mx;
+                consumed = true;
+
+                let prev_open = self.open;
+                let prev_selected = self.selected;
+                let prev_submenu = self.submenu;
+                let prev_submenu_selected = self.submenu_selected;
+                let prev_submenu_focused = self.submenu_focused;
+
                 if let Some(group) = self.submenu {
                     let (sx, sy, sh) = self.submenu_rect(width, height);
                     if (sx..sx + MENU_WIDTH).contains(&mx) && (sy..sy + sh).contains(&my) {
@@ -414,14 +558,21 @@ impl DesktopMenu {
                                 self.submenu_focused = true;
                                 if click {
                                     if let MenuRow::Item(_, cmd) = row {
-                                        return (true, self.activate(*cmd));
+                                        command = self.activate(*cmd);
                                     }
                                 }
                             }
                         }
-                        return (true, None);
+                        if self.submenu_selected != prev_submenu_selected
+                            || self.submenu_focused != prev_submenu_focused
+                        {
+                            // Chỉ vẽ lại khung submenu.
+                            redraw = MenuRedraw::RowsOnly(sx, sy, MENU_WIDTH, sh);
+                        }
+                        return (consumed, redraw, command);
                     }
                 }
+
                 if (menu_x..menu_x + MENU_WIDTH).contains(&mx) && (y..y + menu_h).contains(&my) {
                     for row in 0..rows.len() {
                         let ry = Self::row_y(y, row);
@@ -448,7 +599,7 @@ impl DesktopMenu {
                                 MenuRow::Item(_, cmd) => {
                                     self.submenu = None;
                                     if click {
-                                        return (true, self.activate(cmd));
+                                        command = self.activate(cmd);
                                     }
                                 }
                                 MenuRow::Separator => {}
@@ -461,10 +612,23 @@ impl DesktopMenu {
                     self.submenu = None;
                     self.submenu_focused = false;
                 }
+
+                let changed =
+                    self.selected != prev_selected
+                        || self.submenu != prev_submenu
+                        || self.submenu_selected != prev_submenu_selected
+                        || self.submenu_focused != prev_submenu_focused
+                        || self.open != prev_open;
+                if self.open != prev_open || self.submenu != prev_submenu || command.is_some() {
+                    redraw = MenuRedraw::Full;
+                } else if changed {
+                    // Hover chỉ thay đổi hàng highlight → vẽ lại khung menu chính.
+                    redraw = MenuRedraw::RowsOnly(menu_x, y, MENU_WIDTH, menu_h);
+                }
             }
             _ => {}
         }
-        (true, None)
+        (consumed, redraw, command)
     }
     fn draw_gemini_mai(canvas: &mut GuiCanvas, cx: isize, cy: isize, bg: (u8, u8, u8)) {
         // 19x19 anti-aliased 4-petal rotated apricot blossom (Phương án 3 + nhụy vàng)
@@ -585,6 +749,34 @@ impl DesktopMenu {
                     y + 10, crate::i18n::tr(label),
                     if is_shutdown { accent } else { white },
                     bg,
+                );
+            }
+        }
+    }
+
+    /// Chi ve lai cac hang (dong) cua menu chinh va submenu (neu dang mo),
+    /// KHONG goi drop_shadow / fill_round_rect khung ngoai hay draw_desktop.
+    /// Dung cho Dirty-Rect khi chi thay doi dong hover.
+    pub fn render_rows_only(&self, canvas: &mut GuiCanvas, width: usize, height: usize) {
+        if !self.open {
+            return;
+        }
+        let rows = Self::rows();
+        let menu_h = Self::menu_height();
+        let (menu_x, y) = self.menu_pos(width, height);
+        for (row, item) in rows.iter().enumerate() {
+            let ry = Self::row_y(y, row);
+            Self::render_row(canvas, menu_x, ry, *item, row == self.selected);
+        }
+        if let Some(group) = self.submenu {
+            let (sx, sy, sh) = self.submenu_rect(width, height);
+            for (index, row) in group.rows().iter().enumerate() {
+                Self::render_row(
+                    canvas,
+                    sx,
+                    sy + MENU_TOP_PADDING + index * 38,
+                    *row,
+                    self.submenu_focused && self.submenu_selected == index,
                 );
             }
         }

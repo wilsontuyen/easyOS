@@ -67,11 +67,7 @@ mod ahci_identify;
 mod install_disk;
 mod installer_lang;
 mod installer_gui;
-mod remote_desktop;
-mod remote_session;
-mod remote_jpeg;
-mod remote_signaling;
-mod remote_crypto;
+mod remote;
 pub mod memory;
 pub mod gdt;
 pub mod interrupts;
@@ -113,7 +109,7 @@ fn boot_perf_ms(label: &str, start_ms: u64) -> u64 {
 
 use crate::canvas::{GuiCanvas, CURSOR_H, CURSOR_W};
 use crate::vfs::{Vfs, NodeId};
-use crate::ps2::Ps2Controller;
+use crate::ps2::{InputEvent, Ps2Controller};
 use crate::window_manager::WindowManager;
 use crate::xhci::XhciController;
 use crate::usbhid::{poll_hid, hid_state, set_screen_size as hid_set_screen_size};
@@ -754,13 +750,13 @@ pub fn run_gui(boot_info: &'static mut BootInfo) -> ! {
         canvas.info.pixel_format,
         bootloader_api::info::PixelFormat::Rgb
     );
-    remote_signaling::set_screen_info(
+    remote::signaling::set_screen_info(
         canvas.info.width,
         canvas.info.height,
         canvas.info.stride,
         canvas.info.bytes_per_pixel,
     );
-    remote_session::set_framebuffer_info(
+    remote::session::set_framebuffer_info(
         back_buf_ptr,
         canvas.info.width,
         canvas.info.height,
@@ -808,6 +804,10 @@ pub fn run_gui(boot_info: &'static mut BootInfo) -> ! {
     let mut need_clock_redraw = false;
     let mut need_net_tray_redraw = false;
     let mut need_cursor_redraw = false;
+    let mut need_remote_redraw = false;
+    // Throttle các hàm poll nền: chỉ chạy tối đa 1 lần mỗi tick timer (10 ms),
+    // không gọi lặp ở mỗi sự kiện MouseMove khi chuột di chuyển liên tục.
+    let mut last_poll_tick = timer::ticks();
 
     loop {
         // 1. Doc sach toan bo hang doi su kien PS/2 truoc khi ve (Event Batching)
@@ -826,11 +826,11 @@ pub fn run_gui(boot_info: &'static mut BootInfo) -> ! {
             };
             // Nếu con trỏ trên khung cửa sổ "Hỗ trợ từ xa" (đang vẽ trên cùng),
             // sự kiện chuột được module đó xử lý độc lập, không lan xuống Desktop.
-            let remote_mouse_hit = remote_desktop::is_initialized()
-                && (remote_desktop::is_dragging()
-                    || (remote_desktop::is_visible()
-                        && !remote_desktop::is_minimized()
-                        && remote_desktop::frame_rect().contains(mx, my)));
+            let remote_mouse_hit = remote::desktop::is_initialized()
+                && (remote::desktop::is_dragging()
+                    || (remote::desktop::is_visible()
+                        && !remote::desktop::is_minimized()
+                        && remote::desktop::frame_rect().contains(mx, my)));
             if !remote_mouse_hit {
                 explorer.handle_event(
                     event,
@@ -840,10 +840,18 @@ pub fn run_gui(boot_info: &'static mut BootInfo) -> ! {
                     &mut need_cursor_redraw,
                 );
             }
-            if remote_desktop::is_initialized()
-                && remote_desktop::handle_event(event, screen_w, screen_h)
+            // Luôn đặt need_cursor_redraw khi di chuot, ngay khi remote_mouse_hit
+            // bo qua explorer.handle_event (con tro khong bi dung im tren cua so Remote).
+            if matches!(event, InputEvent::MouseMove(_, _)) {
+                need_cursor_redraw = true;
+            }
+            if remote::desktop::is_initialized()
+                && remote::desktop::handle_event(event, screen_w, screen_h)
             {
-                need_window_redraw = true;
+                // Chi bật need_window_redraw khi cua so Remote vua di chuyen (drag),
+                // dong, thu nho hoac dong dialog/popup. Cac truong hop khac (hover,
+                // nhap nut…) chi can ve lai panel Remote, khong full repaint man hinh.
+                need_remote_redraw = true;
             }
             if let Some((width, height)) = explorer.take_display_request() {
                 canvas.restore_cursor_bg();
@@ -863,8 +871,14 @@ pub fn run_gui(boot_info: &'static mut BootInfo) -> ! {
         }
 
         // 2. Poll su kien tu USB HID (ban phim/chuot USB).
+        // Gat nhieu su kien mot luc (event batching, giong PS/2) de khong bi treo
+        // vong lap khi co nhieu su kien duoc dong bo trong cung khung hinh.
         if let Some(xhci) = unsafe { XHCI.as_mut() } {
-            if let Some(event) = unsafe { poll_hid(xhci) } {
+            let mut hid_count = 0usize;
+            while hid_count < 32 {
+                let event = unsafe { poll_hid(xhci) };
+                let Some(event) = event else { break };
+                hid_count += 1;
                 had_event = true;
                 // Tọa độ con trỏ của sự kiện (dùng để quyết định xem cửa sổ
                 // "Hỗ trợ từ xa" có bắt sự kiện này không; sự kiện phím →
@@ -884,11 +898,11 @@ pub fn run_gui(boot_info: &'static mut BootInfo) -> ! {
                 // Nếu con trỏ trên khung cửa sổ "Hỗ trợ từ xa" (đang vẽ trên
                 // cùng), sự kiện chuột do module đó xử lý, không lan xuống
                 // Desktop phía sau.
-                let remote_mouse_hit = remote_desktop::is_initialized()
-                    && (remote_desktop::is_dragging()
-                        || (remote_desktop::is_visible()
-                            && !remote_desktop::is_minimized()
-                            && remote_desktop::frame_rect().contains(mx, my)));
+                let remote_mouse_hit = remote::desktop::is_initialized()
+                    && (remote::desktop::is_dragging()
+                        || (remote::desktop::is_visible()
+                            && !remote::desktop::is_minimized()
+                            && remote::desktop::frame_rect().contains(mx, my)));
                 if !remote_mouse_hit {
                     explorer.handle_event(
                         event,
@@ -898,8 +912,8 @@ pub fn run_gui(boot_info: &'static mut BootInfo) -> ! {
                         &mut need_cursor_redraw,
                     );
                 }
-                if remote_desktop::is_initialized()
-                    && remote_desktop::handle_event(event, screen_w, screen_h)
+                if remote::desktop::is_initialized()
+                    && remote::desktop::handle_event(event, screen_w, screen_h)
                 {
                     need_window_redraw = true;
                 }
@@ -920,13 +934,13 @@ pub fn run_gui(boot_info: &'static mut BootInfo) -> ! {
                         canvas.info.pixel_format,
                         bootloader_api::info::PixelFormat::Rgb
                     );
-                    remote_signaling::set_screen_info(
+                    remote::signaling::set_screen_info(
                         canvas.info.width,
                         canvas.info.height,
                         canvas.info.stride,
                         canvas.info.bytes_per_pixel,
                     );
-                    remote_session::set_framebuffer_info(
+                    remote::session::set_framebuffer_info(
                         back_buf_ptr,
                         canvas.info.width,
                         canvas.info.height,
@@ -939,16 +953,36 @@ pub fn run_gui(boot_info: &'static mut BootInfo) -> ! {
             }
         }
 
-        let clock_changed = explorer.poll_clock();
-        let net_changed = network::poll(clock_changed.then(|| explorer.clock()));
-        let tray_changed = explorer.poll_net_tray();
-        let sig_changed = remote_signaling::poll();
-        let sess_changed = remote_session::poll(timer::ticks());
+        let poll_tick = timer::ticks();
+        let should_poll = poll_tick != last_poll_tick;
+        let mut clock_changed = false;
+        let mut net_changed = false;
+        let mut tray_changed = false;
+        let mut sig_changed = false;
+        let mut sess_changed = false;
+        if should_poll {
+            last_poll_tick = poll_tick;
+            clock_changed = explorer.poll_clock();
+            net_changed = network::poll(clock_changed.then(|| explorer.clock()));
+            tray_changed = explorer.poll_net_tray();
+            sig_changed = remote::signaling::poll();
+            sess_changed = remote::session::poll(poll_tick);
+        }
         if explorer.poll_background(ps2.mouse_x, ps2.mouse_y, fs) || net_changed || sig_changed || sess_changed {
-            need_window_redraw = true;
+            // net_changed: trên Desktop trống chỉ cần cập nhật biểu tượng khay (tray_changed
+            // bên dưới sẽ bật need_net_tray_redraw), không vẽ lại toàn màn hình.
+            let net_needs_full = net_changed
+                && (explorer.has_visible_windows_or_dialogs() || explorer.network_settings_open());
+            // sig_changed/sess_changed: chỉ vẽ lại toàn màn hình khi Remote Desktop đang hiển thị.
+            let remote_needs_full = (sig_changed || sess_changed)
+                && remote::desktop::is_visible()
+                && !remote::desktop::is_minimized();
+            if explorer.poll_background(ps2.mouse_x, ps2.mouse_y, fs) || net_needs_full || remote_needs_full {
+                need_window_redraw = true;
+            }
         }
         // Rút sự kiện điều khiển phím/chuột từ Viewer (qua kênh phiên Relay hoặc Signaling).
-        while let Some(event) = remote_session::poll_input().or_else(remote_signaling::poll_input) {
+        while let Some(event) = remote::session::poll_input().or_else(remote::signaling::poll_input) {
             had_event = true;
             let (mx, my) = match event {
                 crate::ps2::InputEvent::MouseMove(m, n)
@@ -965,11 +999,11 @@ pub fn run_gui(boot_info: &'static mut BootInfo) -> ! {
                 }
                 _ => (usize::MAX, usize::MAX),
             };
-            let remote_mouse_hit = remote_desktop::is_initialized()
-                && (remote_desktop::is_dragging()
-                    || (remote_desktop::is_visible()
-                        && !remote_desktop::is_minimized()
-                        && remote_desktop::frame_rect().contains(mx, my)));
+            let remote_mouse_hit = remote::desktop::is_initialized()
+                && (remote::desktop::is_dragging()
+                    || (remote::desktop::is_visible()
+                        && !remote::desktop::is_minimized()
+                        && remote::desktop::frame_rect().contains(mx, my)));
             if !remote_mouse_hit {
                 explorer.handle_event(
                     event,
@@ -979,10 +1013,18 @@ pub fn run_gui(boot_info: &'static mut BootInfo) -> ! {
                     &mut need_cursor_redraw,
                 );
             }
-            if remote_desktop::is_initialized()
-                && remote_desktop::handle_event(event, screen_w, screen_h)
+            // Luôn đặt need_cursor_redraw khi di chuot, ngay khi remote_mouse_hit
+            // bo qua explorer.handle_event (con tro khong bi dung im tren cua so Remote).
+            if matches!(event, InputEvent::MouseMove(_, _)) {
+                need_cursor_redraw = true;
+            }
+            if remote::desktop::is_initialized()
+                && remote::desktop::handle_event(event, screen_w, screen_h)
             {
-                need_window_redraw = true;
+                // Chi bật need_window_redraw khi cua so Remote vua di chuyen (drag),
+                // dong, thu nho hoac dong dialog/popup. Cac truong hop khac (hover,
+                // nhap nut…) chi can ve lai panel Remote, khong full repaint man hinh.
+                need_remote_redraw = true;
             }
             if let Some((width, height)) = explorer.take_display_request() {
                 canvas.restore_cursor_bg();
@@ -1001,13 +1043,13 @@ pub fn run_gui(boot_info: &'static mut BootInfo) -> ! {
                     canvas.info.pixel_format,
                     bootloader_api::info::PixelFormat::Rgb
                 );
-                remote_signaling::set_screen_info(
+                remote::signaling::set_screen_info(
                     canvas.info.width,
                     canvas.info.height,
                     canvas.info.stride,
                     canvas.info.bytes_per_pixel,
                 );
-                remote_session::set_framebuffer_info(
+                remote::session::set_framebuffer_info(
                     back_buf_ptr,
                     canvas.info.width,
                     canvas.info.height,
@@ -1017,9 +1059,6 @@ pub fn run_gui(boot_info: &'static mut BootInfo) -> ! {
                 );
                 need_window_redraw = true;
             }
-        }
-        if explorer.poll_background(ps2.mouse_x, ps2.mouse_y, fs) || net_changed || sig_changed {
-            need_window_redraw = true;
         }
         if clock_changed {
             if explorer.needs_full_repaint() {
@@ -1053,37 +1092,41 @@ pub fn run_gui(boot_info: &'static mut BootInfo) -> ! {
         }
 
         // 2. Thuc hien Render thong minh theo tung muc do (Dirty-Rect)
-        // Dong bo voi timer interrupt de tranh artifact khi ve con tro chuot
+        // Ve vao back_buf (RAM) voi ngat bat: timer IRQ sau stop_boot_loading khong
+        // duoc canvas, chi can dong ngatt trong vong gat khong khi present_rect
+        // dong bo vao VRAM.
         if need_window_redraw {
-            x86_64::instructions::interrupts::without_interrupts(|| {
-                let old_cur = canvas.restore_cursor_bg();
-                let (dx, dy, dw, dh) = explorer.render_scene(&mut canvas, fs);
-                let full_scene = (dx, dy, dw, dh) == (0, 0, screen_w, screen_h);
+            let old_cur = canvas.restore_cursor_bg();
+            let (dx, dy, dw, dh) = explorer.render_scene(&mut canvas, fs);
+            let full_scene = (dx, dy, dw, dh) == (0, 0, screen_w, screen_h);
 
-                // Cửa sổ "Hỗ trợ từ xa" (Easy Remote Desktop — Giai đoạn 2/3)
-                // vẽ trên cùng mọi cửa sổ khác, khi cửa sổ đang hiển thị.
-                if remote_desktop::is_initialized() {
-                    // Căn giữa màn hình lần đầu cửa sổ được hiển thị.
-                    remote_desktop::place_centered(screen_w, screen_h);
-                    let session = remote_desktop::snapshot(); // chụp giá trị, thả lock trước khi vẽ
-                    let sig_state = remote_signaling::state();
-                    let ui = remote_desktop::ui_snapshot();
-                    if ui.visible && !ui.minimized {
-                        remote_desktop::render_panel(
-                            &mut canvas,
-                            ui.frame,
-                            &session,
-                            sig_state,
-                            ui.chrome,
-                        );
-                    }
+            // Cửa sổ "Hỗ trợ từ xa" (Easy Remote Desktop — Giai đoạn 2/3)
+            // vẽ trên cùng mọi cửa sổ khác, khi cửa sổ đang hiển thị.
+            if remote::desktop::is_initialized() {
+                // Căn giữa màn hình lần đầu cửa sổ được hiển thị.
+                remote::desktop::place_centered(screen_w, screen_h);
+                let session = remote::desktop::snapshot(); // chụp giá trị, thả lock trước khi vẽ
+                let sig_state = remote::signaling::state();
+                let ui = remote::desktop::ui_snapshot();
+                if ui.visible && !ui.minimized {
+                    remote::desktop::render_panel(
+                        &mut canvas,
+                        ui.frame,
+                        &session,
+                        sig_state,
+                        ui.chrome,
+                    );
                 }
-                let clock_rect = (need_clock_redraw && !full_scene)
-                    .then(|| explorer.render_clock_only(&mut canvas));
-                let tray_rect = (need_net_tray_redraw && !full_scene)
-                    .then(|| explorer.render_net_tray_only(&mut canvas));
-                canvas.draw_cursor(ps2.mouse_x, ps2.mouse_y);
+            }
+            let clock_rect = (need_clock_redraw && !full_scene)
+                .then(|| explorer.render_clock_only(&mut canvas));
+            let tray_rect = (need_net_tray_redraw && !full_scene)
+                .then(|| explorer.render_net_tray_only(&mut canvas));
+            canvas.draw_cursor(ps2.mouse_x, ps2.mouse_y);
 
+            // Dong bo voi timer interrupt chi trong vong gat phan nho khi copy
+            // back_buf sang VRAM.
+            x86_64::instructions::interrupts::without_interrupts(|| {
                 // Present the scene's dirty rectangle; a mode change repaints it all.
                 canvas.present_rect(dx, dy, dw, dh);
                 if let Some((cx, cy, cw, ch)) = clock_rect {
@@ -1150,6 +1193,33 @@ pub fn run_gui(boot_info: &'static mut BootInfo) -> ! {
             });
             need_clock_redraw = false;
             need_net_tray_redraw = false;
+            need_cursor_redraw = false;
+        } else if need_remote_redraw {
+            // Chi ve lai panel cua so Remote (khong full repaint 1920x1080).
+            x86_64::instructions::interrupts::without_interrupts(|| {
+                let old_cur = canvas.restore_cursor_bg();
+                if remote::desktop::is_initialized() {
+                    let session = remote::desktop::snapshot();
+                    let sig_state = remote::signaling::state();
+                    let ui = remote::desktop::ui_snapshot();
+                    if ui.visible && !ui.minimized {
+                        remote::desktop::render_panel(
+                            &mut canvas,
+                            ui.frame,
+                            &session,
+                            sig_state,
+                            ui.chrome,
+                        );
+                        canvas.present_rect(ui.frame.x, ui.frame.y, ui.frame.w, ui.frame.h);
+                    }
+                }
+                canvas.draw_cursor(ps2.mouse_x, ps2.mouse_y);
+                if let Some((ox, oy)) = old_cur {
+                    canvas.present_rect(ox, oy, CURSOR_W, CURSOR_H);
+                }
+                canvas.present_rect(ps2.mouse_x, ps2.mouse_y, CURSOR_W, CURSOR_H);
+            });
+            need_remote_redraw = false;
             need_cursor_redraw = false;
         } else if need_cursor_redraw {
             // CHI copy dung 2 mienh 12x19 pixel khi di chuot!

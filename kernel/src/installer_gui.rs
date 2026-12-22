@@ -6,7 +6,7 @@ use spin::Mutex;
 use crate::ahci::DiskSource;
 use crate::block::BlockDevice;
 use crate::canvas::GuiCanvas;
-use crate::remote_desktop;
+use crate::remote::desktop;
 use crate::install_disk::{
     Job, PartitionPlan, Phase, RowKind, UserPartition, WipeTarget, DEFAULT_BOOT_SECTORS,
     DISPLAY_LABEL_CAP, MAX_ROWS, MIN_FAT32_MIB, SECTORS_PER_MIB, wipe_mbr, wipe_whole_disk,
@@ -1648,10 +1648,10 @@ impl DiskSetup {
             MenuAction::RemoteDesktop => {
                 // Chỉ khởi tạo phiên khi chưa có (không tạo lại ID/mật khẩu
                 // khi cửa sổ đang thu nhỏ hoặc đang mở).
-                if !remote_desktop::is_initialized() {
-                    remote_desktop::init();
+                if !desktop::is_initialized() {
+                    desktop::init();
                 }
-                remote_desktop::show();
+                desktop::show();
                 self.status = "Hỗ trợ từ xa: ID và mật khẩu hiển thị trên cửa sổ.";
             }
         }

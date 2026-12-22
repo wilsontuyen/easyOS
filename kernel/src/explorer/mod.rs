@@ -7,7 +7,7 @@ use crate::drive_manager::{Drive, DriveFs};
 use crate::install_disk::SECTORS_PER_MIB;
 use crate::installer_gui::{self, SetupOutcome};
 use crate::power::Action;
-use crate::remote_desktop;
+use crate::remote::desktop as remote_desktop;
 use crate::ps2::{InputEvent, KeyEvent};
 use crate::serial_println;
 use crate::system_log::SystemLog;

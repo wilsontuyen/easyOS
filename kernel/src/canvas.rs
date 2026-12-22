@@ -301,16 +301,57 @@ impl GuiCanvas {
         );
     }
 
+    /// Blend a solid translucent rectangle directly onto `back_buf`, one row at a
+    /// time, instead of calling `blend_pixel()` → `get_pixel()` + `put_pixel()`
+    /// per pixel (which re-checks bounds and pixel format 2 million times for a
+    /// full-screen wallpaper tint).
     pub fn fill_rect_alpha(&mut self, x: usize, y: usize, w: usize, h: usize, color: Rgb, alpha: u8) {
+        if alpha == 0 {
+            return;
+        }
         if alpha == 255 {
             self.fill_rect(x, y, w, h, color);
             return;
         }
         let max_x = (x + w).min(self.info.width);
         let max_y = (y + h).min(self.info.height);
+        if x >= max_x || y >= max_y {
+            return;
+        }
+        let bpp = self.info.bytes_per_pixel;
+        let stride = self.info.stride;
+        let is_rgb = matches!(self.info.pixel_format, PixelFormat::Rgb);
+        let fg_u32 = ((color.0 as u32) << 16) | ((color.1 as u32) << 8) | (color.2 as u32);
         for py in y..max_y {
-            for px in x..max_x {
-                self.blend_pixel(px, py, color, alpha);
+            let row_start = (py * stride + x) * bpp;
+            let row_end = (py * stride + max_x) * bpp;
+            if row_end > self.active_len {
+                break;
+            }
+            let mut off = row_start;
+            while off + 2 < row_end {
+                // back_buf lưu theo pixel_format của màn hình: Rgb (R,G,B) hoặc Bgr (B,G,R).
+                // blend_rgb mong u32 có R ở bit cao, B ở bit thấp → phải đảo kênh khi BGR.
+                let base_u32 = if is_rgb {
+                    ((self.back_buf[off] as u32) << 16)
+                        | ((self.back_buf[off + 1] as u32) << 8)
+                        | (self.back_buf[off + 2] as u32)
+                } else {
+                    ((self.back_buf[off + 2] as u32) << 16)
+                        | ((self.back_buf[off + 1] as u32) << 8)
+                        | (self.back_buf[off] as u32)
+                };
+                let out = blend_rgb(base_u32, fg_u32, alpha);
+                if is_rgb {
+                    self.back_buf[off] = (out >> 16) as u8;
+                    self.back_buf[off + 1] = ((out >> 8) & 0xFF) as u8;
+                    self.back_buf[off + 2] = (out & 0xFF) as u8;
+                } else {
+                    self.back_buf[off + 2] = (out >> 16) as u8;
+                    self.back_buf[off + 1] = ((out >> 8) & 0xFF) as u8;
+                    self.back_buf[off] = (out & 0xFF) as u8;
+                }
+                off += bpp;
             }
         }
     }

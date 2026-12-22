@@ -14,7 +14,7 @@ use crate::clipboard;
 use crate::i18n;
 use crate::network;
 use crate::ps2::{InputEvent, KeyEvent};
-use crate::remote_session;
+use crate::remote::session;
 use crate::text;
 use crate::theme;
 use crate::timer;
@@ -339,10 +339,10 @@ pub fn init() {
 
     // Khởi tạo client signaling (Giai đoạn 3) — idempotent, chạy lần đầu tiên.
     // Không được gọi khi đang giữ lock REMOTE_DESKTOP (tránh deadlock Ring 0).
-    crate::remote_signaling::init();
+    crate::remote::signaling::init();
 
     // Khởi tạo module kênh TCP Relay (Giai đoạn 4A) — idempotent.
-    crate::remote_session::init();
+    crate::remote::session::init();
 
     let session = REMOTE_DESKTOP.lock();
     crate::serial_println!(
@@ -1083,8 +1083,8 @@ fn handle_menu_triggered(
     match id {
         MENU_ID_SERVER_SETTINGS => {
             // Mở dialog cài đặt máy chủ với giá trị máy chủ và biến cổng SERVER_PORT hiện tại.
-            let (srv_buf, srv_len) = crate::remote_signaling::servers_raw();
-            let cur_port = crate::remote_signaling::configured_port();
+            let (srv_buf, srv_len) = crate::remote::signaling::servers_raw();
+            let cur_port = crate::remote::signaling::configured_port();
             let text = core::str::from_utf8(&srv_buf[..srv_len]).unwrap_or("");
             let mut dlg = REMOTE_DLG.lock();
             dlg.open = true;
@@ -1169,14 +1169,12 @@ pub fn handle_event(event: InputEvent, screen_w: usize, screen_h: usize) -> bool
                 // Áp dụng danh sách máy chủ mới và gán cổng vào biến SERVER_PORT trong remote_signaling.
                 let text = core::str::from_utf8(&dlg.buf[..dlg.buf_len]).unwrap_or("");
                 let new_port = parse_port_ascii(&dlg.port_buf[..dlg.port_len])
-                    .unwrap_or_else(crate::remote_signaling::configured_port);
-                crate::remote_signaling::set_servers_and_port(text, new_port);
+                    .unwrap_or_else(crate::remote::signaling::configured_port);
+                crate::remote::signaling::set_servers_and_port(text, new_port);
             }
-            if dlg_redraw {
-                // Dialog không vẽ lại cửa sổ cha; chỉ cần trả true để caller
-                // biết đã xử lý sự kiện.
-            }
-            return true;
+            // Tra dlg_redraw thay vi return true cứng: MouseMove khi dialog mo
+            // chi consume chuot (tra false), khong gui can redraw moi pixel.
+            return dlg_redraw;
         }
     }
 
@@ -1232,7 +1230,9 @@ pub fn handle_event(event: InputEvent, screen_w: usize, screen_h: usize) -> bool
                     }
                     _ => {}
                 }
-                if res.consumed || res.redraw {
+                // Chi return true khi MenuBar thuc sua thay doi hien thi (redraw).
+                // Chi consume (hover nut) khong can ve lai toan bo panel.
+                if res.redraw {
                     commit_ui(frame, minimized, chrome, visible, placed);
                     return true;
                 }
@@ -1393,7 +1393,7 @@ pub fn render_panel(
     canvas: &mut GuiCanvas,
     frame: Rect,
     session: &RemoteDesktopSession,
-    sig_state: crate::remote_signaling::SignalingState,
+    sig_state: crate::remote::signaling::SignalingState,
     chrome: WindowFrameState,
 ) -> WindowFrameLayout {
     let flags = WindowChromeFlags::tool_window();
@@ -1475,9 +1475,9 @@ pub fn render_panel(
     // ---------- Server signaling ----------
     let (srv_row, rest) = c.split_top(20);
     c = rest;
-    let (srv_buf, srv_len) = crate::remote_signaling::servers_raw();
+    let (srv_buf, srv_len) = crate::remote::signaling::servers_raw();
     let srv_str = core::str::from_utf8(&srv_buf[..srv_len]).unwrap_or("homed.auavn.com");
-    let cur_port = crate::remote_signaling::configured_port();
+    let cur_port = crate::remote::signaling::configured_port();
     let mut disp_buf = [0u8; 136];
     let disp_str = if !srv_str.is_empty() && !srv_str.contains(':') && srv_str.len() + 6 <= disp_buf.len() {
         let sb = srv_str.as_bytes();
@@ -1511,7 +1511,7 @@ pub fn render_panel(
             theme::SUCCESS,
             theme::SUCCESS,
         )
-    } else if remote_session::is_authenticated() {
+    } else if session::is_authenticated() {
         // Kỹ sư đã kết nối qua kênh relay (Giai đoạn 4).
         (
             i18n::tr("Đang có kỹ sư kết nối!"),
@@ -1529,21 +1529,21 @@ pub fn render_panel(
         )
     } else {
         match sig_state {
-            crate::remote_signaling::SignalingState::Connecting => (
-                i18n::tr(crate::remote_signaling::status_detail_label()),
+            crate::remote::signaling::SignalingState::Connecting => (
+                i18n::tr(crate::remote::signaling::status_detail_label()),
                 theme::ICON_WARN_BG,
                 theme::DLG_BORDER,
                 theme::ICON_WARN_FG,
             ),
-            crate::remote_signaling::SignalingState::Connected
-            | crate::remote_signaling::SignalingState::Registered => (
-                i18n::tr(crate::remote_signaling::status_detail_label()),
+            crate::remote::signaling::SignalingState::Connected
+            | crate::remote::signaling::SignalingState::Registered => (
+                i18n::tr(crate::remote::signaling::status_detail_label()),
                 theme::SUCCESS_PALE,
                 theme::SUCCESS,
                 theme::SUCCESS,
             ),
             _ => (
-                i18n::tr(crate::remote_signaling::status_detail_label()),
+                i18n::tr(crate::remote::signaling::status_detail_label()),
                 theme::DLG_FOOTER,
                 theme::DLG_BORDER,
                 theme::DLG_MUTED,

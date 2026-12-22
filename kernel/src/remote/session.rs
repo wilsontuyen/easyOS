@@ -8,9 +8,7 @@
 use crate::log;
 use crate::netwire::FRAME_SIZE;
 use crate::ps2::{InputEvent, KeyEvent};
-use crate::remote_crypto;
-use crate::remote_desktop;
-use crate::remote_jpeg;
+use crate::remote::{crypto, desktop, jpeg};
 use crate::smb::build_tcp_frame;
 use crate::timer;
 use spin::Mutex;
@@ -402,7 +400,7 @@ pub fn set_framebuffer_info(
 }
 
 /// Buffer JPEG đầu ra (static, không cấp phát stack).
-static mut JPEG_OUT: [u8; crate::remote_jpeg::JPEG_OUT_MAX] = [0; crate::remote_jpeg::JPEG_OUT_MAX];
+static mut JPEG_OUT: [u8; crate::remote::jpeg::JPEG_OUT_MAX] = [0; crate::remote::jpeg::JPEG_OUT_MAX];
 
 /// Buffer TX TCP (static, tránh cấp phát 1536 byte trên stack trong poll()).
 static mut TX_BUF: [u8; FRAME_SIZE] = [0; FRAME_SIZE];
@@ -423,7 +421,7 @@ static mut AUTH_OK_JSON_FULL: [u8; 301] = [0; 301];
 static mut RX_PLAIN_BUF: [u8; SESSION_MSG_MAX] = [0; SESSION_MSG_MAX];
 
 /// Buffer wire cho khung hình JPEG (static, hỗ trợ ~192 KiB payload + overhead).
-static mut WIRE_BUF: [u8; crate::remote_jpeg::JPEG_OUT_MAX + 64] = [0; crate::remote_jpeg::JPEG_OUT_MAX + 64];
+static mut WIRE_BUF: [u8; crate::remote::jpeg::JPEG_OUT_MAX + 64] = [0; crate::remote::jpeg::JPEG_OUT_MAX + 64];
 
 /// Ghi log `[REMOTE-SESSION]` ra serial + SystemLog.
 macro_rules! session_log {
@@ -437,7 +435,7 @@ macro_rules! session_log {
     }};
 }
 
-/// Khởi tạo module kênh phiên. Gọi một lần sau khi `remote_desktop::init()`.
+/// Khởi tạo module kênh phiên. Gọi một lần sau khi `desktop::init()`.
 pub fn init() {
     let mut s = SESSION.lock();
     if s.initialized {
@@ -988,7 +986,7 @@ pub fn poll(now_ticks: u64) -> bool {
                 // Lấy temp_password từ remote_desktop (snapshot, không giữ lock)
                 // để thử khóa tạm trước khi fallback sang APP_KEY.
                 let (temp_pass, temp_pass_len) = {
-                    let sess = remote_desktop::session();
+                    let sess = desktop::session();
                     let len = sess.password_len.min(8);
                     let mut buf = [0u8; 8];
                     buf[..len].copy_from_slice(&sess.password[..len]);
@@ -1000,29 +998,29 @@ pub fn poll(now_ticks: u64) -> bool {
                 let plain = unsafe { &mut *core::ptr::addr_of_mut!(RX_PLAIN_BUF) };
                 let n: Option<usize> = if s.has_session_key {
                     // Sau auth OK: dùng session_key (đã derive từ temp_password).
-                    remote_crypto::decrypt_payload(
+                    crypto::decrypt_payload(
                         &s.rx_buf[4..4 + msg_len],
                         &s.session_key,
                         &mut *plain,
                     )
                 } else if temp_pass_len > 0 {
                     // Chưa auth: ưu tiên derive_key(temp_password), fallback APP_KEY.
-                    match remote_crypto::decrypt_payload(
+                    match crypto::decrypt_payload(
                         &s.rx_buf[4..4 + msg_len],
-                        &remote_crypto::derive_key(temp_pass_str),
+                        &crypto::derive_key(temp_pass_str),
                         &mut *plain,
                     ) {
                         Some(k) => Some(k),
-                        None => remote_crypto::decrypt_payload(
+                        None => crypto::decrypt_payload(
                             &s.rx_buf[4..4 + msg_len],
-                            &remote_crypto::derive_key(APP_KEY),
+                            &crypto::derive_key(APP_KEY),
                             &mut *plain,
                         ),
                     }
                 } else {
-                    remote_crypto::decrypt_payload(
+                    crypto::decrypt_payload(
                         &s.rx_buf[4..4 + msg_len],
-                        &remote_crypto::derive_key(APP_KEY),
+                        &crypto::derive_key(APP_KEY),
                         &mut *plain,
                     )
                 };
@@ -1062,7 +1060,7 @@ pub fn poll(now_ticks: u64) -> bool {
                     if let Some(pw) = password {
                         if pw == temp_pass_str {
                             // Auth OK.
-                            s.session_key = remote_crypto::derive_key(temp_pass_str);
+                            s.session_key = crypto::derive_key(temp_pass_str);
                             s.has_session_key = true;
                             s.tx_counter = 1;
                             s.state = SessionState::Authenticated;
@@ -1252,10 +1250,10 @@ pub fn poll(now_ticks: u64) -> bool {
     } // ← thả SESSION.lock()
 
     if mark_desktop_active {
-        remote_desktop::set_active();
+        desktop::set_active();
     }
     if mark_desktop_waiting {
-        remote_desktop::set_waiting();
+        desktop::set_waiting();
     }
 
     // ---- Log sự kiện speed test NGOÀI lock ----
@@ -1400,7 +1398,7 @@ pub fn poll(now_ticks: u64) -> bool {
             let server_port = s.server_port;
             let our_seq = s.our_seq;
             let srv_seq = s.srv_seq;
-            let session = remote_desktop::snapshot();
+            let session = desktop::snapshot();
             let id_str = core::str::from_utf8(&session.id).unwrap_or("?");
             drop(session);
             // Xây dựng JSON auth OK vào buffer tĩnh.
@@ -1459,7 +1457,7 @@ pub fn poll(now_ticks: u64) -> bool {
             auth_ok_json_full[json_copy_len] = 0; // null terminator, an toàn vì mảng có 301 phần tử
 
             // Mã hóa vào local tx buffer (không dùng s.tx_buf để tránh vay chồng).
-            let enc_len = match remote_crypto::encrypt_payload(
+            let enc_len = match crypto::encrypt_payload(
                 json_str.as_bytes(),
                 &session_key,
                 tx_counter,
@@ -1475,7 +1473,7 @@ pub fn poll(now_ticks: u64) -> bool {
                 let payload_len = 4 + enc_len;
                 // --- Tự kiểm chứng: giải mã lại gói vừa mã hóa trước khi gửi ---
                 let plain_check = unsafe { &mut *core::ptr::addr_of_mut!(PLAIN_CHECK_BUF) };
-                let dec_result = remote_crypto::decrypt_payload(
+                let dec_result = crypto::decrypt_payload(
                     &tx[4..4 + enc_len],
                     &session_key,
                     &mut *plain_check,
@@ -1575,9 +1573,9 @@ pub fn poll(now_ticks: u64) -> bool {
             let key = if has_session_key {
                 &session_key
             } else {
-                &remote_crypto::derive_key(APP_KEY)
+                &crypto::derive_key(APP_KEY)
             };
-            let enc_len = match remote_crypto::encrypt_payload(
+            let enc_len = match crypto::encrypt_payload(
                 json_bytes,
                 key,
                 tx_counter,
@@ -1646,7 +1644,7 @@ pub fn poll(now_ticks: u64) -> bool {
             let srv_seq = s.srv_seq;
             let json = r#"{"type":"pong"}"#;
             let json_bytes = json.as_bytes();
-            let enc_len = match remote_crypto::encrypt_payload(
+            let enc_len = match crypto::encrypt_payload(
                 json_bytes,
                 &session_key,
                 tx_counter,
@@ -1707,7 +1705,7 @@ pub fn poll(now_ticks: u64) -> bool {
             let srv_seq = s.srv_seq;
             let json = r#"{"action":"speed_test_pong"}"#;
             let json_bytes = json.as_bytes();
-            let enc_len = match remote_crypto::encrypt_payload(
+            let enc_len = match crypto::encrypt_payload(
                 json_bytes,
                 &session_key,
                 tx_counter,
@@ -1778,7 +1776,7 @@ pub fn poll(now_ticks: u64) -> bool {
             json_buf[pos] = b'}';
             pos += 1;
             let json_str = core::str::from_utf8(&json_buf[..pos]).unwrap_or("");
-            let enc_len = match remote_crypto::encrypt_payload(
+            let enc_len = match crypto::encrypt_payload(
                 json_str.as_bytes(),
                 &session_key,
                 tx_counter,
@@ -1975,9 +1973,10 @@ pub fn poll(now_ticks: u64) -> bool {
             };
 
             if !skip_unchanged {
-            // Ưu tiên nén ở độ phân giải gốc 1:1 (scale = 1) để hình ảnh sắc nét.
-            // Chỉ fallback sang scale = 2 hoặc 3 nếu độ phân giải quá lớn tràn 256 KiB.
-            let mut scale = 1usize;
+            // Ưu tiên nén o do phan giai goc 1:1 (scale = 1) de hinh anh sac net.
+            // Neu man hinh lon hon 1280x (vi 1920x1080), bat dau scale = 2 de giam
+            // 4x so block DCT phai tinh tren luong GUI (tranh khoa CPU hang tram ms moi khung).
+            let mut scale = if fb_w > 1280 { 2usize } else { 1usize };
             let mut jpeg_len: Option<usize> = None;
             while scale <= 3 {
                 if do_f1_log {
@@ -1986,7 +1985,7 @@ pub fn poll(now_ticks: u64) -> bool {
                         scale
                     );
                 }
-                jpeg_len = remote_jpeg::encode_rgbx_to_jpeg(
+                jpeg_len = jpeg::encode_rgbx_to_jpeg(
                     fb_ptr,
                     fb_w,
                     fb_h,
@@ -2055,10 +2054,10 @@ pub fn poll(now_ticks: u64) -> bool {
                         let wire_buf: &mut [u8] = unsafe {
                             core::slice::from_raw_parts_mut(
                                 core::ptr::addr_of_mut!(WIRE_BUF) as *mut u8,
-                                crate::remote_jpeg::JPEG_OUT_MAX + 64,
+                                crate::remote::jpeg::JPEG_OUT_MAX + 64,
                             )
                         };
-                        remote_crypto::encrypt_payload(
+                        crypto::encrypt_payload(
                             unsafe { &JPEG_OUT[..len] },
                             &session_key,
                             {
@@ -2074,7 +2073,7 @@ pub fn poll(now_ticks: u64) -> bool {
                             let wire_buf: &mut [u8] = unsafe {
                                 core::slice::from_raw_parts_mut(
                                     core::ptr::addr_of_mut!(WIRE_BUF) as *mut u8,
-                                    crate::remote_jpeg::JPEG_OUT_MAX + 64,
+                                    crate::remote::jpeg::JPEG_OUT_MAX + 64,
                                 )
                             };
                             wire_buf[0..4].copy_from_slice(&(n as u32).to_be_bytes());

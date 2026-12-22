@@ -4,7 +4,7 @@ use crate::theme;
 use crate::canvas::GuiCanvas;
 use crate::log::LogLevel;
 use crate::context_menu::{ContextAction, ContextTarget, DesktopContextMenu};
-use crate::desktop_menu::{Command, DesktopMenu, STATUS_WIDTH, TASK_START};
+use crate::desktop_menu::{Command, DesktopMenu, MenuRedraw, STATUS_WIDTH, TASK_START};
 use crate::dialog::{ActiveDialog, Dialog, DialogButtons, DialogIcon, DialogOwner, DialogQueue, DialogResult, MessageBoxParams};
 use crate::explorer::{draw_desktop, DesktopIcon, EasyExplorer, EasyNotepad};
 use crate::vfs::{Vfs,NodeId};
@@ -12,7 +12,7 @@ use crate::power::Action;
 use crate::ps2::{InputEvent, KeyEvent};
 use crate::system_log::SystemLog;
 use crate::installer_gui;
-use crate::remote_desktop;
+use crate::remote::desktop;
 use crate::ui::app::AppContext;
 use crate::ui::dialogs::{InputDialog, InputDialogResult, Toast, ProgressDialog};
 use core::fmt::{self, Write};
@@ -116,6 +116,9 @@ pub struct WindowManager {
     notice: &'static str,
     menu: DesktopMenu,
     ctx_menu: DesktopContextMenu,
+    /// Khung dirty rect cua menu chi can ve lai cac hang (khong full repaint).
+    /// `None` khi can ve toan man hinh hoac khong co menu dirty.
+    menu_dirty_rect: Option<(usize, usize, usize, usize)>,
     power_request: Option<Action>,
     clock: crate::rtc::DateTime,
     clock_marker: u8,
@@ -166,6 +169,7 @@ impl WindowManager {
             notice: "",
             menu: DesktopMenu::new(),
             ctx_menu: DesktopContextMenu::new(),
+            menu_dirty_rect: None,
             power_request: None,
             clock: crate::rtc::DateTime::empty(),
             clock_marker: 255,
@@ -418,16 +422,16 @@ impl WindowManager {
                 // Chỉ khởi tạo phiên khi chưa có, hoặc phiên đã Disabled /
                 // Disconnected (không tạo lại ID/mật khẩu khi cửa sổ đang
                 // thu nhỏ hoặc đang mở).
-                let need_init = !remote_desktop::is_initialized()
+                let need_init = !desktop::is_initialized()
                     || matches!(
-                        remote_desktop::state(),
-                        remote_desktop::SessionState::Disabled
-                            | remote_desktop::SessionState::Disconnected
+                        desktop::state(),
+                        desktop::SessionState::Disabled
+                            | desktop::SessionState::Disconnected
                     );
                 if need_init {
-                    remote_desktop::init();
+                    desktop::init();
                 }
-                remote_desktop::show();
+                desktop::show();
                 self.selected_icon = DesktopIcon::None;
                 self.repaint_all = true;
             }
@@ -887,7 +891,7 @@ impl WindowManager {
     /// Số ô trên taskbar: các cửa sổ đang mở cộng (nếu có) ô "Hỗ trợ từ xa".
     fn taskbar_slot_count(&self) -> usize {
         self.windows.iter().flatten().count()
-            + if remote_desktop::is_visible() {
+            + if desktop::is_visible() {
                 1
             } else {
                 0
@@ -1182,12 +1186,36 @@ impl WindowManager {
         }
 
         let was_rescue = self.menu.is_rescue();
-        let (consumed, command) = self.menu.handle(event, self.screen_w, self.screen_h);
+        let (consumed, menu_redraw, command) = self.menu.handle(event, self.screen_w, self.screen_h);
         if consumed {
             self.ctx_menu.close();
             self.dragging = None;
-            self.repaint_all = true;
-            *full = true;
+            if matches!(event, InputEvent::MouseMove(_, _)) {
+                *cursor = true;
+            }
+            // Lệnh từ menu (mở cửa sổ, tắt máy, đổi ngôn ngữ…) luôn full repaint.
+            let need_full = command.is_some();
+            match menu_redraw {
+                MenuRedraw::Full | MenuRedraw::RowsOnly(_, _, _, _) if need_full => {
+                    self.repaint_all = true;
+                    self.menu_dirty_rect = None;
+                    *full = true;
+                }
+                MenuRedraw::Full => {
+                    // Mở/đóng menu, dialog, chuyển submenu → full repaint.
+                    self.repaint_all = true;
+                    self.menu_dirty_rect = None;
+                    *full = true;
+                }
+                MenuRedraw::RowsOnly(rx, ry, rw, rh) => {
+                    // Chỉ thay đổi hàng highlight → dirty rect nho, không full repaint.
+                    self.menu_dirty_rect = Some((rx, ry, rw, rh));
+                    *full = true;
+                }
+                MenuRedraw::None => {
+                    // Chỉ consume sự kiện (vd: hover không đổi hàng) → không vẽ lại.
+                }
+            }
             match command {
                 Some(Command::Computer) => self.open(Kind::Explorer, None, fs),
                 Some(Command::NetworkSettings) => {
@@ -1265,7 +1293,12 @@ impl WindowManager {
                     let new_cap = hovered.and_then(|s| self.caption_control_at(s, mx, my).map(|c| (s, c)));
                     if new_cap != self.caption_hover {
                         self.caption_hover = new_cap;
-                        self.repaint_all = true;
+                        // Hover nút tiêu đề của cửa sổ khác focus → vẽ lại toàn màn
+                        // (cửa sổ đó cần highlight). Hover của cửa sổ đang focus chỉ
+                        // vẽ lại đúng cửa sổ đó qua fast-path của render_scene.
+                        if hovered != self.focused {
+                            self.repaint_all = true;
+                        }
                         *full = true;
                     }
                     let previous_hover = self.hovered;
@@ -1334,10 +1367,10 @@ impl WindowManager {
                                 self.focus(slot);
                                 *full = true;
                             }
-                        } else if button == window_count && remote_desktop::is_visible() {
+                        } else if button == window_count && desktop::is_visible() {
                             // Bấm ô "Hỗ trợ từ xa": khôi phục cửa sổ lên trước
                             // (bỏ thu nhỏ nếu đang thu nhỏ).
-                            remote_desktop::show();
+                            desktop::show();
                             self.repaint_all = true;
                             *full = true;
                         }
@@ -1799,7 +1832,9 @@ impl WindowManager {
             return false;
         }
         self.clock = now;
-        if self.menu.visible() || self.ctx_menu.visible() || self.network_settings.is_some() {
+        // Menu hệ thống và hộp thoại cài đặt mạng không che khuất đồng hồ góc phải
+        // dưới của taskbar → không cần vẽ lại toàn màn hình chỉ vì đồng hồ đổi giây.
+        if self.ctx_menu.visible() {
             self.repaint_all = true;
         }
         true
@@ -1807,6 +1842,24 @@ impl WindowManager {
 
     pub fn needs_full_repaint(&self) -> bool {
         self.repaint_all
+    }
+
+    /// Cài đặt mạng đang mở (để main.rs có thể kiểm tra không truy cập trường riêng).
+    pub fn network_settings_open(&self) -> bool {
+        self.network_settings.is_some()
+    }
+
+    /// Có cửa sổ hoặc hộp thoại nào đang hiển thị trên Desktop (không phải Desktop trống).
+    pub fn has_visible_windows_or_dialogs(&self) -> bool {
+        self.count > 0
+            || self.dialogs.len() > 0
+            || self.power_dialog_open
+            || self.network_settings.is_some()
+            || self.display_open
+            || self.progress.is_some()
+            || self.input_dialog.is_some()
+            || self.menu.visible()
+            || self.ctx_menu.visible()
     }
 
     pub fn poll_net_tray(&mut self) -> bool {
@@ -2044,9 +2097,9 @@ impl WindowManager {
         }
         // Nút "Hỗ trợ từ xa" trên Taskbar: hiện khi cửa sổ hỗ trợ từ xa đang
         // mở (kể cả khi đang thu nhỏ); bấm để khôi phục cửa sổ lên trước.
-        if remote_desktop::is_visible() {
+        if desktop::is_visible() {
             let x = TASK_START + button * width;
-            let remote_active = !remote_desktop::is_minimized();
+            let remote_active = !desktop::is_minimized();
             canvas.fill_round_rect_alpha(
                 x,
                 y + 4,
@@ -2104,6 +2157,17 @@ impl WindowManager {
         canvas: &mut GuiCanvas,
         fs: &mut Vfs,
     ) -> (usize, usize, usize, usize) {
+        // Fast-path: chi can ve lai cac hang menu (khong full repaint) khi co
+        // menu_dirty_rect duoc dat boi handle_event va khong co repaint_all.
+        if !self.repaint_all {
+            if let Some((mx, my, mw, mh)) = self.menu_dirty_rect.take() {
+                if self.menu.visible() {
+                    self.menu.render_rows_only(canvas, canvas.info.width, canvas.info.height);
+                }
+                return (mx, my, mw, mh);
+            }
+        }
+
         if self.repaint_all
             || self.focused.is_none()
             || self.menu.visible()

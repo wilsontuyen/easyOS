@@ -368,7 +368,7 @@ fn poly1305(key: &[u8; 32], msg: &[u8], out: &mut [u8; 16]) {
 
 /// Buffer tĩnh cho Poly1305 message construction, hỗ trợ payload lớn (~192 KiB)
 /// mà không cấp phát trên stack.
-static mut POLY_MSG_BUF: [u8; crate::remote_jpeg::JPEG_OUT_MAX + 256] = [0; crate::remote_jpeg::JPEG_OUT_MAX + 256];
+static mut POLY_MSG_BUF: [u8; crate::remote::jpeg::JPEG_OUT_MAX + 256] = [0; crate::remote::jpeg::JPEG_OUT_MAX + 256];
 
 fn aead_seal(
     key: &[u8; 32],

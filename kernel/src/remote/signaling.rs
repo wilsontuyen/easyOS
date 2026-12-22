@@ -15,8 +15,7 @@
 
 use crate::log;
 use crate::ps2::InputEvent;
-use crate::remote_crypto;
-use crate::remote_desktop;
+use crate::remote::{crypto, desktop};
 use crate::smb::build_tcp_frame;
 use crate::timer;
 use core::sync::atomic::{AtomicU16, Ordering};
@@ -52,7 +51,7 @@ const MAX_TARGETS: usize = 4;
 /// Kích thước stream RX buffer (dùng để tách khung 4-byte framing).
 const RX_BUF_SIZE: usize = 2048;
 
-/// Chuỗi khóa mã hóa (dùng cho remote_crypto::derive_key).
+/// Chuỗi khóa mã hóa (dùng cho crypto::derive_key).
 const APP_KEY: &str = "q3tu0y7j";
 
 /// Cờ TCP.
@@ -265,7 +264,7 @@ static SIGNALING: Mutex<SignalingClient> = Mutex::new(SignalingClient {
 /// Mã hóa JSON payload thành khung gửi: [len:4][nonce:12][ciphertext][tag:16].
 /// Trả về độ dài tổng (4 + enc_len), hoặc 0 nếu lỗi.
 fn encode_framed_msg(s: &SignalingClient, json: &str, tx: &mut [u8]) -> usize {
-    let enc_len = match remote_crypto::encrypt_payload(
+    let enc_len = match crypto::encrypt_payload(
         json.as_bytes(),
         &s.app_key,
         s.send_nonce_counter,
@@ -291,7 +290,7 @@ fn decode_framed_msg(s: &SignalingClient, rx: &[u8], out: &mut [u8; SIGNALING_MS
     if msg_len < 28 || msg_len > SIGNALING_MSG_MAX || rx.len() < 4 + msg_len {
         return None;
     }
-    remote_crypto::decrypt_payload(&rx[4..4 + msg_len], &s.app_key, out)
+    crypto::decrypt_payload(&rx[4..4 + msg_len], &s.app_key, out)
 }
 
 // ============================================================================
@@ -641,7 +640,7 @@ pub fn init() {
     s.fin_received = false;
     s.arp_wait_tick = 0;
     // Derive khóa mã hóa từ APP_KEY.
-    s.app_key = remote_crypto::derive_key(APP_KEY);
+    s.app_key = crypto::derive_key(APP_KEY);
     let default = DEFAULT_SERVERS.as_bytes();
     let n = default.len().min(128);
     s.servers[..n].copy_from_slice(&default[..n]);
@@ -1261,7 +1260,7 @@ pub fn poll() -> bool {
 
     // Lấy snapshot session NGOÀI lock SIGNALING.
     let (id_buf, id_len) = {
-        let rd = remote_desktop::session();
+        let rd = desktop::session();
         // Lấy trực tiếp 12 byte ID ASCII (không có dấu cách như format_id_display).
         let mut id_buf = [0u8; 12];
         let mut id_len = 0;
@@ -1538,7 +1537,7 @@ pub fn poll() -> bool {
             (s.server_ip, relay_port)
         }; // ← thả SIGNALING.lock() tại đây
         // Gọi start_relay ngoài lock SIGNALING (sẽ lock SESSION).
-        crate::remote_session::start_relay(srv_ip, srv_port, sid_str);
+        crate::remote::session::start_relay(srv_ip, srv_port, sid_str);
         remote_log!("[REMOTE] RX relay_request session={}", sid_str);
     }
 
@@ -1866,7 +1865,7 @@ mod tests {
             ip_id: 1,
             our_seq: 1000,
             srv_seq: 0,
-            app_key: remote_crypto::derive_key(APP_KEY),
+            app_key: crypto::derive_key(APP_KEY),
             send_nonce_counter: 1,
             dns_id: 1,
             dns_tick: 0,
