@@ -196,11 +196,13 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     // Hiển thị logo Easy OS khi boot
     if let Some(fb) = boot_info.framebuffer.as_mut() {
         display::draw_boot_logo(fb);
+        // Đường khẩn sớm: các panic sau này trong lúc boot vẫn in thông báo lên màn hình.
+        display::arm_emergency_screen(fb.buffer().as_ptr(), fb.info());
         serial_println!("[OK] Đã vẽ logo Easy OS");
     }
     // Bật ngắt CPU sớm để timer IRQ (100 Hz) tự động chạy hiệu ứng 3 chấm loading
-    // trong lúc khởi tạo power/network/ahci/xhci. (timer_rust_handler bỏ qua Ring 0
-    // nên không gây chuyển luồng sớm).
+    // và hiệu ứng hô hấp logo trong lúc khởi tạo power/network/ahci/xhci.
+    // (timer_rust_handler bỏ qua Ring 0 nên không gây chuyển luồng sớm).
     unsafe { x86_64::instructions::interrupts::enable(); }
 
     power::init(boot_info);
@@ -621,6 +623,9 @@ pub fn run_gui(boot_info: &'static mut BootInfo) -> ! {
 
     let fs = vfs();
 
+    // Dừng hiệu ứng boot loading (fade-out logo) trước khi set_mode có thể xóa trắng VRAM.
+    display::stop_boot_loading();
+
     if let Some((saved_w, saved_h)) = display::load_saved_mode() {
         if (saved_w, saved_h) != (canvas.info.width, canvas.info.height) {
             match display::set_mode(&mut canvas, saved_w, saved_h) {
@@ -677,9 +682,6 @@ pub fn run_gui(boot_info: &'static mut BootInfo) -> ! {
     syscall::init_gui_stack_guard();
     explorer.init(screen_w, screen_h, fs);
     assert!(syscall::gui_stack_intact(), "GUI stack overflow during desktop initialization");
-
-    // Dừng hiệu ứng boot loading ngay trước khi đẩy khung hình Desktop đầu tiên
-    display::stop_boot_loading();
 
     // Ve toan canh Desktop & Window lan dau va day len toan bo VRAM
     explorer.render_scene(&mut canvas, fs);

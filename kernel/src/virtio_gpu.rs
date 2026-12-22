@@ -673,6 +673,10 @@ pub fn set_mode(canvas: &mut GuiCanvas, width: usize, height: usize) -> Result<(
     canvas.info.pixel_format = PixelFormat::Bgr;
     canvas.info.byte_len = len;
     canvas.active_len = len;
+    // Virtio-gpu reprogram output résolution → vật lý == logic, không cần scale.
+    canvas.phys_w = width;
+    canvas.phys_h = height;
+    canvas.phys_stride = width;
     Ok(())
 }
 

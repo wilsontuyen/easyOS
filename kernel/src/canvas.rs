@@ -58,11 +58,67 @@ pub const CURSOR_BITMAP: [[u8; CURSOR_W]; CURSOR_H] = [
     [0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0, 0],
 ];
 
+/// Buffer tĩnh 1 dòng dùng để escala nearest-neighbor trong `present_full`/`present_rect`.
+/// Kích thước 2560 × 4 = 10 KiB: đủ cho một dòng vật lý tối đa 2560 px @ 32 bpp.
+/// KHÔNG được đặt trên stack — GUI chạy trên stack syscall 16 KiB, một mảng 10 KiB
+/// tự động sẽ tràn stack. Chỉ được truy cập từ chuỗi GUI đơn luồng.
+const SCALE_ROW_SIZE: usize = 2560 * 4; // 10 KiB: một dòng vật lý tối đa 2560 px @ 32 bpp
+static mut SCALE_ROW: [u8; SCALE_ROW_SIZE] = [0; SCALE_ROW_SIZE];
+
+/// Scale một dòng nguồn `src_y` từ `back_buf` vào `scale_row` (trỏ vào `SCALE_ROW`)
+/// cho các cột vật lý `[dx0, dx1)`. Fixed-point 16.16: `acc_x += step_x`,
+/// pixel nguồn = `acc_x >> 16`. Đọc/ghi theo `u32` (4 byte) khi `bpp == 4`,
+/// fallback 3 byte khi `bpp == 3`.
+fn scale_row_into(
+    back_buf: &[u8],
+    scale_row: &mut [u8],
+    src_y: usize,
+    src_stride: usize,
+    dx0: usize,
+    dx1: usize,
+    lh: usize,
+    bpp: usize,
+    acc_x_start: u64,
+    step_x: u64,
+) {
+    let src_y = src_y.min(lh.saturating_sub(1));
+    let src_row_byte = src_y * src_stride * bpp;
+    let mut acc_x = acc_x_start;
+    if bpp == 4 {
+        for dx in dx0..dx1 {
+            let sx = (acc_x >> 16) as usize;
+            let src_off = src_row_byte + sx * 4;
+            let dst_off = dx * 4;
+            scale_row[dst_off..dst_off + 4]
+                .copy_from_slice(&back_buf[src_off..src_off + 4]);
+            acc_x += step_x;
+        }
+    } else {
+        // bpp == 3
+        for dx in dx0..dx1 {
+            let sx = (acc_x >> 16) as usize;
+            let src_off = src_row_byte + sx * 3;
+            let dst_off = dx * 3;
+            scale_row[dst_off] = back_buf[src_off];
+            scale_row[dst_off + 1] = back_buf[src_off + 1];
+            scale_row[dst_off + 2] = back_buf[src_off + 2];
+            acc_x += step_x;
+        }
+    }
+}
+
 pub struct GuiCanvas {
     pub vram: &'static mut [u8],
     pub back_buf: &'static mut [u8],
     pub info: FrameBufferInfo,
     pub active_len: usize,
+    /// Độ phân giải vật lý của màn hình (khung bootloader / native output), giữ nguyên
+    /// sau khi tạo canvas. Khi `info` (logic) nhỏ hơn vật lý, `present_full`/`present_rect`
+    /// phóng to gần nhất láng giềng để khung hình luôn phủ đầy màn hình thật.
+    pub phys_w: usize,
+    pub phys_h: usize,
+    /// Stride tính bằng pixel của khung vật lý (có thể lớn hơn `info.width` do đệm phần cứng).
+    pub phys_stride: usize,
     pub saved_under: [[(u8, u8, u8); CURSOR_W]; CURSOR_H],
     pub saved_pos: Option<(usize, usize)>,
 }
@@ -81,6 +137,11 @@ pub fn blend_rgb(bg: u32, fg: u32, alpha: u8) -> u32 {
 
 impl GuiCanvas {
     pub fn new(vram: &'static mut [u8], back_buf: &'static mut [u8], mut info: FrameBufferInfo) -> Self {
+        // Thông số màn hình vật lý (bootloader / native output) — không đổi sau khi tạo,
+        // ngay cả khi `info` sau này được gộp xuống thành một viewport logic nhỏ hơn.
+        let phys_w = info.width;
+        let phys_h = info.height;
+        let phys_stride = info.stride;
         let active_len = vram.len().min(back_buf.len()).min(info.byte_len);
         let row_bytes = info.stride.saturating_mul(info.bytes_per_pixel);
         if row_bytes > 0 {
@@ -94,6 +155,9 @@ impl GuiCanvas {
             back_buf,
             info,
             active_len,
+            phys_w,
+            phys_h,
+            phys_stride,
             saved_under: [[(0, 0, 0); CURSOR_W]; CURSOR_H],
             saved_pos: None,
         }
@@ -748,39 +812,257 @@ impl GuiCanvas {
         }
     }
 
-    // Copy toàn màn hình (chỉ dùng khi khởi động)
+    // Copy toàn màn hình logic (back_buf) lên VRAM vật lý. Khi độ phân giải logic nhỏ hơn
+    // vật lý (máy thật VBE/GOP đổi sang chế độ nhỏ hơn native), phóng to bằng
+    // nearest-neighbor fixed-point 16.16 để khung hình luôn đầy màn hình thật thay vì chỉ
+    // vẽ một khung nhỏ ở góc trên bên trái.
     pub fn present_full(&mut self) {
-        self.vram[..self.active_len].copy_from_slice(&self.back_buf[..self.active_len]);
-        crate::display::flush_rect(0, 0, self.info.width, self.info.height);
-    }
-
-    // Copy CHỈ MỘT VÙNG HÌNH CHỮ NHẬT từ RAM lên VRAM (Dirty-Rect)
-    pub fn present_rect(&mut self, x: usize, y: usize, w: usize, h: usize) {
-        let max_x = (x + w).min(self.info.width);
-        let max_y = (y + h).min(self.info.height);
-        if x >= max_x || y >= max_y {
+        let (lw, lh) = (self.info.width, self.info.height);
+        let (pw, ph) = (self.phys_w, self.phys_h);
+        if lw == pw && lh == ph {
+            // 1:1, cùng layout: copy khối liên tục.
+            self.vram[..self.active_len].copy_from_slice(&self.back_buf[..self.active_len]);
+            crate::display::flush_rect(0, 0, pw, ph);
+            return;
+        }
+        if pw == 0 || ph == 0 || lw == 0 || lh == 0 {
             return;
         }
         let bpp = self.info.bytes_per_pixel;
-        let stride = self.info.stride;
-        let first_start = (y * stride + x) * bpp;
-        let last_end = ((max_y - 1) * stride + max_x) * bpp;
-        if last_end > self.active_len {
+        if bpp != 3 && bpp != 4 {
+            // Định dạng pixel không hỗ trợ escala: vét chừng copy 1:1.
+            let dw = lw.min(pw);
+            let dh = lh.min(ph);
+            self.present_rect(0, 0, dw, dh);
             return;
         }
-        if stride == self.info.width && x == 0 && max_x == self.info.width {
-            // Vùng phủ trọn vẹn từng dòng và stride trùng width → toàn khối liên tục,
-            // copy một lần thay vì lặp từng dòng (chiếm phần lớn chi phí present ở 1080p).
-            self.vram[first_start..last_end]
-                .copy_from_slice(&self.back_buf[first_start..last_end]);
-        } else {
-            for row in y..max_y {
-                let start_byte = (row * stride + x) * bpp;
-                let end_byte = (row * stride + max_x) * bpp;
-                self.vram[start_byte..end_byte]
-                    .copy_from_slice(&self.back_buf[start_byte..end_byte]);
+        let src_stride = self.info.stride;
+        let dst_stride = self.phys_stride;
+        let row_bytes = pw * bpp;
+        if row_bytes > SCALE_ROW_SIZE {
+            // SCALE_ROW quá nhỏ: fallback per-pixel.
+            let mut src_y = 0usize;
+            for py in 0..ph {
+                while (src_y + 1) * ph <= py * lh {
+                    src_y += 1;
+                }
+                let src_row = src_y * src_stride;
+                let dst_row = py * dst_stride;
+                let mut src_x = 0usize;
+                for px in 0..pw {
+                    while (src_x + 1) * pw <= px * lw {
+                        src_x += 1;
+                    }
+                    let src_off = (src_row + src_x) * bpp;
+                    let dst_off = (dst_row + px) * bpp;
+                    if dst_off + 3 > self.vram.len() {
+                        break;
+                    }
+                    self.vram[dst_off] = self.back_buf[src_off];
+                    self.vram[dst_off + 1] = self.back_buf[src_off + 1];
+                    self.vram[dst_off + 2] = self.back_buf[src_off + 2];
+                }
             }
+            crate::display::flush_rect(0, 0, pw, ph);
+            return;
         }
-        crate::display::flush_rect(x, y, max_x - x, max_y - y);
+        let scale_row = unsafe { &mut SCALE_ROW[..row_bytes] };
+        let step_x = ((lw as u64) << 16) / (pw as u64);
+        let step_y = ((lh as u64) << 16) / (ph as u64);
+        let mut acc_y = 0u64;
+        let mut last_src_y: Option<usize> = None;
+        for py in 0..ph {
+            let mut src_y = (acc_y >> 16) as usize;
+            if src_y >= lh {
+                src_y = lh - 1;
+            }
+            if last_src_y != Some(src_y) {
+                scale_row_into(
+                    &self.back_buf[..], scale_row, src_y, src_stride,
+                    0, pw, lh, bpp, 0, step_x,
+                );
+                last_src_y = Some(src_y);
+            }
+            let dst_start = py * dst_stride * bpp;
+            let dst_end = dst_start + row_bytes;
+            if dst_end > self.vram.len() {
+                break;
+            }
+            self.vram[dst_start..dst_end].copy_from_slice(scale_row);
+            acc_y += step_y;
+        }
+        crate::display::flush_rect(0, 0, pw, ph);
+    }
+
+    // Copy CHỈ MỘT VÙNG HÌNH CHỮ NHẬT logic (back_buf) lên VRAM vật lý (Dirty-Rect).
+    // Khi logic < phys (máy thật VBE/GOP), vùng được phóng to bằng nearest-neighbor số
+    // nguyên và `flush_rect` được gọi theo tọa độ vật lý, nên tọa độ chuột/dirty-rect
+    // (luôn tính theo logic) vẫn khớp chính xác sau khi đổi mode.
+    pub fn present_rect(&mut self, x: usize, y: usize, w: usize, h: usize) {
+        let (lw, lh) = (self.info.width, self.info.height);
+        let (pw, ph) = (self.phys_w, self.phys_h);
+        let max_x = (x + w).min(lw);
+        let max_y = (y + h).min(lh);
+        if x >= max_x || y >= max_y {
+            return;
+        }
+        if lw == pw && lh == ph {
+            // 1:1: tọa độ logic == tọa độ vật lý, copy nguyên khối.
+            let bpp = self.info.bytes_per_pixel;
+            let stride = self.info.stride;
+            let first_start = (y * stride + x) * bpp;
+            let last_end = ((max_y - 1) * stride + max_x) * bpp;
+            if last_end > self.active_len {
+                return;
+            }
+            if stride == self.info.width && x == 0 && max_x == self.info.width {
+                // Vùng phủ trọn vẹn từng dòng và stride trùng width → toàn khối liên tục,
+                // copy một lần thay vì lặp từng dòng.
+                self.vram[first_start..last_end]
+                    .copy_from_slice(&self.back_buf[first_start..last_end]);
+            } else {
+                for row in y..max_y {
+                    let start_byte = (row * stride + x) * bpp;
+                    let end_byte = (row * stride + max_x) * bpp;
+                    self.vram[start_byte..end_byte]
+                        .copy_from_slice(&self.back_buf[start_byte..end_byte]);
+                }
+            }
+            crate::display::flush_rect(x, y, max_x - x, max_y - y);
+            return;
+        }
+        let sx = pw / lw.max(1);
+        let sy = ph / lh.max(1);
+        if sx == 0 || sy == 0 {
+            // Logic lớn hơn màn hình vật lý: vét chừng, copy 1:1 vào vùng giao top-left.
+            let mx = max_x.min(pw);
+            let my = max_y.min(ph);
+            let dx0 = x.min(pw);
+            let dy0 = y.min(ph);
+            if dx0 >= mx || dy0 >= my {
+                return;
+            }
+            let bpp = self.info.bytes_per_pixel;
+            let src_stride = self.info.stride;
+            let dst_stride = self.phys_stride;
+            for row in dy0..my {
+                let src_start = (row * src_stride + dx0) * bpp;
+                let src_end = (row * src_stride + mx) * bpp;
+                if src_end > self.active_len {
+                    return;
+                }
+                let dst_start = (row * dst_stride + dx0) * bpp;
+                let dst_end = dst_start + (src_end - src_start);
+                if dst_end > self.vram.len() {
+                    return;
+                }
+                self.vram[dst_start..dst_end]
+                    .copy_from_slice(&self.back_buf[src_start..src_end]);
+            }
+            crate::display::flush_rect(dx0, dy0, mx - dx0, my - dy0);
+            return;
+        }
+        // Nearest-neighbor dạng fixed-point 16.16: mỗi pixel vật lý trong vùng được tô từ
+        // pixel logic tương ứng (px*lw/pw, py*lh/ph). Vùng vật lý là ảnh của vùng dirty logic,
+        // nên mỗi pixel logic bị đổi đều được hiện và không có pixel vật lý nào bị bỏ trống
+        // hay tô hai lần. Scale từng dòng vào SCALE_ROW rồi copy một lần cho cả dòng.
+        let bpp = self.info.bytes_per_pixel;
+        if bpp != 3 && bpp != 4 {
+            // Định dạng pixel không hỗ trợ escala: vét chừng copy 1:1 vào vùng giao.
+            let mx = max_x.min(pw);
+            let my = max_y.min(ph);
+            let dx0 = x.min(pw);
+            let dy0 = y.min(ph);
+            if dx0 >= mx || dy0 >= my {
+                return;
+            }
+            let src_stride = self.info.stride;
+            let dst_stride = self.phys_stride;
+            for row in dy0..my {
+                let src_start = (row * src_stride + dx0) * bpp;
+                let src_end = (row * src_stride + mx) * bpp;
+                if src_end > self.active_len {
+                    return;
+                }
+                let dst_start = (row * dst_stride + dx0) * bpp;
+                let dst_end = dst_start + (src_end - src_start);
+                if dst_end > self.vram.len() {
+                    return;
+                }
+                self.vram[dst_start..dst_end]
+                    .copy_from_slice(&self.back_buf[src_start..src_end]);
+            }
+            crate::display::flush_rect(dx0, dy0, mx - dx0, my - dy0);
+            return;
+        }
+        let src_stride = self.info.stride;
+        let dst_stride = self.phys_stride;
+        let step_x = ((lw as u64) << 16) / (pw as u64);
+        let step_y = ((lh as u64) << 16) / (ph as u64);
+        // Ranh giới vật lý của vùng dirty logic (làm tròn lên để không bỏ sót pixel biên).
+        let px0 = (x * pw + lw - 1) / lw;
+        let px1 = ((max_x * pw) + lw - 1) / lw;
+        let py0 = (y * ph + lh - 1) / lh;
+        let py1 = ((max_y * ph) + lh - 1) / lh;
+        let px1 = px1.min(pw);
+        let py1 = py1.min(ph);
+        if px0 >= px1 || py0 >= py1 {
+            return;
+        }
+        let row_bytes = (px1 - px0) * bpp;
+        let full_row_bytes = pw * bpp;
+        if full_row_bytes > SCALE_ROW_SIZE {
+            // SCALE_ROW quá nhỏ: fallback copy 1:1 vào vùng giao.
+            let mx = max_x.min(pw);
+            let my = max_y.min(ph);
+            let dx0 = x.min(pw);
+            let dy0 = y.min(ph);
+            if dx0 >= mx || dy0 >= my {
+                return;
+            }
+            for row in dy0..my {
+                let src_start = (row * src_stride + dx0) * bpp;
+                let src_end = (row * src_stride + mx) * bpp;
+                if src_end > self.active_len {
+                    return;
+                }
+                let dst_start = (row * dst_stride + dx0) * bpp;
+                let dst_end = dst_start + (src_end - src_start);
+                if dst_end > self.vram.len() {
+                    return;
+                }
+                self.vram[dst_start..dst_end]
+                    .copy_from_slice(&self.back_buf[src_start..src_end]);
+            }
+            crate::display::flush_rect(dx0, dy0, mx - dx0, my - dy0);
+            return;
+        }
+        let scale_row = unsafe { &mut SCALE_ROW[..full_row_bytes] };
+        // Bắt đầu acc_y tại py0 để không phải lặp từ 0.
+        let mut acc_y = (py0 as u64) * step_y;
+        let mut last_src_y: Option<usize> = None;
+        for py in py0..py1 {
+            let mut src_y = (acc_y >> 16) as usize;
+            if src_y >= lh {
+                src_y = lh - 1;
+            }
+            if last_src_y != Some(src_y) {
+                let acc_x_start = (px0 as u64) * step_x;
+                scale_row_into(
+                    &self.back_buf[..], scale_row, src_y, src_stride,
+                    px0, px1, lh, bpp, acc_x_start, step_x,
+                );
+                last_src_y = Some(src_y);
+            }
+            let dst_start = (py * dst_stride + px0) * bpp;
+            let dst_end = dst_start + row_bytes;
+            if dst_end > self.vram.len() {
+                break;
+            }
+            self.vram[dst_start..dst_end]
+                .copy_from_slice(&scale_row[px0 * bpp..px1 * bpp]);
+            acc_y += step_y;
+        }
+        crate::display::flush_rect(px0, py0, px1 - px0, py1 - py0);
     }
 }
