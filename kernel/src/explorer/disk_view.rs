@@ -606,6 +606,7 @@ impl EasyExplorer {
                     ),
                     DiskSource::Ahci(a) => (a.model_text(), a.serial_text()),
                     DiskSource::Usb(_) => ("USB Mass Storage", ""),
+                    DiskSource::Nvme(d) => (d.model_text(), d.serial_text()),
                 };
                 let mut model = [0u8; 40];
                 let mb = model_str.as_bytes();
@@ -644,6 +645,7 @@ impl EasyExplorer {
                     ),
                     DiskSource::Ahci(a) => (a.model_text(), a.serial_text()),
                     DiskSource::Usb(_) => ("USB Mass Storage", ""),
+                    DiskSource::Nvme(d) => (d.model_text(), d.serial_text()),
                 };
                 let mut model = [0u8; 40];
                 let mb = model_str.as_bytes();
@@ -785,10 +787,20 @@ impl EasyExplorer {
                     prefix,
                 )
             }
+            DriveFs::BitLocker => Err("BitLocker: phân vùng mã hóa, không hỗ trợ mở."),
         }
     }
 
     pub(super) fn open_drive(&mut self, drive: Drive, fs: &mut Vfs) {
+        // Phân vùng BitLocker bị mã hóa bởi Windows — chỉ hiển thị trạng thái,
+        // KHÔNG mount và KHÔNG giải mã.
+        if drive.fs == DriveFs::BitLocker {
+            let msg = "Phân vùng đang được mã hóa bằng Windows BitLocker. Easy OS chưa hỗ trợ mở trực tiếp phân vùng này.";
+            crate::log_info!("[DRIVES] mở ổ BitLocker (đang khóa) start={} bị chặn: mã hóa", drive.partition.start);
+            self.status_msg = msg;
+            self.drives.status = msg;
+            return;
+        }
         // Checkpoint bền vững: treo ở bước nào sẽ còn lại trên đĩa để đọc
         // qua Nhật ký hệ thống sau khởi động lại (xem crash_log.rs).
         crate::crash_log::checkpoint(format_args!(
@@ -820,6 +832,7 @@ impl EasyExplorer {
                     DriveFs::Ext => "EXT chỉ đọc: Enter mở, Esc về trước. Không ghi/xoá được.",
                     DriveFs::Hfs => "HFS+ chỉ đọc: Enter mở, Esc về trước. Không ghi/xoá được.",
                     DriveFs::Fat32 => "FAT32: N tạo thư mục, F tạo tệp, Ctrl+S lưu xuống đĩa.",
+                    DriveFs::BitLocker => "BitLocker: phân vùng mã hóa, không hỗ trợ mở.",
                 };
             }
             Err(err) => {
@@ -1292,6 +1305,7 @@ impl EasyExplorer {
                 .map(|(total, free)| (total, total.saturating_sub(free), free, 4096u32))
                 .ok_or("Không phải phân vùng HFS+ hợp lệ."),
             DriveFs::Ntfs => Err("NTFS chỉ đọc"),
+            DriveFs::BitLocker => Err("BitLocker: phân vùng mã hóa, không đo được dung lượng."),
         };
         serial_println!(
             "[DRIVE] properties code={} created={} space_ok={}",

@@ -1,4 +1,5 @@
 use core::arch::global_asm;
+use core::sync::atomic::{AtomicU64, Ordering};
 use spin::Once;
 use x86_64::instructions::port::Port;
 use x86_64::registers::control::Cr2;
@@ -15,24 +16,58 @@ extern "C" {
     fn compat_int80_entry();
 }
 
-/// In gọn thông tin chết chóc lên MÀN HÌNH (máy thật thường không nối serial):
-/// 4 dòng trong khung tối góc trái trên, chụp ảnh được như khi báo lỗi GUI.
-/// `detail` được cắt còn 88 ký tự, không cấp phát bộ nhớ.
-fn fatal_screen(tag: &str, detail: core::fmt::Arguments<'_>) {
-    struct Buf([u8; 88], usize);
-    impl core::fmt::Write for Buf {
-        fn write_str(&mut self, s: &str) -> core::fmt::Result {
-            let b = s.as_bytes();
-            let n = b.len().min(self.0.len() - self.1);
-            self.0[self.1..self.1 + n].copy_from_slice(&b[..n]);
-            self.1 += n;
-            Ok(())
+const NO_PREV_EXCEPTION: u64 = u64::MAX;
+
+/// Lưu thông tin lỗi đầu tiên (nếu có) trước khi bị leo thang thành #DF DOUBLE FAULT.
+static LAST_EXCEPTION_RIP: AtomicU64 = AtomicU64::new(0);
+static LAST_EXCEPTION_VEC: AtomicU64 = AtomicU64::new(NO_PREV_EXCEPTION);
+
+#[inline]
+fn record_last_exception(vec: u64, rip: u64) {
+    LAST_EXCEPTION_VEC.store(vec, Ordering::Relaxed);
+    LAST_EXCEPTION_RIP.store(rip, Ordering::Relaxed);
+}
+
+/// Bộ đệm chuỗi kích thước cố định, không cấp phát heap và cắt an toàn theo ranh giới ký tự UTF-8.
+struct FixedBuf<const N: usize> {
+    buf: [u8; N],
+    len: usize,
+}
+
+impl<const N: usize> FixedBuf<N> {
+    const fn new() -> Self {
+        Self {
+            buf: [0; N],
+            len: 0,
         }
     }
-    let mut buf = Buf([0; 88], 0);
+
+    fn as_str(&self) -> &str {
+        core::str::from_utf8(&self.buf[..self.len]).unwrap_or("")
+    }
+}
+
+impl<const N: usize> core::fmt::Write for FixedBuf<N> {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        for ch in s.chars() {
+            let mut tmp = [0u8; 4];
+            let encoded = ch.encode_utf8(&mut tmp).as_bytes();
+            if self.len + encoded.len() > N {
+                break;
+            }
+            self.buf[self.len..self.len + encoded.len()].copy_from_slice(encoded);
+            self.len += encoded.len();
+        }
+        Ok(())
+    }
+}
+
+/// In gọn thông tin chết chóc lên MÀN HÌNH (máy thật thường không nối serial):
+/// 4 dòng trên màn hình khẩn, không cấp phát bộ nhớ.
+fn fatal_screen(tag: &str, detail: core::fmt::Arguments<'_>) {
+    let mut buf = FixedBuf::<88>::new();
     let _ = core::fmt::Write::write_fmt(&mut buf, format_args!("{}", detail));
-    let text = core::str::from_utf8(&buf.0[..buf.1]).unwrap_or("");
-    crate::display::emergency_screen([tag, text, "", "HLT - Cần khởi động lại"]);
+    crate::display::emergency_screen([tag, buf.as_str(), "", "HLT - Cần khởi động lại"]);
 }
 
 /// IDT bang bang cong o che do pub de cac module khac (vd: timer) co the
@@ -92,19 +127,13 @@ fn configure_idt() {
             .set_privilege_level(PrivilegeLevel::Ring3);
     }
 
-    // 6. Ngat timer IRQ (IDT 0x20). PHAI dang ky o day, TRUOC KHI IDT duoc load bo CPU bang lidt:
-    // configure_idt tao mot bang IDT moi, nen viec sua doi static `IDT` sau khi load khong co tac
-    // dung gi den bo ngat thuc te cu CPU. Neu bo qua, timer IRQ se gap gate chua co hanh vi
-    // (not-present) -> #GP -> Double Fault -> he thong treo ngay lap tuc sau STI.
+    // 6. Ngat timer IRQ (IDT 0x20). PHAI dang ky o day, TRUOC KHI IDT duoc load bo CPU bang lidt.
     unsafe {
         idt[IDT_TIMER_IRQ]
             .set_handler_addr(VirtAddr::new(timer_irq_entry_addr()));
     }
 
     // 7. Ngat ban phim PS/2 (IRQ1 -> IDT 0x21) va chuot PS/2 (IRQ12 -> IDT 0x2C).
-    // PHAI co handler, nguoc lai ngat PS/2 den se lay gate trong (not-present) -> #GP ->
-    // Double Fault (vi xay ra trong khoang xu ly ngat) -> he thong HALT.
-    // Handlers read PS/2 bytes into the queue consumed by the GUI's ps2.poll().
     unsafe {
         idt[0x21u8].set_handler_fn(keyboard_irq_handler);
         idt[0x2Cu8].set_handler_fn(mouse_irq_handler);
@@ -164,39 +193,82 @@ extern "x86-interrupt" fn double_fault_handler(
     error_code: u64,
 ) -> ! {
     use crate::emergency_println as serial_println;
-    crate::crash_log::capture(format_args!("DOUBLE FAULT code={:#x} RIP={:#x} RSP={:#x}",
-        error_code, stack_frame.instruction_pointer.as_u64(), stack_frame.stack_pointer.as_u64()));
-    fatal_screen(
-        "#DF DOUBLE FAULT (Hệ thống dừng lại)",
+    let rip_val = stack_frame.instruction_pointer.as_u64();
+    let rsp_val = stack_frame.stack_pointer.as_u64();
+    let cr2_val = Cr2::read_raw();
+    let cs_val = stack_frame.code_segment.0;
+    let ss_val = stack_frame.stack_segment.0;
+    let flags_val = stack_frame.cpu_flags.bits();
+    let prev_vec = LAST_EXCEPTION_VEC.load(Ordering::Relaxed);
+    let prev_rip = LAST_EXCEPTION_RIP.load(Ordering::Relaxed);
 
-        format_args!(
-            "RIP={:#x} RSP={:#x} code={:#x}",
-            stack_frame.instruction_pointer.as_u64(),
-            stack_frame.stack_pointer.as_u64(),
-            error_code
-        ),
+    let mut rip_buf = [0u8; 24];
+    let mut cr2_buf = [0u8; 24];
+    let rip_s = hex_u64_grouped(&mut rip_buf, rip_val);
+    let cr2_s = hex_u64_grouped(&mut cr2_buf, cr2_val);
+
+    let mut line1 = FixedBuf::<80>::new();
+    let mut line2 = FixedBuf::<80>::new();
+    let mut line3 = FixedBuf::<80>::new();
+
+    let _ = core::fmt::Write::write_fmt(&mut line1, format_args!("RIP={} RSP={:#x}", rip_s, rsp_val));
+    let _ = core::fmt::Write::write_fmt(
+        &mut line2,
+        format_args!("CR2={} CS={:#x} SS={:#x}", cr2_s, cs_val, ss_val),
     );
+    if prev_vec != NO_PREV_EXCEPTION {
+        let _ = core::fmt::Write::write_fmt(
+            &mut line3,
+            format_args!(
+                "code={:#x} Prev={}@{:#x} FL={:#x}",
+                error_code, prev_vec, prev_rip, flags_val
+            ),
+        );
+    } else {
+        let _ = core::fmt::Write::write_fmt(
+            &mut line3,
+            format_args!("code={:#x} FL={:#x} | HLT - Khởi động lại", error_code, flags_val),
+        );
+    }
+
+    // Vẽ màn hình khẩn trước để đảm bảo luôn hiển thị kể cả khi ghi log đĩa gặp sự cố.
+    crate::display::emergency_screen([
+        "#DF DOUBLE FAULT (Hệ thống dừng lại)",
+        line1.as_str(),
+        line2.as_str(),
+        line3.as_str(),
+    ]);
+
+    crate::crash_log::capture(format_args!(
+        "DOUBLE FAULT code={:#x} RIP={:#x} RSP={:#x} CR2={:#x}",
+        error_code, rip_val, rsp_val, cr2_val
+    ));
+
     serial_println!("!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!");
     serial_println!("!!!!!!!!!! [FATAL EXCEPTION #DF: DOUBLE FAULT] !!!!!!!!!!!!!!");
     serial_println!("!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!");
     serial_println!("  Error Code: {}", error_code);
-    serial_println!(
-        "  Instruction Pointer (RIP): 0x{:016X}",
-        stack_frame.instruction_pointer.as_u64()
-    );
+    serial_println!("  Instruction Pointer (RIP): 0x{:016X}", rip_val);
+    serial_println!("  CR2 (Fault Address):       0x{:016X}", cr2_val);
     serial_println!(
         "  Code Segment (CS): 0x{:04X} | CPU Flags (RFLAGS): 0x{:016X}",
-        stack_frame.code_segment.0,
-        stack_frame.cpu_flags.bits()
+        cs_val,
+        flags_val
     );
     serial_println!(
         "  Stack Pointer (RSP): 0x{:016X} | Stack Segment (SS): 0x{:04X}",
-        stack_frame.stack_pointer.as_u64(),
-        stack_frame.stack_segment.0
+        rsp_val,
+        ss_val
     );
+    if prev_vec != NO_PREV_EXCEPTION {
+        serial_println!("  Prev exception: vec={} RIP=0x{:016X}", prev_vec, prev_rip);
+    } else {
+        serial_println!("  Prev exception: none");
+    }
     serial_println!("  Ngăn xếp được sử dụng: IST (Interrupt Stack Table) riêng biệt");
     serial_println!("  Hệ thống buộc phải dừng lại (HALT) để phòng ngừa Triple Fault.");
     serial_println!("!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!");
+    x86_64::instructions::interrupts::disable();
     loop {
         x86_64::instructions::hlt();
     }
@@ -208,25 +280,24 @@ extern "x86-interrupt" fn general_protection_fault_handler(
     error_code: u64,
 ) {
     use crate::emergency_println as serial_println;
-    crate::crash_log::capture(format_args!("GENERAL PROTECTION code={:#x} RIP={:#x} RSP={:#x}",
-        error_code, stack_frame.instruction_pointer.as_u64(), stack_frame.stack_pointer.as_u64()));
+    let rip = stack_frame.instruction_pointer.as_u64();
+    let rsp = stack_frame.stack_pointer.as_u64();
+    record_last_exception(13, rip);
+
     fatal_screen(
         "#GP GENERAL PROTECTION FAULT",
-
-        format_args!(
-            "RIP={:#x} code={:#x}",
-            stack_frame.instruction_pointer.as_u64(),
-            error_code
-        ),
+        format_args!("RIP={:#x} RSP={:#x} code={:#x}", rip, rsp, error_code),
     );
+    crate::crash_log::capture(format_args!(
+        "GENERAL PROTECTION code={:#x} RIP={:#x} RSP={:#x}",
+        error_code, rip, rsp
+    ));
+
     serial_println!("-------------------------------------------------------------");
     serial_println!("-------- [EXCEPTION #GP: GENERAL PROTECTION FAULT] ----------");
     serial_println!("-------------------------------------------------------------");
     serial_println!("  Error Code: 0x{:X} ({})", error_code, error_code);
-    serial_println!(
-        "  Instruction Pointer (RIP): 0x{:016X}",
-        stack_frame.instruction_pointer.as_u64()
-    );
+    serial_println!("  Instruction Pointer (RIP): 0x{:016X}", rip);
     serial_println!(
         "  Code Segment (CS): 0x{:04X} | CPU Flags (RFLAGS): 0x{:016X}",
         stack_frame.code_segment.0,
@@ -234,11 +305,12 @@ extern "x86-interrupt" fn general_protection_fault_handler(
     );
     serial_println!(
         "  Stack Pointer (RSP): 0x{:016X} | Stack Segment (SS): 0x{:04X}",
-        stack_frame.stack_pointer.as_u64(),
+        rsp,
         stack_frame.stack_segment.0
     );
     serial_println!("  Lỗi nghiêm trọng không thể phục hồi tự động. Dừng hệ thống.");
     serial_println!("-------------------------------------------------------------");
+    x86_64::instructions::interrupts::disable();
     loop {
         x86_64::instructions::hlt();
     }
@@ -250,9 +322,17 @@ extern "x86-interrupt" fn general_protection_fault_handler(
 // im lặng, mất hết dấu vết). Bắt hết để luôn dừng có kiểm soát với thông báo
 // trên màn hình và chẩn đoán trong Nhật ký hệ thống.
 
-fn freeze_common(tag: &str, frame: &InterruptStackFrame, code: Option<u64>, capture: bool) -> ! {
+fn freeze_common(tag: &str, vec: u64, frame: &InterruptStackFrame, code: Option<u64>, capture: bool) -> ! {
+    use crate::emergency_println as serial_println;
     let rip = frame.instruction_pointer.as_u64();
     let rsp = frame.stack_pointer.as_u64();
+    record_last_exception(vec, rip);
+
+    match code {
+        Some(code) => fatal_screen(tag, format_args!("RIP={:#x} RSP={:#x} code={:#x}", rip, rsp, code)),
+        None => fatal_screen(tag, format_args!("RIP={:#x} RSP={:#x}", rip, rsp)),
+    }
+
     if capture {
         match code {
             Some(code) => crate::crash_log::capture(format_args!(
@@ -265,7 +345,7 @@ fn freeze_common(tag: &str, frame: &InterruptStackFrame, code: Option<u64>, capt
             )),
         }
     }
-    fatal_screen(tag, format_args!("RIP={:#x} RSP={:#x}", rip, rsp));
+
     match code {
         Some(code) => serial_println!(
             "[EXCEPTION] {} RIP={:#x} RSP={:#x} code={:#x}",
@@ -276,47 +356,48 @@ fn freeze_common(tag: &str, frame: &InterruptStackFrame, code: Option<u64>, capt
         ),
         None => serial_println!("[EXCEPTION] {} RIP={:#x} RSP={:#x}", tag, rip, rsp),
     }
+    x86_64::instructions::interrupts::disable();
     loop {
         x86_64::instructions::hlt();
     }
 }
 
 extern "x86-interrupt" fn divide_error_handler(f: InterruptStackFrame) {
-    freeze_common("#DE DIVIDE ERROR (Chia cho 0)", &f, None, true)
+    freeze_common("#DE DIVIDE ERROR (Chia cho 0)", 0, &f, None, true)
 }
 
 extern "x86-interrupt" fn invalid_opcode_handler(f: InterruptStackFrame) {
-    freeze_common("#UD INVALID OPCODE (Lệnh không hợp lệ)", &f, None, true)
+    freeze_common("#UD INVALID OPCODE (Lệnh không hợp lệ)", 6, &f, None, true)
 }
 
 extern "x86-interrupt" fn stack_segment_fault_handler(f: InterruptStackFrame, code: u64) {
-    freeze_common("#SS STACK SEGMENT FAULT", &f, Some(code), true)
+    freeze_common("#SS STACK SEGMENT FAULT", 12, &f, Some(code), true)
 }
 
 extern "x86-interrupt" fn segment_not_present_handler(f: InterruptStackFrame, code: u64) {
-    freeze_common("#NP SEGMENT NOT PRESENT", &f, Some(code), true)
+    freeze_common("#NP SEGMENT NOT PRESENT", 11, &f, Some(code), true)
 }
 
 extern "x86-interrupt" fn alignment_check_handler(f: InterruptStackFrame, code: u64) {
-    freeze_common("#AC ALIGNMENT CHECK", &f, Some(code), true)
+    freeze_common("#AC ALIGNMENT CHECK", 17, &f, Some(code), true)
 }
 
 extern "x86-interrupt" fn simd_floating_point_handler(f: InterruptStackFrame) {
-    freeze_common("#XM SIMD FLOATING POINT", &f, None, true)
+    freeze_common("#XM SIMD FLOATING POINT", 19, &f, None, true)
 }
 
 extern "x86-interrupt" fn security_exception_handler(f: InterruptStackFrame, code: u64) {
-    freeze_common("#SECURITY EXCEPTION", &f, Some(code), true)
+    freeze_common("#SECURITY EXCEPTION", 30, &f, Some(code), true)
 }
 
 extern "x86-interrupt" fn non_maskable_interrupt_handler(f: InterruptStackFrame) {
     // NMI: không làm phiền đường capture (đĩa) — chỉ báo trên màn hình.
-    freeze_common("#NMI NON-MASKABLE INTERRUPT", &f, None, false)
+    freeze_common("#NMI NON-MASKABLE INTERRUPT", 2, &f, None, false)
 }
 
 extern "x86-interrupt" fn machine_check_handler(f: InterruptStackFrame) -> ! {
     // #MC: lỗi phần cứng CPU/bộ nhớ — không đụng đĩa.
-    freeze_common("#MC MACHINE CHECK (Lỗi phần cứng)", &f, None, false)
+    freeze_common("#MC MACHINE CHECK (Lỗi phần cứng)", 18, &f, None, false)
 }
 
 /// Format u64 thành hex "0xXXXX_XXXX_XXXX_XXXX" (gạch dưới mỗi 4 chữ số) vào
@@ -377,50 +458,50 @@ extern "x86-interrupt" fn page_fault_handler(
     stack_frame: InterruptStackFrame,
     error_code: PageFaultErrorCode,
 ) {
-    let fault_addr_raw = Cr2::read_raw();
     use crate::emergency_println as serial_println;
-    crate::crash_log::capture(format_args!("PAGE FAULT code={:#x} CR2={:#x} RIP={:#x} RSP={:#x}",
-        error_code.bits(), fault_addr_raw, stack_frame.instruction_pointer.as_u64(), stack_frame.stack_pointer.as_u64()));
+    let fault_addr_raw = Cr2::read_raw();
+    let rip_val = stack_frame.instruction_pointer.as_u64();
+    let rsp_val = stack_frame.stack_pointer.as_u64();
+    record_last_exception(14, rip_val);
 
-    // Vẽ màn hình khẩn với CR2 / RIP / CODE trên các dòng riêng, hex có dấu
-    // gạch dưới mỗi 4 chữ số để đọc rõ 100% khi chụp ảnh máy thật.
+    // Vẽ màn hình khẩn trước với CR2 / RIP / CODE có nhãn rõ ràng, hex có dấu gạch dưới.
     let mut cr2_buf = [0u8; 24];
     let mut rip_buf = [0u8; 24];
-    let mut code_buf = [0u8; 24];
     let cr2 = hex_u64_grouped(&mut cr2_buf, fault_addr_raw);
-    let rip = hex_u64_grouped(&mut rip_buf, stack_frame.instruction_pointer.as_u64());
-    let code = hex_u64_grouped(&mut code_buf, error_code.bits() as u64);
-    // Chuỗi cờ P/W/U/I (chỉ in cái đang bật): P=Present, W=Write, U=User, I=Instruction Fetch.
+    let rip = hex_u64_grouped(&mut rip_buf, rip_val);
     let flags = format_pf_flags(error_code);
-    // Viết dòng chi tiết vào buffer cố định (emergency_screen cần &str, không phải Arguments).
-    let mut detail_buf = [0u8; 64];
-    let detail_len = {
-        struct DetailW<'a>(&'a mut [u8], usize);
-        impl<'a> core::fmt::Write for DetailW<'a> {
-            fn write_str(&mut self, s: &str) -> core::fmt::Result {
-                let b = s.as_bytes();
-                let n = b.len().min(self.0.len() - self.1);
-                self.0[self.1..self.1 + n].copy_from_slice(&b[..n]);
-                self.1 += n;
-                Ok(())
-            }
-        }
-        let mut w = DetailW(&mut detail_buf, 0);
-        if flags.is_empty() {
-            let _ = core::fmt::Write::write_fmt(&mut w, format_args!("CODE={} P=0 W=0 U=0 I=0", code));
-        } else {
-            let _ = core::fmt::Write::write_fmt(&mut w, format_args!("CODE={} [{}]", code, flags));
-        }
-        w.1
-    };
-    let detail = core::str::from_utf8(&detail_buf[..detail_len]).unwrap_or("CODE=?");
+
+    let mut line1 = FixedBuf::<64>::new();
+    let mut line2 = FixedBuf::<64>::new();
+    let mut line3 = FixedBuf::<64>::new();
+    let _ = core::fmt::Write::write_fmt(&mut line1, format_args!("CR2={}", cr2));
+    let _ = core::fmt::Write::write_fmt(&mut line2, format_args!("RIP={}", rip));
+    if flags.is_empty() {
+        let _ = core::fmt::Write::write_fmt(
+            &mut line3,
+            format_args!("CODE={:#x} [none] RSP={:#x}", error_code.bits(), rsp_val),
+        );
+    } else {
+        let _ = core::fmt::Write::write_fmt(
+            &mut line3,
+            format_args!("CODE={:#x} [{}] RSP={:#x}", error_code.bits(), flags, rsp_val),
+        );
+    }
 
     crate::display::emergency_screen([
         "#PF PAGE FAULT (Hệ thống dừng lại)",
-        cr2,
-        rip,
-        detail,
+        line1.as_str(),
+        line2.as_str(),
+        line3.as_str(),
     ]);
+
+    crate::crash_log::capture(format_args!(
+        "PAGE FAULT code={:#x} CR2={:#x} RIP={:#x} RSP={:#x}",
+        error_code.bits(),
+        fault_addr_raw,
+        rip_val,
+        rsp_val
+    ));
 
     serial_println!("-------------------------------------------------------------");
     serial_println!("--------------- [EXCEPTION #PF: PAGE FAULT] -----------------");
@@ -459,10 +540,7 @@ extern "x86-interrupt" fn page_fault_handler(
             "Truy cập dữ liệu (Data Access)"
         }
     );
-    serial_println!(
-        "  Instruction Pointer (RIP): 0x{:016X}",
-        stack_frame.instruction_pointer.as_u64()
-    );
+    serial_println!("  Instruction Pointer (RIP): 0x{:016X}", rip_val);
     serial_println!(
         "  Code Segment (CS): 0x{:04X} | CPU Flags (RFLAGS): 0x{:016X}",
         stack_frame.code_segment.0,
@@ -470,12 +548,13 @@ extern "x86-interrupt" fn page_fault_handler(
     );
     serial_println!(
         "  Stack Pointer (RSP): 0x{:016X} | Stack Segment (SS): 0x{:04X}",
-        stack_frame.stack_pointer.as_u64(),
+        rsp_val,
         stack_frame.stack_segment.0
     );
     serial_println!("  Hiện tại Easy OS chưa có On-Demand Paging / Ring 3 Crash Recovery.");
     serial_println!("  Dừng hệ thống để bảo toàn trạng thái bộ nhớ.");
     serial_println!("-------------------------------------------------------------");
+    x86_64::instructions::interrupts::disable();
     loop {
         x86_64::instructions::hlt();
     }

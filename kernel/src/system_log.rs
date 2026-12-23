@@ -1,8 +1,9 @@
 //! Viewer for the RAM log, including recovered fatal records from disk.
 use core::fmt::{self, Write};
+use alloc::vec::Vec;
 use crate::ahci::DiskSource;
 use crate::canvas::GuiCanvas;
-use crate::drive_manager::{scan_drives_snapshot, Drive, DriveFs, ensure_scan};
+use crate::drive_manager::{scan_drives_vec, Drive, DriveFs};
 use crate::log::{self, ExportResult, LogLevel, LOG_CAPACITY};
 use crate::ntfs::ntfs_export_log;
 use crate::ps2::KeyEvent;
@@ -29,11 +30,17 @@ impl ExportPending {
 }
 
 /// Trạng thái chọn ổ xuất log (hiện khi nhấn X / nút "Xuất [X]").
+/// Danh sách o duoc lay toan bo (khong gioi han so luong) va khong tốn stack
+/// GUI 16 KiB nhu mang static [Option<Drive>; 64] cu.
 struct DrivePicker {
-    drives: [Option<Drive>; 64],
-    count: usize,
+    drives: Vec<Drive>,
     selected: usize,
+    scroll_offset: usize,
+    scroll: crate::scrollbar::ScrollState,
 }
+
+/// So luong o hien thi cung luc trong dialog (cao dialog duoc giu nguyen dh = 220).
+const PICKER_VISIBLE_ROWS: usize = 3;
 
 impl DrivePicker {
     /// Quét danh sách tất cả các phân vùng đã quét (FAT32, NTFS, Btrfs, Ext, HFS…)
@@ -48,22 +55,51 @@ impl DrivePicker {
         ) {
             crate::drive_manager::scan_step();
         }
-        let mut raw = [const { None }; 64];
-        let count = scan_drives_snapshot(&mut raw);
-        let mut drives = [const { None }; 64];
-        let mut n = 0usize;
-        for i in 0..count.min(64) {
-            if let Some(d) = raw[i] {
-                drives[n] = Some(d);
-                n += 1;
-            }
+        let drives = crate::drive_manager::scan_drives_vec();
+        Self {
+            drives,
+            selected: 0,
+            scroll_offset: 0,
+            scroll: crate::scrollbar::ScrollState::new(),
         }
-        Self { drives, count: n, selected: 0 }
     }
 
     /// ổ hiện đang được chọn (None nếu danh sách trống).
     fn selected_drive(&self) -> Option<Drive> {
-        self.drives[self.selected]
+        self.drives.get(self.selected).copied()
+    }
+
+    /// Đảm bảo mục đang chọn nằm trong khung hiển thị PICKER_VISIBLE_ROWS dòng;
+    /// cuon scroll_offset khi can de luon duoc thay o.
+    fn ensure_selected_visible(&mut self) {
+        let total = self.drives.len();
+        if total == 0 {
+            self.scroll_offset = 0;
+            return;
+        }
+        self.selected = self.selected.min(total - 1);
+        if self.selected < self.scroll_offset {
+            self.scroll_offset = self.selected;
+        } else if self.selected >= self.scroll_offset + PICKER_VISIBLE_ROWS {
+            self.scroll_offset = self.selected + 1 - PICKER_VISIBLE_ROWS;
+        }
+    }
+
+    /// Geometrie chung cho dialog chon o: kich thước khong thay doi
+    /// (dw = (w-80).min(520), dh = 220). Tra ve (dx, dy, dw, row_w, co_thanh_cuon).
+    /// Khi qua 3 o: thu nghien row_w bo con cho thanh cuon doc ben phai.
+    fn picker_layout(picker: &DrivePicker, x: usize, y: usize, w: usize, h: usize) -> (usize, usize, usize, usize, bool) {
+        let dw = w.saturating_sub(80).min(520);
+        let dh = 220;
+        let dx = x + (w.saturating_sub(dw)) / 2;
+        let dy = y + (h.saturating_sub(dh)) / 2;
+        let has_scrollbar = picker.drives.len() > PICKER_VISIBLE_ROWS;
+        let row_w = if has_scrollbar {
+            dw.saturating_sub(54)
+        } else {
+            dw.saturating_sub(36)
+        };
+        (dx, dy, dw, row_w, has_scrollbar)
     }
 }
 
@@ -267,13 +303,45 @@ impl SystemLog {
                 }
                 KeyEvent::Up => {
                     if let Some(p) = self.export_picker.as_mut() {
-                        if p.selected > 0 { p.selected -= 1; }
+                        p.selected = p.selected.saturating_sub(1);
+                        p.ensure_selected_visible();
                     }
                     return false;
                 }
                 KeyEvent::Down => {
                     if let Some(p) = self.export_picker.as_mut() {
-                        if p.selected + 1 < p.count { p.selected += 1; }
+                        let last = p.drives.len().saturating_sub(1);
+                        p.selected = (p.selected + 1).min(last);
+                        p.ensure_selected_visible();
+                    }
+                    return false;
+                }
+                KeyEvent::PageUp => {
+                    if let Some(p) = self.export_picker.as_mut() {
+                        p.selected = p.selected.saturating_sub(PICKER_VISIBLE_ROWS);
+                        p.ensure_selected_visible();
+                    }
+                    return false;
+                }
+                KeyEvent::PageDown => {
+                    if let Some(p) = self.export_picker.as_mut() {
+                        let last = p.drives.len().saturating_sub(1);
+                        p.selected = (p.selected + PICKER_VISIBLE_ROWS).min(last);
+                        p.ensure_selected_visible();
+                    }
+                    return false;
+                }
+                KeyEvent::Home | KeyEvent::CtrlHome => {
+                    if let Some(p) = self.export_picker.as_mut() {
+                        p.selected = 0;
+                        p.ensure_selected_visible();
+                    }
+                    return false;
+                }
+                KeyEvent::End | KeyEvent::CtrlEnd => {
+                    if let Some(p) = self.export_picker.as_mut() {
+                        p.selected = p.drives.len().saturating_sub(1);
+                        p.ensure_selected_visible();
                     }
                     return false;
                 }
@@ -414,14 +482,28 @@ impl SystemLog {
     }
 
     pub fn handle_up(&mut self) {
+        if let Some(picker) = self.export_picker.as_mut() {
+            picker.scroll.on_up();
+            return;
+        }
         self.scroll.on_up();
     }
 
     pub fn clear_hover(&mut self) -> bool {
+        if let Some(picker) = self.export_picker.as_mut() {
+            return picker.scroll.clear_hover();
+        }
         self.scroll.clear_hover()
     }
 
     pub fn poll_hover(&mut self, w: usize, h: usize) -> bool {
+        if let Some(picker) = self.export_picker.as_mut() {
+            if let Some(next) = picker.scroll.poll_hover(picker.scroll_offset, picker.drives.len(), PICKER_VISIBLE_ROWS) {
+                picker.scroll_offset = next;
+                return true;
+            }
+            return false;
+        }
         let rows = Self::rows(w, h);
         let mut page = const { log::LogPage::empty() };
         log::read_page(self.filter, self.offset, rows, self.follow, &mut page);
@@ -435,8 +517,32 @@ impl SystemLog {
     }
 
     pub fn handle_move(&mut self, mx: usize, my: usize, x: usize, y: usize, w: usize, h: usize) -> bool {
-        // Khi dialog chon o / xac nhan ghi de dang mo: khong lan su kien chuot xuong log viewer.
-        if self.export_picker.is_some() || self.export_confirm.is_some() { return false; }
+        // Khi dialog xac nhan ghi de dang mo: khong lan su kien chuot xuong log viewer.
+        if self.export_confirm.is_some() { return false; }
+        // Khi dialog chon o dang mo: xu ly cuon thanh cuon, khong lan xuong log viewer.
+        if self.export_picker.is_some() {
+            let (dx, dy, dw, _row_w, has_scrollbar) = {
+                let picker = self.export_picker.as_ref().unwrap();
+                Self::picker_layout(picker, x, y, w, h)
+            };
+            if has_scrollbar {
+                let sb_x = dx + dw.saturating_sub(29);
+                let sb_h = 220usize.saturating_sub(120);
+                let (moved, hover_changed) = {
+                    let picker = self.export_picker.as_mut().unwrap();
+                    picker.scroll.on_move(
+                        mx, my, sb_x, dy + 80, sb_h,
+                        picker.scroll_offset, picker.drives.len(), PICKER_VISIBLE_ROWS,
+                    )
+                };
+                if let Some(next) = moved {
+                    self.export_picker.as_mut().unwrap().scroll_offset = next;
+                    return true;
+                }
+                return hover_changed;
+            }
+            return false;
+        }
         let rows = Self::rows(w, h);
         let mut page = const { log::LogPage::empty() };
         log::read_page(self.filter, self.offset, rows, self.follow, &mut page);
@@ -466,33 +572,52 @@ impl SystemLog {
             }
             return false;
         }
-        // Khi dialog chon o dang mo: xu ly nut X + chon o, khong lan xuong log viewer.
+        // Khi dialog chon o dang mo: xu ly nut X, thanh cuon + chon o, khong lan xuong log viewer.
         if self.export_picker.is_some() {
-            let dw = w.saturating_sub(80).min(520);
+            let (dx, dy, dw, row_w, has_scrollbar) = {
+                let picker = self.export_picker.as_ref().unwrap();
+                Self::picker_layout(picker, x, y, w, h)
+            };
             let dh = 220;
-            let dx = x + (w.saturating_sub(dw)) / 2;
-            let dy = y + (h.saturating_sub(dh)) / 2;
             // Nut X o goc tren phai cua dialog chon o (giong render_picker).
             if (dx + dw - 28..dx + dw - 6).contains(&mx) && (dy + 5..dy + 27).contains(&my) {
                 self.export_picker = None;
                 self.export_msg = Some("Hủy chọn ổ xuất nhật ký.");
                 return false;
             }
-            // Click vao mot dong o: chon o do va thuc hien xuat (giong phim Enter).
-            let mut clicked_row: Option<usize> = None;
-            let mut ly = dy + 80;
-            let picker = self.export_picker.as_ref().unwrap();
-            for (i, d) in picker.drives[..picker.count].iter().enumerate() {
-                if (dx + 18..dx + dw - 18).contains(&mx) && (ly..ly + 30).contains(&my) {
-                    clicked_row = Some(i);
-                    break;
+            // Click vao thanh cuon doc (neu co).
+            if has_scrollbar {
+                let sb_x = dx + dw.saturating_sub(29);
+                let sb_h = dh.saturating_sub(120);
+                if let Some(next) = self.export_picker.as_mut().unwrap().scroll.on_click(
+                    mx, my, sb_x, dy + 80, sb_h,
+                    self.export_picker.as_ref().unwrap().scroll_offset,
+                    self.export_picker.as_ref().unwrap().drives.len(),
+                    PICKER_VISIBLE_ROWS,
+                ) {
+                    self.export_picker.as_mut().unwrap().scroll_offset = next;
                 }
-                ly += 34;
-                if ly > dy + dh - 40 { break; }
+                return false;
             }
-            if let Some(i) = clicked_row {
+            // Click vao mot dong o: chi hien PICKER_VISIBLE_ROWS dong tu scroll_offset,
+            // chi so o bam chua = picker.scroll_offset + slot (giong phim Enter).
+            let mut clicked_idx: Option<usize> = None;
+            let mut ly = dy + 80;
+            {
+                let picker = self.export_picker.as_ref().unwrap();
+                for (slot, _d) in picker.drives.iter().enumerate().skip(picker.scroll_offset).take(PICKER_VISIBLE_ROWS) {
+                    let idx = picker.scroll_offset + slot;
+                    if (dx + 18..dx + 18 + row_w).contains(&mx) && (ly..ly + 30).contains(&my) {
+                        clicked_idx = Some(idx);
+                        break;
+                    }
+                    ly += 34;
+                    if ly > dy + dh - 40 { break; }
+                }
+            }
+            if let Some(idx) = clicked_idx {
                 if let Some(mut picker) = self.export_picker.take() {
-                    picker.selected = i;
+                    picker.selected = idx;
                     self.export_selected_drive(picker);
                 }
             }
@@ -541,7 +666,7 @@ impl SystemLog {
             return;
         }
         // Khi dialog chon o dang mo: ve dialog chon o thay thanh log viewer.
-        if let Some(picker) = &self.export_picker {
+        if let Some(picker) = self.export_picker.as_mut() {
             self.render_picker(canvas, picker, x, y, w, h);
             return;
         }

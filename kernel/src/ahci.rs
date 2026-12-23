@@ -2,7 +2,7 @@
 use crate::{
     ata,
     block::{BlockDevice, Sector},
-    pci, usb_msd,
+    nvme, pci, usb_msd,
 };
 use core::{
     ptr,
@@ -246,6 +246,7 @@ pub enum DiskSource {
     Ata(ata::Disk),
     Ahci(AhciDisk),
     Usb(usb_msd::UsbMsdDisk),
+    Nvme(nvme::NvmeDisk),
 }
 impl From<ata::Disk> for DiskSource {
     fn from(disk: ata::Disk) -> Self {
@@ -258,6 +259,7 @@ impl DiskSource {
             Self::Ata(d) => d.index,
             Self::Ahci(d) => d.index(),
             Self::Usb(d) => 0x80u8.saturating_add(d.hw_slot()), // USB disks: index rieng, khong trung ATA/AHCI
+            Self::Nvme(d) => d.index(), // NVMe: 8.. (khong trung ATA/AHCI/USB)
         }
     }
     pub fn model_text(&self) -> &str {
@@ -265,6 +267,7 @@ impl DiskSource {
             Self::Ata(d) => d.model_text(),
             Self::Ahci(d) => d.model_text(),
             Self::Usb(_) => "USB Mass Storage",
+            Self::Nvme(d) => d.model_text(),
         }
     }
     pub fn serial_text(&self) -> &str {
@@ -272,6 +275,7 @@ impl DiskSource {
             Self::Ata(d) => d.serial_text(),
             Self::Ahci(d) => d.serial_text(),
             Self::Usb(_) => "",
+            Self::Nvme(d) => d.serial_text(),
         }
     }
 }
@@ -281,6 +285,7 @@ impl BlockDevice for DiskSource {
             Self::Ata(d) => d.sectors(),
             Self::Ahci(d) => d.sectors(),
             Self::Usb(d) => d.sectors(),
+            Self::Nvme(d) => d.sectors(),
         }
     }
     fn read(&mut self, lba: u64, b: &mut Sector) -> Result<(), &'static str> {
@@ -288,6 +293,7 @@ impl BlockDevice for DiskSource {
             Self::Ata(d) => d.read(lba, b),
             Self::Ahci(d) => d.read(lba, b),
             Self::Usb(d) => d.read(lba, b),
+            Self::Nvme(d) => d.read(lba, b),
         }
     }
     fn write(&mut self, lba: u64, b: &Sector) -> Result<(), &'static str> {
@@ -295,6 +301,7 @@ impl BlockDevice for DiskSource {
             Self::Ata(d) => d.write(lba, b),
             Self::Ahci(d) => d.write(lba, b),
             Self::Usb(d) => d.write(lba, b),
+            Self::Nvme(d) => d.write(lba, b),
         }
     }
     fn flush(&mut self) -> Result<(), &'static str> {
@@ -302,6 +309,7 @@ impl BlockDevice for DiskSource {
             Self::Ata(d) => d.flush(),
             Self::Ahci(d) => d.flush(),
             Self::Usb(d) => d.flush(),
+            Self::Nvme(d) => d.flush(),
         }
     }
 }
@@ -338,6 +346,7 @@ pub fn scan_disks() -> [Option<DiskSource>; 4] {
         .flatten()
         .map(DiskSource::Ata)
         .chain(ahci_disks().into_iter().flatten().map(DiskSource::Ahci))
+        .chain(nvme::nvme_disks().into_iter().flatten().map(DiskSource::Nvme))
         .take(4)
         .enumerate()
     {

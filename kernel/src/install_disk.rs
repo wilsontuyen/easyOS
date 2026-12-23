@@ -44,18 +44,20 @@ pub fn detect_fs_name(s: &[u8; 512]) -> Option<&'static str> {
     }
     // NTFS: OEM "NTFS    ". BPB đặc thù của NTFS: bytes/sector = 512,
     // reserved sectors = 0, không có bảng FAT, tổng sector 16/32-bit đều = 0
-    // (chỉ dùng trường tổng sector 64-bit tại offset 40), media = 0xF8.
+    // (dùng trường tổng sector 64-bit tại offset 40..48: kiểm tra cả 2 từ
+    // 32-bit để không bỏ sót phân vùng có 4 byte thấp bằng 0),
+    // media descriptor là 0xF8 (ổ cứng) hoặc 0xF0 (USB/ổ di động).
     if &s[3..11] == b"NTFS    "
         && get16(s, 11) == Some(512)
         && s[13] != 0
         && s[16] == 0
-        && s[21] == 0xf8
+        && matches!(s[21], 0xf0 | 0xf8)
         && get16(s, 14) == Some(0)
         && get16(s, 17) == Some(0)
         && get16(s, 19) == Some(0)
         && get16(s, 22) == Some(0)
         && get32(s, 32) == Some(0)
-        && get32(s, 40) != Some(0)
+        && (get32(s, 40) != Some(0) || get32(s, 44) != Some(0))
     {
         return Some("NTFS");
     }
@@ -69,6 +71,11 @@ pub fn detect_fs_name(s: &[u8; 512]) -> Option<&'static str> {
         && matches!(s[98], 1..=2)
     {
         return Some("exFAT");
+    }
+    // BitLocker: OEM "-FVE-FS-", sector boot có chữ ký 0x55AA. Phân vùng này
+    // bị mã hóa bởi Windows — chỉ nhận diện tên, không mount và không giải mã.
+    if &s[3..11] == b"-FVE-FS-" && s[510..512] == [0x55, 0xaa] {
+        return Some("BitLocker");
     }
     None
 }

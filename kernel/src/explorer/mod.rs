@@ -572,6 +572,7 @@ impl EasyExplorer {
                     ),
                     DiskSource::Ahci(a) => (a.model_text(), a.serial_text()),
                     DiskSource::Usb(_) => ("USB Mass Storage", ""),
+                    DiskSource::Nvme(d) => (d.model_text(), d.serial_text()),
                 };
                 let mut model = [0u8; 40];
                 let mb = model_str.as_bytes();
@@ -593,7 +594,7 @@ impl EasyExplorer {
 
         Self {
             address: crate::address_bar::AddressBar::new(),
-            drives: crate::drive_manager::DriveManager::new(devices,win_h),
+            drives: crate::drive_manager::DriveManager::new(devices.into_iter().flatten().collect(), win_h),
             tree: crate::directory_tree::DirectoryTree::new(),
             current_dir: NodeId::ROOT,
             selected_idx: 0,

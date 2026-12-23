@@ -385,7 +385,12 @@ impl NtfsFs {
         let mut mft_size = 0u64;
         let mut found = false;
         for_each_attr(&rec, record_bytes as usize, |off| {
-            if u32_at(&rec, off) == ATTR_DATA && rec[off + 8] == 1 && u64_at(&rec, off + 0x10) == 0
+            // Chỉ nhận luồng $DATA không tên (rec[off + 9] == name_len = 0),
+            // tránh lấy nhầm luồng $DATA có tên của bản ghi khác.
+            if u32_at(&rec, off) == ATTR_DATA
+                && rec[off + 8] == 1
+                && rec[off + 9] == 0
+                && u64_at(&rec, off + 0x10) == 0
             {
                 let roff = off + u16_at(&rec, off + 0x20) as usize;
                 let rend = off + u32_at(&rec, off + 4) as usize;
@@ -932,13 +937,19 @@ impl FileSystem for NtfsFs {
             listed += 1;
             let is_dir = (u32_at(content, 0x38) & 0x1000_0010) != 0;
             let size = if is_dir { 0 } else { u64_at(content, 0x30) };
+            // Tên mục lỗi (ví dụ vượt 32 byte) không được huỷ toàn bộ danh
+            // sách thư mục: bỏ qua mục đó, duyệt tiếp mục khác.
+            let name = match Name::new(core::str::from_utf8(&buf[..len]).unwrap_or("?")) {
+                Ok(n) => n,
+                Err(_) => return Ok(()),
+            };
             visit(
                 Inode {
                     index: mft_ref as usize,
                     generation: 1,
                 },
                 Stat {
-                    name: Name::new(core::str::from_utf8(&buf[..len]).unwrap_or("?"))?,
+                    name,
                     is_dir,
                     size,
                     readonly: true,
