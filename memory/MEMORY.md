@@ -1,0 +1,30 @@
+- [ADR-001 Multitasking](adr-001-multitasking.md) — Kiến trúc đa luồng/đa nhiệm preemptive 1:N cho Easy OS
+- [Audit kernel core](audit-kernel-core.md) — Kết quả audit mã kernel theo AI_RULES.md §3.5
+- [Machine Logs](machine-logs.md) — Module ghi sự kiện/lỗi vào ring buffer RAM và in serial (kernel/src/log.rs)
+- [Kernel multitasking stability fixes](kernel-multitasking-stability-fixes.md) — Các bản sửa cho timer preemptive, switch_to_user, IDT, SYS_YIELD
+- [Easy OS UI features](easy-os-ui-features.md) — Icon mạng đỏ khi RX, 64 cửa sổ, Thuộc tính chuột phải; cache ổ 64 slot + LRU 8 thư mục Explorer (không quét đĩa khi click)
+- [NTFS read-only rescue](ntfs-readonly-rescue.md) — Đọc NTFS chỉ-đọc tích hợp VFS/Explorer, mount_ntfs, giới hạn v1, kế hoạch LZNT1/copy
+- [i18n table must be sorted](i18n-table-must-be-sorted.md) — tr() dùng binary_search; chèn sai vị trí = dịch tiếng Anh im lặng hỏng
+- [Synology Btrfs rescue](synology-btrfs-rescue.md) — Đĩa NAS GPT→md RAID1→LVM→Btrfs; đợt 3: probe volume TRẦN trước md (DSM Basic), raw() cô lập lỗi theo phân vùng, quét 2048MiB@64KiB, sys_chunk_array dung nạp padding 0 + log mục lạ, num_devices≥1/DUP, log [SYNO]/[LVM]/[BTRFS] vào Nhật ký hệ thống
+- [Linux ext driver](linux-ext-driver.md) — Đọc ext2/3/4 chỉ-đọc (ext.rs); 10+ bug đã sửa; treo máy ARC3 = readdir mỗi khung → listing cache; đợt 4: tọa độ u64 cho GPT > 2 TiB; đợt 6: tràn stack syscall 16 KiB GUI → 2 buffer 4 KiB vào Core (ping-pong + nạp lại node), listing() trả qua buffer người gọi
+- [Real hardware ISO testing](real-hardware-iso-testing.md) — User boot ISO versioned từ D:\SOFT\ISO; boot từ ISO thì không có crash-log persistent
+- [HFS+ driver](hfs-driver.md) — Đọc HFS+/HFSX chỉ-đọc (hfs.rs), layout B-tree catalog/overflow, còn APFS
+- [GPT test real layout](gpt-test-real-layout.md) — Test GPT phải dựng 128 mục như đĩa thật; bảng gọn che lỗi mục rỗng (bug Win11)
+- [ACPI power quirks](acpi-power-quirks.md) — "Tắt máy đứng": gốc = tràn stack GUI khi mở cửa sổ (EasyExplorer 30 KiB temp ×2); S5 cần ngắt tắt + im 3s; QEMU S5=(0,0) là bình thường
+- [NAS real HW drive bugs](nas-real-hw-drive-bugs.md) — Synology 8TB: đã sửa hết sập/LBA; v3.25 DFS chunk tree nhiều lá, cache 32 slot, LVM meta 16KiB tĩnh; chờ test máy thật
+- [ISO build size rule](iso-build-size-rule.md) — Qui tắc kiểm soát kích thước ISO khi build Easy OS
+- [Progressive drive scan](progressive-drive-scan.md) — Quét ổ nền từng đĩa (Explorer + Installer): cửa sổ mở ngay, lớp phủ "Đang quét ổ k/x", dialog tổng kết Xác nhận; yield 1 khung trước khi đọc đĩa
+- [Dual-boot HDD installer](dual-boot-hdd-installer.md) — Ảnh cài dual_hdd.img hybrid MBR: BIOS 0x20 + FAT ESP UEFI 0x0EF chung 1 phân vùng; ghép trong build.rs, nhận diện 0x0c|0xef trong install_disk.rs
+- [ADR-007 Remote Desktop Module](adr-007-remote-desktop-module.md) — Module điều khiển từ xa trong kernel-side Installer (Ring 0), tương thích viewer cũ Windows/Python, tạm hoãn .BIE theo AI_RULES §3.4.
+- [Menu Hỗ trợ từ xa trong Installer](menu-ho-tro-tu-xa.md) — Thêm mục menu "Hỗ trợ từ xa [H]" vào menu chuột phải của Easy OS Installer; khi chọn, gọi remote_desktop::init() tạo ID 12 số + mật khẩu phiên, hiển thị panel ID/Pass/IP LAN ở góc trên phải màn hình (kernel/src/installer_gui.rs, kernel/src/remote_desktop.rs, kernel/src/main.rs).
+- [Menu Hỗ trợ từ xa trên desktop Explorer](menu-ho-tro-tu-xa-desktop.md) — Thêm mục "Hỗ trợ từ xa [H]" vào menu chuột phải nền desktop Explorer (không chọn file nào), gọi remote_desktop::init() + set_waiting() khi chọn (kernel/src/explorer.rs).
+- [Explorer module refactor](explorer-module-refactor.md) — explorer.rs 291KB tách thành explorer/{mod,notepad,network_view,disk_view,desktop}.rs; quy tắc pub(super); cargo test -p kernel fail sẵn có, dùng cargo check.
+- [remote_session RST fix](remote-session-rst-fix.md) — Nguyên nhân gói RST (0x04) trên kênh TCP Relay và 4 quy tắc sửa `on_tcp_frame` (lọc cổng trước log, state machine chặt, our_seq chỉ gán 1 lần, log 4 mốc ngoài lock); `cargo check` 0 lỗi, không warning mới.
+- [Qualcomm Atheros ath9k review](qualcomm-ath9k-review.md) — Tạm bo Intel iwlwifi, chuyển về review/check driver ath9k (AR9485); `cargo check` 0 lỗi, các điểm nghi ngờ (TX slot reuse, MAC offset EEPROM, AR_CR) cần máy thật xác nhận trước khi sửa registry.
+- [ath9k AR928x support](ath9k-ar928x-support.md) — Phát triển hỗ trợ AR928x (AR9002 Legacy DMA); bước 1-5 đã xong: map MMIO, đọc SREV/MAC, khởi tạo radio Legacy DMA, Legacy DMA ring TX/RX, implement WifiPhy scan/tx/rx; `cargo check` pass, tests pass, chưa verify máy thật.
+- [4 sửa lỗi iwlwifi_gen2](iwlwifi-gen2-fix-4-loi.md) — cmd_queue_size u8, nhúng rbid vào entry free_bd, tách staging fw_raw/fw_dram khi nạp VFS, anti-kẹt vòng RX + reset trạng thái trong boot_ucode(); `cargo check -p kernel` 0 lỗi.
+- [Sửa BAD_COMMAND legacy group iwlwifi_gen2](iwlwifi-gen2-legacy-group-promote.md) — Promote group_id 0 sang LONG_GROUP, wide 8-byte header, dump 16 byte cmd_buf; `cargo check -p kernel` 0 lỗi, ISO v7.96.
+- [Sửa INIT_COMPLETE flag iwlwifi_gen2](iwlwifi-gen2-init-complete-flag.md) — Thêm cờ init_complete_received để bắt INIT_COMPLETE notification, tránh bị bỏ qua khi send_host_cmd_sync chờ NVM_ACCESS_COMPLETE; `cargo check -p kernel` 0 lỗi, ISO v7.95.
+- [iwlwifi-gen2 AX201 bring-up fixes](iwlwifi-gen2-ax201-bringup.md) — Sửa 5 điểm trong kernel/src/net/wifi/iwlwifi_gen2.rs theo ref/iwx/: bỏ send_phy_cfg trên QuZ (0x06f0), write_tfd tách TB ở 20 byte, pop_next_rx_packet nhiều gói/buffer căn 0x40 + cờ flags ở pkt[5], chuỗi lệnh init sau TX_ANT_CFG, đọc MAC từ CSR 0x380/0x384 (OTP) fallback 0x388/0x38C (STRAP) với iwx_flip_hw_address; cần cargo check sạch.
+- [Tối ưu xuất nhật ký USB + dung lượng log](log-usb-optimize-plan.md) — FAT32 alloc_hint/FSInfo + allocate_from + set_fat và list/create đọc sector 512B 1 lần; LOG_CAPACITY 4096/LOG_MSG_MAX 160 + EXPORT_BUF_SIZE, xuất 2 bước (pending + ProgressDialog) để GUI không bị đóng băng khi ghi ổ USB.
+- [usb-net-feature](usb-net-feature.md) — Hỗ trợ card mạng USB LAN (ASIX AX88772 + CDC-ECM/Realtek) qua tầng xHCI

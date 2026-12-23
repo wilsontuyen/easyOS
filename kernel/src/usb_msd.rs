@@ -58,7 +58,7 @@ pub fn disk_at_mut(i: usize) -> Option<&'static mut UsbMsdDisk> {
 
 impl UsbMsdDisk {
     fn xhci() -> Option<&'static mut XhciController> {
-        unsafe { crate::XHCI.as_mut() }
+        crate::xhci::xhci_mut()
     }
 
     fn dev_mut(&mut self) -> Result<&'static mut usb::UsbDevice, &'static str> {
@@ -465,7 +465,7 @@ pub fn poll_and_register() {
         }
         // Can biet hw_slot. UsbDevice.luu `slot` (virt slot), khong phai hw_slot.
         // xHCI slot_map anh xa virt slot -> hw_slot. Lay tu XHCI.
-        let xhci = match unsafe { crate::XHCI.as_mut() } {
+        let xhci = match crate::xhci::xhci_mut() {
             Some(x) => x,
             None => continue,
         };

@@ -257,6 +257,13 @@ struct SlotState {
     intr_eps: [Option<IntrEpState>; MAX_INTR_EPS],
     /// Endpoint Bulk (index 0 = IN, index 1 = OUT) cho USB Mass Storage BOT.
     bulk_eps: [Option<BulkEpState>; 2],
+    /// Trang thai nhan Bulk IN khong block (dung cho card mang USB).
+    bulk_rx_active: bool,
+    bulk_rx_trb_phys: u64,
+    bulk_rx_req_len: u16,
+    bulk_rx_done: bool,
+    bulk_rx_done_cc: u8,
+    bulk_rx_done_residual: u32,
 }
 
 impl SlotState {
@@ -276,6 +283,12 @@ impl SlotState {
             failed_dci_mask: 0,
             intr_eps: [None; MAX_INTR_EPS],
             bulk_eps: [None; 2],
+            bulk_rx_active: false,
+            bulk_rx_trb_phys: 0,
+            bulk_rx_req_len: 0,
+            bulk_rx_done: false,
+            bulk_rx_done_cc: 0,
+            bulk_rx_done_residual: 0,
         }
     }
 }
@@ -355,6 +368,33 @@ struct SingleXhci {
 }
 
 impl SingleXhci {
+    const fn empty() -> Self {
+        Self {
+            pci: Device { bus: 0, slot: 0, function: 0 },
+            cap_base: 0,
+            op_base: 0,
+            db_base: 0,
+            rt_base: 0,
+            phys_bar: 0,
+            phys_offset: 0,
+            ctx_size: 0,
+            max_slots: 0,
+            num_ports: 0,
+            irq: 0,
+            routed_intel_pch: false,
+            enumerated_ports_mask: 0,
+            ports: [PortState::Empty; 32],
+            slots: [SlotState::empty(); MAX_HW_SLOTS + 1],
+            dcbaa_phys: 0,
+            dcbaa_virt: ptr::null_mut(),
+            cmd_ring: TransferRing::empty(),
+            ev_ring_phys: 0,
+            ev_ring_virt: ptr::null_mut(),
+            ev_ring_index: 0,
+            ev_cycle: true,
+        }
+    }
+
     unsafe fn read_cap32(&self, offset: u64) -> u32 {
         ptr::read_volatile((self.cap_base + offset) as *const u32)
     }
@@ -415,12 +455,13 @@ impl SingleXhci {
         Ok((phys, virt))
     }
 
-    unsafe fn map_mmio(
+    unsafe fn init_mmio_in_place(
+        &mut self,
         mapper: &mut OffsetPageTable<'static>,
         phys_offset: u64,
         device: Device,
         ctrl_idx: usize,
-    ) -> Result<Self, &'static str> {
+    ) -> Result<(), &'static str> {
         device.enable_mmio_bus_master();
 
         let raw_lo = device.read_bar(0x10);
@@ -479,30 +520,29 @@ impl SingleXhci {
             map_pages(mapper, 1, total_pages)?;
         }
 
-        Ok(Self {
-            pci: device,
-            cap_base,
-            op_base: cap_base + cap_len,
-            db_base: cap_base + db_off,
-            rt_base: cap_base + rt_off,
-            phys_bar: phys,
-            phys_offset,
-            ctx_size: if (hcc1 & (1 << 2)) != 0 { 64 } else { 32 },
-            max_slots: 0,
-            num_ports: 0,
-            irq: device.irq_line(),
-            routed_intel_pch: false,
-            enumerated_ports_mask: 0,
-            ports: [PortState::Empty; 32],
-            slots: [SlotState::empty(); MAX_HW_SLOTS + 1],
-            dcbaa_phys: 0,
-            dcbaa_virt: ptr::null_mut(),
-            cmd_ring: TransferRing::empty(),
-            ev_ring_phys: 0,
-            ev_ring_virt: ptr::null_mut(),
-            ev_ring_index: 0,
-            ev_cycle: true,
-        })
+        self.pci = device;
+        self.cap_base = cap_base;
+        self.op_base = cap_base + cap_len;
+        self.db_base = cap_base + db_off;
+        self.rt_base = cap_base + rt_off;
+        self.phys_bar = phys;
+        self.phys_offset = phys_offset;
+        self.ctx_size = if (hcc1 & (1 << 2)) != 0 { 64 } else { 32 };
+        self.max_slots = 0;
+        self.num_ports = 0;
+        self.irq = device.irq_line();
+        self.routed_intel_pch = false;
+        self.enumerated_ports_mask = 0;
+        self.ports = [PortState::Empty; 32];
+        self.slots = [SlotState::empty(); MAX_HW_SLOTS + 1];
+        self.dcbaa_phys = 0;
+        self.dcbaa_virt = ptr::null_mut();
+        self.cmd_ring = TransferRing::empty();
+        self.ev_ring_phys = 0;
+        self.ev_ring_virt = ptr::null_mut();
+        self.ev_ring_index = 0;
+        self.ev_cycle = true;
+        Ok(())
     }
 
     unsafe fn uefi_ownership_handoff(&mut self) {
@@ -796,6 +836,22 @@ impl SingleXhci {
                             break;
                         }
                     }
+                    // Neu la Bulk IN endpoint dang cho hoan tat (card mang USB), luu ket qua va bo qua event
+                    // de khong bi cac ham khac (control_transfer_hw, bulk_transfer_hw, poll_interrupt_in_nonblocking) nuot mat.
+                    if slot_state.bulk_rx_active {
+                        if let Some(ep) = &slot_state.bulk_eps[0] {
+                            if ep.dci == ep_id {
+                                let ev_trb_phys = (ev.param_lo as u64) | ((ev.param_hi as u64) << 32);
+                                if ev_trb_phys == slot_state.bulk_rx_trb_phys {
+                                    slot_state.bulk_rx_done = true;
+                                    slot_state.bulk_rx_done_cc = cc;
+                                    slot_state.bulk_rx_done_residual = residual as u32;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+
                     // Neu khong phai Interrupt IN (vd: Bulk endpoint), tra ve event de bulk_transfer_hw xu ly
                     if !found_intr {
                         return Some(ev);
@@ -1618,6 +1674,96 @@ impl SingleXhci {
         let _ = self.stop_and_sync_bulk_endpoint(hw_slot, dci);
         Err("xHCI: bulk transfer timeout.")
     }
+
+    /// Poll nhan khong block qua endpoint Bulk IN (dung cho card mang USB).
+    /// - Neu chua co TRB nao dang cho: nguat mot TRB nhan vao `buf`, tra Err("xHCI: ... (would block).").
+    /// - Neu dang cho: quet event ring tim hoan tat khop TRB; neu co -> copy du lieu vao buf, tra Ok(len);
+    ///   chua co -> Err("xHCI: ... (would block).").
+    /// Chi mot transfer Bulk IN duoc cho tai mot thoi diem cho tung thiet bo.
+    unsafe fn bulk_recv_poll(
+        &mut self,
+        hw_slot: u8,
+        ep_addr: u8,
+        buf: &mut [u8],
+    ) -> Result<usize, &'static str> {
+        if hw_slot == 0 || (hw_slot as usize) > MAX_HW_SLOTS || !self.slots[hw_slot as usize].active
+        {
+            return Err("xHCI: slot khong hoat dong.");
+        }
+        let ep_num = ep_addr & 0x0F;
+        if ep_num == 0 || ep_num > 15 {
+            return Err("xHCI: endpoint number khong hop le.");
+        }
+        let dci = ep_num * 2 + 1;
+        let len = buf.len().min(4096);
+        if len == 0 {
+            return Err("xHCI: buffer trong.");
+        }
+
+        if !self.slots[hw_slot as usize].bulk_rx_active {
+            let trb_phys = {
+                let slot = &mut self.slots[hw_slot as usize];
+                let Some(ep) = slot.bulk_eps[0].as_mut() else {
+                    return Err("xHCI: endpoint Bulk IN chua duoc cau hinh.");
+                };
+                slot.bulk_rx_done = false;
+                slot.bulk_rx_done_cc = 0;
+                slot.bulk_rx_done_residual = 0;
+                slot.bulk_rx_req_len = len as u16;
+                ep.ring.enqueue(
+                    (ep.buf_phys & 0xFFFF_FFFF) as u32,
+                    (ep.buf_phys >> 32) as u32,
+                    len as u32,
+                    (TRB_TYPE_NORMAL << TRB_TYPE_SHIFT) | TRB_IOC | TRB_ISP,
+                )
+            };
+            self.ring_doorbell(hw_slot, dci as u32);
+            let slot = &mut self.slots[hw_slot as usize];
+            slot.bulk_rx_active = true;
+            slot.bulk_rx_trb_phys = trb_phys;
+            return Err("xHCI: bulk rx dang cho goi (would block).");
+        }
+
+        // Dang cho hoan tat: lay con tro buffer (borrow ket thuc truoc khi goi poll_event_ring).
+        let buf_virt = {
+            let slot = &self.slots[hw_slot as usize];
+            let ep = slot.bulk_eps[0].ok_or("xHCI: endpoint Bulk IN bi mat.")?;
+            ep.buf_virt
+        };
+
+        // Quet vong su kien den khi co bulk_rx_done hoac het event.
+        loop {
+            if self.slots[hw_slot as usize].bulk_rx_done {
+                break;
+            }
+            match self.poll_event_ring() {
+                Some(_) => {}
+                None => break,
+            }
+        }
+
+        if !self.slots[hw_slot as usize].bulk_rx_done {
+            return Err("xHCI: bulk rx chua den goi (would block).");
+        }
+        let cc = self.slots[hw_slot as usize].bulk_rx_done_cc;
+        let residual = self.slots[hw_slot as usize].bulk_rx_done_residual as usize;
+
+        self.slots[hw_slot as usize].bulk_rx_active = false;
+
+        if cc == CC_STALL_ERROR {
+            let _ = self.reset_bulk_endpoint(hw_slot, dci);
+            return Err("xHCI: bulk rx STALL.");
+        }
+        if cc != CC_SUCCESS && cc != CC_SHORT_PACKET {
+            return Err("xHCI: bulk rx khong thanh cong.");
+        }
+        let req_len = self.slots[hw_slot as usize].bulk_rx_req_len as usize;
+        let transferred = req_len.saturating_sub(residual).min(buf.len());
+        unsafe {
+            ptr::copy_nonoverlapping(buf_virt as *const u8, buf.as_mut_ptr(), transferred);
+        }
+        Ok(transferred)
+    }
 }
 
 /// Quan ly toan bo cac xHCI controller tren he thong (ho tro nhieu controller PCI).
@@ -1631,6 +1777,17 @@ pub struct XhciController {
 }
 
 impl XhciController {
+    const fn empty() -> Self {
+        Self {
+            controllers: [None, None, None, None],
+            controller_count: 0,
+            slot_map: [None; MAX_TOTAL_SLOTS + 1],
+            next_virt_slot: 1,
+            hotplug_ctrl: 0,
+            hotplug_port: 0,
+        }
+    }
+
     pub fn find() -> Option<Device> {
         pci::find_by_class_prog_if(0x0C, 0x03, 0x30)
     }
@@ -1710,6 +1867,20 @@ impl XhciController {
             return Err("xHCI: controller không tồn tại.");
         };
         ctrl.ensure_bulk_endpoint(hw_slot, ep_addr, max_packet)
+    }
+
+    /// Poll nhan khong block qua endpoint Bulk IN (xem `SingleXhci::bulk_recv_poll`).
+    pub unsafe fn bulk_recv_poll(
+        &mut self,
+        ctrl_idx: usize,
+        hw_slot: u8,
+        ep_addr: u8,
+        buf: &mut [u8],
+    ) -> Result<usize, &'static str> {
+        let Some(ctrl) = self.controllers.get_mut(ctrl_idx).and_then(|c| c.as_mut()) else {
+            return Err("xHCI: controller không tồn tại.");
+        };
+        ctrl.bulk_recv_poll(hw_slot, ep_addr, buf)
     }
 }
 
@@ -1887,11 +2058,13 @@ impl UsbController for XhciController {
     }
 }
 
-/// Khoi dong tat ca xHCI controller tren PCI.
 pub unsafe fn start(
     mapper: &mut OffsetPageTable<'static>,
     phys_offset_virt: VirtAddr,
-) -> Result<XhciController, &'static str> {
+) -> Result<(), &'static str> {
+    let phys_offset = phys_offset_virt.as_u64();
+
+    // Tim cac thiet bi xHCI tren PCI
     let mut pci_devs = [Device {
         bus: 0,
         slot: 0,
@@ -1902,19 +2075,21 @@ pub unsafe fn start(
         return Err("xHCI: không tìm thấy controller USB 3.0 (0C:03:30) trên PCI.");
     }
 
-    let phys_offset = phys_offset_virt.as_u64();
-    let mut mgr = XhciController {
-        controllers: [None, None, None, None],
-        controller_count: 0,
-        slot_map: [None; MAX_TOTAL_SLOTS + 1],
-        next_virt_slot: 1,
-        hotplug_ctrl: 0,
-        hotplug_port: 0,
-    };
+    // Xoa bo nho luu tru (da o .bss) truoc khi su dung
+    let mgr = &mut XHCI_STORAGE;
+    mgr.controllers = [None, None, None, None];
+    mgr.controller_count = 0;
+    mgr.slot_map = [None; MAX_TOTAL_SLOTS + 1];
+    mgr.next_virt_slot = 1;
+    mgr.hotplug_ctrl = 0;
+    mgr.hotplug_port = 0;
 
     for (i, &dev) in pci_devs.iter().take(found).enumerate() {
-        match SingleXhci::map_mmio(mapper, phys_offset, dev, i) {
-            Ok(mut ctrl) => match ctrl.init_controller() {
+        // Tao SingleXhci rong o stack (co kich thuc ~10 KiB) chi de goi init_mmio_in_place,
+        // sau do copy vao mgr.controllers (o .bss). Khong con tra ve SingleXhci bang gia tri.
+        let mut ctrl = SingleXhci::empty();
+        match ctrl.init_mmio_in_place(mapper, phys_offset, dev, i) {
+            Ok(()) => match ctrl.init_controller() {
                 Ok(()) => {
                     mgr.controllers[mgr.controller_count] = Some(ctrl);
                     mgr.controller_count += 1;
@@ -1956,7 +2131,31 @@ pub unsafe fn start(
         ohci_count
     );
 
-    Ok(mgr)
+    xhci_set_ready();
+    Ok(())
+}
+
+/// Bo nho luu tru `XhciController` o `.bss` (khong tren stack) de tranh #DF double fault
+/// khi `XhciController` (~40 KiB) va `SingleXhci` (~10 KiB) duoc copy qua stack.
+static mut XHCI_STORAGE: XhciController = XhciController::empty();
+static mut XHCI_READY: bool = false;
+
+/// Tra ve tham tro den `XhciController` da khoi tao (hoac `None` neu chua khoi tao).
+pub fn xhci_mut() -> Option<&'static mut XhciController> {
+    unsafe {
+        if XHCI_READY {
+            Some(&mut XHCI_STORAGE)
+        } else {
+            None
+        }
+    }
+}
+
+/// Dat `XHCI_READY = true` sau khi `XHCI_STORAGE` da duoc khoi tao xong.
+pub fn xhci_set_ready() {
+    unsafe {
+        XHCI_READY = true;
+    }
 }
 
 unsafe fn enumerate_device_at(

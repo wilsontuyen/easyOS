@@ -1927,46 +1927,47 @@ fn emergency_pixel(fb: &EmergencyFb, x: usize, y: usize, r: u8, g: u8, b: u8) {
 }
 
 /// Vẽ tối đa 4 dòng thông báo khẩn trong khung góc trái trên màn hình.
-/// Mỗi điểm glyph vẽ thành khối 2x2 pixel, có letter-spacing và line-height
-/// để chữ dễ đọc khi chụp ảnh máy thật. Nền khung màu xanh đậm (#102A43) thay
-/// vì đen thuần để chống lóa. Dùng đúng `stride` (tính bằng pixel) và
-/// `bytes_per_pixel` thật của framebuffer qua `emergency_pixel`.
+/// Mỗi điểm glyph vẽ thành khối 2x2 pixel có trộn alpha theo `intensity` để
+/// giữ đúng nét gốc và rõ dấu tiếng Việt khi chụp ảnh máy thật. Nền khung màu
+/// xanh đậm (#102A43) thay vì đen thuần để chống lóa. Dùng đúng `stride` (tính
+/// bằng pixel) và `bytes_per_pixel` thật của framebuffer qua `emergency_pixel`.
 pub fn emergency_screen(lines: [&str; 4]) {
     let Some(fb) = EMERGENCY_FB.try_lock() else { return };
     let Some(fb) = fb.as_ref() else { return };
 
     const SCALE: usize = 2;            // mỗi điểm glyph = khối 2x2 pixel
-    const LETTER_SPACING: usize = 3;   // khoảng cách giữa các ký tự (px)
+    const LETTER_SPACING: usize = 1;   // gọn hơn để các chữ dễ đọc liền mạch
     const LINE_SPACING: usize = 6;     // khoảng cách giữa các dòng (px)
+    const BORDER: usize = 4;           // độ dày khung viền vàng (px)
 
     let cw = crate::text::FONT_WIDTH;  // 8
     let ch = crate::text::FONT_HEIGHT; // 14
-    let cell_w = cw * SCALE + LETTER_SPACING;  // 19
+    let cell_w = cw * SCALE + LETTER_SPACING;  // 17
     let cell_h = ch * SCALE + LINE_SPACING;    // 34
 
-    let start_x = 24;
-    let start_y = 16;
+    let start_x = BORDER + 24;
+    let start_y = BORDER + 20;
 
-    // Kích thước khung nền (bao viền 3px xung quanh).
-    let band_h = start_y + lines.len() * cell_h + 16;
-    let band_w = fb.width.min(start_x + 96 * cell_w + 48);
+    let bg = (0x10u8, 0x2A, 0x43);     // xanh đậm #102A43
+    let border = (0xE8u8, 0x8A, 0x3A); // vàng cam viền
+    let fg = (0xF2u8, 0xF2, 0xF2);     // trắng chữ
 
-    let bg = (0x10u8, 0x2A, 0x43);   // xanh đậm #102A43
-    let border = (0xE8u8, 0x8A, 0x3A); // cam viền
-    let fg = (0xF2u8, 0xF2, 0xF2);   // trắng chữ
-
-    // Tô nền khung + vẽ viền.
-    for y in 0..band_h.min(fb.height) {
-        for x in 0..band_w {
-            let is_border = y < 3 || y + 3 >= band_h || x < 3 || x + 3 >= band_w;
+    // Tô nền xanh toàn màn hình + viền vàng sát 4 mép (tự khớp mọi độ phân giải).
+    for y in 0..fb.height {
+        for x in 0..fb.width {
+            let is_border = y < BORDER
+                || y + BORDER >= fb.height
+                || x < BORDER
+                || x + BORDER >= fb.width;
             let (r, g, b) = if is_border { border } else { bg };
             emergency_pixel(fb, x, y, r, g, b);
         }
     }
 
-    // Vẽ chữ (tối đa 4 dòng), mỗi điểm glyph thành khối 2x2.
-    let max_cols = band_w.saturating_sub(start_x + 48) / cell_w;
-    for (row, line) in lines.iter().enumerate() {
+    // Vẽ chữ có trộn alpha theo `intensity` để giữ đúng nét gốc và rõ dấu tiếng Việt.
+    let max_cols = fb.width.saturating_sub(start_x + BORDER + 16) / cell_w;
+    let max_rows = fb.height.saturating_sub(start_y + BORDER + 12) / cell_h;
+    for (row, line) in lines.iter().take(max_rows).enumerate() {
         let base_y = start_y + row * cell_h;
         for (col, c) in crate::text::cells(line).take(max_cols).enumerate() {
             let glyph = crate::text::font_glyph(c).or_else(|| crate::text::font_glyph('?'));
@@ -1975,12 +1976,20 @@ pub fn emergency_screen(lines: [&str; 4]) {
             for (glyph_row, pixels) in glyph.chunks_exact(cw).enumerate() {
                 let y = base_y + glyph_row * SCALE;
                 for (bit, &intensity) in pixels.iter().enumerate() {
-                    if intensity > 0 {
-                        let x = base_x + bit * SCALE;
-                        emergency_pixel(fb, x, y, fg.0, fg.1, fg.2);
-                        emergency_pixel(fb, x + 1, y, fg.0, fg.1, fg.2);
-                        emergency_pixel(fb, x, y + 1, fg.0, fg.1, fg.2);
-                        emergency_pixel(fb, x + 1, y + 1, fg.0, fg.1, fg.2);
+                    if intensity == 0 {
+                        continue;
+                    }
+                    let alpha = intensity as u16;
+                    let inv = 255 - alpha;
+                    let r = ((fg.0 as u16 * alpha + bg.0 as u16 * inv) / 255) as u8;
+                    let g = ((fg.1 as u16 * alpha + bg.1 as u16 * inv) / 255) as u8;
+                    let b = ((fg.2 as u16 * alpha + bg.2 as u16 * inv) / 255) as u8;
+
+                    let x = base_x + bit * SCALE;
+                    for sy in 0..SCALE {
+                        for sx in 0..SCALE {
+                            emergency_pixel(fb, x + sx, y + sy, r, g, b);
+                        }
                     }
                 }
             }

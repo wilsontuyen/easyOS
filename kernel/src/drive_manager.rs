@@ -429,13 +429,15 @@ fn start_locked(scan: &mut ScanCore, epoch: u64) {
 
     // Quet hot-plug xHCI de nhan USB cam sau khi boot, truoc khi dang ky USB MSD.
     // Su dung so buoc dong dap theo tong so port cac controller (toi thieu 32 lan de du qua het port).
-    if let Some(xhci) = unsafe { crate::XHCI.as_mut() } {
+    if let Some(xhci) = crate::xhci::xhci_mut() {
         use crate::usb::UsbController;
         let steps = xhci.total_ports().max(1);
         for _ in 0..steps {
             xhci.poll_hotplug();
         }
         xhci.log_connected_ports();
+        // Dang ky the mang USB moi (ASIX AX88772 / CDC-ECM) khi quet o USB (runtime / hot-plug).
+        crate::usb_net::poll_and_register(xhci);
     }
 
     // Dang ky cac thiet bi USB Mass Storage moi (o USB FAT32 duoc them vao danh sach pending).

@@ -24,6 +24,7 @@ use crate::{
     netwire::{self, FRAME_SIZE},
     pcnet::Card,
     realtek::RealtekCard,
+    usb_net::{self, UsbNetDevice},
 };
 use core::{
     fmt::{self, Write},
@@ -42,6 +43,14 @@ static NET_GENERATION: AtomicU64 = AtomicU64::new(1);
 static HAS_ADAPTER: AtomicBool = AtomicBool::new(false);
 static IS_BOUND: AtomicBool = AtomicBool::new(false);
 static SMB: Mutex<crate::smb::SmbClient> = Mutex::new(crate::smb::SmbClient::new());
+/// Dem so goi RX dau tien duoc log vao System Log (chan gioi han 5 goi).
+static mut USB_NET_RX_LOGGED: u8 = 0;
+/// Dem so goi RX dau tien sau khi DHCP bound (chi log UDP hoac DNS src_ip) vao System Log (chan gioi han 10 goi).
+static mut USB_NET_POST_DHCP_UDP_LOGGED: u8 = 0;
+/// Lan cap nhat trang thai lien cua the USB dang active cuoi (don vi ticks PIT, ~100 Hz).
+static mut USB_NET_LAST_LINK_TICK: u64 = 0;
+/// Dem so lan da log goi tu may chu DNS (192.168.10.1, 1.1.1.1, 8.8.8.8), gioi han 10 lan.
+static mut USB_NET_DNS_RX_LOGGED: u8 = 0;
 
 /// Hook nhận frame TCP đến địa chỉ của chúng ta, dùng bởi module signaling
 /// (Giai đoạn 3) và module phiên relay (Giai đoạn 4). Đăng ký qua
@@ -213,6 +222,7 @@ enum NicBackend {
     Realtek(RealtekCard),
     Intel(IntelCard),
     Pcnet(Card),
+    UsbNet(UsbNetDevice),
 }
 
 impl NicBackend {
@@ -221,6 +231,7 @@ impl NicBackend {
             Self::Realtek(c) => c,
             Self::Intel(c) => c,
             Self::Pcnet(c) => c,
+            Self::UsbNet(c) => c,
         }
     }
 
@@ -229,6 +240,7 @@ impl NicBackend {
             Self::Realtek(c) => c,
             Self::Intel(c) => c,
             Self::Pcnet(c) => c,
+            Self::UsbNet(c) => c,
         }
     }
 
@@ -238,6 +250,48 @@ impl NicBackend {
             _ => None,
         }
     }
+}
+
+/// Kich hoat mot the mang USB (ASIX AX88772 / CDC-ECM) khi chua co bo dieu dieu chinh PCI/Wi-Fi.
+fn activate_usb_backend(state: &mut State, mut dev: UsbNetDevice, link_up: bool) {
+    let m = dev.mac_address();
+    let drv = dev.driver_name();
+    let t = crate::rtc::now();
+    state.xid = u32::from_be_bytes([m[2], m[3], m[4], m[5]])
+        ^ ((t.hour as u32 * 3600 + t.minute as u32 * 60 + t.second as u32) << 8)
+        ^ 0x45535901;
+    state.ticks = 4;
+    state.last_link_up = link_up;
+    if link_up {
+        let _ = send_arp_probe(&mut dev, &mut state.tx, STATIC_FALLBACK_IP, STATIC_FALLBACK_GW);
+    }
+    state.card = Some(NicBackend::UsbNet(dev));
+    state.pci_slot = None;
+    state.pci_ids = None;
+    HAS_ADAPTER.store(true, Ordering::Relaxed);
+    IS_BOUND.store(link_up, Ordering::Relaxed);
+    crate::serial_println!(
+        "[NET] Selected USB {} ({:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}) link={}",
+        drv,
+        m[0],
+        m[1],
+        m[2],
+        m[3],
+        m[4],
+        m[5],
+        if link_up { "UP" } else { "DOWN" }
+    );
+    crate::log_info!(
+        "USB {} {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} link={}",
+        drv,
+        m[0],
+        m[1],
+        m[2],
+        m[3],
+        m[4],
+        m[5],
+        if link_up { "UP" } else { "DOWN" }
+    );
 }
 
 struct State {
@@ -1788,10 +1842,59 @@ fn poll_network(
         let n = match dev.receive(rx) {
             Ok(len) => len,
             Err(NetError::WouldBlock) => break,
-            Err(_) => continue,
+            Err(e) => {
+                static mut USB_NET_RX_ERR_LOGGED: u8 = 0;
+                unsafe {
+                    if USB_NET_RX_ERR_LOGGED < 5 {
+                        USB_NET_RX_ERR_LOGGED += 1;
+                        let err_str = match e {
+                            NetError::WouldBlock => "WouldBlock",
+                            NetError::TxBusy => "TxBusy",
+                            NetError::LinkDown => "LinkDown",
+                            NetError::InvalidFrame => "InvalidFrame",
+                            NetError::Hardware(s) => s,
+                        };
+                        crate::log_warn!("[USB-NET] RX err: {}", err_str);
+                    }
+                }
+                continue;
+            }
         };
         if n < 14 {
             continue;
+        }
+
+        // USB-NET diagnostic: log 5 goi RX dau tien vao System Log.
+        unsafe {
+            if USB_NET_RX_LOGGED < 5 {
+                USB_NET_RX_LOGGED += 1;
+                let ethertype = u16::from_be_bytes([rx[12], rx[13]]);
+                crate::log_info!("[USB-NET] RX len={} type=0x{:04x}", n, ethertype);
+            }
+        }
+
+        // USB-NET: log 10 goi RX dau tien sau khi DHCP bound (chi UDP proto==17 hoac src_ip la DNS server), vao System Log.
+        if bound.is_some() && unsafe { USB_NET_POST_DHCP_UDP_LOGGED } < 10 {
+            let ethertype = u16::from_be_bytes([rx[12], rx[13]]);
+            let is_udp = ethertype == 0x0800 && n >= 34 && rx[23] == 17;
+            let is_dns_src = ethertype == 0x0800 && n >= 34
+                && ([rx[26], rx[27], rx[28], rx[29]] == [192, 168, 10, 1]
+                    || [rx[26], rx[27], rx[28], rx[29]] == [1, 1, 1, 1]
+                    || [rx[26], rx[27], rx[28], rx[29]] == [8, 8, 8, 8]);
+            if is_udp || is_dns_src {
+                unsafe { USB_NET_POST_DHCP_UDP_LOGGED += 1; }
+                let proto = if ethertype == 0x0800 && n >= 34 { rx[23] } else { 255 };
+                let src_ip = if ethertype == 0x0800 && n >= 34 { [rx[26], rx[27], rx[28], rx[29]] } else { [0; 4] };
+                let dst_ip = if ethertype == 0x0800 && n >= 34 { [rx[30], rx[31], rx[32], rx[33]] } else { [0; 4] };
+                crate::log_info!(
+                    "[USB-NET] post-dhcp RX len={} ethertype=0x{:04x} proto={} src_ip={}.{}.{}.{} dst_ip={}.{}.{}.{}",
+                    n,
+                    ethertype,
+                    proto,
+                    src_ip[0], src_ip[1], src_ip[2], src_ip[3],
+                    dst_ip[0], dst_ip[1], dst_ip[2], dst_ip[3],
+                );
+            }
         }
 
         // Bước 3: Log chi tiết gói tin Ethernet thô (giới hạn 16 gói đầu để không nghẽn serial/GUI).
@@ -1924,6 +2027,25 @@ fn poll_network(
                     let dst_ip: [u8; 4] =
                         rx.get(30..34).and_then(|s| s.try_into().ok()).unwrap_or([0; 4]);
                     if dst_ip == ip {
+                        // Log goi tu may chu DNS (192.168.10.1, 1.1.1.1, 8.8.8.8), gioi han 10 lan.
+                        let is_dns_server = src_ip == [192, 168, 10, 1]
+                            || src_ip == [1, 1, 1, 1]
+                            || src_ip == [8, 8, 8, 8];
+                        if is_dns_server {
+                            unsafe {
+                                if USB_NET_DNS_RX_LOGGED < 10 {
+                                    USB_NET_DNS_RX_LOGGED += 1;
+                                    let proto = rx.get(23).copied().unwrap_or(0);
+                                    crate::log_info!(
+                                        "[USB-NET] IPv4 RX proto={} len={} src_ip={}.{}.{}.{} dst_ip={}.{}.{}.{}",
+                                        proto,
+                                        n,
+                                        src_ip[0], src_ip[1], src_ip[2], src_ip[3],
+                                        ip[0], ip[1], ip[2], ip[3]
+                                    );
+                                }
+                            }
+                        }
                         let udp_off = 14 + ihl;
                         let src_port = u16::from_be_bytes([rx[udp_off], rx[udp_off + 1]]);
                         let dst_port = u16::from_be_bytes([rx[udp_off + 2], rx[udp_off + 3]]);
@@ -1932,8 +2054,30 @@ fn poll_network(
                             let src_mac: [u8; 6] =
                                 rx.get(6..12).and_then(|s| s.try_into().ok()).unwrap_or([0; 6]);
                             let payload = &rx[udp_off + 8..udp_off + udp_len];
-                            if let Some(f) = *UDP_HOOK.lock() {
-                                f(src_mac, src_ip, dst_ip, src_port, dst_port, payload);
+                            if src_port == 53 {
+                                let hook_guard = UDP_HOOK.lock();
+                                let hook_is_some = hook_guard.is_some();
+                                let f = *hook_guard; // copy con tro ham, thi drop lock
+                                drop(hook_guard);
+                                let my_ip = bound.unwrap_or([0; 4]);
+                                crate::log_info!(
+                                    "[USB-NET] DNS RX len={} src_ip={}.{}.{}.{} dst_ip={}.{}.{}.{} dst_port={} my_ip={}.{}.{}.{} hook={} udp_len={}",
+                                    udp_len,
+                                    src_ip[0], src_ip[1], src_ip[2], src_ip[3],
+                                    ip[0], ip[1], ip[2], ip[3],
+                                    dst_port,
+                                    my_ip[0], my_ip[1], my_ip[2], my_ip[3],
+                                    hook_is_some,
+                                    udp_len
+                                );
+                                if let Some(f) = f {
+                                    f(src_mac, src_ip, dst_ip, src_port, dst_port, payload);
+                                }
+                            } else {
+                                let f = *UDP_HOOK.lock();
+                                if let Some(f) = f {
+                                    f(src_mac, src_ip, dst_ip, src_port, dst_port, payload);
+                                }
                             }
                         }
                     }
@@ -1956,11 +2100,7 @@ fn poll_network(
             if reply.kind == 2 && bound.is_none() && offered.is_none() {
                 *offered = Some((reply.ip, reply.server));
                 *ticks = 4;
-                crate::serial_println!(
-                    "[NET] DHCP OFFER received rx={} tx={}",
-                    dev.rx_packets(),
-                    dev.tx_packets()
-                );
+                crate::log_info!("[USB-NET] DHCP OFFER");
             } else if reply.kind == 5
                 && *offered == Some((reply.ip, reply.server))
                 && bound.is_none()
@@ -1979,12 +2119,7 @@ fn poll_network(
                     "Network DHCP bound {}.{}.{}.{}",
                     reply.ip[0], reply.ip[1], reply.ip[2], reply.ip[3]
                 );
-                crate::serial_println!(
-                    "[NET] DHCP ACK rx={} tx={} lease={}",
-                    dev.rx_packets(),
-                    dev.tx_packets(),
-                    reply.lease
-                );
+                crate::log_info!("[USB-NET] DHCP ACK");
             } else if reply.kind == 6 && offered.is_some_and(|(_, server)| server == reply.server) {
                 if bound.is_some() {
                     changed = true;
@@ -2115,7 +2250,7 @@ fn poll_network(
                 }
                 if *scan_cursor == 254 {
                     changed = true;
-                    info!("Quét LAN hoàn tất: {} máy tìm được", *peer_count);
+                    info!("Quét LAN hoàn tất: {} máy tìm được, ARP học được {} địa chỉ", *peer_count, *arp_count);
                 }
             }
         }
@@ -2125,8 +2260,8 @@ fn poll_network(
         let len = netwire::dhcp_request(tx, card_mac, *xid, *offered);
         if dev.transmit(&tx[..len]).is_ok() {
             *ticks = 0;
-            crate::serial_println!(
-                "[NET] DHCP {} queued tx={}",
+            crate::log_info!(
+                "[USB-NET] DHCP {} tx_ok=true tx_cnt={}",
                 if offered.is_some() {
                     "REQUEST"
                 } else {
@@ -2134,6 +2269,8 @@ fn poll_network(
                 },
                 dev.tx_packets()
             );
+        } else {
+            crate::log_warn!("[USB-NET] DHCP tx err");
         }
     }
 
@@ -2145,6 +2282,45 @@ pub fn poll(now: Option<crate::rtc::DateTime>) -> bool {
     let mut state = STATE.lock();
     let now_tick = crate::timer::ticks();
     let mut wifi_mlme_changed = false;
+
+    // Quet va dang ky thiet bi mang USB moi (ASIX AX88772 / CDC-ECM) neu xHCI da khoi tao;
+    // cap nhat trang thai lien cac card da bind (1 lan/giay, khong block GUI).
+    // `xhci` lay tu `XHCI.as_mut()` o diem goi ngoai cung; khong lay alias lai ben trong driver.
+    if let Some(xhci) = crate::xhci::xhci_mut() {
+        usb_net::poll_and_register(xhci);
+        usb_net::poll_links(xhci);
+    }
+
+    // Neu chua co bo dieu dieu chinh LAN (PCI/Wi-Fi) va co thiet bi USB net: khoi dong cai tien lien.
+    // Cho phep kich hoat USB LAN ngay khi dang chon Wi-Fi (neu chua co PCI LAN), de ưu tiên mang day.
+    if state.card.is_none() {
+        let wifi_connected = state
+            .wifi
+            .as_ref()
+            .is_some_and(|w| w.state() == WifiState::Connected);
+        if let Some(idx) = usb_net::first_link_up_index() {
+            if let Some(mut dev) = usb_net::take_device(idx) {
+                // Neu dang chon Wi-Fi nhung chua ket noi, tam bo chon Wi-Fi de uu tien mang day USB LAN.
+                if state.wifi_selected && !wifi_connected {
+                    state.wifi_selected = false;
+                    crate::log_info!(
+                        "[USB-NET] tam bo chon Wi-Fi de uu tien mang day USB LAN."
+                    );
+                }
+                activate_usb_backend(&mut state, dev, true);
+            }
+        } else if let Some(idx) = usb_net::first_index() {
+            if let Some(mut dev) = usb_net::take_device(idx) {
+                if state.wifi_selected && !wifi_connected {
+                    state.wifi_selected = false;
+                    crate::log_info!(
+                        "[USB-NET] tam bo chon Wi-Fi de uu tien mang day USB LAN."
+                    );
+                }
+                activate_usb_backend(&mut state, dev, false);
+            }
+        }
+    }
 
     let State {
         card,
@@ -2174,6 +2350,27 @@ pub fn poll(now: Option<crate::rtc::DateTime>) -> bool {
         last_link_up,
         ..
     } = &mut *state;
+
+    // Cap nhat trang thai lien cua the USB dang active (~1 Hz = 100 ticks PIT).
+    // The duoc lay khoi ra khoi `DEVICES` boi `take_device()`, nen `poll_links()` khong cap nhat no nua.
+    if unsafe { now_tick.saturating_sub(USB_NET_LAST_LINK_TICK) } >= 100 {
+        unsafe { USB_NET_LAST_LINK_TICK = now_tick; }
+        if let Some(xhci) = crate::xhci::xhci_mut() {
+            if let Some(NicBackend::UsbNet(ref mut usb_dev)) = card.as_mut() {
+                let old_link = usb_dev.is_link_up();
+                let new_link = usb_dev.refresh_link(xhci);
+                if old_link != new_link {
+                    if new_link {
+                        crate::log_info!("[USB-NET] link changed UP");
+                        *ticks = 4; // Gui ngay DHCP DISCOVER o chu poll ke tiep
+                        *arp_probe_sent = false;
+                    } else {
+                        crate::log_info!("[USB-NET] link changed DOWN");
+                    }
+                }
+            }
+        }
+    }
 
     // Luôn tiến hành quét kênh MLME và nhận Beacon / Auth / Assoc / EAPOL nền cho Wi-Fi nếu có.
     let wifi_before = wifi.as_ref().map(|w| (w.state(), w.scan_revision()));

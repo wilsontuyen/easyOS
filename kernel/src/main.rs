@@ -40,6 +40,7 @@ mod usb;
 mod xhci;
 mod usbhid;
 mod usb_msd;
+mod usb_net;
 mod explorer;
 mod text_navigation;
 mod trace;
@@ -238,7 +239,7 @@ pub static mut XHCI: Option<XhciController> = None;
 
 pub static BOOTLOADER_CONFIG: BootloaderConfig = {
     let mut config = BootloaderConfig::new_default();
-    config.kernel_stack_size = 128 * 1024;
+    config.kernel_stack_size = 256 * 1024;
     config.mappings.physical_memory = Some(bootloader_api::config::Mapping::Dynamic);
     config
 };
@@ -346,7 +347,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     let boot_t_xhci_start = crate::timer::ticks() * 10;
     unsafe {
         match crate::xhci::start(&mut mapper, phys_offset_virt) {
-            Ok(mut xhci) => {
+            Ok(()) => {
                 let boot_t_xhci_started = crate::timer::ticks() * 10;
                 serial_println!(
                     "[BOOT-PERF] xhci::start: {} ms",
@@ -356,11 +357,13 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
                     "[BOOT-PERF] xhci::start: {} ms",
                     boot_t_xhci_started - boot_t_xhci_start
                 );
-                let ctrl_count = xhci.controller_count();
+                let ctrl_count = crate::xhci::xhci_mut()
+                    .map(|x| x.controller_count())
+                    .unwrap_or(0);
                 display::advance_boot_loading_step();
                 // Enumerate USB devices (keyboard, mouse) and register HID
                 let boot_t_enum_start = crate::timer::ticks() * 10;
-                let count = crate::xhci::enumerate_usb_devices(&mut xhci);
+                let count = crate::xhci::enumerate_usb_devices(crate::xhci::xhci_mut().unwrap());
                 let boot_t_enum_end = crate::timer::ticks() * 10;
                 serial_println!(
                     "[BOOT-PERF] xhci::enumerate: {} ms",
@@ -372,9 +375,18 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
                 );
                 boot_ticks = boot_t_enum_end;
                 serial_println!("[xHCI] enumerated {} USB device(s)", count);
-                crate::log_info!("[xHCI] OK: {} ctrl, {} USB dev", ctrl_count, count);
-                XHCI = Some(xhci);
+                // Sua: co so thiet bi USB duoc lay tu usb::device_count() (enumerate_tra ve so luong HID dang ky,
+                // khong phai tong so thiet bi USB da them vao bang DEVICES).
+                crate::log_info!("[xHCI] OK: {} ctrl, {} USB dev", ctrl_count, crate::usb::device_count());
                 serial_println!("[xHCI] USB stack đã khởi tạo.");
+
+                // Quet va khoi tao (neu co) the mang USB LAN: ASIX AX88772 / CDC-ECM (Realtek).
+                // xHCI da duoc luu o static `XHCI_STORAGE`, lay lai boi `xhci_mut()` (khong alias)
+                // de tranh UB -> #DF double fault.
+                crate::log_info!("[USB-NET] start boot probe");
+                if let Some(xhci) = crate::xhci::xhci_mut() {
+                    crate::usb_net::poll_and_register(xhci);
+                }
             }
             Err(e) => {
                 let boot_t_xhci_failed = crate::timer::ticks() * 10;
@@ -984,7 +996,7 @@ pub fn run_gui(boot_info: &'static mut BootInfo) -> ! {
         // 2. Poll su kien tu USB HID (ban phim/chuot USB).
         // Gat nhieu su kien mot luc (event batching, giong PS/2) de khong bi treo
         // vong lap khi co nhieu su kien duoc dong bo trong cung khung hinh.
-        if let Some(xhci) = unsafe { XHCI.as_mut() } {
+        if let Some(xhci) = crate::xhci::xhci_mut() {
             let mut hid_count = 0usize;
             while hid_count < 32 {
                 let event = unsafe { poll_hid(xhci) };
