@@ -127,6 +127,10 @@ impl DesktopMenu {
     pub fn visible(&self) -> bool {
         self.open || self.confirmation.is_some() || self.error.is_some() || self.language_open
     }
+    /// Dialog chọn ngôn ngữ đang mở?
+    pub fn language_open(&self) -> bool {
+        self.language_open
+    }
     pub fn is_rescue(&self) -> bool {
         self.rescue_anchor
     }
@@ -153,7 +157,7 @@ impl DesktopMenu {
         self.selected = 0;
         self.submenu = None;
         self.submenu_focused = false;
-        crate::serial_println!(
+        crate::log_info!(
             "[SYSTEM MENU] {} (rescue)",
             if self.open { "opened" } else { "closed" }
         );
@@ -338,7 +342,7 @@ impl DesktopMenu {
                 };
                 crate::i18n::set_language(language);
                 self.language_open = false;
-                crate::serial_println!("[LANG] changed code={}", if language == crate::i18n::Language::English { "en" } else { "vi" });
+                crate::log_info!("[LANG] changed code={}", if language == crate::i18n::Language::English { "en" } else { "vi" });
                 command = Some(Command::LanguageChanged);
                 consumed = true;
                 redraw = MenuRedraw::Full;
@@ -417,7 +421,7 @@ impl DesktopMenu {
             self.selected = 0;
             self.submenu = None;
             self.submenu_focused = false;
-            crate::serial_println!(
+            crate::log_info!(
                 "[SYSTEM MENU] {}",
                 if self.open { "opened" } else { "closed" }
             );
@@ -563,10 +567,17 @@ impl DesktopMenu {
                                 }
                             }
                         }
-                        if self.submenu_selected != prev_submenu_selected
+                        if self.open != prev_open
+                            || self.submenu != prev_submenu
+                            || self.language_open
+                            || self.confirmation.is_some()
+                            || command.is_some()
+                        {
+                            redraw = MenuRedraw::Full;
+                        } else if self.submenu_selected != prev_submenu_selected
                             || self.submenu_focused != prev_submenu_focused
                         {
-                            // Chỉ vẽ lại khung submenu.
+                            // Chỉ vẽ lại khung submenu (hover giữa các dòng).
                             redraw = MenuRedraw::RowsOnly(sx, sy, MENU_WIDTH, sh);
                         }
                         return (consumed, redraw, command);

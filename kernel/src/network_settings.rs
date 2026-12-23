@@ -129,7 +129,10 @@ impl NetworkSettings {
         fs: &mut Vfs,
     ) -> Action {
         if self.in_wifi_view {
-            return match self.wifi_view.handle(event, _client_w, _client_h, self.rescue) {
+            return match self
+                .wifi_view
+                .handle(event, client_x, client_y, _client_w, _client_h, self.rescue)
+            {
                 WifiUiAction::None => Action::None,
                 WifiUiAction::BackToOverview => {
                     self.in_wifi_view = false;
@@ -175,7 +178,8 @@ impl NetworkSettings {
     /// phần đó.
     pub fn render(&self, canvas: &mut GuiCanvas, client_x: usize, client_y: usize, _client_w: usize, _client_h: usize) {
         if self.in_wifi_view {
-            self.wifi_view.render(canvas, self.rescue);
+            self.wifi_view
+                .render(canvas, client_x, client_y, _client_w, _client_h, self.rescue);
             return;
         }
         let bg = crate::theme::FLYOUT_BG;

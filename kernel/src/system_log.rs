@@ -174,7 +174,7 @@ impl SystemLog {
         })();
         match result {
             ExportResult::Ok => {
-                self.export_msg = Some("Da xuat nhat ky ra o da chon.");
+                self.export_msg = Some("Đã xuất nhật ký ra ổ đã chọn.");
                 Some(Ok(()))
             }
             ExportResult::Error(e) => {
@@ -209,7 +209,7 @@ impl SystemLog {
             match key {
                 KeyEvent::Esc => {
                     self.export_confirm = None;
-                    self.export_msg = Some("Huy ghi de file nhat ky.");
+                    self.export_msg = Some("Hủy ghi đè file nhật ký.");
                     return false;
                 }
                 KeyEvent::Enter => {
@@ -223,11 +223,11 @@ impl SystemLog {
                             true, // overwrite
                         ) {
                             ExportResult::Ok => {
-                                self.export_msg = Some("Da ghi de file nhat ky.");
+                                self.export_msg = Some("Đã ghi đè file nhật ký.");
                             }
                             ExportResult::Error(e) => self.export_msg = Some(e),
                             ExportResult::FileExists { .. } => {
-                                self.export_msg = Some("Khong the ghi de file.");
+                                self.export_msg = Some("Không thể ghi đè file.");
                             }
                         }
                     }
@@ -242,7 +242,7 @@ impl SystemLog {
             match key {
                 KeyEvent::Esc => {
                     self.export_picker = None;
-                    self.export_msg = Some("Huy chon o xuat nhat ky.");
+                    self.export_msg = Some("Hủy chọn ổ xuất nhật ký.");
                     return false;
                 }
                 KeyEvent::Up => {
@@ -259,46 +259,7 @@ impl SystemLog {
                 }
                 KeyEvent::Enter => {
                     if let Some(picker) = self.export_picker.take() {
-                        if let Some(drive) = picker.selected_drive() {
-                            let part_start = drive.partition.start;
-                            let drive_code = drive.code.text();
-                            match drive.fs {
-                                DriveFs::Fat32 => {
-                                    // Buoc 1: luu yeu cau xuat, hien ProgressDialog o khung
-                                    // ke tiep (poll_background) truoc khi I/O ổ USB bat dau.
-                                    let part_sectors = drive.partition.sectors;
-                                    let mut code_buf = [0u8; 8];
-                                    let code_bytes = drive_code.as_bytes();
-                                    let n = code_bytes.len().min(8);
-                                    code_buf[..n].copy_from_slice(&code_bytes[..n]);
-                                    self.export_pending = Some(ExportPending {
-                                        disk: drive.disk,
-                                        part_start,
-                                        part_sectors,
-                                        drive_code: code_buf,
-                                        drive_code_len: n,
-                                    });
-                                }
-                                DriveFs::Ntfs => {
-                                    let mut disk = drive.disk;
-                                    let mut log_buf = [0u8; 4096];
-                                    let written = crate::log::format_log_entries(&mut log_buf);
-                                    match ntfs_export_log(
-                                        &mut disk, part_start, drive_code, &log_buf[..written],
-                                    ) {
-                                        Ok(()) => {
-                                            self.export_msg = Some("Da xuat nhat ky ra o NTFS duoc chon.");
-                                        }
-                                        Err(e) => self.export_msg = Some(e),
-                                    }
-                                }
-                                _ => {
-                                    self.export_msg = Some("Chi co the xuat nhat ky ra o FAT32 hoac NTFS.");
-                                }
-                            }
-                        } else {
-                            self.export_msg = Some("Khong co o de chon.");
-                        }
+                        self.export_selected_drive(picker);
                     }
                     return false;
                 }
@@ -328,7 +289,7 @@ impl SystemLog {
                 let picker = DrivePicker::new();
                 self.export_picker = Some(picker);
                 if self.export_picker.as_ref().unwrap().count == 0 {
-                    self.export_msg = Some("Khong tim thay phan vuong nao de xuat log.");
+                    self.export_msg = Some("Không tìm thấy phân vùng nào để xuất log.");
                 }
             }
             KeyEvent::Home | KeyEvent::CtrlHome => { self.follow = false; self.offset = 0; }
@@ -387,6 +348,51 @@ impl SystemLog {
         }
     }
 
+    /// Thuc hien xuat nhat ky cho o duoc chon (duoc goi ca tu phim Enter va tu
+    /// click chuot vao dong o trong dialog chon o).
+    fn export_selected_drive(&mut self, picker: DrivePicker) {
+        if let Some(drive) = picker.selected_drive() {
+            let part_start = drive.partition.start;
+            let drive_code = drive.code.text();
+            match drive.fs {
+                DriveFs::Fat32 => {
+                    // Buoc 1: luu yeu cau xuat, hien ProgressDialog o khung
+                    // ke tiep (poll_background) truoc khi I/O o USB bat dau.
+                    let part_sectors = drive.partition.sectors;
+                    let mut code_buf = [0u8; 8];
+                    let code_bytes = drive_code.as_bytes();
+                    let n = code_bytes.len().min(8);
+                    code_buf[..n].copy_from_slice(&code_bytes[..n]);
+                    self.export_pending = Some(ExportPending {
+                        disk: drive.disk,
+                        part_start,
+                        part_sectors,
+                        drive_code: code_buf,
+                        drive_code_len: n,
+                    });
+                }
+                DriveFs::Ntfs => {
+                    let mut disk = drive.disk;
+                    let mut log_buf = [0u8; 4096];
+                    let written = crate::log::format_log_entries(&mut log_buf);
+                    match ntfs_export_log(
+                        &mut disk, part_start, drive_code, &log_buf[..written],
+                    ) {
+                        Ok(()) => {
+                            self.export_msg = Some("Đã xuất nhật ký ra ổ NTFS được chọn.");
+                        }
+                        Err(e) => self.export_msg = Some(e),
+                    }
+                }
+                _ => {
+                    self.export_msg = Some("Chỉ có thể xuất nhật ký ra ổ FAT32 hoặc NTFS.");
+                }
+            }
+        } else {
+            self.export_msg = Some("Không có ổ để chọn.");
+        }
+    }
+
     pub fn handle_up(&mut self) {
         self.scroll.on_up();
     }
@@ -409,8 +415,8 @@ impl SystemLog {
     }
 
     pub fn handle_move(&mut self, mx: usize, my: usize, x: usize, y: usize, w: usize, h: usize) -> bool {
-        // Khi dialog chon o dang mo: khong lan su kien chuot xuong log viewer.
-        if self.export_picker.is_some() { return false; }
+        // Khi dialog chon o / xac nhan ghi de dang mo: khong lan su kien chuot xuong log viewer.
+        if self.export_picker.is_some() || self.export_confirm.is_some() { return false; }
         let rows = Self::rows(w, h);
         let mut page = const { log::LogPage::empty() };
         log::read_page(self.filter, self.offset, rows, self.follow, &mut page);
@@ -427,8 +433,51 @@ impl SystemLog {
     }
 
     pub fn handle_click(&mut self, mx: usize, my: usize, x: usize, y: usize, w: usize, h: usize) -> bool {
-        // Khi dialog chon o dang mo: khong lan su kien chuot xuong log viewer.
-        if self.export_picker.is_some() { return false; }
+        // Khi dialog xac nhan ghi de dang mo: chi xu ly nut X, khong lan xuong log viewer.
+        if self.export_confirm.is_some() {
+            let dw = w.saturating_sub(80).min(520);
+            let dh = 180;
+            let dx = x + (w.saturating_sub(dw)) / 2;
+            let dy = y + (h.saturating_sub(dh)) / 2;
+            // Nut X o goc tren phai cua dialog xac nhan (giong render_confirm).
+            if (dx + dw - 28..dx + dw - 6).contains(&mx) && (dy + 5..dy + 27).contains(&my) {
+                self.export_confirm = None;
+                self.export_msg = Some("Hủy ghi đè file nhật ký.");
+            }
+            return false;
+        }
+        // Khi dialog chon o dang mo: xu ly nut X + chon o, khong lan xuong log viewer.
+        if self.export_picker.is_some() {
+            let dw = w.saturating_sub(80).min(520);
+            let dh = 220;
+            let dx = x + (w.saturating_sub(dw)) / 2;
+            let dy = y + (h.saturating_sub(dh)) / 2;
+            // Nut X o goc tren phai cua dialog chon o (giong render_picker).
+            if (dx + dw - 28..dx + dw - 6).contains(&mx) && (dy + 5..dy + 27).contains(&my) {
+                self.export_picker = None;
+                self.export_msg = Some("Hủy chọn ổ xuất nhật ký.");
+                return false;
+            }
+            // Click vao mot dong o: chon o do va thuc hien xuat (giong phim Enter).
+            let mut clicked_row: Option<usize> = None;
+            let mut ly = dy + 80;
+            let picker = self.export_picker.as_ref().unwrap();
+            for (i, d) in picker.drives[..picker.count].iter().enumerate() {
+                if (dx + 18..dx + dw - 18).contains(&mx) && (ly..ly + 30).contains(&my) {
+                    clicked_row = Some(i);
+                    break;
+                }
+                ly += 34;
+                if ly > dy + dh - 40 { break; }
+            }
+            if let Some(i) = clicked_row {
+                if let Some(mut picker) = self.export_picker.take() {
+                    picker.selected = i;
+                    self.export_selected_drive(picker);
+                }
+            }
+            return false;
+        }
         if mx < x || my < y || mx >= x + w || my >= y + h { return false; }
         let rows = Self::rows(w, h);
         let mut page = const { log::LogPage::empty() };
@@ -574,7 +623,7 @@ impl SystemLog {
             .with_state(btn_state(self.focused, 6))
             .render(canvas, Rect::new(x + 144, btn_y, 120, btn_h));
         if w >= 700 {
-            Button::new(8, "Xuất [X]", ButtonKind::Secondary)
+            Button::new(8, crate::i18n::tr("Xuất [X]"), ButtonKind::Secondary)
                 .with_state(btn_state(self.focused, 8))
                 .render(canvas, Rect::new(x + w - 340, btn_y, 150, btn_h));
         }
@@ -587,7 +636,7 @@ impl SystemLog {
             .with_state(btn_state(self.focused, 7))
             .render(canvas, Rect::new(x + w - 174, btn_y, 158, btn_h));
         let status_text: &str = if let Some(msg) = self.export_msg {
-            msg
+            crate::i18n::tr(msg)
         } else if crate::crash_log::available() {
             crate::i18n::tr("256 sự kiện RAM; có bộ lưu lỗi trên đĩa. Home/End: đầu/cuối. Esc: đóng.")
         } else {
@@ -609,11 +658,11 @@ impl SystemLog {
         canvas.fill_rect(dx, dy, dw, dh, crate::theme::NEUTRAL_200);
         canvas.draw_border(dx, dy, dw, dh, crate::theme::NEUTRAL_600);
         canvas.fill_rect(dx, dy, dw, 34, crate::theme::NEUTRAL_700);
-        canvas.draw_text(dx + 14, dy + 9, "Chon o xuat nhat ky", white, crate::theme::NEUTRAL_700);
+        canvas.draw_text(dx + 14, dy + 9, crate::i18n::tr("Chọn ổ xuất nhật ký"), white, crate::theme::NEUTRAL_700);
         canvas.fill_rect(dx + dw - 28, dy + 5, 22, 22, crate::theme::CRITICAL);
         canvas.draw_text(dx + dw - 22, dy + 8, "X", white, crate::theme::CRITICAL);
         canvas.draw_text(dx + 14, dy + 48,
-            "Len/Xuong: chon  Enter: xuat o day  Esc: huy",
+            crate::i18n::tr("Lên/Xuống: chọn  Enter: xuất ở đây  Esc: hủy"),
             ink, crate::theme::NEUTRAL_200);
         let mut ly = dy + 80;
         for (i, d) in picker.drives[..picker.count].iter().enumerate() {
@@ -634,7 +683,7 @@ impl SystemLog {
         }
         if picker.count == 0 {
             canvas.draw_text(dx + 14, dy + dh - 30,
-                "Khong co phan vuong nao.",
+                crate::i18n::tr("Không có phân vùng nào."),
                 crate::theme::NEUTRAL_500, crate::theme::NEUTRAL_200);
         }
     }
@@ -651,18 +700,18 @@ impl SystemLog {
         canvas.fill_rect(dx, dy, dw, dh, crate::theme::NEUTRAL_200);
         canvas.draw_border(dx, dy, dw, dh, crate::theme::NEUTRAL_600);
         canvas.fill_rect(dx, dy, dw, 34, crate::theme::NEUTRAL_700);
-        canvas.draw_text(dx + 14, dy + 9, "Xac nhan ghi de", white, crate::theme::NEUTRAL_700);
+        canvas.draw_text(dx + 14, dy + 9, crate::i18n::tr("Xác nhận ghi đè"), white, crate::theme::NEUTRAL_700);
         canvas.fill_rect(dx + dw - 28, dy + 5, 22, 22, crate::theme::CRITICAL);
         canvas.draw_text(dx + dw - 22, dy + 8, "X", white, crate::theme::CRITICAL);
         let mut line = Label::new();
-        let _ = crate::tr_write!(line, "O dia: {}  |  Ten file: {}  |  Dung luong cu: {} MiB",
+        let _ = crate::tr_write!(line, "Ổ đĩa: {}  |  Tên file: {}  |  Dung lượng cũ: {} MiB",
             confirm.drive_code_str(), confirm.filename_str(), confirm.size_mib);
         canvas.draw_text(dx + 14, dy + 60, line.text(), ink, crate::theme::NEUTRAL_200);
         let mut line2 = Label::new();
-        let _ = write!(line2, "File da ton tai. Ban co muon ghi de khong?");
+        let _ = write!(line2, "{}", crate::i18n::tr("File đã tồn tại. Bạn có muốn ghi đè không?"));
         canvas.draw_text(dx + 14, dy + 90, line2.text(), ink, crate::theme::NEUTRAL_200);
         canvas.draw_text(dx + 14, dy + 120,
-            "Enter: Xac nhận ghi de  Esc: Huy",
+            crate::i18n::tr("Enter: Xác nhận ghi đè  Esc: Hủy"),
             crate::theme::NEUTRAL_500, crate::theme::NEUTRAL_200);
     }
 }

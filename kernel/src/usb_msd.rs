@@ -65,7 +65,7 @@ impl UsbMsdDisk {
         let devs = usb::devices();
         devs[self.dev_idx]
             .as_mut()
-            .ok_or("MSD: thiet bi USB khong con trong bang.")
+            .ok_or("MSD: thiết bị USB không còn trong bảng.")
     }
 
     /// Gui CBW qua Bulk OUT endpoint.
@@ -80,7 +80,7 @@ impl UsbMsdDisk {
         cbw_buf[15..15 + cb.len()].copy_from_slice(cb);
 
         let Some(bulk_out) = self.bulk_out else {
-            return Err("MSD: khong co Bulk OUT endpoint.");
+            return Err("MSD: không có Bulk OUT endpoint.");
         };
 
         let mut dev = self.dev_mut()?;
@@ -97,7 +97,7 @@ impl UsbMsdDisk {
     /// Nhan CSW qua Bulk IN endpoint, kiem tra tag khop va status.
     fn recv_csw(&mut self, expect_tag: u32) -> Result<(), &'static str> {
         let Some(bulk_in) = self.bulk_in else {
-            return Err("MSD: khong co Bulk IN endpoint.");
+            return Err("MSD: không có Bulk IN endpoint.");
         };
         let mut dev = self.dev_mut()?;
         let xhci = Self::xhci().ok_or("MSD: xHCI chua khoi tao.")?;
@@ -144,9 +144,9 @@ impl UsbMsdDisk {
                 let end = (offset + 4096).min(data.len());
                 let chunk = &mut data[offset..end];
                 let ep_addr = if is_in {
-                    self.bulk_in.ok_or("MSD: khong co Bulk IN endpoint.")?.addr
+                    self.bulk_in.ok_or("MSD: không có Bulk IN endpoint.")?.addr
                 } else {
-                    self.bulk_out.ok_or("MSD: khong co Bulk OUT endpoint.")?.addr
+                    self.bulk_out.ok_or("MSD: không có Bulk OUT endpoint.")?.addr
                 };
                 let n = unsafe { xhci.bulk_transfer(&mut dev, ep_addr, chunk, is_in) }?;
                 if n == 0 {
@@ -258,7 +258,7 @@ impl UsbMsdDisk {
             }
         }
         let Some(iface_idx) = iface_idx else {
-            return Err("MSD: khong tim thay interface Mass Storage.");
+            return Err("MSD: không tìm thấy interface Mass Storage.");
         };
         let itf = dev.interfaces[iface_idx];
 
@@ -278,17 +278,17 @@ impl UsbMsdDisk {
             }
         }
         let Some(bulk_in) = bulk_in else {
-            return Err("MSD: khong tim thay Bulk IN endpoint.");
+            return Err("MSD: không tìm thấy Bulk IN endpoint.");
         };
         let Some(bulk_out) = bulk_out else {
-            return Err("MSD: khong tim thay Bulk OUT endpoint.");
+            return Err("MSD: không tìm thấy Bulk OUT endpoint.");
         };
 
         // Cau hinh cac endpoint Bulk trong xHCI.
         let xhci = Self::xhci().ok_or("MSD: xHCI chua khoi tao.")?;
         let mut dev = usb::devices()[dev_idx]
             .as_mut()
-            .ok_or("MSD: thiet bi khong con trong bang.")?;
+            .ok_or("MSD: thiết bị không còn trong bảng.")?;
         unsafe {
             xhci.ensure_bulk_endpoint(ctrl_idx, hw_slot, bulk_in.addr, bulk_in.max_packet)?;
             xhci.ensure_bulk_endpoint(ctrl_idx, hw_slot, bulk_out.addr, bulk_out.max_packet)?;

@@ -702,19 +702,19 @@ impl<P: WifiPhy> WifiNetAdapter<P> {
                                 self.scan_chan_idx = 0;
                                 self.scan_next_tick = now_tick;
                                 self.current_channel = 1;
-                                log_warn!("Wi-Fi: quet UMAC khong tra ket qua, chuyen sang quet kenh phan mem");
+                                log_warn!("Wi-Fi: quét UMAC không trả kết quả, chuyển sang quét kênh phần mềm");
                                 serial_println!(
-                                    "[WIFI] UMAC scan khong tra ket qua; fallback ve quet kenh phan mem"
+                                    "[WIFI] UMAC scan không trả kết quả; fallback về quét kênh phần mềm"
                                 );
                             } else {
                                 // Gửi lại yêu cầu quét UMAC thay vì tắt firmware scan.
-                                log_warn!("Wi-Fi: khong tim thay mang nao sau quet UMAC, thu lai");
+                                log_warn!("Wi-Fi: không tìm thấy mạng nào sau quét UMAC, thử lại");
                                 self.scan_next_tick = now_tick.wrapping_add(750);
                                 let _ = self.phy.restart_umac_scan();
                             }
                         } else {
                             self.umac_empty_scans = 0;
-                            log_info!("Wi-Fi: tim thay {} mang sau quet", self.scanned_count);
+                            log_info!("Wi-Fi: tìm thấy {} mạng sau quét", self.scanned_count);
                             self.state = WifiState::Idle;
                         }
                     }

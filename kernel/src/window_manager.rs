@@ -6,7 +6,8 @@ use crate::log::LogLevel;
 use crate::context_menu::{ContextAction, ContextTarget, CtxRedraw, DesktopContextMenu};
 use crate::desktop_menu::{Command, DesktopMenu, MenuRedraw, STATUS_WIDTH, TASK_START};
 use crate::dialog::{ActiveDialog, Dialog, DialogButtons, DialogIcon, DialogOwner, DialogQueue, DialogResult, MessageBoxParams};
-use crate::explorer::{draw_desktop, DesktopIcon, EasyExplorer, EasyNotepad};
+use crate::explorer::{DesktopIcon, EasyExplorer, EasyNotepad};
+use crate::timer;
 use crate::vfs::{Vfs,NodeId};
 use crate::power::Action;
 use crate::ps2::{InputEvent, KeyEvent};
@@ -199,7 +200,7 @@ impl WindowManager {
     }
 
     pub fn init(&mut self, width: usize, height: usize, _fs: &mut Vfs) {
-        crate::serial_println!("[LANG] initial code={}", if crate::i18n::language() == crate::i18n::Language::English { "en" } else { "vi" });
+        crate::log_info!("[LANG] initial code={}", if crate::i18n::language() == crate::i18n::Language::English { "en" } else { "vi" });
         self.screen_w = width;
         self.screen_h = height;
         self.clock = crate::rtc::now();
@@ -1318,7 +1319,10 @@ impl WindowManager {
                 Some(Command::Notepad) => self.open(Kind::Notepad, None, fs),
                 Some(Command::Logs) => self.open(Kind::Log, None, fs),
                 Some(Command::Setup) => self.open(Kind::Setup, None, fs),
-                Some(Command::LanguageChanged) => self.notice = "Đã đổi ngôn ngữ giao diện.",
+                Some(Command::LanguageChanged) => {
+                    self.repaint_all = true;
+                    self.notice = "Đã đổi ngôn ngữ giao diện.";
+                }
                 Some(Command::LanguageSettings) => {},
                 Some(Command::DisplaySettings) => self.open_display_settings(was_rescue),
                 Some(Command::Power(action)) => {
@@ -1727,7 +1731,7 @@ impl WindowManager {
         if let Some(result) = log_export_done {
             self.close_progress();
             match result {
-                Ok(()) => self.show_toast("Da xuat nhat ky ra o da chon.", 3),
+                Ok(()) => self.show_toast("Đã xuất nhật ký ra ổ đã chọn.", 3),
                 Err(e) => self.show_toast(e, 5),
             }
         }
@@ -2332,14 +2336,11 @@ impl WindowManager {
             // vùng màn hình logic (self.screen_w/self.screen_h). Nếu không, khi đổi
             // độ phân giải sang nhỏ hơn, phần màn hình bên phải / bên dưới vẫn giữ
             // nội dung cũ -> vết rạch, cửa sổ và taskbar bị che mất.
-            crate::serial_println!(
-                "[RENDER] full repaint phys={}x{} logic={}x{}",
-                canvas.info.width,
-                canvas.info.height,
-                self.screen_w,
-                self.screen_h
-            );
-            draw_desktop(canvas, canvas.info.width, canvas.info.height, self.selected_icon);
+            // Luôn vẽ lại nền trước khi vẽ icon/cửa sổ để không để lại vệt chồng lớp
+            // khi kéo cửa sổ, đóng/đóng menu hoặc đổi ngôn ngữ.
+            canvas.fill_wallpaper(0, 0, canvas.info.width, canvas.info.height);
+            crate::explorer::draw_desktop_icons(canvas, self.selected_icon);
+            let t_win = timer::ticks();
             for &slot in &self.order[..self.count] {
                 let window = self.windows[slot].as_mut().unwrap();
                 if window.minimized {
@@ -2368,6 +2369,7 @@ impl WindowManager {
             }
             // Menu he thong (Start Menu) luon duoc ve SAU cua so "Mangan" de
             // hien tren cung (khong bi che khuat) khi cung cung mo.
+            let t_menu = timer::ticks();
             self.menu
                 .render(canvas, canvas.info.width, canvas.info.height, unsaved);
             if self.power_dialog_open {

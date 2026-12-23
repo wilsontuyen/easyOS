@@ -127,12 +127,14 @@ pub static ENGLISH: &[(&str, &str)] = &[
     ("Chế độ này lớn hơn khung hình VBE gốc của máy thật.", "This mode exceeds the native VBE framebuffer."),
     ("Chế độ này vượt khả năng framebuffer đã ánh xạ.", "This mode exceeds the mapped framebuffer."),
     ("Chỉ có thể Xóa một phân vùng đang chọn.", "Select a partition before deleting it."),
+    ("Chỉ có thể xuất nhật ký ra ổ FAT32 hoặc NTFS.", "Log can only be exported to FAT32 or NTFS drive."),
     ("Chỉ phân vùng NTFS mới mở được ở chế độ chỉ đọc.", "Only NTFS partitions can be opened in read-only mode."),
     ("Chỉ đọc", "Read-only"),
     ("Chỉ đọc (đĩa cứu hộ)", "Read-only (rescue disk)"),
     ("Chọn ngôn ngữ giao diện", "Choose display language"),
     ("Chọn phân vùng hoặc Vùng trống để Tạo mới [N], Xóa [D], Định dạng [F], Cài đặt [Enter].", "Select a partition or free space: New [N], Delete [D], Format [F], Install [Enter]."),
     ("Chọn độ phân giải:", "Select a resolution:"),
+    ("Chọn ổ xuất nhật ký", "Select drive for log export"),
     ("Chờ nạp ({})", "Pending ({})"),
     ("Chữ ký phản hồi SMB2 không hợp lệ.", "Invalid SMB2 response signature."),
     ("Cluster FAT32 bị hỏng.", "Damaged FAT32 cluster."),
@@ -191,9 +193,11 @@ pub static ENGLISH: &[(&str, &str)] = &[
     ("Easy Remote Desktop — Hỗ trợ từ xa", "Easy Remote Desktop — Remote support"),
     ("Enter / Esc: đóng", "Enter / Esc: close"),
     ("Enter/Xem: Thuộc tính phân vùng   |   Nút phải: Menu chức năng   |   Backspace: Quay lại danh sách ổ đĩa", "Enter: Partition properties   |   Right-click: Menu   |   Backspace: Drive list"),
+    ("Enter: Xác nhận ghi đè  Esc: Hủy", "Enter: Confirm overwrite  Esc: Cancel"),
     ("Explorer: đang mở thuộc tính ổ đĩa", "Explorer: opening disk properties"),
     ("FAT32 chưa gắn kết.", "FAT32 is not mounted."),
     ("FAT32: N tạo thư mục, F tạo tệp, Ctrl+S lưu xuống đĩa.", "FAT32: N creates a folder, F creates a file, Ctrl+S saves to disk."),
+    ("File đã tồn tại. Bạn có muốn ghi đè không?", "File exists. Do you want to overwrite?"),
     ("Firmware Wi-Fi không phản hồi lệnh (hết thời gian).", "Wi-Fi firmware did not answer the command (timeout)."),
     ("Firmware Wi-Fi:", "Wi-Fi firmware:"),
     ("GDT & TSS đã khởi tạo", "GDT & TSS initialized"),
@@ -237,6 +241,8 @@ pub static ENGLISH: &[(&str, &str)] = &[
     ("Hỗ trợ từ xa [H]", "Remote support [H]"),
     ("Hủy", "Cancel"),
     ("Hủy bỏ [Esc]", "Cancel [Esc]"),
+    ("Hủy chọn ổ xuất nhật ký.", "Cancelled drive selection for log export."),
+    ("Hủy ghi đè file nhật ký.", "Cancelled log file overwrite."),
     ("ID của bạn:", "Your ID:"),
     ("IDT đã khởi tạo (exception + int 0x80 + timer IRQ 0x20)", "IDT initialized (exception + int 0x80 + timer IRQ 0x20)"),
     ("IP LAN:", "LAN IP:"),
@@ -251,7 +257,9 @@ pub static ENGLISH: &[(&str, &str)] = &[
     ("Không", "No"),
     ("Không còn dung lượng trống.", "No free space available."),
     ("Không có FAT32 hợp lệ. Mở Thuộc tính [R] để xem phân vùng.", "No valid FAT32 volume. Open Properties [R] to view partitions."),
+    ("Không có phân vùng nào.", "No partition."),
     ("Không có sự kiện phù hợp.", "No matching log events."),
+    ("Không có ổ để chọn.", "No drive to select."),
     ("Không gửi được 802.11 Assoc Request.", "Could not send 802.11 Assoc Request."),
     ("Không khả dụng ({} chỉ đọc)", "Unavailable ({} read-only)"),
     ("Không phát hiện ổ cứng IDE/SATA nào.", "No IDE/SATA disk detected."),
@@ -264,6 +272,7 @@ pub static ENGLISH: &[(&str, &str)] = &[
     ("Không thể chuyển kênh tần số trên card Wi-Fi.", "Failed to switch radio channel on Wi-Fi adapter."),
     ("Không thể cấu hình ngữ cảnh trạm (Station Context) trên card Wi-Fi.", "Failed to configure Station Context on Wi-Fi adapter."),
     ("Không thể ghi thư mục.", "Cannot write to a folder."),
+    ("Không thể ghi đè file.", "Cannot overwrite file."),
     ("Không thể lấy context thread 0 để switch_to_user", "Cannot get context thread 0 to switch_to_user"),
     ("Không thể mở thư mục như tệp.", "Cannot open a folder as a file."),
     ("Không thể soạn thảo thư mục.", "Cannot edit a folder."),
@@ -275,6 +284,7 @@ pub static ENGLISH: &[(&str, &str)] = &[
     ("Không tìm thấy card Wi-Fi PCIe trên máy.", "No PCIe Wi-Fi adapter found."),
     ("Không tìm thấy card mạng PCI.", "No PCI network adapter found."),
     ("Không tìm thấy payload cài đặt ESSETUP1.", "Installation payload ESSETUP1 not found."),
+    ("Không tìm thấy phân vùng nào để xuất log.", "No partition found to export log."),
     ("Không tìm thấy thư mục chia sẻ trên máy LAN.", "Shared folder not found on the LAN computer."),
     ("Không tìm thấy tệp hoặc thư mục.", "File or folder not found."),
     ("Không tìm thấy đường dẫn trên máy LAN.", "Path not found on the LAN computer."),
@@ -319,6 +329,7 @@ pub static ENGLISH: &[(&str, &str)] = &[
     ("Lên/Xuống: chọn   Enter: xác nhận   Esc: hủy", "Up/Down: select   Enter: confirm   Esc: cancel"),
     ("Lên/Xuống: chọn   Enter: Áp dụng & Lưu   Esc: Hủy", "Up/Down: select   Enter: Apply & Save   Esc: Cancel"),
     ("Lên/Xuống: chọn   |   Enter: Thực hiện   |   Esc: Hủy", "Up/Down: select   |   Enter: Apply   |   Esc: Cancel"),
+    ("Lên/Xuống: chọn  Enter: xuất ở đây  Esc: hủy", "Up/Down: select  Enter: export here  Esc: cancel"),
     ("Lên/Xuống: chọn mạng   Enter: kết nối   Tab: nút   Esc: quay lại", "Up/Down: select   Enter: connect   Tab: buttons   Esc: back"),
     ("Lên/Xuống: chọn ô nhập. Enter: tạo. Esc: hủy.", "Up/Down: select field. Enter: create. Esc: cancel."),
     ("Lưu ý: Tháo đĩa ISO trước khi khởi động từ ổ cứng.", "Note: Remove the ISO before booting from disk."),
@@ -428,7 +439,6 @@ pub static ENGLISH: &[(&str, &str)] = &[
     ("Nạp Wi-Fi", "Load Wi-Fi"),
     ("Nạp firmware vào chip Wi-Fi thất bại.", "Failed to load firmware into Wi-Fi chip."),
     ("Nội dung", "Message"),
-    ("O dia: {}  |  Ten file: {}  |  Dung luong cu: {} MiB", "Drive: {}  |  File: {}  |  Old size: {} MiB"),
     ("OK", "OK"),
     ("Offset FAT32 bị tràn.", "FAT32 offset overflow."),
     ("Offset RAMFS bị tràn.", "RAMFS offset overflow."),
@@ -564,6 +574,7 @@ pub static ENGLISH: &[(&str, &str)] = &[
     ("Trình điều khiển:", "Driver:"),
     ("Trước [PgUp]", "Prev [PgUp]"),
     ("Trạng thái", "Status"),
+    ("Trạng thái mạng", "Network status"),
     ("Trạng thái:", "Status:"),
     ("Trạng thái: Đang lưu {}/{} đối tượng trong RAM", "Status: {}/{} objects stored in RAM"),
     ("Trống", "Free"),
@@ -630,18 +641,20 @@ pub static ENGLISH: &[(&str, &str)] = &[
     ("Vị trí: /Root (Hệ thống tệp RAM)", "Location: /Root (RAM filesystem)"),
     ("Vị trí: Bảng điều khiển góc trên phải màn hình", "Location: Top-right control panel"),
     ("WM: đạt giới hạn cửa sổ (64)", "WM: window limit reached (64)"),
-    ("Wi-Fi: bat dau lenh quet UMAC ({} kenh)", "Wi-Fi: starting UMAC scan command ({} channels)"),
-    ("Wi-Fi: gui host cmd grp=0x{:02x} cmd=0x{:02x} idx={} qid={} len={}", "Wi-Fi: sending host cmd grp=0x{:02x} cmd=0x{:02x} idx={} qid={} len={}"),
-    ("Wi-Fi: het thoi gian chinh lenh host cmd=0x{:02x} grp=0x{:02x}", "Wi-Fi: host cmd=0x{:02x} grp=0x{:02x} timed out"),
-    ("Wi-Fi: het thoi gian chinh lenh quet UMAC", "Wi-Fi: UMAC scan command timed out"),
-    ("Wi-Fi: khong tim thay mang nao sau quet UMAC, thu lai", "Wi-Fi: no networks found after UMAC scan, retrying"),
-    ("Wi-Fi: quet UMAC khong tra ket qua, chuyen sang quet kenh phan mem", "Wi-Fi: UMAC scan returned no results, switching to software channel sweep"),
-    ("Wi-Fi: thong bao hoan tat quet UMAC duoc nhan", "Wi-Fi: UMAC scan complete notification received"),
-    ("Wi-Fi: tim thay {} mang sau quet", "Wi-Fi: found {} networks after scan"),
-    ("Wi-Fi: tra loi host cmd qid=0 idx={} cmd=0x{:02x} flags=0x{:02x} len={}", "Wi-Fi: host cmd reply qid=0 idx={} cmd=0x{:02x} flags=0x{:02x} len={}"),
+    ("Wi-Fi: bắt đầu lệnh quét UMAC ({} kênh)", "Wi-Fi: starting UMAC scan command ({} channels)"),
+    ("Wi-Fi: gửi host cmd grp=0x{:02x} cmd=0x{:02x} idx={} qid={} len={}", "Wi-Fi: sending host cmd grp=0x{:02x} cmd=0x{:02x} idx={} qid={} len={}"),
+    ("Wi-Fi: hết thời gian chính lệnh host cmd=0x{:02x} grp=0x{:02x}", "Wi-Fi: host cmd=0x{:02x} grp=0x{:02x} timed out"),
+    ("Wi-Fi: hết thời gian chính lệnh quét UMAC", "Wi-Fi: UMAC scan command timed out"),
+    ("Wi-Fi: không tìm thấy mạng nào sau quét UMAC, thử lại", "Wi-Fi: no networks found after UMAC scan, retrying"),
+    ("Wi-Fi: quét UMAC không trả kết quả, chuyển sang quét kênh phần mềm", "Wi-Fi: UMAC scan returned no results, switching to software channel sweep"),
+    ("Wi-Fi: thông báo hoàn tất quét UMAC được nhận", "Wi-Fi: UMAC scan complete notification received"),
+    ("Wi-Fi: trả lời host cmd qid=0 idx={} cmd=0x{:02x} flags=0x{:02x} len={}", "Wi-Fi: host cmd reply qid=0 idx={} cmd=0x{:02x} flags=0x{:02x} len={}"),
+    ("Wi-Fi: tìm thấy {} mạng sau quét", "Wi-Fi: found {} networks after scan"),
     ("Xem thêm: ID phiên và mật khẩu kết nối", "Details: Session ID and connection password"),
     ("Xin lại IP", "Renew IP"),
     ("Xung đột", "Conflict"),
+    ("Xuất [X]", "Export [X]"),
+    ("Xuất nhật ký", "Export log"),
     ("XÁC NHẬN GHI VÀ ĐỊNH DẠNG FAT32", "CONFIRM WRITE AND FAT32 FORMAT"),
     ("XÓA MBR / BỘ NẬP BIOS", "WIPE MBR / BOOTLOADER"),
     ("XÓA MBR: xóa sector 0 (bảng phân vùng + bộ nạp BIOS). Dữ liệu phân vùng còn lại nhưng ổ không khởi động. Gõ XOA MBR để xác nhận.", "WIPE MBR: wipes sector 0 (partition table + bootloader). Partition data remains but disk won't boot. Type WIPE to confirm."),
@@ -654,6 +667,7 @@ pub static ENGLISH: &[(&str, &str)] = &[
     ("Xác nhận", "Confirm"),
     ("Xác nhận Cài đặt [Enter]", "Confirm install [Enter]"),
     ("Xác nhận [Enter]", "Confirm [Enter]"),
+    ("Xác nhận ghi đè", "Confirm overwrite"),
     ("Xóa [D]", "Delete [D]"),
     ("Xóa mất I/O ổ đích", "Wipe I/O lost target disk"),
     ("Yêu cầu khởi động lại hệ thống", "System restart requested"),
@@ -769,6 +783,7 @@ pub static ENGLISH: &[(&str, &str)] = &[
     ("Đã có bộ nạp", "Bootloader present"),
     ("Đã cập nhật tên!", "Name updated!"),
     ("Đã dán nội dung từ bộ nhớ tạm.", "Pasted from clipboard."),
+    ("Đã ghi đè file nhật ký.", "Log file overwritten."),
     ("Đã hết mã tự động.", "Automatic drive codes exhausted."),
     ("Đã hủy sửa đường dẫn.", "Path editing canceled."),
     ("Đã hủy thao tác.", "Operation canceled."),
@@ -799,6 +814,8 @@ pub static ENGLISH: &[(&str, &str)] = &[
     ("Đã tạo thư mục mới thành công!", "Folder created successfully!"),
     ("Đã tạo tệp văn bản mới thành công!", "Text file created successfully!"),
     ("Đã tải lại bảng phân vùng.", "Partition table reloaded."),
+    ("Đã xuất nhật ký ra ổ NTFS được chọn.", "Exported log to selected NTFS drive."),
+    ("Đã xuất nhật ký ra ổ đã chọn.", "Exported log to selected drive."),
     ("Đã xóa MBR / bộ nạp BIOS (sector 0).", "Wiped MBR / bootloader (sector 0)."),
     ("Đã xóa MBR và sector boot của các phân vùng (xóa nhanh).", "Wiped MBR and partition boot sectors (quick wipe)."),
     ("Đã xóa phân vùng thành vùng trống (chưa ghi xuống ổ).", "Partition deleted to free space (not yet written to disk)."),
@@ -877,6 +894,7 @@ pub static ENGLISH: &[(&str, &str)] = &[
     ("Ổ đĩa đã được ngắt gắn kết hoặc thay thế.", "The drive was unmounted or replaced."),
     ("Ổ đĩa: <{}>   |   Hệ thống tệp: FAT32", "Drive: <{}>   |   Filesystem: FAT32"),
     ("Ổ đĩa: <{}>   |   Hệ thống tệp: {}", "Drive: <{}>   |   Filesystem: {}"),
+    ("Ổ đĩa: {}  |  Tên file: {}  |  Dung lượng cũ: {} MiB", "Drive: {}  |  File: {}  |  Old size: {} MiB"),
 ];
 
 #[macro_export]
@@ -1025,12 +1043,6 @@ macro_rules! tr_write {
             $crate::i18n::Language::English => core::write!($out, "Model: {}" $(, $args)*),
         }
     };
-    ($out:expr, "O dia: {}  |  Ten file: {}  |  Dung luong cu: {} MiB" $(, $args:expr)* $(,)?) => {
-        match $crate::i18n::language() {
-            $crate::i18n::Language::Vietnamese => core::write!($out, "O dia: {}  |  Ten file: {}  |  Dung luong cu: {} MiB" $(, $args)*),
-            $crate::i18n::Language::English => core::write!($out, "Drive: {}  |  File: {}  |  Old size: {} MiB" $(, $args)*),
-        }
-    };
     ($out:expr, "Phân vùng {}" $(, $args:expr)* $(,)?) => {
         match $crate::i18n::language() {
             $crate::i18n::Language::Vietnamese => core::write!($out, "Phân vùng {}" $(, $args)*),
@@ -1139,34 +1151,34 @@ macro_rules! tr_write {
             $crate::i18n::Language::English => core::write!($out, "Total sectors: {}" $(, $args)*),
         }
     };
-    ($out:expr, "Wi-Fi: bat dau lenh quet UMAC ({} kenh)" $(, $args:expr)* $(,)?) => {
+    ($out:expr, "Wi-Fi: bắt đầu lệnh quét UMAC ({} kênh)" $(, $args:expr)* $(,)?) => {
         match $crate::i18n::language() {
-            $crate::i18n::Language::Vietnamese => core::write!($out, "Wi-Fi: bat dau lenh quet UMAC ({} kenh)" $(, $args)*),
+            $crate::i18n::Language::Vietnamese => core::write!($out, "Wi-Fi: bắt đầu lệnh quét UMAC ({} kênh)" $(, $args)*),
             $crate::i18n::Language::English => core::write!($out, "Wi-Fi: starting UMAC scan command ({} channels)" $(, $args)*),
         }
     };
-    ($out:expr, "Wi-Fi: gui host cmd grp=0x{:02x} cmd=0x{:02x} idx={} qid={} len={}" $(, $args:expr)* $(,)?) => {
+    ($out:expr, "Wi-Fi: gửi host cmd grp=0x{:02x} cmd=0x{:02x} idx={} qid={} len={}" $(, $args:expr)* $(,)?) => {
         match $crate::i18n::language() {
-            $crate::i18n::Language::Vietnamese => core::write!($out, "Wi-Fi: gui host cmd grp=0x{:02x} cmd=0x{:02x} idx={} qid={} len={}" $(, $args)*),
+            $crate::i18n::Language::Vietnamese => core::write!($out, "Wi-Fi: gửi host cmd grp=0x{:02x} cmd=0x{:02x} idx={} qid={} len={}" $(, $args)*),
             $crate::i18n::Language::English => core::write!($out, "Wi-Fi: sending host cmd grp=0x{:02x} cmd=0x{:02x} idx={} qid={} len={}" $(, $args)*),
         }
     };
-    ($out:expr, "Wi-Fi: het thoi gian chinh lenh host cmd=0x{:02x} grp=0x{:02x}" $(, $args:expr)* $(,)?) => {
+    ($out:expr, "Wi-Fi: hết thời gian chính lệnh host cmd=0x{:02x} grp=0x{:02x}" $(, $args:expr)* $(,)?) => {
         match $crate::i18n::language() {
-            $crate::i18n::Language::Vietnamese => core::write!($out, "Wi-Fi: het thoi gian chinh lenh host cmd=0x{:02x} grp=0x{:02x}" $(, $args)*),
+            $crate::i18n::Language::Vietnamese => core::write!($out, "Wi-Fi: hết thời gian chính lệnh host cmd=0x{:02x} grp=0x{:02x}" $(, $args)*),
             $crate::i18n::Language::English => core::write!($out, "Wi-Fi: host cmd=0x{:02x} grp=0x{:02x} timed out" $(, $args)*),
         }
     };
-    ($out:expr, "Wi-Fi: tim thay {} mang sau quet" $(, $args:expr)* $(,)?) => {
+    ($out:expr, "Wi-Fi: trả lời host cmd qid=0 idx={} cmd=0x{:02x} flags=0x{:02x} len={}" $(, $args:expr)* $(,)?) => {
         match $crate::i18n::language() {
-            $crate::i18n::Language::Vietnamese => core::write!($out, "Wi-Fi: tim thay {} mang sau quet" $(, $args)*),
-            $crate::i18n::Language::English => core::write!($out, "Wi-Fi: found {} networks after scan" $(, $args)*),
+            $crate::i18n::Language::Vietnamese => core::write!($out, "Wi-Fi: trả lời host cmd qid=0 idx={} cmd=0x{:02x} flags=0x{:02x} len={}" $(, $args)*),
+            $crate::i18n::Language::English => core::write!($out, "Wi-Fi: host cmd reply qid=0 idx={} cmd=0x{:02x} flags=0x{:02x} len={}" $(, $args)*),
         }
     };
-    ($out:expr, "Wi-Fi: tra loi host cmd qid=0 idx={} cmd=0x{:02x} flags=0x{:02x} len={}" $(, $args:expr)* $(,)?) => {
+    ($out:expr, "Wi-Fi: tìm thấy {} mạng sau quét" $(, $args:expr)* $(,)?) => {
         match $crate::i18n::language() {
-            $crate::i18n::Language::Vietnamese => core::write!($out, "Wi-Fi: tra loi host cmd qid=0 idx={} cmd=0x{:02x} flags=0x{:02x} len={}" $(, $args)*),
-            $crate::i18n::Language::English => core::write!($out, "Wi-Fi: host cmd reply qid=0 idx={} cmd=0x{:02x} flags=0x{:02x} len={}" $(, $args)*),
+            $crate::i18n::Language::Vietnamese => core::write!($out, "Wi-Fi: tìm thấy {} mạng sau quét" $(, $args)*),
+            $crate::i18n::Language::English => core::write!($out, "Wi-Fi: found {} networks after scan" $(, $args)*),
         }
     };
     ($out:expr, "[{}]   Máy tính Windows / LAN (Nhấp đúp để mở)" $(, $args:expr)* $(,)?) => {
@@ -1335,6 +1347,12 @@ macro_rules! tr_write {
         match $crate::i18n::language() {
             $crate::i18n::Language::Vietnamese => core::write!($out, "Ổ đĩa: <{}>   |   Hệ thống tệp: {}" $(, $args)*),
             $crate::i18n::Language::English => core::write!($out, "Drive: <{}>   |   Filesystem: {}" $(, $args)*),
+        }
+    };
+    ($out:expr, "Ổ đĩa: {}  |  Tên file: {}  |  Dung lượng cũ: {} MiB" $(, $args:expr)* $(,)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::Vietnamese => core::write!($out, "Ổ đĩa: {}  |  Tên file: {}  |  Dung lượng cũ: {} MiB" $(, $args)*),
+            $crate::i18n::Language::English => core::write!($out, "Drive: {}  |  File: {}  |  Old size: {} MiB" $(, $args)*),
         }
     };
     ($out:expr, $format:literal $(, $args:expr)* $(,)?) => { core::write!($out, $format $(, $args)*) };

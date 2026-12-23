@@ -1,5 +1,7 @@
 //! Giao diện quản lý **Mạng Wi-Fi** (quét SSID 2.4/5 GHz, vẽ cột sóng, chọn mạng & nhập mật khẩu WPA2-PSK)
 //! thuần `#![no_std]`, không dùng `alloc`, tối ưu < 256 byte trạng thái cho stack 16 KiB của GUI.
+//! Chạy bên trong vùng client của cửa sổ chuẩn (Kind::Network): vẽ và hit-test đều dùng gốc
+//! `(client_x, client_y)`, WindowManager::decorate() lo thanh tiêu đề, nút X, bo góc, bóng đổ.
 
 use crate::{
     canvas::GuiCanvas,
@@ -12,7 +14,6 @@ use crate::{
 use core::fmt::{self, Write};
 
 const WIDTH: usize = 600;
-const HEIGHT: usize = 472;
 const VISIBLE_ROWS: usize = 7;
 const LIST_Y_OFF: usize = 96;
 const ROW_H: usize = 34;
@@ -38,9 +39,11 @@ impl Line {
             len: 0,
         }
     }
+
     fn clear(&mut self) {
         self.len = 0;
     }
+
     fn text(&self) -> &str {
         core::str::from_utf8(&self.bytes[..self.len]).unwrap_or("")
     }
@@ -87,18 +90,6 @@ impl WifiManagerView {
 
     pub fn set_notice(&mut self, msg: &'static str) {
         self.notice = msg;
-    }
-
-    fn origin(w: usize, h: usize, rescue: bool) -> (usize, usize) {
-        let (w, h) = if rescue {
-            (w.min(800), h.min(600))
-        } else {
-            (w, h)
-        };
-        (
-            w.saturating_sub(WIDTH) / 2,
-            h.saturating_sub(32 + HEIGHT) / 2,
-        )
     }
 
     fn password_str(&self) -> &str {
@@ -185,11 +176,14 @@ impl WifiManagerView {
     pub fn handle(
         &mut self,
         event: InputEvent,
-        screen_w: usize,
-        screen_h: usize,
-        rescue: bool,
+        client_x: usize,
+        client_y: usize,
+        _client_w: usize,
+        _client_h: usize,
+        _rescue: bool,
     ) -> WifiUiAction {
-        let (x, y) = Self::origin(screen_w, screen_h, rescue);
+        let x = client_x;
+        let y = client_y;
 
         // --- Xử lý khi hộp nhập mật khẩu WPA2 đang mở ---
         if self.entering_password {
@@ -217,21 +211,24 @@ impl WifiManagerView {
                     }
                 }
                 InputEvent::MouseLeftClick(mx, my) => {
-                    let px = x + 64;
-                    let py = y + 136;
+                    let px = 64;
+                    let py = 136;
+                    // Chuyển chuột tuyệt đối sang vùng client.
+                    let lx = mx.saturating_sub(x);
+                    let ly = my.saturating_sub(y);
                     // Nút Hiện/Ẩn mật khẩu
-                    if (px + 360..px + 452).contains(&mx) && (py + 66..py + 98).contains(&my) {
+                    if (px + 360..px + 452).contains(&lx) && (py + 66..py + 98).contains(&ly) {
                         self.show_password = !self.show_password;
                     }
                     // Nút Kết nối
-                    else if (px + 116..px + 236).contains(&mx)
-                        && (py + 134..py + 166).contains(&my)
+                    else if (px + 116..px + 236).contains(&lx)
+                        && (py + 134..py + 166).contains(&ly)
                     {
                         self.submit_password_connect();
                     }
                     // Nút Hủy
-                    else if (px + 252..px + 364).contains(&mx)
-                        && (py + 134..py + 166).contains(&my)
+                    else if (px + 252..px + 364).contains(&lx)
+                        && (py + 134..py + 166).contains(&ly)
                     {
                         self.entering_password = false;
                         self.pw_bytes.fill(0);
@@ -295,15 +292,15 @@ impl WifiManagerView {
                 }
             }
             InputEvent::MouseLeftClick(mx, my) => {
-                if (x + WIDTH - 30..x + WIDTH - 6).contains(&mx) && (y + 5..y + 29).contains(&my) {
-                    return WifiUiAction::CloseAll;
-                }
+                // Chuyển chuột tuyệt đối sang vùng client (không còn hit-test nút X riêng).
+                let lx = mx.saturating_sub(x);
+                let ly = my.saturating_sub(y);
                 // Click chọn một dòng mạng Wi-Fi
-                let list_top = y + LIST_Y_OFF;
-                if (x + 18..x + WIDTH - 18).contains(&mx)
-                    && (list_top..list_top + VISIBLE_ROWS * ROW_H).contains(&my)
+                let list_top = LIST_Y_OFF;
+                if (18..WIDTH - 18).contains(&lx)
+                    && (list_top..list_top + VISIBLE_ROWS * ROW_H).contains(&ly)
                 {
-                    let vis_idx = (my - list_top) / ROW_H;
+                    let vis_idx = (ly - list_top) / ROW_H;
                     let target_idx = self.scroll_top + vis_idx;
                     if target_idx < count {
                         self.focus_on_buttons = false;
@@ -317,8 +314,8 @@ impl WifiManagerView {
                 }
                 // Click các nút dưới đáy
                 for i in 0..WIFI_BUTTONS.len() {
-                    let bx = x + 18 + i * 142;
-                    if (bx..bx + 132).contains(&mx) && (y + 424..y + 456).contains(&my) {
+                    let bx = 18 + i * 142;
+                    if (bx..bx + 132).contains(&lx) && (424..456).contains(&ly) {
                         self.focus_on_buttons = true;
                         return self.activate_button(i);
                     }
@@ -330,25 +327,25 @@ impl WifiManagerView {
         WifiUiAction::None
     }
 
-    pub fn render(&self, canvas: &mut GuiCanvas, rescue: bool) {
-        let (x, y) = Self::origin(canvas.info.width, canvas.info.height, rescue);
+    pub fn render(
+        &self,
+        canvas: &mut GuiCanvas,
+        client_x: usize,
+        client_y: usize,
+        _client_w: usize,
+        _client_h: usize,
+        _rescue: bool,
+    ) {
+        let x = client_x;
+        let y = client_y;
         let bg = crate::theme::FLYOUT_BG;
         let deep = crate::theme::FLYOUT_DEEP;
         let fg = crate::theme::NEUTRAL_100;
         let muted = crate::theme::NEUTRAL_400;
 
-        canvas.draw_dialog_card(
-            x,
-            y,
-            WIDTH,
-            HEIGHT,
-            deep,
-            fg,
-            bg,
-            crate::theme::NEUTRAL_600,
-            crate::i18n::tr("Mạng Wi-Fi"),
-            true,
-        );
+        // Tô nền vùng client (không vẽ khung tiêu đề, nút X, bo góc —
+        // WindowManager::decorate() lo phần đó).
+        canvas.fill_rect(client_x, client_y, _client_w, _client_h, bg);
 
         let snap = network::wifi_status_snapshot();
         let mut line = Line::new();

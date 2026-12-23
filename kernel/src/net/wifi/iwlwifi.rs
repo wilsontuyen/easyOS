@@ -1473,7 +1473,7 @@ impl IwlWifiCard {
             if code == MVM_NOTIF_SCAN_COMPLETE_UMAC {
                 self.umac_scan_active = false;
                 crate::net::wifi::UMAC_SCAN_COMPLETE.fetch_add(1, Ordering::Relaxed);
-                log_info!("Wi-Fi: thong bao hoan tat quet UMAC duoc nhan");
+                log_info!("Wi-Fi: thông báo hoàn tất quét UMAC đã nhận");
                 serial_println!("[IWLWIFI] UMAC scan complete notification received (no BSS list parsed yet)");
             } else {
                 crate::net::wifi::UMAC_SCAN_ITER_COMPLETE.fetch_add(1, Ordering::Relaxed);
@@ -2365,9 +2365,9 @@ impl IwlWifiCard {
         log_info!("[IWL] SCAN_DBG v={} len={} ch={}/{} toff={} poff={}",
             if adwell_v2 { 8 } else if adwell { 7 } else { 1 },
             req_len, nchan, max_ch, tail_off, preq_off);
-        log_info!("Wi-Fi: bat dau lenh quet UMAC ({} kenh)", nchan);
+        log_info!("Wi-Fi: bắt đầu lệnh quét UMAC ({} kênh)", nchan);
         if !self.send_host_cmd_sync(MVM_CMD_SCAN_REQ_UMAC, MVM_GROUP_LONG, slice, 1000) {
-            log_warn!("Wi-Fi: het thoi gian chinh lenh quet UMAC");
+            log_warn!("Wi-Fi: hết thời gian chính lệnh quét UMAC");
             serial_println!("[IWLWIFI] UMAC scan request rejected/timed out");
             return Err(NetError::Hardware(if self.cmd_timeouts > 0 {
                 "Firmware Wi-Fi không phản hồi lệnh (hết thời gian)."
@@ -2663,7 +2663,7 @@ impl IwlWifiCard {
             self.rx_read_idx, self.rx_write_posted,
             rx_popped
         );
-        log_warn!("Wi-Fi: het thoi gian chinh lenh host cmd=0x{:02x} grp=0x{:02x}", cmd_id, group_id);
+        log_warn!("Wi-Fi: hết thời gian chính lệnh host cmd=0x{:02x} grp=0x{:02x}", cmd_id, group_id);
         if self.cmd_timeouts <= 6 {
             log_warn!(
                 "[IWL] TO c={} g={} idx={} pop={} r_idx={}",
