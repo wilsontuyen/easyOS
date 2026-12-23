@@ -197,8 +197,8 @@ Easy OS aims to run real 32-bit Windows applications, including applications suc
 ### 9.2. Cập nhật gói ngôn ngữ
 
 - Mỗi khi thêm một message/text tiếng Việt mới, phải **cùng lúc**:
-  1. Thêm vào `languages/vi.json` với khóa = giá trị (tiếng Việt có dấu là khóa ổn định).
-  2. Thêm bản dịch tiếng Anh vào `languages/en.json` cùng khóa, giữ đúng chỗ trống định dạng (`{}`, `{:08X}`...) và phím tắt.
+  1. Thêm vào `kernel/src/languages/vi.json` với khóa = giá trị (tiếng Việt có dấu là khóa ổn định).
+  2. Thêm bản dịch tiếng Anh vào `kernel/src/languages/en.json` cùng khóa, giữ đúng chỗ trống định dạng (`{}`, `{:08X}`...) và phím tắt.
   3. Chạy `rtk proxy python tools/generate_languages.py` để sinh lại `kernel/src/language_data.rs`, rồi `--check` để xác nhận.
 
 ### 9.3. Quy tắc CHUNG cho log hệ thống (System Log) — áp dụng toàn diện
@@ -219,13 +219,13 @@ Easy OS aims to run real 32-bit Windows applications, including applications suc
 Trước mỗi lần `cargo build` tạo và xuất `easyos.iso` (debug/release, vào `D:\SOFT\ISO\Easy OS`), phải thực hiện theo đúng trình tự:
 
 1. **Quét mã nguồn tìm mọi chuỗi tiếng Việt hiển thị**: quét các file `.rs` (đặc biệt `kernel/src/` và `src/`), tìm mọi chuỗi văn bản hiển thị ra giao diện — message, label, thông báo, nút bấm, hướng dẫn, log hệ thống có thể hiển thị trên GUI (`log_info`/`log_warn`/`log_error`) — được gọi qua `i18n::tr(...)` hoặc truyền trực tiếp vào màn hình.
-2. **Bổ sung bản dịch tiếng Anh cho chuỗi còn thiếu**: đối với mỗi chuỗi tiếng Việt tìm được mà chưa có khóa tương ứng trong `languages/en.json`, phải thêm vào `languages/en.json` cùng khóa và bản dịch tiếng Anh. Giữ nguyên chỗ trống định dạng (`{}`, `{:08X}`, …), phím tắt (`[H]`, `[N]`, `[F]`…) và token xác nhận (`XOA BO` ↔ `ERASE`, …). Đường dẫn, tên tệp, mật khẩu, nội dung soạn thảo và ID giao thức **không được dịch**. Không được để giá trị trống trong `en.json`.
-3. **Sinh lại tài nguyên ngôn ngữ**: chạy `python tools/generate_languages.py` để sinh lại `kernel/src/language_data.rs` từ hai pack `languages/vi.json` và `languages/en.json`.
-4. **Kiểm tra bắt buộc**: chạy `python tools/generate_languages.py --check`. **Phải pass** (đầy đủ khóa, định dạng khớp, `language_data.rs` đồng bộ). Nếu check thất bại (thiếu bản dịch, sai định dạng, `language_data.rs` chưa đồng bộ, v.v.) thì **không được build/xuất .iso**; phải sửa `languages/*.json` và sinh lại cho đến khi pass.
+2. **Bổ sung bản dịch tiếng Anh cho chuỗi còn thiếu**: đối với mỗi chuỗi tiếng Việt tìm được mà chưa có khóa tương ứng trong `kernel/src/languages/en.json`, phải thêm vào `kernel/src/languages/en.json` cùng khóa và bản dịch tiếng Anh. Giữ nguyên chỗ trống định dạng (`{}`, `{:08X}`, …), phím tắt (`[H]`, `[N]`, `[F]`…) và token xác nhận (`XOA BO` ↔ `ERASE`, …). Đường dẫn, tên tệp, mật khẩu, nội dung soạn thảo và ID giao thức **không được dịch**. Không được để giá trị trống trong `en.json`.
+3. **Sinh lại tài nguyên ngôn ngữ**: chạy `python tools/generate_languages.py` để sinh lại `kernel/src/language_data.rs` từ hai pack `kernel/src/languages/vi.json` và `kernel/src/languages/en.json`.
+4. **Kiểm tra bắt buộc**: chạy `python tools/generate_languages.py --check`. **Phải pass** (đầy đủ khóa, định dạng khớp, `language_data.rs` đồng bộ). Nếu check thất bại (thiếu bản dịch, sai định dạng, `language_data.rs` chưa đồng bộ, v.v.) thì **không được build/xuất .iso**; phải sửa `kernel/src/languages/*.json` và sinh lại cho đến khi pass.
 5. **Mới được build và xuất .iso**: chỉ sau khi bước 4 pass thì chạy `cargo build` (hoặc `cargo build --release`) và xuất ISO.
 
 **Quy tắc xuất version giữ nguyên theo §8**: `EasyOS v0.1.iso`, `EasyOS v0.2.iso` … vào `D:\SOFT\ISO\Easy OS`, không ghi đè hoặc xóa ISO cũ; có thể đổi thư mục đích bằng `EASYOS_EXPORT_DIR`; kiểm thử tự động đặt `EASYOS_EXPORT_ISO=0` để giữ ISO trong `OUT_DIR`.
 
 *(Tùy chọn, không bắt buộc): nếu muốn ISO boot mặc định tiếng Anh, build với `--features english-default`. Cả hai ngôn ngữ vẫn được nhúng trong kernel; người dùng sau này vẫn chọn Tiếng Việt/English trong Hệ thống → Ngôn ngữ, hiệu lực ngay.)*
 
-**Trạng thái hiện tại (2026-12-13):** `python tools/generate_languages.py --check` đang thất bại vì 40 chuỗi trong `kernel/src` vẫn chưa có trong hai gói ngôn ngữ, ví dụ: `Hỗ trợ từ xa`, `ID của bạn:`, `Mật khẩu tạm thời:`, `IP LAN:` (remote_desktop.rs), `Đối tượng`, `Tên mới:` (explorer), `(trống)` (dropdown)… Các chuỗi này phải được bổ sung vào `languages/vi.json` và dịch sang tiếng Anh trong `languages/en.json` trước khi build ISO lần sau.
+**Trạng thái hiện tại (2026-12-13):** `python tools/generate_languages.py --check` đang thất bại vì 40 chuỗi trong `kernel/src` vẫn chưa có trong hai gói ngôn ngữ, ví dụ: `Hỗ trợ từ xa`, `ID của bạn:`, `Mật khẩu tạm thời:`, `IP LAN:` (remote_desktop.rs), `Đối tượng`, `Tên mới:` (explorer), `(trống)` (dropdown)… Các chuỗi này phải được bổ sung vào `kernel/src/languages/vi.json` và dịch sang tiếng Anh trong `kernel/src/languages/en.json` trước khi build ISO lần sau.

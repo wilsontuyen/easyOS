@@ -481,15 +481,15 @@ pub fn poll_and_register() {
             hw_slot,
         );
         if let Err(e) = UsbMsdDisk::register(i, _ctrl_idx as usize, hw_slot, dev) {
-            crate::log_warn!("[USB-MSD] register dev_idx={} loi: {}", i, e);
+            crate::log_warn!("[USB-MSD] register dev_idx={} lỗi: {}", i, e);
             continue;
         }
         let disk_idx = unsafe { DISK_COUNT.saturating_sub(1) };
         if let Some(d) = unsafe { DISKS.get_mut(disk_idx).and_then(|d| d.as_mut()) } {
             if let Err(e) = d.init_disk() {
-                crate::log_warn!("[USB-MSD] init dev_idx={} loi: {}", i, e);
+                crate::log_warn!("[USB-MSD] init dev_idx={} lỗi: {}", i, e);
             } else {
-                crate::log_info!("[USB-MSD] da dang ky o USB dev_idx={} hw_slot={}", i, hw_slot);
+                crate::log_info!("[USB-MSD] đã đăng ký ở USB dev_idx={} hw_slot={}", i, hw_slot);
             }
         }
     }

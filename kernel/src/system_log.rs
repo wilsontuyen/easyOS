@@ -3,9 +3,10 @@ use core::fmt::{self, Write};
 use crate::ahci::DiskSource;
 use crate::canvas::GuiCanvas;
 use crate::drive_manager::{scan_drives_snapshot, Drive, DriveFs, ensure_scan};
-use crate::log::{self, ExportResult, LogLevel, LOG_CAPACITY, LOG_MSG_MAX};
+use crate::log::{self, ExportResult, LogLevel, LOG_CAPACITY};
 use crate::ntfs::ntfs_export_log;
 use crate::ps2::KeyEvent;
+use crate::text;
 use crate::ui::geom::Rect;
 use crate::ui::widgets::{Button, ButtonKind, ButtonState};
 
@@ -136,13 +137,32 @@ impl SystemLog {
         }
     }
 
-    fn columns(width: usize) -> usize { (width.saturating_sub(326) / 9).max(1) }
-    fn row_height(width: usize) -> usize {
-        let columns = Self::columns(width);
-        ((LOG_MSG_MAX - 1 + columns - 1) / columns) * 18 + 8
+    fn columns(width: usize) -> usize {
+        (width.saturating_sub(314 + 29 + 8) / text::FONT_WIDTH).max(1)
     }
+    /// So dong van ban cua mot message sau khi bi chuyen dong (giong vong lap ve o duoi).
+    fn msg_line_count(text: &str, width: usize) -> usize {
+        let cols = Self::columns(width);
+        if text.is_empty() { return 1; }
+        let mut count = 0usize;
+        let mut remaining = text;
+        while !remaining.is_empty() {
+            let end = text::cell_end(remaining, cols);
+            remaining = &remaining[end..];
+            count += 1;
+        }
+        count
+    }
+
+    /// Chieu cao mot hang log thuc te (it nhat 26 px: 1 dong x 18 + 8 padding).
+    fn msg_row_height(text: &str, width: usize) -> usize {
+        Self::msg_line_count(text, width) * 18 + 8
+    }
+
+    /// Toi da so hang co the hien (dung chieu cao it nhat 26 px de tinh trang thai cuot).
+    /// Khoang trong duoc ve la tu y + 132 den content_bottom = y + h - 92, nen h - 224.
     fn rows(width: usize, height: usize) -> usize {
-        (height.saturating_sub(218) / Self::row_height(width)).clamp(1, log::LOG_PAGE_SIZE)
+        (height.saturating_sub(224) / 26).clamp(1, log::LOG_PAGE_SIZE)
     }
 
     pub fn poll(&self) -> bool {
@@ -552,12 +572,7 @@ impl SystemLog {
         Button::new(4, crate::i18n::tr("Làm mới[R]"), ButtonKind::Secondary)
             .with_state(if self.focused == Some(4) { ButtonState::Hover } else { ButtonState::Normal })
             .render(canvas, Rect::new(x + w - 116, y + 42, 100, btn_h));
-        let mut summary = Label::new();
-        let first = if page.count == 0 { 0 } else { page.start + 1 };
-        let _ = crate::tr_write!(summary, "Tin {}  Báo {}  Lỗi {}   Xem {}-{} / {}   Lưu {}/{}",
-            page.levels[0], page.levels[1], page.levels[2], first, page.start + page.count,
-            page.matching, page.total, LOG_CAPACITY);
-        canvas.draw_text(x + 14, y + 78, summary.text(), ink, crate::theme::NEUTRAL_100);
+        let mut drawn_count = 0usize;
         canvas.fill_rect(x + 14, y + 102, w - 28, h - 192, white);
         canvas.draw_border(x + 14, y + 102, w - 28, h - 192, crate::theme::NEUTRAL_300);
         for (offset, heading) in [(22, crate::i18n::tr("Ngày / Giờ")), (206, "STT"), (262, crate::i18n::tr("Mức")), (314, crate::i18n::tr("Nội dung"))] {
@@ -566,10 +581,18 @@ impl SystemLog {
         if page.count == 0 {
             canvas.draw_text(x + 28, y + 150, crate::i18n::tr("Không có sự kiện phù hợp."), crate::theme::NEUTRAL_500, white);
         }
+        let content_bottom = y + h - 92;
+        let mut row_y = y + 132;
         for (index, entry) in page.entries[..page.count].iter().enumerate() {
-            let row_y = y + 132 + index * Self::row_height(w);
+            let mut message = Label::new();
+            // Dich o render time: tr(template) + thay the tham so tu args_buf.
+            let _ = entry.render_into(&mut message);
+            let msg_text = message.text();
+            let rh = Self::msg_row_height(msg_text, w);
+            if row_y + 18 > content_bottom { break; }
             let background = if index % 2 == 0 { crate::theme::NEUTRAL_50 } else { white };
-            canvas.fill_rect(x + 18, row_y - 4, w.saturating_sub(48), Self::row_height(w), background);
+            let fill_rh = rh.min(content_bottom.saturating_sub(row_y - 4));
+            canvas.fill_rect(x + 18, row_y - 4, w.saturating_sub(48), fill_rh, background);
             let mut ts = Label::new();
             let t = entry.timestamp;
             let _ = write!(
@@ -589,18 +612,34 @@ impl SystemLog {
             LogLevel::Info => crate::i18n::tr("Tin"), LogLevel::Warn => crate::i18n::tr("Báo"), LogLevel::Error => crate::i18n::tr("Lỗi"),
             };
             canvas.draw_text(x + 262, row_y, level, color, background);
-            let mut message = Label::new();
-            // Dich o render time: tr(template) + thay the tham so tu args_buf.
-            let _ = entry.render_into(&mut message);
-            let mut remaining = message.text();
+            let mut remaining = msg_text;
             let mut line = 0;
-            while !remaining.is_empty() {
-                let end = remaining.char_indices().nth(Self::columns(w)).map_or(remaining.len(), |(index, _)| index);
+            let max_lines = if row_y + rh > content_bottom {
+                (content_bottom.saturating_sub(row_y)) / 18
+            } else {
+                Self::msg_line_count(&msg_text, w)
+            };
+            while line < max_lines && !remaining.is_empty() {
+                let end = text::cell_end(remaining, Self::columns(w));
                 canvas.draw_text(x + 314, row_y + line * 18, &remaining[..end], ink, background);
                 remaining = &remaining[end..];
                 line += 1;
             }
+            row_y += rh;
+            drawn_count += 1;
         }
+        // Lap kin khoang con lai duoi hang cuoi cung neu co.
+        if row_y < content_bottom {
+            canvas.fill_rect(x + 18, row_y, w.saturating_sub(48), content_bottom.saturating_sub(row_y), white);
+        }
+        // Ve chuoi tom tato sau khi biet drawn_count thuc te.
+        let mut summary = Label::new();
+        let first = if drawn_count == 0 { 0 } else { page.start + 1 };
+        let last = if drawn_count == 0 { 0 } else { page.start + drawn_count };
+        let _ = crate::tr_write!(summary, "Tin {}  Báo {}  Lỗi {}   Xem {}-{} / {}   Lưu {}/{}",
+            page.levels[0], page.levels[1], page.levels[2], first, last,
+            page.matching, page.total, LOG_CAPACITY);
+        canvas.draw_text(x + 14, y + 78, summary.text(), ink, crate::theme::NEUTRAL_100);
         crate::scrollbar::draw_with_state(
             canvas,
             x + w.saturating_sub(29),

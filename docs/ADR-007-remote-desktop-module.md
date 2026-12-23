@@ -75,7 +75,7 @@ Module phải **tương thích giao thức với viewer cũ (Windows/Python)**:
 ### 4.3. Giao diện installer
 
 - Thêm màn hình/khung đơn giản trên installer hiển thị: `ID của bạn:`, `Mật khẩu tạm thời:`, `IP LAN:`, trạng thái kết nối signaling (`Đang kết nối...`, `Sẵn sàng`, `Đang được điều khiển`).
-- Chuỗi hiển thị **tiếng Việt có dấu**, qua `i18n::tr()`, thêm vào `languages/vi.json` và `languages/en.json`.
+- Chuỗi hiển thị **tiếng Việt có dấu**, qua `i18n::tr()`, thêm vào `kernel/src/languages/vi.json` và `kernel/src/languages/en.json`.
 - Nút [X] hoặc phím thoát ngắt kết nối và thoát sạch tiến trình.
 
 ### 4.4. Chụp màn hình & điều khiển ngược

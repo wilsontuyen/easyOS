@@ -388,8 +388,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
                 );
                 boot_ticks = boot_t_xhci_failed;
                 display::advance_boot_loading_step();
-                serial_println!("[xHCI] Khởi tạo thất bại: {} (bàn phím/chuột PS/2 vẫn hoạt động)", e);
-                crate::log_warn!("[xHCI] Khoi tao that bai: {}", e);
+                crate::log_warn!("[xHCI] Khởi tạo thất bại: {}", e);
             }
         }
     }
@@ -1470,11 +1469,6 @@ pub fn run_gui(boot_info: &'static mut BootInfo) -> ! {
             && !syscall::gui_stack_intact()
         {
             STACK_WARNED.store(true, core::sync::atomic::Ordering::Relaxed);
-            crate::serial_println!(
-                "[GUI] stack guard broken (mouse=({},{}))",
-                ps2.mouse_x,
-                ps2.mouse_y
-            );
             crate::log_warn!("[GUI] stack guard broken x={} y={}", ps2.mouse_x, ps2.mouse_y);
         }
         if let Some(action) = explorer.take_power_request() {

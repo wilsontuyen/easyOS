@@ -12,7 +12,7 @@ static EXPORT_BUFFER: Mutex<[u8; EXPORT_BUF_SIZE]> = Mutex::new([0; EXPORT_BUF_S
 
 pub const LOG_CAPACITY: usize = 4096;
 pub const LOG_MSG_MAX: usize = 160;
-pub const LOG_PAGE_SIZE: usize = 8;
+pub const LOG_PAGE_SIZE: usize = 32;
 
 /// Mức độ nhật ký
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
