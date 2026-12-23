@@ -1535,13 +1535,16 @@ impl IwlWifiCard {
             } else {
                 0
             };
-            // Chỉ log khi có lỗi (tx_status != 0) để tránh spam log TX_RESP.
-            if tx_status != 0 {
+            let tx_qid = pkt[7] & 0x7F;
+            // Luôn log TX_RESP trên hàng đợi trạm khách (DQA_CLIENT_QUEUE_ID) để theo dõi
+            // khung EAPOL Msg 2/4 có truyền thành công (st == 0) hay bị lỗi, cùng với
+            // mọi lỗi TX_RESP trên các hàng đợi khác (tránh spam log TX_RESP bình thường).
+            if tx_status != 0 || tx_qid == DQA_CLIENT_QUEUE_ID as u8 {
                 log_info!(
                     "[IWL] TX_RESP fl=0x{:02x} idx={} qid={} st=0x{:04x} len={}",
                     flags_or_grp,
                     pkt[6],
-                    pkt[7] & 0x7F,
+                    tx_qid,
                     tx_status,
                     pkt.len()
                 );
@@ -2856,7 +2859,16 @@ impl IwlWifiCard {
         // struct iwm_mac_data_sta bắt đầu tại offset 100!
         // Giữ mc[100..104] = 0 (is_assoc = 0) cho đến khi dtim_tsf/dtim_time đồng bộ từ Beacon,
         // tránh LMAC assert 0x3520 khi is_assoc = 1 nhưng dtim_tsf = 0.
+        // LƯU Ý: is_assoc đang bị ép về 0 ngay cả sau on_associated(). Nếu AP không trả lời
+        // Msg 3/4 (Deauth reason=15), có thể do firmware chưa đánh trạm là "associated"
+        // và lọc bỏ khung Data/EAPOL đến. Xem log TX_RESP/TX_DATA ở trên để đối chiếu.
         mc[100..104].copy_from_slice(&0u32.to_le_bytes());
+        if is_assoc {
+            log_info!(
+                "[IWL] MAC_CTXT is_assoc=1 (on_associated) nhưng ép mc[100..104]=0, aid={}",
+                aid
+            );
+        }
 
         let _ = self.send_host_cmd_sync(MVM_CMD_MAC_CONTEXT, 0, &mc, 40);
         self.mac_ctxt_added = true;
@@ -3390,6 +3402,19 @@ impl WifiPhy for IwlWifiCard {
             self.ap_sta_added = false;
         }
         self.active_bssid = bssid;
+
+        // Intel MVM thứ tự khởi tạo bối cảnh cho firmware:
+        // PHY_CONTEXT -> MAC_CONTEXT (active_bssid mới) -> BINDING_CONTEXT ->
+        // ADD_STA (tfd_queue_msk = 0 nếu dqa_mode) -> SCD_QUEUE_CFG ->
+        // ADD_STA (modify, tfd_queue_msk = 1 << qid) -> active time quota ->
+        // session time event. PHY/MAC/BINDING context phải tồn tại trước khi
+        // firmware nhận MVM_CMD_ADD_STA (0x18), ngược lại iwlwifi-8265-36.ucode
+        // sẽ từ chối lệnh hoặc crash ("Không thể thêm AP station").
+        self.program_radio_channel(channel)?;
+        if self.fw_crashed {
+            return Err(NetError::Hardware("Firmware Wi-Fi bị lỗi SW_ERR"));
+        }
+
         let qid = if self.dqa_mode {
             DQA_CLIENT_QUEUE_ID
         } else {
@@ -3432,7 +3457,6 @@ impl WifiPhy for IwlWifiCard {
                 log_warn!("[IWL] STEP ap_sta_mod ok=0");
             }
         }
-        self.program_radio_channel(channel)?;
         self.send_active_time_quota(); // Binding 0 hạn ngạch vô tuyến trong suốt Auth/Assoc/WPA2
         self.send_session_time_event();
         Ok(())
@@ -3514,7 +3538,17 @@ impl WifiPhy for IwlWifiCard {
         };
         let tid_tspec: u8 = 8; // IWM_MGMT_TID = 8 (khớp SCD_QUEUE_CFG qid=5)
         let total_len = 60 + dot11_frame.len();
-        if !is_data {
+        if is_data {
+            log_info!(
+                "[IWL] TX_DATA ch={} qid={} sta={} len={} rate=0x{:08x} flags=0x{:08x}",
+                self.active_channel,
+                tx_qid,
+                sta_id,
+                dot11_frame.len(),
+                rate_n_flags,
+                tx_flags
+            );
+        } else {
             log_info!(
                 "[IWL] TX_MGMT sub=0x{:02x} ch={} qid={} sta={} len={}",
                 dot11_frame[0],

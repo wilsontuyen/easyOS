@@ -555,6 +555,15 @@ impl<P: WifiPhy> WifiNetAdapter<P> {
                     return Err("Mật khẩu Wi-Fi WPA2 phải từ 8 đến 63 ký tự.");
                 }
                 self.pmk = pbkdf2_wpa2_pmk(passphrase.as_bytes(), target.ssid.as_bytes());
+                log_info!(
+                    "[WPA2] PMK ssid_len={} pass_len={} pmk_head=0x{:02x}{:02x}{:02x}{:02x}",
+                    target.ssid.as_bytes().len(),
+                    passphrase.len(),
+                    self.pmk[0],
+                    self.pmk[1],
+                    self.pmk[2],
+                    self.pmk[3]
+                );
                 WifiSecurity::Wpa2Psk
             }
             WifiSecurity::Wpa3Sae => {

@@ -9,6 +9,8 @@
 
 #![allow(dead_code)]
 
+use crate::log_info;
+
 use super::frame::{
     DOT11_HDR_ADDR3_LEN, DOT11_HDR_ADDR4_LEN, DOT11_HTC_LEN, DOT11_QOS_LEN, ETH_P_PAE, FC_FROM_DS,
     FC_ORDER, FC_PROTECTED, FC_SUBTYPE_MASK, FC_SUBTYPE_SHIFT, FC_TO_DS, FC_TYPE_DATA,
@@ -927,6 +929,7 @@ impl Wpa2Handshake {
         }
 
         let replay = u64::from_be_bytes(body[5..13].try_into().unwrap());
+        log_info!("[WPA2] EAPOL replay={}", replay);
         if let Some(prev) = self.last_replay {
             if replay <= prev && (key_info & KEY_INFO_MIC) != 0 {
                 return EapolStepResult::Ignored;
@@ -999,6 +1002,13 @@ impl Wpa2Handshake {
             );
             self.ptk = Some(ptk);
             self.last_replay = Some(replay);
+            let ptk = self.ptk.unwrap();
+            log_info!(
+                "[WPA2] Msg1/4 anonce={:02x}{:02x}{:02x}{:02x} snonce={:02x}{:02x}{:02x}{:02x} kck={:02x}{:02x}{:02x}{:02x}",
+                self.anonce[0], self.anonce[1], self.anonce[2], self.anonce[3],
+                self.snonce[0], self.snonce[1], self.snonce[2], self.snonce[3],
+                ptk.kck[0], ptk.kck[1], ptk.kck[2], ptk.kck[3]
+            );
 
             // Dựng Message 2/4: KeyInfo = Version(2) | Pairwise | MIC
             let reply_info = KEY_INFO_HMAC_SHA1_AES | KEY_INFO_PAIRWISE | KEY_INFO_MIC;
@@ -1031,6 +1041,7 @@ impl Wpa2Handshake {
 
             // 2. Giải bọc RSN Key Data (nếu Encrypted Key Data bật) để lấy khóa nhóm GTK.
             let key_data_len = u16::from_be_bytes([body[93], body[94]]) as usize;
+            log_info!("[WPA2] Msg3/4 key_data_len={}", key_data_len);
             if 95 + key_data_len > body.len() {
                 return EapolStepResult::Failed("Khung EAPOL Msg 3/4 bị cắt cụt Key Data.");
             }
