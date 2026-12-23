@@ -14,17 +14,23 @@
 use crate::net::device::{NetDevice, NetError};
 use crate::pci;
 use crate::usb::{
-    self, UsbController, UsbDevice, USB_DIR_IN, USB_ENDPOINT_ADDR_MASK, USB_ENDPOINT_DIR_MASK,
-    USB_ENDPOINT_XFERTYPE_MASK, USB_ENDPOINT_XFER_BULK, USB_RECIP_DEVICE, USB_REQ_SET_CONFIGURATION,
-    USB_TYPE_STANDARD,
+    self, UsbController, UsbDevice, USB_CLASS_MASS_STORAGE, USB_DIR_IN, USB_DIR_OUT,
+    USB_ENDPOINT_ADDR_MASK, USB_ENDPOINT_DIR_MASK, USB_ENDPOINT_XFERTYPE_MASK,
+    USB_ENDPOINT_XFER_BULK, USB_RECIP_DEVICE, USB_RECIP_INTERFACE, USB_REQ_SET_CONFIGURATION,
+    USB_REQ_SET_INTERFACE, USB_TYPE_CLASS, USB_TYPE_STANDARD,
 };
 use crate::xhci::XhciController;
 
 pub mod asix_ax88772;
 pub mod cdc_ecm;
+pub mod sr9700;
 
 use asix_ax88772::AsixAx88772;
-use cdc_ecm::CdcEcm;
+use cdc_ecm::{
+    CdcEcm, CDC_REQ_SET_ETHERNET_PACKET_FILTER, PID_RTL8152, PID_RTL8153, PID_RTL8156,
+    REALTEK_VID,
+};
+use sr9700::{PID_8101, PID_9700, PID_9702, SR9700_VID, Sr9700};
 
 pub const MAX_USB_NET: usize = 4;
 const RX_BUF_SIZE: usize = 2048;
@@ -67,6 +73,7 @@ pub trait UsbNicOps {
 pub enum UsbNicDriver {
     Asix(AsixAx88772),
     CdcEcm(CdcEcm),
+    Sr9700(Sr9700),
 }
 
 impl UsbNicOps for UsbNicDriver {
@@ -74,6 +81,7 @@ impl UsbNicOps for UsbNicDriver {
         match self {
             Self::Asix(d) => d.name(),
             Self::CdcEcm(d) => d.name(),
+            Self::Sr9700(d) => d.name(),
         }
     }
 
@@ -85,6 +93,7 @@ impl UsbNicOps for UsbNicDriver {
         match self {
             Self::Asix(d) => d.init(xhci, dev),
             Self::CdcEcm(d) => d.init(xhci, dev),
+            Self::Sr9700(d) => d.init(xhci, dev),
         }
     }
 
@@ -92,6 +101,7 @@ impl UsbNicOps for UsbNicDriver {
         match self {
             Self::Asix(d) => d.mac_address(),
             Self::CdcEcm(d) => d.mac_address(),
+            Self::Sr9700(d) => d.mac_address(),
         }
     }
 
@@ -103,6 +113,7 @@ impl UsbNicOps for UsbNicDriver {
         match self {
             Self::Asix(d) => d.link_up(xhci, dev),
             Self::CdcEcm(d) => d.link_up(xhci, dev),
+            Self::Sr9700(d) => d.link_up(xhci, dev),
         }
     }
 
@@ -120,6 +131,12 @@ impl UsbNicOps for UsbNicDriver {
                 bulk_out_addr: d.bulk_out_addr,
                 bulk_out_max_packet: d.bulk_out_max_packet,
             },
+            Self::Sr9700(d) => BulkEndpoints {
+                bulk_in_addr: d.bulk_in_addr,
+                bulk_in_max_packet: d.bulk_in_max_packet,
+                bulk_out_addr: d.bulk_out_addr,
+                bulk_out_max_packet: d.bulk_out_max_packet,
+            },
         }
     }
 
@@ -127,6 +144,7 @@ impl UsbNicOps for UsbNicDriver {
         match self {
             Self::Asix(d) => d.encapsulate_tx(eth_frame, out_buf),
             Self::CdcEcm(d) => d.encapsulate_tx(eth_frame, out_buf),
+            Self::Sr9700(d) => d.encapsulate_tx(eth_frame, out_buf),
         }
     }
 
@@ -138,19 +156,23 @@ impl UsbNicOps for UsbNicDriver {
         match self {
             Self::Asix(d) => d.decapsulate_rx(usb_buf, out_frames),
             Self::CdcEcm(d) => d.decapsulate_rx(usb_buf, out_frames),
+            Self::Sr9700(d) => d.decapsulate_rx(usb_buf, out_frames),
         }
     }
 }
 
 /// Mot thiet bo mang USB da xac dinh.
 /// `rx_buf`/`stage_buf`/`tx_buf` (2 KiB x 3) KHONG o trong struct nay o stack;
-/// chung o trong mang `static mut` ben duoc chi boi `dev_idx`. Struct nho gon (~100 byte),
-/// khoi tao truc tiep vao slot `DEVICES`, khong tran stack.
+/// chung o trong mang `static mut` ben duoc chi boi `buf_idx` (slot 0..MAX_USB_NET),
+/// trong khi `dev_idx` la chi so vao bang `usb::devices()` (0..MAX_DEVICES, co the > 4).
+/// Tach hai chi so nay tranh panic out-of-bounds khi thiet bi USB o dev_idx >= 4.
+/// Struct nho gon (~100 byte), khoi tao truc tiep vao slot `DEVICES`, khong tran stack.
 pub struct UsbNetDevice {
     pub drv: UsbNicDriver,
     pub ctrl_idx: usize,
     pub hw_slot: u8,
-    pub dev_idx: usize, // chi so vao DEVICES, cung la chi so vao mang buffer static.
+    pub dev_idx: usize,  // chi so vao usb::devices() (dung cho xu ly thiet bi qua xHCI/EP0).
+    pub buf_idx: usize,  // chi so slot 0..MAX_USB_NET vao DEVICES + mang buffer static RX/TX/STAGE.
     pub mac: [u8; 6],
     pub bulk_in_addr: u8,
     pub bulk_out_addr: u8,
@@ -166,12 +188,19 @@ pub struct UsbNetDevice {
 }
 
 impl UsbNetDevice {
-    pub fn new(drv: UsbNicDriver, ctrl_idx: usize, hw_slot: u8, dev_idx: usize) -> Self {
+    pub fn new(
+        drv: UsbNicDriver,
+        ctrl_idx: usize,
+        hw_slot: u8,
+        dev_idx: usize,
+        buf_idx: usize,
+    ) -> Self {
         Self {
             drv,
             ctrl_idx,
             hw_slot,
             dev_idx,
+            buf_idx,
             mac: [0; 6],
             bulk_in_addr: 0,
             bulk_out_addr: 0,
@@ -258,7 +287,7 @@ impl NetDevice for UsbNetDevice {
         };
         let n = self
             .drv
-            .encapsulate_tx(payload, tx_buf_of(self.dev_idx))
+            .encapsulate_tx(payload, tx_buf_of(self.buf_idx))
             .map_err(|e| NetError::Hardware(e))?;
         let mut dev = usb::devices()[self.dev_idx]
             .as_mut()
@@ -270,7 +299,7 @@ impl NetDevice for UsbNetDevice {
             .bulk_transfer(
                 &mut dev,
                 self.bulk_out_addr,
-                &mut tx_buf_of(self.dev_idx)[..n],
+                &mut tx_buf_of(self.buf_idx)[..n],
                 false,
             )
             .map_err(|e| NetError::Hardware(e))?;
@@ -321,9 +350,9 @@ impl NetDevice for UsbNetDevice {
         if self.stage_cursor < self.stage_count {
             let k = self.stage_cursor;
             self.stage_cursor += 1;
-            let off = stage_off_of(self.dev_idx)[k];
-            let n = stage_len_arr_of(self.dev_idx)[k].min(buf.len());
-            buf[..n].copy_from_slice(&stage_buf_of(self.dev_idx)[off..off + n]);
+            let off = stage_off_of(self.buf_idx)[k];
+            let n = stage_len_arr_of(self.buf_idx)[k].min(buf.len());
+            buf[..n].copy_from_slice(&stage_buf_of(self.buf_idx)[off..off + n]);
             if self.stage_cursor == self.stage_count {
                 self.stage_count = 0;
                 self.stage_cursor = 0;
@@ -343,7 +372,7 @@ impl NetDevice for UsbNetDevice {
                 self.ctrl_idx,
                 self.hw_slot,
                 self.bulk_in_addr,
-                rx_buf_of(self.dev_idx),
+                rx_buf_of(self.buf_idx),
             )
         }
         .map_err(|e| {
@@ -363,7 +392,7 @@ impl NetDevice for UsbNetDevice {
         // Log chẩn đoán Bulk IN sau khi có IP DHCP (toi da 10 lan): raw_len, nf, 4 byte header đầu.
         if unsafe { USB_NET_POST_DHCP_RX_LOGGED } < 10 {
             unsafe { USB_NET_POST_DHCP_RX_LOGGED += 1; }
-            let header4 = &rx_buf_of(self.dev_idx)[..4.min(len)];
+            let header4 = &rx_buf_of(self.buf_idx)[..4.min(len)];
             crate::log_info!(
                 "[USB-NET] bulk_rx raw_len={} nf=? header={:02x}{:02x}{:02x}{:02x}",
                 len,
@@ -373,7 +402,7 @@ impl NetDevice for UsbNetDevice {
                 header4.get(3).copied().unwrap_or(0)
             );
         }
-        let rx_buf = rx_buf_of(self.dev_idx);
+        let rx_buf = rx_buf_of(self.buf_idx);
         let rx = &rx_buf[..len];
         let mut frames: [&[u8]; MAX_RX_FRAMES] = [rx; MAX_RX_FRAMES];
         let nf = self.drv.decapsulate_rx(rx, &mut frames);
@@ -383,9 +412,9 @@ impl NetDevice for UsbNetDevice {
         self.stage_count = nf;
         self.stage_cursor = 0;
         let mut used = 0usize;
-        let stage_buf = stage_buf_of(self.dev_idx);
-        let stage_off = stage_off_of(self.dev_idx);
-        let stage_len_arr = stage_len_arr_of(self.dev_idx);
+        let stage_buf = stage_buf_of(self.buf_idx);
+        let stage_off = stage_off_of(self.buf_idx);
+        let stage_len_arr = stage_len_arr_of(self.buf_idx);
         for k in 0..nf {
             stage_off[k] = used;
             stage_len_arr[k] = frames[k].len();
@@ -521,6 +550,16 @@ pub fn poll_and_register(xhci: &mut XhciController) {
 
 /// Kiem tra thiet bi USB co phai the mang lan duoc ho tro (ASIX the VID/PID, hoac interface CDC-ECM).
 fn net_device_match(dev: &UsbDevice) -> bool {
+    // CoreChips SR9700 / Davicom DM9601 (VID 0x0FE6, PID 0x9702/0x9700/0x8101):
+    // thiet bi composite (1 interface USB-MSD class 0x08 + 1 interface mang).
+    if dev.vendor_id == SR9700_VID
+        && matches!(
+            dev.product_id,
+            PID_9702 | PID_9700 | PID_8101
+        )
+    {
+        return true;
+    }
     if dev.vendor_id == asix_ax88772::ASIX_VID
         && matches!(
             dev.product_id,
@@ -529,7 +568,17 @@ fn net_device_match(dev: &UsbDevice) -> bool {
     {
         return true;
     }
-    // CDC-ECM: interface class 0x02 (CDC), subclass 0x06 (ECM) - bao gom Realtek RTL8152/8153/8156.
+    // Realtek RTL8152/8153/8156 (VID 0x0BDA): cau hinh 1 cua chung la class 0xFF (vendor),
+    // CDC-ECM o cau hinh 2 -> duoc tim kiem sau trong find_ecm_config qua tat ca cau hinh.
+    if dev.vendor_id == REALTEK_VID
+        && matches!(
+            dev.product_id,
+            PID_RTL8152 | PID_RTL8153 | PID_RTL8156
+        )
+    {
+        return true;
+    }
+    // CDC-ECM: interface class 0x02 (CDC), subclass 0x06 (ECM) - bao gom dongle chung.
     for i in 0..dev.interface_count {
         let itf = dev.interfaces[i];
         if itf.class == 0x02 && itf.subclass == 0x06 {
@@ -582,13 +631,58 @@ fn probe_device(xhci: &mut XhciController, dev_idx: usize, dev: &mut UsbDevice) 
             ep.bulk_out_addr,
             ep.bulk_out_max_packet,
         ));
+    } else if vid == SR9700_VID
+        && matches!(pid, PID_9702 | PID_9700 | PID_8101)
+    {
+        let ep = find_non_msd_bulk_endpoints(dev)?;
+        drv = UsbNicDriver::Sr9700(Sr9700::new(
+            ep.bulk_in_addr,
+            ep.bulk_in_max_packet,
+            ep.bulk_out_addr,
+            ep.bulk_out_max_packet,
+        ));
     } else {
         let info = cdc_ecm::find_ecm_config(xhci, dev)?;
         cfg_value = info.cfg_value;
+
+        // 1. Chuyen sang cau hinh chua CDC-ECM (neu cau hinh mac dinh 1 khong phai la no).
+        //    Realtek dongle viec thiet mac dinh la cau hinh 1 (vendor, class 0xFF), CDC-ECM o cau hinh 2.
         if cfg_value != 1 {
-            // Realtek dongle viec thiet mac dinh la cau hinh 1 (vendor), CDC-ECM o cau hinh 2.
             set_configuration(xhci, dev, cfg_value)?;
+            crate::log_info!("[CDC-ECM] set_cfg={}", cfg_value);
         }
+
+        // 2. Chon alternate setting cua interface CDC Data (neu can).
+        if info.data_alt_setting != 0 {
+            match set_interface(xhci, dev, info.data_iface_num, info.data_alt_setting) {
+                Ok(()) => crate::log_info!(
+                    "[CDC-ECM] set_if={} alt={}",
+                    info.data_iface_num,
+                    info.data_alt_setting
+                ),
+                Err(e) => crate::log_warn!(
+                    "[CDC-ECM] set_if={} alt={} that bai: {}",
+                    info.data_iface_num,
+                    info.data_alt_setting,
+                    e
+                ),
+            }
+        }
+
+        // 3. Bat bo loc goi Ethernet tren interface CDC Communications.
+        //    Neu thiet bo STALL/loi chi canh bao va bo qua (van co the nhan goi).
+        match set_ethernet_packet_filter(xhci, dev, info.comm_iface_num, 0x000E) {
+            Ok(()) => crate::log_info!(
+                "[CDC-ECM] pkt_filter=0x000E iface={}",
+                info.comm_iface_num
+            ),
+            Err(e) => crate::log_warn!(
+                "[CDC-ECM] pkt_filter iface={} that bai: {} (bo qua)",
+                info.comm_iface_num,
+                e
+            ),
+        }
+
         drv = UsbNicDriver::CdcEcm(CdcEcm::new(
             info.bulk_in_addr,
             info.bulk_in_max_packet,
@@ -597,6 +691,13 @@ fn probe_device(xhci: &mut XhciController, dev_idx: usize, dev: &mut UsbDevice) 
             info.mac,
             cfg_value,
         ));
+        crate::log_info!(
+            "[CDC-ECM] bulk_in=0x{:02X} mps={} bulk_out=0x{:02X} mps={}",
+            info.bulk_in_addr,
+            info.bulk_in_max_packet,
+            info.bulk_out_addr,
+            info.bulk_out_max_packet,
+        );
     }
 
     let endpoints = drv.bulk_endpoints();
@@ -634,6 +735,18 @@ fn probe_device(xhci: &mut XhciController, dev_idx: usize, dev: &mut UsbDevice) 
             cfg_value,
             if link { "UP" } else { "DOWN" }
         ),
+        UsbNicDriver::Sr9700(_) => crate::log_info!(
+            "[SR9700] init ok mac={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} bulk_in=0x{:02X} bulk_out=0x{:02X} link={}",
+            mac[0],
+            mac[1],
+            mac[2],
+            mac[3],
+            mac[4],
+            mac[5],
+            endpoints.bulk_in_addr,
+            endpoints.bulk_out_addr,
+            if link { "UP" } else { "DOWN" }
+        ),
     }
 
     let idx = unsafe { DEVICE_COUNT };
@@ -642,21 +755,20 @@ fn probe_device(xhci: &mut XhciController, dev_idx: usize, dev: &mut UsbDevice) 
     }
     // Khoi tao truc tiep vao slot (struct nho gon, khong tao tren stack roi move).
     unsafe {
-        DEVICES[idx] = Some(UsbNetDevice {
+        DEVICES[idx] = Some(UsbNetDevice::new(
             drv,
-            ctrl_idx: ctrl_idx as usize,
+            ctrl_idx as usize,
             hw_slot,
-            dev_idx,
-            mac,
-            bulk_in_addr: endpoints.bulk_in_addr,
-            bulk_out_addr: endpoints.bulk_out_addr,
-            link,
-            rx_active: false,
-            stage_count: 0,
-            stage_cursor: 0,
-            packets_rx: 0,
-            packets_tx: 0,
-        });
+            dev_idx, // chi so vao usb::devices()
+            idx,     // chi so slot 0..MAX_USB_Net vao DEVICES + mang buffer static
+        ));
+        // Gan MAC, trang thai lien ket va dia chi endpoint Bulk da doc qua EP0 o tren.
+        if let Some(d) = DEVICES[idx].as_mut() {
+            d.mac = mac;
+            d.link = link;
+            d.bulk_in_addr = endpoints.bulk_in_addr;
+            d.bulk_out_addr = endpoints.bulk_out_addr;
+        }
         DEVICE_COUNT = idx + 1;
     }
     Ok(idx)
@@ -696,6 +808,51 @@ fn find_bulk_endpoints(dev: &UsbDevice) -> Result<BulkEndpoints, &'static str> {
     })
 }
 
+/// Tim cap endpoint Bulk IN/OUT cua interface mang tren thiet bi composite SR9700/DM9601:
+/// lap qua tat ca interface, BO QUA interface USB-MSD (class 0x08, o CD-ROM 128 MiB ao),
+/// lay cap Bulk IN + Bulk OUT dau tien cua interface mang khong phai MSD.
+fn find_non_msd_bulk_endpoints(dev: &UsbDevice) -> Result<BulkEndpoints, &'static str> {
+    let mut bulk_in: Option<(u8, u16)> = None;
+    let mut bulk_out: Option<(u8, u16)> = None;
+    for i in 0..dev.interface_count {
+        let itf = dev.interfaces[i];
+        crate::log_info!(
+            "[SR9700] iface={} cls={:02X} eps={}",
+            i,
+            itf.class,
+            itf.endpoint_count
+        );
+        if itf.class == USB_CLASS_MASS_STORAGE {
+            continue; // bo qua o CD-ROM 128 MiB ao (con lai o USB-MSD)
+        }
+        for j in 0..itf.endpoint_count {
+            let ep = itf.endpoints[j];
+            let is_in = (ep.addr & USB_ENDPOINT_DIR_MASK) == USB_DIR_IN;
+            let is_bulk = (ep.attr & USB_ENDPOINT_XFERTYPE_MASK) == USB_ENDPOINT_XFER_BULK;
+            if !is_bulk {
+                continue;
+            }
+            if is_in && bulk_in.is_none() {
+                bulk_in = Some((ep.addr, ep.max_packet));
+            } else if !is_in && bulk_out.is_none() {
+                bulk_out = Some((ep.addr, ep.max_packet));
+            }
+        }
+    }
+    let Some((addr, mps)) = bulk_in else {
+        return Err("SR9700: khong tim thay endpoint Bulk IN (khong phai MSD).");
+    };
+    let Some((oaddr, omps)) = bulk_out else {
+        return Err("SR9700: khong tim thay endpoint Bulk OUT (khong phai MSD).");
+    };
+    Ok(BulkEndpoints {
+        bulk_in_addr: addr,
+        bulk_in_max_packet: mps,
+        bulk_out_addr: oaddr,
+        bulk_out_max_packet: omps,
+    })
+}
+
 /// Gui SET_CONFIGURATION de chuyen sang cau hinh ho tro CDC-ECM (neu khong phai cau hinh 1).
 fn set_configuration(xhci: &mut XhciController, dev: &mut UsbDevice, value: u8) -> Result<(), &'static str> {
     let _ = xhci.control_transfer(
@@ -710,6 +867,48 @@ fn set_configuration(xhci: &mut XhciController, dev: &mut UsbDevice, value: u8) 
     for _ in 0..50_000 {
         core::hint::spin_loop();
     }
+    Ok(())
+}
+
+/// Gui SET_INTERFACE (standard request: bmRequestType=0x01, bRequest=0x0B)
+/// de chon alternate setting cua mot interface.
+fn set_interface(
+    xhci: &mut XhciController,
+    dev: &mut UsbDevice,
+    iface: u8,
+    alt: u8,
+) -> Result<(), &'static str> {
+    let _ = xhci.control_transfer(
+        dev,
+        USB_DIR_OUT | USB_TYPE_STANDARD | USB_RECIP_INTERFACE,
+        USB_REQ_SET_INTERFACE,
+        alt as u16,
+        iface as u16,
+        0,
+        &mut [],
+    )?;
+    Ok(())
+}
+
+/// Gui CDC SET_ETHERNET_PACKET_FILTER (class request: bmRequestType=0x21, bRequest=0x43)
+/// voi bo loc 0x000E (ALL_MULTICAST | DIRECTED | BROADCAST) tren interface Communications.
+/// Neu thiet bo STALL/loi chi canh bao va bo qua: driver van hoat dung,
+/// thiet bo co the bat bo loc sau khi link len.
+fn set_ethernet_packet_filter(
+    xhci: &mut XhciController,
+    dev: &mut UsbDevice,
+    comm_iface: u8,
+    filter: u16,
+) -> Result<(), &'static str> {
+    let _ = xhci.control_transfer(
+        dev,
+        USB_DIR_OUT | USB_TYPE_CLASS | USB_RECIP_INTERFACE,
+        CDC_REQ_SET_ETHERNET_PACKET_FILTER,
+        filter,
+        comm_iface as u16,
+        0,
+        &mut [],
+    )?;
     Ok(())
 }
 

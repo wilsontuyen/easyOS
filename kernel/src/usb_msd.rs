@@ -420,6 +420,23 @@ pub fn poll_and_register() {
         let Some(dev) = devs[i].as_ref() else {
             continue;
         };
+        // Bo qua dongle mang SR9700/DM9601 (composite: o CD-ROM ao 128 MiB + interface mang).
+        // Khong probe MSD len chip nay de tranh lam treo USB 1.1 cua no (Bulk OUT timeout, EP0 cc=4).
+        if dev.vendor_id == 0x0FE6
+            && matches!(dev.product_id, 0x9702 | 0x9700 | 0x8101)
+        {
+            static mut SKIPPED_SR9700: bool = false;
+            unsafe {
+                if !SKIPPED_SR9700 {
+                    SKIPPED_SR9700 = true;
+                    crate::log_info!(
+                        "[USB-MSD] bo qua o CD-ROM ao cua SR9700 slot={}",
+                        dev.slot
+                    );
+                }
+            }
+            continue;
+        }
         // Kiem tra da duoc dang ky chua (theo dev_idx).
         let already_idx = unsafe {
             DISKS[..unsafe { DISK_COUNT }]

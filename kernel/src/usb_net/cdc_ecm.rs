@@ -5,7 +5,11 @@
 //! (type 0x24, subtype 0x0F).
 //! RX/TX thuan raw khung Ethernet qua Bulk IN/OUT (khong header them).
 
-use crate::usb::{UsbController, UsbDevice, USB_DESC_CONFIG, USB_DESC_INTERFACE, USB_DESC_STRING, USB_DIR_IN, USB_RECIP_DEVICE, USB_REQ_GET_DESCRIPTOR, USB_TYPE_STANDARD, u16_at};
+use crate::usb::{
+    UsbController, UsbDevice, USB_DESC_CONFIG, USB_DESC_DEVICE, USB_DESC_INTERFACE,
+    USB_DESC_STRING, USB_DIR_IN, USB_RECIP_DEVICE, USB_REQ_GET_DESCRIPTOR, USB_TYPE_STANDARD,
+    u16_at,
+};
 use crate::xhci::XhciController;
 use crate::usb_net::{BulkEndpoints, UsbNicOps};
 
@@ -14,17 +18,25 @@ pub const PID_RTL8152: u16 = 0x8152;
 pub const PID_RTL8153: u16 = 0x8153;
 pub const PID_RTL8156: u16 = 0x8156;
 
+/// CDC class-specific request: SET_ETHERNET_PACKET_FILTER.
+pub const CDC_REQ_SET_ETHERNET_PACKET_FILTER: u8 = 0x43;
+
 const USB_CLASS_CDC: u8 = 0x02;
 const USB_CDC_SUBCLASS_ECM: u8 = 0x06;
+const USB_CDC_SUBCLASS_NCM: u8 = 0x0D;
 const USB_CLASS_CDC_DATA: u8 = 0x0A;
 const USB_DESC_CS_INTERFACE: u8 = 0x24;
 const CDC_SUBTYPE_ETHERNET_NETWORKING: u8 = 0x0F;
 
 const MAX_IFACE_PARSE: usize = 8;
 
+/// Thong tin mot interface duoc tim thay trong mot cau hinh (duoc lay tu mo ta thud, khong
+/// tu dev.interfaces - bo qua gioi han chi luu alternate setting 0 cua cau hinh 1).
 #[derive(Clone, Copy)]
 struct IfaceInfo {
     cfg_value: u8,
+    number: u8,        // bInterfaceNumber
+    alt_setting: u8,   // bAlternateSetting
     class: u8,
     subclass: u8,
     mac_string: Option<u8>,
@@ -34,6 +46,9 @@ struct IfaceInfo {
 
 pub struct EcmInfo {
     pub cfg_value: u8,
+    pub comm_iface_num: u8, // so hieu interface CDC Communications (quan ly)
+    pub data_iface_num: u8, // so hieu interface CDC Data (du lieu)
+    pub data_alt_setting: u8, // alternate setting duoc chon cua interface CDC Data
     pub bulk_in_addr: u8,
     pub bulk_in_max_packet: u16,
     pub bulk_out_addr: u8,
@@ -149,35 +164,27 @@ impl UsbNicOps for CdcEcm {
 }
 
 /// Tim cau hinh chua interface CDC-ECM (class 0x02, subclass 0x06) va endpoint Bulk cua no.
+/// Quet TAT CA cac cau hinh USB (khong chi cau hinh 0) vi dongle Realtek thiet dat
+/// CDC-ECM o cau hinh 2 o ngoai tru cau hinh 1 (vendor, class 0xFF).
 pub fn find_ecm_config(xhci: &mut XhciController, dev: &mut UsbDevice) -> Result<EcmInfo, &'static str> {
-    // Lay do dai bo toan bo mo ta cau hinh.
-    let mut hdr = [0u8; 9];
+    // Lay bo mo ta thiet bi (18 byte) de biet so luong cau hinh (bNumConfigurations o byte 17).
+    let mut dev_desc = [0u8; 18];
     xhci.control_transfer(
         dev,
         USB_DIR_IN | USB_TYPE_STANDARD | USB_RECIP_DEVICE,
         USB_REQ_GET_DESCRIPTOR,
-        (USB_DESC_CONFIG as u16) << 8,
+        (USB_DESC_DEVICE as u16) << 8,
         0,
-        9,
-        &mut hdr,
+        18,
+        &mut dev_desc,
     )?;
-    let total_len = u16_at(&hdr, 2) as usize;
-    if total_len < 9 || total_len > 512 {
-        return Err("CDC-ECM: mo ta cau hinh khong hop le");
-    }
-    let mut buf = [0u8; 512];
-    xhci.control_transfer(
-        dev,
-        USB_DIR_IN | USB_TYPE_STANDARD | USB_RECIP_DEVICE,
-        USB_REQ_GET_DESCRIPTOR,
-        (USB_DESC_CONFIG as u16) << 8,
-        0,
-        total_len as u16,
-        &mut buf[..total_len],
-    )?;
+    let num_cfgs = dev_desc[17].max(1) as usize;
+    crate::log_info!("[CDC-ECM] so cau hinh={}", num_cfgs);
 
     let mut entries = [IfaceInfo {
         cfg_value: 0,
+        number: 0,
+        alt_setting: 0,
         class: 0,
         subclass: 0,
         mac_string: None,
@@ -185,90 +192,165 @@ pub fn find_ecm_config(xhci: &mut XhciController, dev: &mut UsbDevice) -> Result
         bulk_out: None,
     }; MAX_IFACE_PARSE];
     let mut count = 0usize;
-    let mut current_cfg = 0u8;
-    let mut cur: Option<usize> = None;
 
-    let mut pos = 0usize;
-    while pos + 2 <= buf.len() {
-        let len = buf[pos] as usize;
-        if len < 2 || pos + len > buf.len() {
-            break;
+    let mut ecm: Option<usize> = None;   // chi so entry interface CDC-ECM (class 0x02/sub 0x06)
+    let mut saw_ncm = false;             // da thay interface CDC-NCM (subclass 0x0D) nao?
+
+    for cfg_idx in 0..num_cfgs {
+        // Lan 1: doc 9 byte dau cua mo ta cau hinh de lay wTotalLength.
+        let mut hdr = [0u8; 9];
+        if xhci.control_transfer(
+            dev,
+            USB_DIR_IN | USB_TYPE_STANDARD | USB_RECIP_DEVICE,
+            USB_REQ_GET_DESCRIPTOR,
+            ((USB_DESC_CONFIG as u16) << 8) | (cfg_idx as u16),
+            0,
+            9,
+            &mut hdr,
+        )
+        .is_err()
+        {
+            crate::log_warn!("[CDC-ECM] cfg_idx={} lay mo ta that bai", cfg_idx);
+            continue;
         }
-        let dtype = buf[pos + 1];
-        match dtype {
-            USB_DESC_CONFIG => {
-                current_cfg = buf[pos + 5];
-                cur = None;
+        let total_len = u16_at(&hdr, 2) as usize;
+        if total_len < 9 || total_len > 512 {
+            crate::log_warn!("[CDC-ECM] cfg_idx={} total_len={} khong hop le", cfg_idx, total_len);
+            continue;
+        }
+
+        // Lan 2: doc bo du mo ta cau hinh.
+        let mut buf = [0u8; 512];
+        let n = xhci.control_transfer(
+            dev,
+            USB_DIR_IN | USB_TYPE_STANDARD | USB_RECIP_DEVICE,
+            USB_REQ_GET_DESCRIPTOR,
+            ((USB_DESC_CONFIG as u16) << 8) | (cfg_idx as u16),
+            0,
+            total_len as u16,
+            &mut buf[..total_len],
+        )?;
+        let buf_len = n.min(total_len);
+
+        let mut current_cfg = 0u8;
+        let mut cur: Option<usize> = None;
+        let mut pos = 0usize;
+        while pos + 2 <= buf_len {
+            let len = buf[pos] as usize;
+            if len < 2 || pos + len > buf_len {
+                break;
             }
-            USB_DESC_INTERFACE if len >= 9 && count < MAX_IFACE_PARSE => {
-                entries[count] = IfaceInfo {
-                    cfg_value: current_cfg,
-                    class: buf[pos + 5],
-                    subclass: buf[pos + 6],
-                    mac_string: None,
-                    bulk_in: None,
-                    bulk_out: None,
-                };
-                cur = Some(count);
-                count += 1;
-            }
-            USB_DESC_ENDPOINT if len >= 7 && cur.is_some() => {
-                let ci = cur.unwrap();
-                let addr = buf[pos + 2];
-                let attr = buf[pos + 3];
-                let mps = u16_at(&buf, pos + 4) & 0x07FF;
-                let is_in = (addr & 0x80) != 0;
-                let is_bulk = (attr & 0x03) == 2;
-                if is_bulk {
-                    if is_in && entries[ci].bulk_in.is_none() {
-                        entries[ci].bulk_in = Some((addr, mps));
-                    } else if !is_in && entries[ci].bulk_out.is_none() {
-                        entries[ci].bulk_out = Some((addr, mps));
+            let dtype = buf[pos + 1];
+            match dtype {
+                USB_DESC_CONFIG => {
+                    current_cfg = buf[pos + 5];
+                    cur = None;
+                }
+                USB_DESC_INTERFACE if len >= 9 && count < MAX_IFACE_PARSE => {
+                    let class = buf[pos + 5];
+                    let subclass = buf[pos + 6];
+                    crate::log_info!(
+                        "[CDC-ECM] cfg_idx={} val={} cls={:02X} sub={:02X}",
+                        cfg_idx,
+                        current_cfg,
+                        class,
+                        subclass
+                    );
+                    if class == USB_CLASS_CDC && subclass == USB_CDC_SUBCLASS_NCM {
+                        saw_ncm = true;
+                    }
+                    entries[count] = IfaceInfo {
+                        cfg_value: current_cfg,
+                        number: buf[pos + 2],
+                        alt_setting: buf[pos + 3],
+                        class,
+                        subclass,
+                        mac_string: None,
+                        bulk_in: None,
+                        bulk_out: None,
+                    };
+                    cur = Some(count);
+                    count += 1;
+                    if class == USB_CLASS_CDC && subclass == USB_CDC_SUBCLASS_ECM && ecm.is_none() {
+                        ecm = Some(count - 1);
                     }
                 }
-            }
-            USB_DESC_CS_INTERFACE => {
-                let subtype = buf[pos + 2];
-                if subtype == CDC_SUBTYPE_ETHERNET_NETWORKING && len >= 4 && cur.is_some() {
-                    entries[cur.unwrap()].mac_string = Some(buf[pos + 3]);
+                USB_DESC_ENDPOINT if len >= 7 && cur.is_some() => {
+                    let ci = cur.unwrap();
+                    let addr = buf[pos + 2];
+                    let attr = buf[pos + 3];
+                    let mps = u16_at(&buf, pos + 4) & 0x07FF;
+                    let is_in = (addr & 0x80) != 0;
+                    let is_bulk = (attr & 0x03) == 2;
+                    if is_bulk {
+                        if is_in && entries[ci].bulk_in.is_none() {
+                            entries[ci].bulk_in = Some((addr, mps));
+                        } else if !is_in && entries[ci].bulk_out.is_none() {
+                            entries[ci].bulk_out = Some((addr, mps));
+                        }
+                    }
                 }
+                USB_DESC_CS_INTERFACE => {
+                    let subtype = buf[pos + 2];
+                    if subtype == CDC_SUBTYPE_ETHERNET_NETWORKING && len >= 4 && cur.is_some() {
+                        entries[cur.unwrap()].mac_string = Some(buf[pos + 3]);
+                    }
+                }
+                _ => {}
             }
-            _ => {}
+            pos += len;
         }
-        pos += len;
     }
 
-    // Chon cau hinh chua interface CDC-ECM (class 0x02, subclass 0x06).
-    let mut ecm: Option<usize> = None;
-    for i in 0..count {
-        if entries[i].class == USB_CLASS_CDC && entries[i].subclass == USB_CDC_SUBCLASS_ECM {
-            ecm = Some(i);
-            break;
-        }
-    }
+    // Chon interface CDC-ECM (class 0x02/sub 0x06) duoc tim thay trong tat ca cau hinh.
     let Some(ci) = ecm else {
+        if saw_ncm {
+            return Err("CDC-ECM: khong tim thay interface class 0x02/sub 0x06 (da thay CDC-NCM sub 0x0D)");
+        }
         return Err("CDC-ECM: khong tim thay interface class 0x02/sub 0x06");
     };
     let cfg_value = entries[ci].cfg_value;
+    let comm_iface_num = entries[ci].number;
 
-    // Lay endpoint Bulk: uu tien interface CDC Data (class 0x0A) cung cau hinh,
-    // sau interface ECM, cuoi cung bat ky interface trong cau hinh.
-    let mut bulk_in: Option<(u8, u16)> = None;
-    let mut bulk_out: Option<(u8, u16)> = None;
+    // Chon endpoint Bulk: uu tien interface CDC Data (class 0x0A) cung cau hinh co CA
+    // Bulk IN va Bulk OUT (khong chon alternate setting 0 neu no khong co endpoint).
+    let mut data_ci: Option<usize> = None;
     for i in 0..count {
-        if entries[i].cfg_value != cfg_value {
+        if entries[i].cfg_value != cfg_value || entries[i].class != USB_CLASS_CDC_DATA {
             continue;
         }
-        if entries[i].class == USB_CLASS_CDC_DATA {
-            bulk_in = entries[i].bulk_in;
-            bulk_out = entries[i].bulk_out;
+        if entries[i].bulk_in.is_some() && entries[i].bulk_out.is_some() {
+            data_ci = Some(i);
             break;
         }
     }
+    // Neu khong co alternate setting nao day du endpoint, lay CDC Data dau tien
+    // (alternate setting 0 cua mot so thiet bo it co the chua co endpoint).
+    if data_ci.is_none() {
+        for i in 0..count {
+            if entries[i].cfg_value != cfg_value || entries[i].class != USB_CLASS_CDC_DATA {
+                continue;
+            }
+            data_ci = Some(i);
+            break;
+        }
+    }
+    let mut data_iface_num = 0u8;
+    let mut data_alt_setting = 0u8;
+    let mut bulk_in: Option<(u8, u16)> = None;
+    let mut bulk_out: Option<(u8, u16)> = None;
+    if let Some(di) = data_ci {
+        data_iface_num = entries[di].number;
+        data_alt_setting = entries[di].alt_setting;
+        bulk_in = entries[di].bulk_in;
+        bulk_out = entries[di].bulk_out;
+    }
+    // Fallback 1: endpoint cua chinh interface CDC-ECM cung cau hinh.
     if bulk_in.is_none() {
         bulk_in = entries[ci].bulk_in;
         bulk_out = entries[ci].bulk_out;
     }
+    // Fallback 2: bat ky interface nao cung cau hinh co endpoint Bulk.
     if bulk_in.is_none() {
         for i in 0..count {
             if entries[i].cfg_value != cfg_value {
@@ -304,6 +386,9 @@ pub fn find_ecm_config(xhci: &mut XhciController, dev: &mut UsbDevice) -> Result
 
     Ok(EcmInfo {
         cfg_value,
+        comm_iface_num,
+        data_iface_num,
+        data_alt_setting,
         bulk_in_addr: bi_addr,
         bulk_in_max_packet: bi_mps,
         bulk_out_addr: bo_addr,
@@ -313,14 +398,32 @@ pub fn find_ecm_config(xhci: &mut XhciController, dev: &mut UsbDevice) -> Result
 }
 
 /// Doc string descriptor chi so `index` va trich MAC (6 byte) tu chuoi hex (bo qua dau ':' '-' khoang trang).
+/// Truoc doc string descriptor 0 (4 byte) de lay lang_id (wIndex), fallback 0x0409 neu loi,
+/// sau do truyen lang_id vao wIndex cua GET_DESCRIPTOR(STRING, index) (tranh STALL vi wIndex = 0).
 fn read_string_mac(xhci: &mut XhciController, dev: &mut UsbDevice, index: u8) -> Result<[u8; 6], &'static str> {
+    let mut lang_id: u16 = 0x0409;
+    let mut hdr = [0u8; 4];
+    if xhci.control_transfer(
+        dev,
+        USB_DIR_IN | USB_TYPE_STANDARD | USB_RECIP_DEVICE,
+        USB_REQ_GET_DESCRIPTOR,
+        (USB_DESC_STRING as u16) << 8 | 0,
+        0,
+        4,
+        &mut hdr,
+    )
+    .is_ok() && hdr[0] as usize >= 4
+    {
+        lang_id = u16_at(&hdr, 2);
+    }
+
     let mut hdr = [0u8; 2];
-    xhci.control_transfer(
+    let _ = xhci.control_transfer(
         dev,
         USB_DIR_IN | USB_TYPE_STANDARD | USB_RECIP_DEVICE,
         USB_REQ_GET_DESCRIPTOR,
         (USB_DESC_STRING as u16) << 8 | index as u16,
-        0,
+        lang_id,
         2,
         &mut hdr,
     )?;
@@ -330,12 +433,12 @@ fn read_string_mac(xhci: &mut XhciController, dev: &mut UsbDevice, index: u8) ->
     }
     let mut buf = [0u8; 64];
     let n = len.min(buf.len());
-    xhci.control_transfer(
+    let _ = xhci.control_transfer(
         dev,
         USB_DIR_IN | USB_TYPE_STANDARD | USB_RECIP_DEVICE,
         USB_REQ_GET_DESCRIPTOR,
         (USB_DESC_STRING as u16) << 8 | index as u16,
-        0,
+        lang_id,
         n as u16,
         &mut buf[..n],
     )?;
@@ -363,6 +466,18 @@ fn read_string_mac(xhci: &mut XhciController, dev: &mut UsbDevice, index: u8) ->
         let lo = from_hex(hex[k * 2 + 1]).ok_or("CDC-ECM: ky tu MAC khong hex")?;
         mac[k] = (hi << 4) | lo;
     }
+    if mac == [0; 6] || mac == [0xFF; 6] {
+        return Err("CDC-ECM: MAC doc ve khong hop le (to 0 hoac to 0xFF)");
+    }
+    crate::log_info!(
+        "[CDC-ECM] mac={:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}",
+        mac[0],
+        mac[1],
+        mac[2],
+        mac[3],
+        mac[4],
+        mac[5]
+    );
     Ok(mac)
 }
 

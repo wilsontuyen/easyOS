@@ -2270,6 +2270,8 @@ fn poll_network(
                 dev.tx_packets()
             );
         } else {
+            // Back off bo timer DHCP tranh spam het nhat ky khi xHCI endpoint loi.
+            *ticks = 0;
             crate::log_warn!("[USB-NET] DHCP tx err");
         }
     }
