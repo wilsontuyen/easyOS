@@ -320,3 +320,23 @@ pub fn dot11_to_ether(
 
     Ok(eth_len)
 }
+
+/// Ghi dia chi MAC 6 byte vao `buf` dang `xx:xx:xx:xx:xx:xx` (17 ky tu, khong ket thuc null),
+/// tra ve so byte viet. Dung de log dia chi MAC trong `log_info!`/`log_warn!` (cac tham so
+/// duoc dinh dang bang `Display`, toi da 8 tham so, khong co `alloc`).
+pub fn fmt_mac(buf: &mut [u8; 18], mac: &[u8]) -> usize {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut n = 0usize;
+    let len = mac.len().min(6);
+    for i in 0..len {
+        if i > 0 {
+            buf[n] = b':';
+            n += 1;
+        }
+        let b = mac[i];
+        buf[n] = HEX[(b >> 4) as usize];
+        buf[n + 1] = HEX[(b & 0x0F) as usize];
+        n += 2;
+    }
+    n
+}

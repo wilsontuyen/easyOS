@@ -3950,7 +3950,8 @@ impl IwlWifiGen2Card {
         }
 
         let mpdu_len = u16::from_le_bytes([pkt[8], pkt[9]]) as usize;
-        if mpdu_len < 10 || frame_off + mpdu_len > pkt.len() {
+        // Can thieu 16 byte de doc duoc Addr1 (frame_off + 4..10) va Addr2 (frame_off + 10..16).
+        if mpdu_len < 16 || frame_off + mpdu_len > pkt.len() {
             return None;
         }
 
@@ -4016,14 +4017,26 @@ impl IwlWifiGen2Card {
         let mtype = (fc >> 2) & 0x03;
         let msubtype = (fc >> 4) & 0x0F;
         if mtype == 0 && msubtype != 8 && msubtype != 5 {
+            // Addr1 = DA (frame_off + 4..10), Addr2 = SA (frame_off + 10..16).
+            let da = &pkt[frame_off + 4..frame_off + 10];
+            let sa = &pkt[frame_off + 10..frame_off + 16];
+            let mut da_buf = [0u8; 18];
+            let mut sa_buf = [0u8; 18];
+            let da_len = crate::net::wifi::frame::fmt_mac(&mut da_buf, da);
+            let sa_len = crate::net::wifi::frame::fmt_mac(&mut sa_buf, sa);
             log_info!(
-                "[IWL2] RX_MGMT fc=0x{:04x} st={} ch={} rssi={} mpdu_len={} pad={}",
+                "[IWL2] RX_MGMT fc=0x{:04x} st={} ch={} rssi={} mpdu_len={} pad={} da={}",
                 fc,
                 msubtype,
                 chan,
                 rssi as i8,
                 mpdu_len,
-                if pkt[11] & 0x20 != 0 { 2 } else { 0 }
+                if pkt[11] & 0x20 != 0 { 2 } else { 0 },
+                core::str::from_utf8(&da_buf[..da_len]).unwrap_or("?"),
+            );
+            log_info!(
+                "[IWL2] RX_MGMT sa={}",
+                core::str::from_utf8(&sa_buf[..sa_len]).unwrap_or("?"),
             );
         }
 
@@ -5388,7 +5401,7 @@ impl WifiPhy for IwlWifiGen2Card {
                 awake_acs: 0,
                 tid_disable_tx: 0,
                 mac_id_n_color: id_and_color,
-                addr: [0; 6],
+                addr: bssid,
                 _reserved2: 0,
                 sta_id: self.sta_id,
                 modify_mask: 0,

@@ -29,7 +29,7 @@ pub mod wpa2;
 use self::{
     frame::{
         classify_dot11, dot11_to_ether, ether_to_dot11, Dot11FrameKind, FrameConvertError,
-        ETH_MAX_FRAME_LEN, ETH_P_PAE, MAX_DOT11_FRAME_LEN,
+        ETH_MAX_FRAME_LEN, ETH_P_PAE, MAX_DOT11_FRAME_LEN, fmt_mac,
     },
     mlme::{
         build_assoc_request, build_auth_open_seq1, build_deauth, build_null_data,
@@ -50,6 +50,11 @@ use crate::{log_info, log_warn, pcnet, serial_println};
 use core::sync::atomic::{AtomicUsize, Ordering};
 #[cfg(not(test))]
 pub type PciHandle = crate::pci::Device;
+
+/// So lan thu tu dong ket noi lai sau Deauth/Disassoc tu AP (nguoi dung khong chu dong ngat).
+const RECONNECT_MAX_RETRIES: u8 = 5;
+/// Do tre giua cac lan thu ket noi lai (~1,5 giay tai PIT 100 Hz = 150 tick, trong khoang 1-2s).
+const RECONNECT_DELAY_TICKS: u64 = 150;
 
 #[cfg(test)]
 macro_rules! serial_println {
@@ -345,6 +350,9 @@ pub struct WifiNetAdapter<P: WifiPhy> {
     rx_ok: u64,
     tx_ok: u64,
     mgmt_rx_count: u64,
+    // Tu dong ket noi lai sau Deauth/Disassoc tu AP (neu nguoi dung khong chu dong ngat).
+    reconnect_retries_left: u8,
+    reconnect_next_tick: u64,
 }
 
 impl<P: WifiPhy> WifiNetAdapter<P> {
@@ -386,6 +394,8 @@ impl<P: WifiPhy> WifiNetAdapter<P> {
             rx_ok: 0,
             tx_ok: 0,
             mgmt_rx_count: 0,
+            reconnect_retries_left: 0,
+            reconnect_next_tick: 0,
         }
     }
 
@@ -681,6 +691,12 @@ impl<P: WifiPhy> WifiNetAdapter<P> {
             let _ = self.drain_scan_results();
         }
 
+        // Tu dong ket noi lai sau Deauth/Disassoc tu AP (neu con lan thu va den thoi gian thu thu).
+        // Chay truoc pump_mlme_rx de neu chuyen sang Authenticating thi luong Auth duoc xu ly ngay cung luc.
+        if self.reconnect_retries_left > 0 && now_tick >= self.reconnect_next_tick {
+            let _ = self.reconnect_attempt(now_tick);
+        }
+
         // Bơm trực tiếp khung Management/EAPOL từ RX ring khi đang trong chuỗi kết nối,
         // giúp Auth -> Assoc -> WPA2 4-Way Handshake chạy ngay cả khi NetDevice::receive()
         // chưa được gọi (is_link_up() == false). Dùng lại các buffer có sẵn, không cấp phát
@@ -817,6 +833,8 @@ impl<P: WifiPhy> WifiNetAdapter<P> {
                         }
                     }
                 }
+                // Da ket noi lai thanh cong: huy bo viec tu dong ket noi lai dang cho (neu co).
+                self.reconnect_retries_left = 0;
             }
             _ => {}
         }
@@ -903,18 +921,51 @@ impl<P: WifiPhy> WifiNetAdapter<P> {
                 ) && len >= 16
                     && self.dot11_rx[10..16] == self.current_bssid
                 {
+                    let my_mac = self.phy.mac_address();
+                    let da = &self.dot11_rx[4..10];
+                    let sa = &self.dot11_rx[10..16];
+                    // Chap chuan neu Addr2 == BSSID va (Addr1 == MAC cua may hoac khoi truyen).
+                    let bcast = [0xFFu8; 6];
+                    let da_ok = da == my_mac.as_slice() || da == bcast.as_slice();
                     let reason = if len >= 26 {
                         u16::from_le_bytes([self.dot11_rx[24], self.dot11_rx[25]])
                     } else {
                         0
                     };
-                    log_warn!(
-                        "[WIFI] Nhan Deauth/Disassoc tu AP reason={}, bo ngat ket noi",
-                        reason
-                    );
-                    self.wpa2_hs = None;
-                    self.wpa2_keys = None;
-                    self.state = WifiState::Failed("Access Point đã ngắt kết nối (Deauth).");
+                    let was_connected = self.state == WifiState::Connected;
+                    if !da_ok {
+                        // Khung Deauth/Disassoc tu AP khac hoac DA khong phai may/bo qua: bo qua va canh bao.
+                        let mut da_buf = [0u8; 18];
+                        let mut sa_buf = [0u8; 18];
+                        let da_n = fmt_mac(&mut da_buf, da);
+                        let sa_n = fmt_mac(&mut sa_buf, sa);
+                        log_warn!(
+                            "[WIFI] Bo qua Deauth/Disassoc da={} sa={} reason={} khong trung khop",
+                            core::str::from_utf8(&da_buf[..da_n]).unwrap_or("?"),
+                            core::str::from_utf8(&sa_buf[..sa_n]).unwrap_or("?"),
+                            reason
+                        );
+                    } else if was_connected {
+                        // AP yeu cau ngat ket noi va nguoi dung khong chu dong bam ngat:
+                        // tu dong ket noi lai sau mot khoang tre (1-2s), gioi han so lan thu.
+                        log_warn!(
+                            "[WIFI] Nhan Deauth/Disassoc tu AP reason={}, bo ngat ket noi, se ket noi lai",
+                            reason
+                        );
+                        self.wpa2_hs = None;
+                        self.wpa2_keys = None;
+                        self.state = WifiState::Failed("Access Point đã ngắt kết nối (Deauth).");
+                        self.reconnect_retries_left = RECONNECT_MAX_RETRIES;
+                        self.reconnect_next_tick = now_tick.wrapping_add(RECONNECT_DELAY_TICKS);
+                    } else {
+                        log_warn!(
+                            "[WIFI] Nhan Deauth/Disassoc tu AP reason={}, bo ngat ket noi",
+                            reason
+                        );
+                        self.wpa2_hs = None;
+                        self.wpa2_keys = None;
+                        self.state = WifiState::Failed("Access Point đã ngắt kết nối (Deauth).");
+                    }
                 }
             }
             _ => {}
@@ -1149,9 +1200,52 @@ impl<P: WifiPhy> WifiNetAdapter<P> {
         self.wpa2_hs = None;
         self.wpa2_keys = None;
         self.keepalive_next_tick = 0;
+        // Nguoi dung chu dong ngat ket noi: huy bo viec tu dong ket noi lai neu dang cho.
+        self.reconnect_retries_left = 0;
+        self.reconnect_next_tick = 0;
         if !self.phy.needs_firmware() {
             self.state = WifiState::Idle;
         }
+    }
+
+    /// Thu ket noi lai den AP hien tai sau Deauth/Disassoc. PMK da duoc tinh luu trong
+    /// `self.pmk`, nen KHONG can nhap lai mat khau. Chi gui Auth (Seq 1) va chuyen sang
+    /// Authenticating; cac buoc tiep theo (Assoc, 4-Way Handshake) duoc xu ly bang poll_mlme.
+    /// Tra ve Ok neu da bat dau chuoi Auth moi; Err neu het lan thu / khong co BSSID / that bao gui Auth.
+    fn reconnect_attempt(&mut self, now_tick: u64) -> Result<(), &'static str> {
+        if self.reconnect_retries_left == 0 {
+            self.state = WifiState::Failed("Het lan thu ket noi lai sau Deauth/Disassoc tu AP.");
+            return Err("Het lan thu ket noi lai.");
+        }
+        if self.current_bssid == [0; 6] {
+            self.reconnect_retries_left = 0;
+            self.state = WifiState::Failed("Khong co BSSID de ket noi lai.");
+            return Err("Khong co BSSID de ket noi lai.");
+        }
+        self.reconnect_retries_left -= 1;
+        if self.phy.prepare_station_context(self.current_bssid, self.current_channel).is_err() {
+            self.reconnect_next_tick = now_tick.wrapping_add(RECONNECT_DELAY_TICKS);
+            return Err("Khong the khoi phuc Station Context de ket noi lai.");
+        }
+        if let Err(e) = self.send_auth_seq1() {
+            self.reconnect_next_tick = now_tick.wrapping_add(RECONNECT_DELAY_TICKS);
+            return Err(e);
+        }
+        self.state = WifiState::Authenticating;
+        self.mlme_retries_left = 3;
+        self.mlme_deadline_tick = now_tick.wrapping_add(80);
+        if self.reconnect_retries_left > 0 {
+            self.reconnect_next_tick = now_tick.wrapping_add(RECONNECT_DELAY_TICKS);
+        }
+        let mut bssid_buf = [0u8; 18];
+        let bssid_n = fmt_mac(&mut bssid_buf, &self.current_bssid);
+        log_info!(
+            "[WIFI] Tu dong ket noi lai ch={} bssid={} con_lan={}",
+            self.current_channel,
+            core::str::from_utf8(&bssid_buf[..bssid_n]).unwrap_or("?"),
+            self.reconnect_retries_left
+        );
+        Ok(())
     }
 }
 
