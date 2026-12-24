@@ -23,7 +23,7 @@ const MARKER_PREFIX: u8 = 0xFF;
 
 /// Số byte tối đa tiêu thụ trên output buffer cho khung hình độ phân giải gốc (downscale=1).
 /// Caller phải cấp `out` ít nhất lớn bằng này (dùng trong `static` của caller).
-pub const JPEG_OUT_MAX: usize = 256 * 1024; // 256 KiB, đủ cho ảnh scale=1 sắc nét (Quality ~85)
+pub const JPEG_OUT_MAX: usize = 512 * 1024; // 512 KiB, đủ cho ảnh Full HD scale=1 sắc nét (Quality ~85)
 
 // ============================================================================
 // Quantization Tables (IJG Quality 85, scale 30% từ chuẩn Annex K)
@@ -39,6 +39,31 @@ const QTABLE_LUMA: [u16; 64] = [
     7, 11, 17, 19, 24, 31, 34, 28,
    15, 19, 23, 26, 31, 36, 36, 30,
    22, 28, 29, 29, 34, 30, 31, 30,
+];
+
+// Bảng lượng tử hóa cho chế độ "speed" (Quality ~60–65).
+// Các hệ số lớn hơn bảng Quality ~85 -> nén nhẹ hơn ~40–50%, file JPEG nhỏ hơn,
+// chi phí độ sắc nét giảm một chút. Dùng khi Viewer chọn chế độ "speed".
+const QTABLE_LUMA_SPEED: [u16; 64] = [
+    8,  6,  6,  8, 11, 20, 24, 29,
+    7,  7,  7, 10, 13, 27, 29, 27,
+    7,  7,  8, 11, 19, 27, 34, 27,
+    7,  8, 11, 14, 24, 42, 38, 30,
+    8, 11, 18, 27, 32, 53, 50, 37,
+    11, 18, 27, 30, 38, 50, 54, 45,
+    24, 30, 37, 42, 50, 58, 58, 48,
+    35, 45, 46, 46, 54, 48, 50, 48,
+];
+
+const QTABLE_CHROMA_SPEED: [u16; 64] = [
+    8,  8, 11, 22, 48, 48, 48, 48,
+    8, 10, 13, 32, 48, 48, 48, 48,
+    11, 13, 27, 48, 48, 48, 48, 48,
+    22, 32, 48, 48, 48, 48, 48, 48,
+    48, 48, 48, 48, 48, 48, 48, 48,
+    48, 48, 48, 48, 48, 48, 48, 48,
+    48, 48, 48, 48, 48, 48, 48, 48,
+    48, 48, 48, 48, 48, 48, 48, 48,
 ];
 
 const QTABLE_CHROMA: [u16; 64] = [
@@ -491,9 +516,11 @@ pub fn encode_rgbx_to_jpeg(
     fb_h: usize,
     fb_stride_bytes: usize,
     is_bgr: bool,
-    downscale: usize,
+    out_w: usize,
+    out_h: usize,
     out: &mut [u8],
     bpp: usize,
+    speed_mode: bool,
 ) -> Option<usize> {
     if fb_w == 0 || fb_h == 0 || fb_stride_bytes == 0 || out.len() < 64 {
         return None;
@@ -502,10 +529,6 @@ pub fn encode_rgbx_to_jpeg(
     if fb_stride_bytes < fb_w * bpp {
         return None;
     }
-
-    let scale = downscale.max(1);
-    let out_w = fb_w / scale;
-    let out_h = fb_h / scale;
     if out_w == 0 || out_h == 0 {
         return None;
     }
@@ -531,12 +554,15 @@ pub fn encode_rgbx_to_jpeg(
     if !write_marker(bw, MARKER_DQT) || !write_u16(bw, 132) {
         return None;
     }
+    // Chọn bảng lượng tử hóa theo chế độ.
+    let qtable_luma = if speed_mode { &QTABLE_LUMA_SPEED } else { &QTABLE_LUMA };
+    let qtable_chroma = if speed_mode { &QTABLE_CHROMA_SPEED } else { &QTABLE_CHROMA };
     // Luma table (precision 0 = 8-bit, id 0)
     if !bw.write_byte(0) {
         return None;
     }
     for i in 0..64 {
-        if !bw.write_byte(QTABLE_LUMA[ZIGZAG[i]] as u8) {
+        if !bw.write_byte(qtable_luma[ZIGZAG[i]] as u8) {
             return None;
         }
     }
@@ -545,7 +571,7 @@ pub fn encode_rgbx_to_jpeg(
         return None;
     }
     for i in 0..64 {
-        if !bw.write_byte(QTABLE_CHROMA[ZIGZAG[i]] as u8) {
+        if !bw.write_byte(qtable_chroma[ZIGZAG[i]] as u8) {
             return None;
         }
     }
@@ -655,7 +681,8 @@ pub fn encode_rgbx_to_jpeg(
                 let fy = (my0 + by).min(out_h - 1);
                 for bx in 0..8 {
                     let fx = (mx0 + bx).min(out_w - 1);
-                    let (r, g, b) = if scale == 1 {
+                    let is_direct = out_w == fb_w && out_h == fb_h;
+                    let (r, g, b) = if is_direct {
                         let byte_offset = fy * fb_stride_bytes + fx * bpp;
                         if byte_offset + bpp <= fb_total_bytes {
                             unsafe {
@@ -668,11 +695,12 @@ pub fn encode_rgbx_to_jpeg(
                             (0, 0, 0)
                         }
                     } else {
-                        // Box-filter: trung bình cộng khối scale x scale pixel nguồn để không đứt nét chữ 1px.
-                        let sy0 = (fy * scale).min(fb_h - 1);
-                        let sy1 = ((fy + 1) * scale).min(fb_h);
-                        let sx0 = (fx * scale).min(fb_w - 1);
-                        let sx1 = ((fx + 1) * scale).min(fb_w);
+                        // Box-filter lấy mẫu số nguyên: mỗi pixel đích trung bình cộng
+                        // khối nguồn tương ứng. Không dùng FPU, không đứt nét chữ 1px.
+                        let sy0 = (fy * fb_h / out_h).min(fb_h - 1);
+                        let sy1 = ((fy + 1) * fb_h / out_h).max(sy0 + 1).min(fb_h);
+                        let sx0 = (fx * fb_w / out_w).min(fb_w - 1);
+                        let sx1 = ((fx + 1) * fb_w / out_w).max(sx0 + 1).min(fb_w);
                         let mut r_sum = 0u32;
                         let mut g_sum = 0u32;
                         let mut b_sum = 0u32;
@@ -735,7 +763,7 @@ pub fn encode_rgbx_to_jpeg(
                 }
             }
             dct_2d(dct_block_ref);
-            let nz = quantize_and_zigzag(dct_block_ref, &QTABLE_LUMA, zigzag_ref);
+            let nz = quantize_and_zigzag(dct_block_ref, qtable_luma, zigzag_ref);
             if !encode_block(
                 bw,
                 huff_lum_dc_ref,
@@ -754,7 +782,7 @@ pub fn encode_rgbx_to_jpeg(
                 }
             }
             dct_2d(dct_block_ref);
-            let nz = quantize_and_zigzag(dct_block_ref, &QTABLE_CHROMA, zigzag_ref);
+            let nz = quantize_and_zigzag(dct_block_ref, qtable_chroma, zigzag_ref);
             if !encode_block(
                 bw,
                 huff_chr_dc_ref,
@@ -773,7 +801,7 @@ pub fn encode_rgbx_to_jpeg(
                 }
             }
             dct_2d(dct_block_ref);
-            let nz = quantize_and_zigzag(dct_block_ref, &QTABLE_CHROMA, zigzag_ref);
+            let nz = quantize_and_zigzag(dct_block_ref, qtable_chroma, zigzag_ref);
             if !encode_block(
                 bw,
                 huff_chr_dc_ref,
@@ -922,9 +950,11 @@ mod tests {
             fb_h,
             stride,
             true, // is_bgr
-            1,    // downscale
+            fb_w, // out_w (1:1)
+            fb_h, // out_h (1:1)
             &mut out,
             bpp,
+            false, // speed_mode
         );
         assert!(len.is_some(), "encode_rgbx_to_jpeg returned None for 64x48");
         let len = len.unwrap();
@@ -956,9 +986,11 @@ mod tests {
             fb_h2,
             stride2,
             false, // is_bgr (RGBX)
-            2,     // downscale 2x -> 25x18
+            25,    // out_w (50 / 2)
+            18,    // out_h (37 / 2)
             &mut out2,
             bpp,
+            false, // speed_mode
         );
         assert!(len2.is_some(), "encode_rgbx_to_jpeg returned None for 50x37 scale=2");
         let len2 = len2.unwrap();
@@ -967,5 +999,72 @@ mod tests {
         assert_eq!(out2[1], 0xD8, "SOI byte 1 missing (odd size)");
         assert_eq!(out2[len2 - 2], 0xFF, "EOI byte -2 missing (odd size)");
         assert_eq!(out2[len2 - 1], 0xD9, "EOI byte -1 missing (odd size)");
+    }
+
+    /// Kiểm tra chế độ speed_mode = true tạo ra JPEG nhỏ hơn speed_mode = false
+    /// và vẫn có SOI/EOI hợp lệ.
+    #[test]
+    fn jpeg_speed_mode_smaller() {
+        let fb_w: usize = 64;
+        let fb_h: usize = 48;
+        let bpp: usize = 4;
+        let stride = fb_w * bpp;
+        let mut fb = vec![0u8; fb_h * stride];
+        for y in 0..fb_h {
+            for x in 0..fb_w {
+                let base = y * stride + x * bpp;
+                let v = ((x * 3 + y * 5) % 256) as u8;
+                fb[base] = v;
+                fb[base + 1] = (v.wrapping_add(32));
+                fb[base + 2] = (v.wrapping_add(64));
+                fb[base + 3] = 0;
+            }
+        }
+
+        let mut out_q = [0u8; super::JPEG_OUT_MAX];
+        let len_q = super::encode_rgbx_to_jpeg(
+            fb.as_ptr(),
+            fb_w,
+            fb_h,
+            stride,
+            true,
+            fb_w,
+            fb_h,
+            &mut out_q,
+            bpp,
+            false, // speed_mode = quality
+        );
+        assert!(len_q.is_some(), "quality mode returned None");
+        let len_q = len_q.unwrap();
+        assert_eq!(out_q[0], 0xFF, "quality SOI missing");
+        assert_eq!(out_q[len_q - 2], 0xFF, "quality EOI byte -2 missing");
+        assert_eq!(out_q[len_q - 1], 0xD9, "quality EOI byte -1 missing");
+
+        let mut out_s = [0u8; super::JPEG_OUT_MAX];
+        let len_s = super::encode_rgbx_to_jpeg(
+            fb.as_ptr(),
+            fb_w,
+            fb_h,
+            stride,
+            true,
+            fb_w,
+            fb_h,
+            &mut out_s,
+            bpp,
+            true, // speed_mode = speed
+        );
+        assert!(len_s.is_some(), "speed mode returned None");
+        let len_s = len_s.unwrap();
+        assert_eq!(out_s[0], 0xFF, "speed SOI missing");
+        assert_eq!(out_s[len_s - 2], 0xFF, "speed EOI byte -2 missing");
+        assert_eq!(out_s[len_s - 1], 0xD9, "speed EOI byte -1 missing");
+
+        // Speed mode nên tạo file nhỏ hơn quality mode (bảng Q lớn hơn → ít hệ số phi-zero).
+        assert!(
+            len_s <= len_q,
+            "speed mode ({} bytes) nên <= quality mode ({} bytes)",
+            len_s,
+            len_q
+        );
     }
 }

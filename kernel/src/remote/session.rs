@@ -30,11 +30,10 @@ const FRAME_INTERVAL_TICKS: u64 = 10;
 const FRAME_INPUT_MIN_TICKS: u64 = 4;
 /// Chu kỳ làm tươi định kỳ khi màn hình đứng yên hoàn toàn (150 ticks @100 Hz = 1.5 giây).
 const FRAME_IDLE_REFRESH_TICKS: u64 = 150;
-
 /// Kích thước MSS cho truyền khung hình JPEG (TCP sliding window).
 const FRAME_MSS: usize = 1200;
-/// Cửa sổ gửi tối đa (tối đa 6 phân đoạn đang bay, mỗi nhịp poll() gửi tối đa 2).
-const FRAME_WIN: usize = 7200;
+/// Cửa sổ gửi tối đa (tối đa 12 phân đoạn đang bay, mỗi nhịp poll() gửi tối đa 4).
+const FRAME_WIN: usize = 14400;
 
 /// Khóa mã hóa fallback (APP_KEY) dùng khi temp_password chưa có.
 const APP_KEY: &str = "q3tu0y7j";
@@ -158,6 +157,18 @@ struct Session {
     tx_frame_acked: usize,
     /// Scale dùng cho frame #1 (1 hoặc 2).
     frame_scale: usize,
+    /// Chế độ nén JPEG: false = "quality" (bảng Q85 sắc nét), true = "speed" (bảng Q60–65 nén nhẹ).
+    quality_mode_speed: bool,
+    /// Chiều rộng Viewer mong muốn (từ gói resize_viewer), hoặc 0 nếu chưa có.
+    viewer_w: usize,
+    /// Chiều cao Viewer mong muốn (từ gói resize_viewer), hoặc 0 nếu chưa có.
+    viewer_h: usize,
+    /// Có kích thước Viewer hợp lệ hay không.
+    has_viewer_size: bool,
+    /// Chiều rộng framebuffer đã gửi gần nhất trong status=ok.
+    last_fb_w: usize,
+    /// Chiều cao framebuffer đã gửi gần nhất trong status=ok.
+    last_fb_h: usize,
     /// Đã log chẩn đoán Frame #1 cho phiên này (chống spam SystemLog).
     f1_logged: bool,
     /// Tick gửi frame #1 lần cuối (throttle retry ~1 giây).
@@ -338,6 +349,12 @@ static SESSION: Mutex<Session> = Mutex::new(Session {
     frame_jpeg_sent: 0,
     tx_frame_acked: 0,
     frame_scale: 0,
+    quality_mode_speed: false,
+    viewer_w: 0,
+    viewer_h: 0,
+    has_viewer_size: false,
+    last_fb_w: 0,
+    last_fb_h: 0,
     f1_logged: false,
     last_frame_tick: 0,
     tx_frame_base_seq: 0,
@@ -469,6 +486,12 @@ pub fn init() {
     s.frame_jpeg_sent = 0;
     s.tx_frame_acked = 0;
     s.frame_scale = 0;
+    s.quality_mode_speed = false;
+    s.viewer_w = 0;
+    s.viewer_h = 0;
+    s.has_viewer_size = false;
+    s.last_fb_w = 0;
+    s.last_fb_h = 0;
     s.f1_logged = false;
     s.last_frame_tick = 0;
     s.tx_frame_base_seq = 0;
@@ -545,6 +568,8 @@ pub fn start_relay(server_ip: [u8; 4], server_port: u16, session_id: &str) {
     s.f1_ack_logged = false;
     s.frame_count = 0;
     s.last_fb_hash = 0;
+    s.last_fb_w = 0;
+    s.last_fb_h = 0;
     s.last_sent_frame_tick = 0;
     s.force_next_frame = false;
     s.release_remote_inputs();
@@ -743,6 +768,8 @@ pub fn poll(now_ticks: u64) -> bool {
     let mut auth_pw_len: usize = 0;
     let mut auth_ok_wire: usize = 0;
     let mut auth_ok_self_dec: bool = false;
+    let mut auth_ok_fb_w: usize = 0;
+    let mut auth_ok_fb_h: usize = 0;
     // Lưu toàn bộ JSON plaintext (tối đa 300 byte + null terminator) để log JSON1/JSON2.
     let auth_ok_json_full = unsafe { &mut AUTH_OK_JSON_FULL };
     // Thông tin TX frame #1 (được điền trong lock, log NGOÀI lock).
@@ -759,6 +786,13 @@ pub fn poll(now_ticks: u64) -> bool {
     let mut capture_fb_bpp: usize = 0;
     let mut capture_fb_is_bgr: bool = true;
     let mut capture_force: bool = false;
+    let mut capture_speed_mode: bool = false;
+    let mut capture_has_viewer_size: bool = false;
+    let mut capture_viewer_w: usize = 0;
+    let mut capture_viewer_h: usize = 0;
+    let mut send_resolution_change: bool = false;
+    let mut resolution_fb_w: usize = 0;
+    let mut resolution_fb_h: usize = 0;
     let mut received_input_this_poll: bool = false;
     let mut mark_desktop_active: bool = false;
     let mut mark_desktop_waiting: bool = false;
@@ -817,6 +851,12 @@ pub fn poll(now_ticks: u64) -> bool {
             s.frame_jpeg_sent = 0;
             s.tx_frame_acked = 0;
             s.frame_scale = 0;
+            s.quality_mode_speed = false;
+            s.viewer_w = 0;
+            s.viewer_h = 0;
+            s.has_viewer_size = false;
+            s.last_fb_w = 0;
+            s.last_fb_h = 0;
             s.frame_count = 0;
             s.last_fb_hash = 0;
             s.force_next_frame = false;
@@ -1205,6 +1245,27 @@ pub fn poll(now_ticks: u64) -> bool {
         // Kích hoạt truyền khung hình liên tục (~10 FPS khi màn hình đổi, phản hồi tức thì khi có input).
         // Nếu nhịp này vừa nhận input từ Viewer (`received_input_this_poll`), nhường 1 vòng để
         // `main.rs` xử lý input và vẽ ngay lên `BACK_BUFFER` rồi mới chụp ở nhịp kế tiếp.
+        // Kiểm tra thay đổi độ phân giải framebuffer: nếu FB_W/FB_H khác lần cuối gửi trong
+        // status=ok, xóa kích thước Viewer cũ và gửi gói resolution_change trước khung mới.
+        let fb_w_check = unsafe { FB_W };
+        let fb_h_check = unsafe { FB_H };
+        if s.state == SessionState::Authenticated
+            && s.speed_test_done
+            && s.bw_remaining == 0
+            && s.bw_in_flight == 0
+            && !s.tx_frame_active
+            && !s.frame_encoding
+            && fb_w_check > 0
+            && fb_h_check > 0
+            && (fb_w_check != s.last_fb_w || fb_h_check != s.last_fb_h)
+        {
+            s.has_viewer_size = false;
+            s.viewer_w = 0;
+            s.viewer_h = 0;
+            send_resolution_change = true;
+            resolution_fb_w = fb_w_check;
+            resolution_fb_h = fb_h_check;
+        }
         let min_gap = if s.force_next_frame {
             FRAME_INPUT_MIN_TICKS
         } else {
@@ -1217,6 +1278,7 @@ pub fn poll(now_ticks: u64) -> bool {
             && !s.tx_frame_active
             && !s.frame_encoding
             && !received_input_this_poll
+            && !send_resolution_change
             && (s.frame_count == 0 || now_ticks.saturating_sub(s.last_frame_tick) >= min_gap)
         {
             s.tx_frame_active = true;
@@ -1224,8 +1286,12 @@ pub fn poll(now_ticks: u64) -> bool {
             s.frame_jpeg_total = 0;
             s.frame_jpeg_sent = 0;
             s.tx_frame_acked = 0;
-            s.frame_scale = 0;
+            // Chụp trạng thái phiên cần cho việc encode NGOÀI lock.
             capture_force = s.force_next_frame || s.frame_count == 0;
+            capture_speed_mode = s.quality_mode_speed;
+            capture_has_viewer_size = s.has_viewer_size;
+            capture_viewer_w = s.viewer_w;
+            capture_viewer_h = s.viewer_h;
             s.force_next_frame = false;
 
             // Sao chép thông tin framebuffer ra local để encode NGOÀI lock.
@@ -1409,6 +1475,7 @@ pub fn poll(now_ticks: u64) -> bool {
             jpos += prefix.len();
             // Lấy kích thước màn hình thật từ framebuffer (không gán cứng).
             let w = unsafe { FB_W }.max(1) as u32;
+            auth_ok_fb_w = w as usize;
             let mut w_buf = [0u8; 10];
             let w_len = u32_to_str(w, &mut w_buf);
             json_buf[jpos..jpos + w_len].copy_from_slice(&w_buf[..w_len]);
@@ -1417,6 +1484,7 @@ pub fn poll(now_ticks: u64) -> bool {
             json_buf[jpos..jpos + mid.len()].copy_from_slice(mid);
             jpos += mid.len();
             let h = unsafe { FB_H }.max(1) as u32;
+            auth_ok_fb_h = h as usize;
             let mut h_buf = [0u8; 10];
             let h_len = u32_to_str(h, &mut h_buf);
             json_buf[jpos..jpos + h_len].copy_from_slice(&h_buf[..h_len]);
@@ -1516,6 +1584,8 @@ pub fn poll(now_ticks: u64) -> bool {
                 s.tx_counter = s.tx_counter.wrapping_add(1);
                 s.need_send_auth_ok = false;
                 s.auth_ok_retries = 0;
+                s.last_fb_w = auth_ok_fb_w;
+                s.last_fb_h = auth_ok_fb_h;
             } else {
                 // Gửi thất bại: giữ cờ để poll() thử lại nhịp kế tiếp, tối đa 5 lần.
                 s.auth_ok_retries = s.auth_ok_retries.saturating_add(1);
@@ -1900,6 +1970,116 @@ pub fn poll(now_ticks: u64) -> bool {
         }
     }
 
+    // ---- Gửi gói resolution_change khi độ phân giải framebuffer thay đổi ----
+    if send_resolution_change {
+        let (len, payload_len) = {
+            let mut s = SESSION.lock();
+            // Sao chép các trường cần thiết ra local để tránh vay chồng với `tx`.
+            let session_key = s.session_key;
+            let tx_counter = s.tx_counter;
+            let our_mac = s.our_mac;
+            let have_dst_mac = s.have_dst_mac;
+            let dst_mac = s.dst_mac;
+            let our_ip = s.our_ip;
+            let server_ip = s.server_ip;
+            let ip_id = s.ip_id;
+            let our_port = s.our_port;
+            let server_port = s.server_port;
+            let our_seq = s.our_seq;
+            let srv_seq = s.srv_seq;
+            // Xây dựng JSON resolution_change vào buffer tĩnh JSON_BUF.
+            let json_buf = unsafe { &mut *core::ptr::addr_of_mut!(JSON_BUF) };
+            let prefix = b"{\"type\":\"resolution_change\",\"w\":";
+            json_buf[..prefix.len()].copy_from_slice(prefix);
+            let mut pos = prefix.len();
+            let mut w_buf = [0u8; 10];
+            let w_len = u32_to_str(resolution_fb_w as u32, &mut w_buf);
+            json_buf[pos..pos + w_len].copy_from_slice(&w_buf[..w_len]);
+            pos += w_len;
+            let mid1 = b"\",\"h\":";
+            json_buf[pos..pos + mid1.len()].copy_from_slice(mid1);
+            pos += mid1.len();
+            let mut h_buf = [0u8; 10];
+            let h_len = u32_to_str(resolution_fb_h as u32, &mut h_buf);
+            json_buf[pos..pos + h_len].copy_from_slice(&h_buf[..h_len]);
+            pos += h_len;
+            let mid2 = b"\",\"monitor_count\":1,\"monitors\":[{\"left\":0,\"top\":0,\"width\":";
+            json_buf[pos..pos + mid2.len()].copy_from_slice(mid2);
+            pos += mid2.len();
+            let mut w_buf2 = [0u8; 10];
+            let w_len2 = u32_to_str(resolution_fb_w as u32, &mut w_buf2);
+            json_buf[pos..pos + w_len2].copy_from_slice(&w_buf2[..w_len2]);
+            pos += w_len2;
+            let mid3 = b"\",\"height\":";
+            json_buf[pos..pos + mid3.len()].copy_from_slice(mid3);
+            pos += mid3.len();
+            let mut h_buf2 = [0u8; 10];
+            let h_len2 = u32_to_str(resolution_fb_h as u32, &mut h_buf2);
+            json_buf[pos..pos + h_len2].copy_from_slice(&h_buf2[..h_len2]);
+            pos += h_len2;
+            let suffix = b"\"}]}";
+            json_buf[pos..pos + suffix.len()].copy_from_slice(suffix);
+            pos += suffix.len();
+            let json_str = core::str::from_utf8(&json_buf[..pos]).unwrap_or("");
+            // Mã hóa vào local tx buffer.
+            let enc_len = match crypto::encrypt_payload(
+                json_str.as_bytes(),
+                &session_key,
+                tx_counter,
+                &mut tx[4..],
+            ) {
+                Some(n) => n,
+                None => 0,
+            };
+            if enc_len == 0 {
+                (0, 0)
+            } else {
+                tx[0..4].copy_from_slice(&(enc_len as u32).to_be_bytes());
+                let payload_len = 4 + enc_len;
+                // Copy payload ra local buffer trước khi gọi build_tcp_frame.
+                let payload = unsafe { &mut *core::ptr::addr_of_mut!(PAYLOAD_BUF) };
+                payload[..payload_len].copy_from_slice(&tx[..payload_len]);
+                let len = build_tcp_frame(
+                    tx,
+                    our_mac,
+                    if have_dst_mac { dst_mac } else { [0xff; 6] },
+                    our_ip,
+                    server_ip,
+                    ip_id,
+                    our_port,
+                    server_port,
+                    our_seq,
+                    srv_seq,
+                    FLAG_PSH_ACK,
+                    &payload[..payload_len],
+                );
+                (len, payload_len)
+            }
+        };
+        // Gửi khung NGOÀI lock SESSION.
+        let ok = len > 0 && crate::network::tcp_send(&tx[..len]);
+        // Cập nhật trạng thái và log NGOÀI lock (khóa lại SESSION ngắn).
+        {
+            let mut s = SESSION.lock();
+            if ok {
+                s.ip_id = s.ip_id.wrapping_add(1);
+                s.our_seq = s.our_seq.wrapping_add(payload_len as u32);
+                s.tx_counter = s.tx_counter.wrapping_add(1);
+                s.last_fb_w = resolution_fb_w;
+                s.last_fb_h = resolution_fb_h;
+                s.last_fb_hash = 0;
+                s.force_next_frame = true;
+            }
+        }
+        if ok {
+            session_log!(
+                "[REMOTE-SESSION] TX resolution_change {}x{}",
+                resolution_fb_w,
+                resolution_fb_h
+            );
+        }
+    }
+
     // ---- Encode JPEG (ngoài lock, chỉ chạy một lần khi do_capture) ----
     if do_capture {
         let fb_ptr = capture_fb_ptr;
@@ -1962,6 +2142,7 @@ pub fn poll(now_ticks: u64) -> bool {
                     && fb_hash == s.last_fb_hash
                     && now_ticks.saturating_sub(s.last_sent_frame_tick) < FRAME_IDLE_REFRESH_TICKS
                 {
+                    // Yên lặng và chưa tới giờ làm tươi định kỳ: bỏ qua khung này.
                     s.tx_frame_active = false;
                     s.frame_encoding = false;
                     s.last_frame_tick = now_ticks;
@@ -1973,16 +2154,53 @@ pub fn poll(now_ticks: u64) -> bool {
             };
 
             if !skip_unchanged {
-            // Ưu tiên nén o do phan giai goc 1:1 (scale = 1) de hinh anh sac net.
-            // Neu man hinh lon hon 1280x (vi 1920x1080), bat dau scale = 2 de giam
-            // 4x so block DCT phai tinh tren luong GUI (tranh khoa CPU hang tram ms moi khung).
-            let mut scale = if fb_w > 1280 { 2usize } else { 1usize };
+            // --- Tính kích thước đích (out_w, out_h) trước khi encode ---
+            // Mặc định 1:1 (fb_w, fb_h). Nếu Viewer yêu cầu kích thước nhỏ hơn,
+            // tính kích thước vừa khít giữ tỉ lệ khung hình gốc (không FPU).
+            let mut out_w = fb_w;
+            let mut out_h = fb_h;
+            if capture_has_viewer_size
+                && (capture_viewer_w < fb_w || capture_viewer_h < fb_h)
+            {
+                // So sánh tỉ lệ khung hình gốc và Viewer (dùng số nguyên, tránh FPU):
+                // fb_w/fb_h vs viewer_w/viewer_h <=> fb_w * viewer_h vs fb_h * viewer_w
+                let lhs = (fb_w as u64) * (capture_viewer_h as u64);
+                let rhs = (fb_h as u64) * (capture_viewer_w as u64);
+                let dev = if lhs > rhs { lhs - rhs } else { rhs - lhs };
+                let threshold = lhs / 40; // 2.5% = 1/40
+                if dev < threshold {
+                    // Tỉ lệ gần như nhau: dùng thẳng kích thước Viewer, kẹp <= fb.
+                    out_w = capture_viewer_w.min(fb_w);
+                    out_h = capture_viewer_h.min(fb_h);
+                } else if lhs > rhs {
+                    // Framebuffer rộng hơn Viewer tương đối: căn theo chiều rộng.
+                    out_w = capture_viewer_w.min(fb_w);
+                    out_h = ((out_w as u64) * (fb_h as u64) / (fb_w as u64)) as usize;
+                    if out_h > capture_viewer_h {
+                        out_h = capture_viewer_h;
+                        out_w = ((out_h as u64) * (fb_w as u64) / (fb_h as u64)) as usize;
+                    }
+                } else {
+                    // Framebuffer cao hơn (hoặc bằng) Viewer tương đối: căn theo chiều cao.
+                    out_h = capture_viewer_h.min(fb_h);
+                    out_w = ((out_h as u64) * (fb_w as u64) / (fb_h as u64)) as usize;
+                    if out_w > capture_viewer_w {
+                        out_w = capture_viewer_w;
+                        out_h = ((out_w as u64) * (fb_h as u64) / (fb_w as u64)) as usize;
+                    }
+                }
+                out_w = out_w.min(fb_w).max(1);
+                out_h = out_h.min(fb_h).max(1);
+            }
+
             let mut jpeg_len: Option<usize> = None;
-            while scale <= 3 {
+            loop {
                 if do_f1_log {
                     session_log!(
-                        "[REMOTE-SESSION] F1 enc_before scale={}",
-                        scale
+                        "[REMOTE-SESSION] F1 enc_before out_w={} out_h={} speed={}",
+                        out_w,
+                        out_h,
+                        if capture_speed_mode { 1 } else { 0 }
                     );
                 }
                 jpeg_len = jpeg::encode_rgbx_to_jpeg(
@@ -1991,9 +2209,11 @@ pub fn poll(now_ticks: u64) -> bool {
                     fb_h,
                     fb_stride_bytes,
                     fb_is_bgr,
-                    scale,
+                    out_w,
+                    out_h,
                     unsafe { &mut *core::ptr::addr_of_mut!(JPEG_OUT) },
                     fb_bpp,
+                    capture_speed_mode,
                 );
                 if do_f1_log {
                     let mut soi_buf = [0u8; 2];
@@ -2011,9 +2231,10 @@ pub fn poll(now_ticks: u64) -> bool {
                         }
                     }
                     session_log!(
-                        "[REMOTE-SESSION] F1 enc_ok={} scale={} jlen={} soi={:02x}{:02x} eoi={:02x}{:02x}",
+                        "[REMOTE-SESSION] F1 enc_ok={} out_w={} out_h={} jlen={} soi={:02x}{:02x} eoi={:02x}{:02x}",
                         if jpeg_len.is_some() { "true" } else { "false" },
-                        scale,
+                        out_w,
+                        out_h,
                         match jpeg_len {
                             Some(l) => l,
                             None => 0,
@@ -2036,10 +2257,14 @@ pub fn poll(now_ticks: u64) -> bool {
                     if valid {
                         break;
                     }
-                    // JPEG không hợp lệ (ví dụ jlen=0 hoặc marker sai), thử scale khác.
+                    // JPEG không hợp lệ (tràn buffer), giảm thêm nửa kích thước làm fallback.
                     jpeg_len = None;
                 }
-                scale += 1;
+                if out_w <= 1 || out_h <= 1 {
+                    break;
+                }
+                out_w = out_w / 2;
+                out_h = out_h / 2;
             }
             match jpeg_len {
                 Some(len) => {
@@ -2091,9 +2316,9 @@ pub fn poll(now_ticks: u64) -> bool {
                             s.tx_counter = s.tx_counter.wrapping_add(1);
                             s.frame_encoding = false;
                             s.frame_jpeg_total = len;
-                            s.frame_scale = scale;
+                            s.frame_scale = if out_w == fb_w && out_h == fb_h { 1 } else { 2 };
                             s.tx_frame_active = true;
-                            log_frame_scale = scale;
+                            log_frame_scale = s.frame_scale;
                             log_frame_jpeg_len = len;
                         }
                         None => {
@@ -2132,7 +2357,7 @@ pub fn poll(now_ticks: u64) -> bool {
     let mut tx_frame_len_val: usize = 0;
     let mut frame_our_seq_val: u32 = 0;
 
-    for _ in 0..2 {
+    for _ in 0..4 {
         let mut send_frame_seg = false;
         let mut frame_seg_offset: usize = 0;
         let mut frame_seg_len: usize = 0;
@@ -2968,6 +3193,36 @@ fn handle_remote_control_json(
             } else {
                 false
             }
+        }
+        "quality_mode" => {
+            if let Some(mode) = extract_json_str(json, "mode") {
+                match mode {
+                    "speed" => {
+                        s.quality_mode_speed = true;
+                        s.last_fb_hash = 0;
+                        return true;
+                    }
+                    "quality" => {
+                        s.quality_mode_speed = false;
+                        s.last_fb_hash = 0;
+                        return true;
+                    }
+                    _ => {}
+                }
+            }
+            false
+        }
+        "resize_viewer" => {
+            let w = extract_json_u32(json, "w").unwrap_or(0) as usize;
+            let h = extract_json_u32(json, "h").unwrap_or(0) as usize;
+            if w >= 320 && h >= 240 {
+                s.viewer_w = w;
+                s.viewer_h = h;
+                s.has_viewer_size = true;
+                s.last_fb_hash = 0;
+                return true;
+            }
+            false
         }
         _ => false,
     }
