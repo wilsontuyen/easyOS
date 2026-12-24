@@ -2,6 +2,8 @@
 #![no_main]
 #![feature(abi_x86_interrupt)]
 
+extern crate alloc;
+
 mod serial;
 mod rtc;
 mod timestamp;
@@ -72,6 +74,7 @@ mod installer_lang;
 mod installer_gui;
 mod remote;
 pub mod memory;
+mod allocator;
 pub mod gdt;
 pub mod interrupts;
 pub mod context;

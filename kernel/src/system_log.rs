@@ -55,7 +55,7 @@ impl DrivePicker {
         ) {
             crate::drive_manager::scan_step();
         }
-        let drives = crate::drive_manager::scan_drives_vec();
+        let drives = scan_drives_vec();
         Self {
             drives,
             selected: 0,
@@ -85,22 +85,22 @@ impl DrivePicker {
         }
     }
 
-    /// Geometrie chung cho dialog chon o: kich thước khong thay doi
-    /// (dw = (w-80).min(520), dh = 220). Tra ve (dx, dy, dw, row_w, co_thanh_cuon).
-    /// Khi qua 3 o: thu nghien row_w bo con cho thanh cuon doc ben phai.
-    fn picker_layout(picker: &DrivePicker, x: usize, y: usize, w: usize, h: usize) -> (usize, usize, usize, usize, bool) {
-        let dw = w.saturating_sub(80).min(520);
-        let dh = 220;
-        let dx = x + (w.saturating_sub(dw)) / 2;
-        let dy = y + (h.saturating_sub(dh)) / 2;
-        let has_scrollbar = picker.drives.len() > PICKER_VISIBLE_ROWS;
-        let row_w = if has_scrollbar {
-            dw.saturating_sub(54)
-        } else {
-            dw.saturating_sub(36)
-        };
-        (dx, dy, dw, row_w, has_scrollbar)
-    }
+}
+/// Geometrie chung cho dialog chon o: kich thước khong thay doi
+/// (dw = (w-80).min(520), dh = 220). Tra ve (dx, dy, dw, row_w, co_thanh_cuon).
+/// Khi qua 3 o: thu nghien row_w bo con cho thanh cuon doc ben phai.
+fn picker_layout(picker: &DrivePicker, x: usize, y: usize, w: usize, h: usize) -> (usize, usize, usize, usize, bool) {
+    let dw = w.saturating_sub(80).min(520);
+    let dh = 220;
+    let dx = x + (w.saturating_sub(dw)) / 2;
+    let dy = y + (h.saturating_sub(dh)) / 2;
+    let has_scrollbar = picker.drives.len() > PICKER_VISIBLE_ROWS;
+    let row_w = if has_scrollbar {
+        dw.saturating_sub(54)
+    } else {
+        dw.saturating_sub(36)
+    };
+    (dx, dy, dw, row_w, has_scrollbar)
 }
 
 struct Label { bytes: [u8; 160], len: usize }
@@ -376,7 +376,7 @@ impl SystemLog {
                 // Luon mo dialog chon o de nguoi dung co phan hoi trinh quan sat.
                 let picker = DrivePicker::new();
                 self.export_picker = Some(picker);
-                if self.export_picker.as_ref().unwrap().count == 0 {
+                if self.export_picker.as_ref().unwrap().drives.is_empty() {
                     self.export_msg = Some("Không tìm thấy phân vùng nào để xuất log.");
                 }
             }
@@ -523,7 +523,7 @@ impl SystemLog {
         if self.export_picker.is_some() {
             let (dx, dy, dw, _row_w, has_scrollbar) = {
                 let picker = self.export_picker.as_ref().unwrap();
-                Self::picker_layout(picker, x, y, w, h)
+                picker_layout(picker, x, y, w, h)
             };
             if has_scrollbar {
                 let sb_x = dx + dw.saturating_sub(29);
@@ -576,9 +576,8 @@ impl SystemLog {
         if self.export_picker.is_some() {
             let (dx, dy, dw, row_w, has_scrollbar) = {
                 let picker = self.export_picker.as_ref().unwrap();
-                Self::picker_layout(picker, x, y, w, h)
+                picker_layout(picker, x, y, w, h)
             };
-            let dh = 220;
             // Nut X o goc tren phai cua dialog chon o (giong render_picker).
             if (dx + dw - 28..dx + dw - 6).contains(&mx) && (dy + 5..dy + 27).contains(&my) {
                 self.export_picker = None;
@@ -586,18 +585,21 @@ impl SystemLog {
                 return false;
             }
             // Click vao thanh cuon doc (neu co).
+            let dh: usize = 220;
             if has_scrollbar {
                 let sb_x = dx + dw.saturating_sub(29);
                 let sb_h = dh.saturating_sub(120);
+                let (scroll_offset, drive_count) = {
+                    let picker = self.export_picker.as_ref().unwrap();
+                    (picker.scroll_offset, picker.drives.len())
+                };
                 if let Some(next) = self.export_picker.as_mut().unwrap().scroll.on_click(
-                    mx, my, sb_x, dy + 80, sb_h,
-                    self.export_picker.as_ref().unwrap().scroll_offset,
-                    self.export_picker.as_ref().unwrap().drives.len(),
-                    PICKER_VISIBLE_ROWS,
+                    mx, my, sb_x, dy + 80, sb_h, scroll_offset, drive_count, PICKER_VISIBLE_ROWS,
                 ) {
                     self.export_picker.as_mut().unwrap().scroll_offset = next;
+                    return false; // thanh cuon da xu ly click -> khong chon duoc dong o
                 }
-                return false;
+                // click khong o tren thanh cuon -> tiep tuc kiem tra chon dong o duoi day
             }
             // Click vao mot dong o: chi hien PICKER_VISIBLE_ROWS dong tu scroll_offset,
             // chi so o bam chua = picker.scroll_offset + slot (giong phim Enter).
@@ -605,8 +607,10 @@ impl SystemLog {
             let mut ly = dy + 80;
             {
                 let picker = self.export_picker.as_ref().unwrap();
-                for (slot, _d) in picker.drives.iter().enumerate().skip(picker.scroll_offset).take(PICKER_VISIBLE_ROWS) {
-                    let idx = picker.scroll_offset + slot;
+                // `enumerate()` sau `skip(scroll_offset)` đã đếm từ scroll_offset,
+                // nên `slot` chính là chỉ số tuyệt đối của o — KHÔNG được cộng thêm
+                // `picker.scroll_offset` (tránh gấp đôi offset).
+                for (idx, _d) in picker.drives.iter().enumerate().skip(picker.scroll_offset).take(PICKER_VISIBLE_ROWS) {
                     if (dx + 18..dx + 18 + row_w).contains(&mx) && (ly..ly + 30).contains(&my) {
                         clicked_idx = Some(idx);
                         break;
@@ -666,8 +670,8 @@ impl SystemLog {
             return;
         }
         // Khi dialog chon o dang mo: ve dialog chon o thay thanh log viewer.
-        if let Some(picker) = self.export_picker.as_mut() {
-            self.render_picker(canvas, picker, x, y, w, h);
+        if let Some(picker) = &self.export_picker {
+            Self::render_picker(canvas, picker, x, y, w, h);
             return;
         }
 
@@ -810,15 +814,15 @@ impl SystemLog {
             crate::theme::NEUTRAL_500, crate::theme::NEUTRAL_100);
     }
 
-    /// Ve dialog chon o xuat nhat ky (overlay tren cua so Nhat ky he thong).
-    fn render_picker(&self, canvas: &mut GuiCanvas, picker: &DrivePicker, x: usize, y: usize, w: usize, h: usize) {
+/// Ve dialog chon o xuat nhat ky (overlay tren cua so Nhat ky he thong).
+/// Kich thước dialog giu nguyen (dw, dh = 220); chi ve toi da 3 dong o,
+/// ke thanh cuon doc ben phai khi qua 3 o.
+fn render_picker(canvas: &mut GuiCanvas, picker: &DrivePicker, x: usize, y: usize, w: usize, h: usize) {
         let ink = crate::theme::NEUTRAL_800;
         let white = crate::theme::WHITE;
         canvas.fill_rect(x, y, w, h, crate::theme::NEUTRAL_100);
-        let dw = w.saturating_sub(80).min(520);
-        let dh = 220;
-        let dx = x + (w.saturating_sub(dw)) / 2;
-        let dy = y + (h.saturating_sub(dh)) / 2;
+        let (dx, dy, dw, row_w, has_scrollbar) = picker_layout(picker, x, y, w, h);
+        let dh: usize = 220;
         canvas.fill_rect(dx, dy, dw, dh, crate::theme::NEUTRAL_200);
         canvas.draw_border(dx, dy, dw, dh, crate::theme::NEUTRAL_600);
         canvas.fill_rect(dx, dy, dw, 34, crate::theme::NEUTRAL_700);
@@ -829,23 +833,39 @@ impl SystemLog {
             crate::i18n::tr("Lên/Xuống: chọn  Enter: xuất ở đây  Esc: hủy"),
             ink, crate::theme::NEUTRAL_200);
         let mut ly = dy + 80;
-        for (i, d) in picker.drives[..picker.count].iter().enumerate() {
-            let selected = i == picker.selected;
+        // `enumerate()` sau `skip(scroll_offset)` đã đếm từ scroll_offset,
+        // nên `slot` chính là chỉ số tuyệt đối của o — KHÔNG được cộng thêm
+        // `picker.scroll_offset` (tránh gấp đôi offset).
+        for (idx, drive) in picker.drives.iter().enumerate().skip(picker.scroll_offset).take(PICKER_VISIBLE_ROWS) {
+            let selected = idx == picker.selected;
             let row_bg = if selected { crate::theme::ACCENT } else { white };
             let fg = if selected { white } else { ink };
-            canvas.fill_rect(dx + 18, ly, dw.saturating_sub(36), 30, row_bg);
-            if let Some(drive) = d {
-                let mut line = Label::new();
-                let _ = crate::tr_write!(line, "<{}>  {}  |  {} MiB  |  LBA {}",
-                    drive.code.text(), drive.fs.name(),
-                    drive.partition.sectors / 2048,
-                    drive.partition.start);
-                canvas.draw_text(dx + 24, ly + 6, line.text(), fg, row_bg);
-            }
+            canvas.fill_rect(dx + 18, ly, row_w, 30, row_bg);
+            let mut line = Label::new();
+            let _ = crate::tr_write!(line, "<{}>  {}  |  {} MiB  |  LBA {}",
+                drive.code.text(), drive.fs.name(),
+                drive.partition.sectors / 2048,
+                drive.partition.start);
+            canvas.draw_text(dx + 24, ly + 6, line.text(), fg, row_bg);
             ly += 34;
             if ly > dy + dh - 40 { break; }
         }
-        if picker.count == 0 {
+        // Thanh cuon doc ben phai khi so o qua 3 (khoang trong da duoc bo trong row_w).
+        if has_scrollbar {
+            let sb_x = dx + dw.saturating_sub(29);
+            let sb_h = dh.saturating_sub(120);
+            crate::scrollbar::draw_with_state(
+                canvas,
+                sb_x,
+                dy + 80,
+                sb_h,
+                picker.scroll_offset,
+                picker.drives.len(),
+                PICKER_VISIBLE_ROWS,
+                picker.scroll.hover,
+            );
+        }
+        if picker.drives.is_empty() {
             canvas.draw_text(dx + 14, dy + dh - 30,
                 crate::i18n::tr("Không có phân vùng nào."),
                 crate::theme::NEUTRAL_500, crate::theme::NEUTRAL_200);

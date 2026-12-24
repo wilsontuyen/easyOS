@@ -418,17 +418,19 @@ fn start_locked(scan: &mut ScanCore, epoch: u64) {
     scan.done = false;
     scan.gen = scan.gen.wrapping_add(1);
     scan.yield_one_frame = true;
-    scan.devices = devices.into_iter().flatten().collect();
-    scan.drives = Vec::new();
+    // Tái sử dụng buffer cũ thay vì cấp phát mới trên BumpAllocator mỗi lần quét lại.
+    scan.devices.clear();
+    scan.devices.extend(devices.into_iter().flatten());
+    scan.drives.clear();
     scan.partitions_total = 0;
-    scan.pending = Vec::new();
+    scan.pending.clear();
     scan.next_disk = 0;
     scan.current_disk = 0;
     scan.disk_total = scan.devices.len();
     scan.epoch = epoch;
     scan.part_done = 0;
     scan.part_total = total_parts;
-    scan.current_disk_partitions = Vec::new();
+    scan.current_disk_partitions.clear();
     scan.current_disk_part_index = 0;
     scan.current_disk_src = None;
     // Reset mdadm scan_volume log deduplication state for new scan session.
@@ -741,9 +743,10 @@ fn finish_scan(scan: &mut ScanCore) {
             taken.push(n);
         }
     }
+    // Giữ lại capacity của scan.pending cho các lần quét sau (BumpAllocator không giải phóng,
+    // drain chỉ rỗng vector mà không thu hồi bộ nhớ đã cấp).
     let mut ordinal = 0u64;
-    let pending = core::mem::take(&mut scan.pending);
-    for (disk, partition) in pending {
+    for (disk, partition) in scan.pending.drain(..) {
         while taken.iter().any(|&n| n == ordinal) {
             let Some(next) = ordinal.checked_add(1) else {
                 break; // hết mã tự động (thực tế không xảy ra)
@@ -810,7 +813,7 @@ impl DriveManager {
         Ok(())
     }
     pub fn disk_by_index(&self, index: u8) -> Option<DiskSource> {
-        self.devices.iter().flatten().copied().find(|d| d.index() == index)
+        self.devices.iter().copied().find(|d| d.index() == index)
     }
     /// Số thứ tự HIỂN THỊ của đĩa vật lý (1..N theo thứ tự quét).
     /// `DiskSource::index()` là số hiệu bus (ATA 0..3, AHCI 4+port) — dùng làm
@@ -818,7 +821,6 @@ impl DriveManager {
     fn display_ordinal(&self, disk: DiskSource) -> u8 {
         self.devices
             .iter()
-            .flatten()
             .position(|d| d.index() == disk.index())
             .map_or(disk.index(), |i| (i + 1) as u8)
     }
@@ -1103,7 +1105,7 @@ impl DriveManager {
     }
     fn suggest_size(&mut self) {
         let dialog = self.dialog.as_mut().unwrap();
-        let mut disk = self.devices[dialog.device].unwrap();
+        let mut disk = self.devices[dialog.device];
         match partitions::free_space(&mut disk) {
             Ok(space) => {
                 let mut line = Text::new();
@@ -1140,7 +1142,7 @@ impl DriveManager {
         if duplicate {
             return Err("Mã ổ đĩa đã tồn tại. Hãy chọn mã khác.");
         }
-        let mut disk = self.devices[dialog.device].unwrap();
+        let mut disk = self.devices[dialog.device];
         let p = partitions::create(&mut disk, size, code)?;
         crate::crash_log::init();
         crate::display::flush_pending_mode();
@@ -1301,7 +1303,7 @@ impl DriveManager {
             InputEvent::Key(KeyEvent::Esc) => return Action::Close,
             InputEvent::Key(KeyEvent::Char('r' | 'R')) => {
                 return Action::Properties(self.selected_drive().map_or_else(
-                    || self.devices.iter().flatten().next().map_or(0, |d| d.index()),
+                    || self.devices.iter().next().map_or(0, |d| d.index()),
                     |d| d.disk.index(),
                 ))
             }
