@@ -1073,6 +1073,49 @@ struct IwxSessionProtCmd {
 }
 const _: () = assert!(core::mem::size_of::<IwxSessionProtCmd>() == 24);
 
+/// struct iwx_mcast_filter_cmd (MVM_CMD_MCAST_FILTER = 0xD0, MVM_GROUP_LEGACY, 12 byte).
+/// Khớp 1:1 với `struct iwx_mcast_filter_cmd` trong ref/iwx/if_iwxreg.h (IWX_MCAST_FILTERING_CMD_API_S_VER_1).
+#[repr(C, packed)]
+#[derive(Clone, Copy)]
+struct IwxMcastFilterCmd {
+    filter_own: u8,
+    port_id: u8,
+    count: u8,
+    pass_all: u8,
+    bssid: [u8; 6],
+    _pad: [u8; 2],
+}
+const _: () = assert!(core::mem::size_of::<IwxMcastFilterCmd>() == 12);
+
+/// struct iwx_mac_power_cmd (MVM_CMD_MAC_PM_POWER_TABLE = 0xA9, MVM_GROUP_LEGACY, 40 byte).
+/// Khớp 1:1 với `struct iwx_mac_power_cmd` trong ref/iwx/if_iwxreg.h (CLIENT_PM_POWER_TABLE_S_VER_1).
+#[repr(C, packed)]
+#[derive(Clone, Copy)]
+struct IwxMacPowerCmd {
+    id_and_color: u32,
+    flags: u16,
+    keep_alive_seconds: u16,
+    rx_data_timeout: u32,
+    tx_data_timeout: u32,
+    rx_data_timeout_uapsd: u32,
+    tx_data_timeout_uapsd: u32,
+    lprx_rssi_threshold: u8,
+    skip_dtim_periods: u8,
+    snooze_interval: u16,
+    snooze_window: u16,
+    snooze_step: u8,
+    qndp_tid: u8,
+    uapsd_ac_flags: u8,
+    uapsd_max_sp: u8,
+    heavy_tx_thld_packets: u8,
+    heavy_rx_thld_packets: u8,
+    heavy_tx_thld_percentage: u8,
+    heavy_rx_thld_percentage: u8,
+    limited_ps_threshold: u8,
+    reserved: u8,
+}
+const _: () = assert!(core::mem::size_of::<IwxMacPowerCmd>() == 40);
+
 // ---------------------------------------------------------------------------
 // Lệnh Host Command (Gen 2 MVM) — dùng chung Gen 3
 // ---------------------------------------------------------------------------
@@ -1287,6 +1330,12 @@ pub struct IwlWifiGen3Card {
     pub mpdus_dropped: u32,
     /// Đếm số lần buffer RX bị retire (chẩn đoán khi data_txq_enabled, giới hạn log 8 lần).
     pub dbg_rx_retire: u32,
+    /// Đếm số khung quản lý RX nhận được (Disassoc/Deauth/Action/Auth/Assoc), giới hạn log.
+    pub rx_mgmt_count: u32,
+    /// Đếm số lần TX_RESP báo lỗi (ack_fail), giới hạn log.
+    pub tx_ack_fail_count: u32,
+    /// Đếm số lần firmware báo miss beacon (beacon_miss), giới hạn log.
+    pub beacon_miss_count: u32,
     /// Địa chỉ DMA của bảng byte-count TX (BC_TBL, 1 trang) cho vòng data TX.
     pub bc_tbl_phys: u64,
     pub bc_tbl_virt: u64,
@@ -1666,6 +1715,9 @@ impl IwlWifiGen3Card {
             dbg_rx_after_tx: 0,
             mpdus_dropped: 0,
             dbg_rx_retire: 0,
+            rx_mgmt_count: 0,
+            tx_ack_fail_count: 0,
+            beacon_miss_count: 0,
             staged_bytes: 0,
             staged_lmac: 0,
             staged_umac: 0,
@@ -3261,6 +3313,9 @@ impl IwlWifiGen3Card {
 
     /// Giữ gói Data/EAPOL/Mgmt vào `pending_rx` và parse Beacon/ProbeResp từ RX_MPDU
     /// để điền kết quả quét vào `scan_results`.
+    /// Khi `data_txq_enabled` đang bật, các khung Auth/Assoc/Deauth/Action/EAPOL/Data
+    /// được buffer vào `pending_rx_virt` để `receive_80211()` lấy ngay sau khi
+    /// `on_associated()` kết thúc — tránh rớt EAPOL Msg 1/4.
     fn buffer_or_scan_rx_mpdu_during_cmd(&mut self, pkt: &[u8]) {
         // TX_RESP: cập nhật data_tx_cons_idx.
         if pkt.len() >= 8
@@ -3271,13 +3326,72 @@ impl IwlWifiGen3Card {
             self.data_tx_cons_idx = pkt[6].wrapping_add(1);
             return;
         }
-        // RX_MPDU (0xC1, group 0): parse Beacon/ProbeResp cho kết quả quét.
+        // RX_MPDU (0xC1, group 0): parse Beacon/ProbeResp cho kết quả quét,
+        // buffer các khung còn lại vào pending_rx nếu data_txq_enabled.
         // Frame offset = 8 (cmd_hdr) + 64 (desc_v3) = 72 byte.
-        if pkt.len() >= RX_MPDU_DESC_V3_SIZE + 8 + 10
-            && pkt[4] == MVM_REPLY_RX_MPDU
-            && pkt[5] == 0
+        if pkt.len() < RX_MPDU_DESC_V3_SIZE + 8 + 10
+            || pkt[4] != MVM_REPLY_RX_MPDU
+            || pkt[5] != 0
         {
+            return;
+        }
+        const FRAME_OFF: usize = 8 + RX_MPDU_DESC_V3_SIZE;
+        // Đọc struct iwx_rx_mpdu_desc (v3) từ &pkt[8..] bằng read_unaligned.
+        let desc: IwxRxMpduDesc =
+            unsafe { read_unaligned(pkt[8..].as_ptr() as *const IwxRxMpduDesc) };
+        let mpdu_len = desc.mpdu_len as usize;
+        if (desc.status & 0x03) != 0x03
+            || mpdu_len < 10
+            || FRAME_OFF + mpdu_len > pkt.len()
+        {
+            return;
+        }
+        let frame = &pkt[FRAME_OFF..FRAME_OFF + mpdu_len];
+        let fc = u16::from_le_bytes([frame[0], frame[1]]);
+        let mtype = (fc >> 2) & 0x03;
+        let msubtype = (fc >> 4) & 0x0F;
+        // Beacon/ProbeResp: vẫn xử lý quét qua handle_rx_mpdu_gen3, không buffer vào pending_rx.
+        if mtype == 0 && (msubtype == 8 || msubtype == 5) {
             self.handle_rx_mpdu_gen3(pkt);
+            return;
+        }
+        // Buffer Auth/Assoc/Deauth/Action/EAPOL/Data vào pending_rx khi data_txq_enabled.
+        if self.data_txq_enabled && self.pending_rx_count < GEN3_PENDING_RX_SLOTS as u8 {
+            let pad = if desc.mac_flags2 & 0x20 != 0 { 2 } else { 0 };
+            let hdrlen = dot11_hdrlen(frame);
+            if pad != 0 && hdrlen + 2 > mpdu_len {
+                return;
+            }
+            let clean_len = mpdu_len.saturating_sub(pad);
+            if clean_len > GEN3_PENDING_RX_SLOT_SIZE || clean_len < 10 {
+                return;
+            }
+            let slot = ((self.pending_rx_head as usize) + (self.pending_rx_count as usize))
+                % GEN3_PENDING_RX_SLOTS;
+            let dst = unsafe {
+                core::slice::from_raw_parts_mut(
+                    (self.pending_rx_virt
+                        + (slot * GEN3_PENDING_RX_SLOT_SIZE) as u64)
+                        as *mut u8,
+                    GEN3_PENDING_RX_SLOT_SIZE,
+                )
+            };
+            if pad != 0 {
+                // 2 byte PAD nằm SAU MAC header: copy header rồi body (bo qua 2 byte pad).
+                dst[..hdrlen].copy_from_slice(&frame[..hdrlen]);
+                dst[hdrlen..clean_len].copy_from_slice(&frame[hdrlen + 2..mpdu_len]);
+            } else {
+                dst[..clean_len].copy_from_slice(&frame[..mpdu_len]);
+            }
+            self.pending_rx_lens[slot] = clean_len as u16;
+            self.pending_rx_count += 1;
+            log_info!(
+                "[IWL3] RX_SAVED_PENDING mtype={} msubtype={} len={} qcnt={}",
+                mtype,
+                msubtype,
+                clean_len,
+                self.pending_rx_count
+            );
         }
     }
 
@@ -3840,9 +3954,66 @@ impl IwlWifiGen3Card {
     /// 1) SESSION_PROTECTION REMOVE, 2) SCD_QUEUE_CFG v3 REMOVE,
     /// 3) REMOVE_STA, 4) BINDING REMOVE, 5) MAC_CONTEXT REMOVE.
     /// Gửi best-effort (bỏ qua lỗi phản hồi), sau đó cờ trạng thái được reset.
+    /// Xóa ngữ cảnh trạm theo trình tự `iwx_run_stop()` → `iwx_deauth()` trong if_iwx.c:
+    /// 0) Nếu đang associated: MAC_CONTEXT MODIFY (sta.is_assoc = 0) trước khi gỡ STA/Binding
+    ///    để tránh UMAC assert 0x20100232 trên BINDING REMOVE.
+    /// 1) SESSION_PROTECTION REMOVE, 2) SCD_QUEUE_CFG v3 REMOVE,
+    /// 3) REMOVE_STA, 4) BINDING REMOVE (lmac_id tính đúng theo phy_ctxt_band, group LONG),
+    /// 5) MAC_CONTEXT REMOVE. Gửi best-effort, sau đó reset cờ trạng thái.
     fn stop_station_context(&mut self) {
         let id_and_color = self.mac_id | (self.mac_color << 8);
         let mut had_context = false;
+
+        // 0) Disassociate trước khi gỡ STA/Binding (theo iwx_deauth(): hạ is_assoc = 0 qua
+        //    MAC_CONTEXT MODIFY trước REMOVE_STA/BINDING để tránh UMAC assert 0x20100232).
+        if self.mac_is_assoc && self.mac_ctxt_added {
+            had_context = true;
+            let new_band: u8 = if self.active_channel <= 14 { 1 } else { 0 };
+            let short_slot: u32 = if new_band == 1 { 0x10 } else { 0 };
+            let cck_short_preamble: u32 = if new_band == 1 { 0x20 } else { 0 };
+            let filter_flags: u32 = IWX_MAC_FILTER_ACCEPT_GRP
+                | IWX_MAC_FILTER_DIS_DECRYPT
+                | IWX_MAC_FILTER_DIS_GRP_DECRYPT;
+            let disassoc_cmd = IwxMacCtxCmd {
+                id_and_color,
+                action: IWX_FW_CTXT_ACTION_MODIFY,
+                mac_type: IWX_FW_MAC_TYPE_BSS_STA,
+                tsf_id: IWX_TSF_ID_A,
+                node_addr: self.mac,
+                _reserved_node_addr: 0,
+                bssid_addr: self.active_bssid,
+                _reserved_bssid_addr: 0,
+                cck_rates: if new_band == 1 { 0x0F } else { 0 },
+                ofdm_rates: 0x15,
+                protection_flags: 0,
+                cck_short_preamble,
+                short_slot,
+                filter_flags,
+                qos_flags: IWX_MAC_QOS_FLG_UPDATE_EDCA,
+                ac: [
+                    IwxAcQos { cw_min: 0, cw_max: 0, aifsn: 0, fifos_mask: 0, edca_txop: 0 },
+                    IwxAcQos { cw_min: 15, cw_max: 1023, aifsn: 7, fifos_mask: 1 << 1, edca_txop: 0 },
+                    IwxAcQos { cw_min: 15, cw_max: 1023, aifsn: 3, fifos_mask: 1 << 2, edca_txop: 0 },
+                    IwxAcQos { cw_min: 7, cw_max: 15, aifsn: 2, fifos_mask: 1 << 3, edca_txop: 3008 },
+                    IwxAcQos { cw_min: 3, cw_max: 7, aifsn: 2, fifos_mask: 1 << 4, edca_txop: 1504 },
+                ],
+                sta: IwxMacDataSta {
+                    is_assoc: 0,
+                    dtim_time: 0,
+                    dtim_tsf: 0,
+                    bi: 100,
+                    _reserved1: 0,
+                    dtim_interval: 100,
+                    data_policy: 0,
+                    listen_interval: 10,
+                    assoc_id: 0,
+                    assoc_beacon_arrive_time: 0,
+                },
+                _union_pad: 0,
+            };
+            let _ = self.send_packed_cmd(MVM_CMD_MAC_CONTEXT, MVM_GROUP_LEGACY, &disassoc_cmd, 60);
+            self.mac_is_assoc = false;
+        }
 
         // 1) SESSION_PROTECTION REMOVE (Nhóm MAC_CONF, cmd 0x05).
         if self.session_prot_active {
@@ -3889,16 +4060,24 @@ impl IwlWifiGen3Card {
         }
 
         // 4) BINDING REMOVE (id_and_color = 0, action = REMOVE).
+        //    Tính đúng lmac_id theo phy_ctxt_band và gửi qua MVM_GROUP_LONG (đồng bộ với lúc ADD).
         if self.binding_added {
             had_context = true;
+            let lmac_id: u32 = if self.phy_ctxt_band == 1
+                || self.capa_flags[1] & (1u32 << (IWL_CAPA_CDB_SUPPORT - 32)) == 0
+            {
+                0
+            } else {
+                1
+            };
             let cmd = IwxBindingCmd {
                 id_and_color: 0,
                 action: IWX_FW_CTXT_ACTION_REMOVE,
                 macs: [id_and_color, IWX_FW_CTXT_INVALID, IWX_FW_CTXT_INVALID],
                 phy: 0,
-                lmac_id: 0,
+                lmac_id,
             };
-            let _ = self.send_packed_cmd(MVM_CMD_BINDING_CMD, MVM_GROUP_LEGACY, &cmd, 60);
+            let _ = self.send_packed_cmd(MVM_CMD_BINDING_CMD, MVM_GROUP_LONG, &cmd, 60);
             self.binding_added = false;
         }
 
@@ -4505,20 +4684,25 @@ impl WifiPhy for IwlWifiGen3Card {
         let tx_len: u16 = dot11_frame.len() as u16;
         let is_mgmt = (dot11_frame[0] & 0x0C) == 0x00;
         let is_data = (dot11_frame[0] & 0x0C) == 0x08;
-        let is_multicast = dot11_frame.len() >= 10 && (dot11_frame[4] & 0x01) != 0;
+        let is_broadcast = dot11_frame.len() >= 10 && (dot11_frame[4] & 0x01) != 0;
         let is_eapol = is_data
             && (dot11_frame[1] & 0x40) == 0
             && dot11_frame.len() >= hdrlen + 8
             && dot11_frame[hdrlen + 6] == 0x88
             && dot11_frame[hdrlen + 7] == 0x8E;
-        // uses_hw_ccmp() == false (mã hóa mềm) → LUÔN bật ENCRYPT_DIS cho mọi khung,
-        // kể cả khung không bật bit Protected (byte 1 bit 0x40).
-        // CMD_RATE cho khung quản lý/multicast/EAPOL; HIGH_PRI cho Mgmt/EAPOL.
+        // uses_hw_ccmp() == false (mã hóa mềm) → LUÔN bật ENCRYPT_DIS cho mọi khung.
+        // CMD_RATE cho Mgmt/EAPOL/Broadcast (firmware dùng rate_n_flags cố định).
+        // Data unicast sau khi đã mac_is_assoc: giữ CMD_RATE vì chưa gửi TLC_MNG_CONFIG_CMD
+        // (bảng rate scaling chưa khởi tạo). Nếu sau này gửi TLC_MNG_CONFIG, có thể bỏ
+        // CMD_RATE cho Data unicast để firmware tự điều chỉnh tốc độ.
+        // HIGH_PRI cho Mgmt/EAPOL.
         let tx_flags: u32 = IWX_TX_FLAGS_ENCRYPT_DIS
-            | if !is_data || is_multicast || is_eapol {
+            | if is_mgmt || is_eapol || is_broadcast {
+                IWX_TX_FLAGS_CMD_RATE
+            } else if self.mac_is_assoc {
                 IWX_TX_FLAGS_CMD_RATE
             } else {
-                0
+                IWX_TX_FLAGS_CMD_RATE
             }
             | if is_mgmt || is_eapol {
                 IWX_TX_FLAGS_HIGH_PRI
@@ -4634,6 +4818,24 @@ impl WifiPhy for IwlWifiGen3Card {
             }
         }
 
+        // Trả các khung đã buffer trong pending_rx (ví dụ EAPOL Msg 1/4 đến trong lúc
+        // on_associated() đang chạy) trước khi đọc vòng RX phần cứng — tránh rớt khung.
+        while self.pending_rx_count > 0 {
+            let slot = self.pending_rx_head as usize % GEN3_PENDING_RX_SLOTS;
+            let saved_len = self.pending_rx_lens[slot] as usize;
+            self.pending_rx_head = ((slot + 1) % GEN3_PENDING_RX_SLOTS) as u8;
+            self.pending_rx_count -= 1;
+            if self.pending_rx_virt != 0 && saved_len >= 10 && saved_len <= buf.len() {
+                let src_ptr =
+                    (self.pending_rx_virt + (slot * GEN3_PENDING_RX_SLOT_SIZE) as u64)
+                        as *const u8;
+                buf[..saved_len].copy_from_slice(unsafe {
+                    core::slice::from_raw_parts(src_ptr, saved_len)
+                });
+                return Ok(saved_len);
+            }
+        }
+
         for _ in 0..32 {
             let (pkt_virt, dot11_len) = match self.pop_next_rx_packet() {
                 Some(p) => p,
@@ -4646,12 +4848,39 @@ impl WifiPhy for IwlWifiGen3Card {
                 unsafe { core::slice::from_raw_parts(pkt_virt as *const u8, dot11_len) };
             self.handle_common_notif(pkt);
 
-            // MVM_REPLY_TX (0x1C): giải phóng chỗ TFD trong vòng data TX, bỏ qua.
+            // MVM_REPLY_TX (0x1C): giải phóng chỗ TFD trong vòng data TX, kiểm tra status.
             if pkt[4] == MVM_REPLY_TX
                 && pkt[5] != MVM_GROUP_LONG
                 && (pkt[7] & 0x7F) == self.data_tx_qid as u8
             {
                 self.data_tx_cons_idx = pkt[6].wrapping_add(1);
+                // Kiểm tra TX status (byte 48-49 của gói TX_RESP theo gen2): 0x01=thành công, 0x02=thành công sau retry, khác = lỗi.
+                if pkt.len() >= 50 {
+                    let tx_status = u16::from_le_bytes([pkt[48], pkt[49]]) & 0xFF;
+                    if tx_status != 0x01 && tx_status != 0x02 {
+                        self.tx_ack_fail_count = self.tx_ack_fail_count.saturating_add(1);
+                        if self.tx_ack_fail_count < 16 {
+                            log_warn!(
+                                "[IWL3] TX_ACK_FAIL idx={} status=0x{:02x} qid={}",
+                                pkt[6],
+                                tx_status,
+                                pkt[7] & 0x7F
+                            );
+                        }
+                    }
+                }
+                continue;
+            }
+            // MVM_NOTIF_MISSED_BEACONS (0xA2): firmware báo miss beacon, có thể dẫn đến
+            // AP gửi Deauth/Disassoc reason=8. Ghi chẩn đoán với giới hạn tần suất.
+            if pkt[4] == MVM_NOTIF_MISSED_BEACONS {
+                self.beacon_miss_count = self.beacon_miss_count.saturating_add(1);
+                if self.beacon_miss_count < 16 {
+                    log_warn!(
+                        "[IWL3] MISSED_BEACONS count={} (co the gay Deauth reason=8)",
+                        self.beacon_miss_count
+                    );
+                }
                 continue;
             }
             // Chỉ xử lý RX_MPDU (0xC1, group 0).
@@ -4694,6 +4923,43 @@ impl WifiPhy for IwlWifiGen3Card {
             } else {
                 buf[..clean_len].copy_from_slice(&frame[..mpdu_len]);
             }
+
+            // Log chẩn đoán khung quản lý không phải Beacon/ProbeResp (Disassoc/Deauth/Action).
+            // buf[..clean_len] đã được bóc sạch 2 byte PAD (nếu có), nên đọc DA/SA/extra từ buf.
+            if mtype == 0 && msubtype != 8 && msubtype != 5 {
+                self.rx_mgmt_count = self.rx_mgmt_count.saturating_add(1);
+                if clean_len < 24 {
+                    continue;
+                }
+                let da = &buf[4..10];
+                let sa = &buf[10..16];
+                let is_broadcast = da == &[0xFFu8; 6];
+                let is_to_self = da == self.mac;
+                if (msubtype == 10 || msubtype == 12 || msubtype == 13) && self.rx_mgmt_count < 32 {
+                    let mut extra: u32 = 0;
+                    if (msubtype == 10 || msubtype == 12) && clean_len >= 26 {
+                        // Reason code nằm ở 2 byte sau header 24 byte (trong buf đã bóc PAD).
+                        extra = u16::from_le_bytes([buf[24], buf[25]]) as u32;
+                    } else if msubtype == 13 && clean_len >= 25 {
+                        // Category là byte đầu của body khung Action (trong buf đã bóc PAD).
+                        extra = buf[24] as u32;
+                    }
+                    log_info!(
+                        "[IWL3] RX_MGMT st={} da={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} sa={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} len={} extra={}",
+                        msubtype,
+                        da[0], da[1], da[2], da[3], da[4], da[5],
+                        sa[0], sa[1], sa[2], sa[3], sa[4], sa[5],
+                        clean_len,
+                        extra
+                    );
+                }
+                // Bỏ qua (không trả về MLME) nếu DA không phải self.mac và không phải broadcast
+                // — tránh bị nhiễu bởi khung Disassoc/Deauth của thiết bị khác trên cùng kênh.
+                if !is_to_self && !is_broadcast {
+                    continue;
+                }
+            }
+
             return Ok(clean_len);
         }
         Err(NetError::WouldBlock)
@@ -4764,6 +5030,9 @@ impl WifiPhy for IwlWifiGen3Card {
         self.dbg_tx_resp_logged = 0;
         self.mpdus_dropped = 0;
         self.dbg_rx_retire = 0;
+        self.rx_mgmt_count = 0;
+        self.tx_ack_fail_count = 0;
+        self.beacon_miss_count = 0;
         self.pending_rx_head = 0;
         self.pending_rx_count = 0;
         self.active_bssid = bssid;
@@ -4955,6 +5224,33 @@ impl WifiPhy for IwlWifiGen3Card {
         let filter_flags: u32 = IWX_MAC_FILTER_ACCEPT_GRP
             | IWX_MAC_FILTER_DIS_DECRYPT
             | IWX_MAC_FILTER_DIS_GRP_DECRYPT;
+
+        // Tra bss_timings theo bssid để điền thông tin DTIM/Beacon thực tế (theo iwx_run() trong if_iwx.c).
+        let mut bi: u32 = 100;
+        let mut dtim_interval: u32 = 100;
+        let mut dtim_tsf: u64 = 0;
+        let mut dtim_time: u32 = 0;
+        for entry in &self.bss_timings {
+            if entry.bssid == bssid && entry.bssid != [0; 6] && entry.bssid != [0xFF; 6] {
+                bi = if (20..=1000).contains(&entry.bi) {
+                    entry.bi as u32
+                } else {
+                    100
+                };
+                let dtim_period = if entry.dtim_period == 0 {
+                    1
+                } else {
+                    entry.dtim_period as u32
+                };
+                let dtim_count = entry.dtim_count as u32;
+                let dtim_off = dtim_count as u64 * bi as u64 * 1024;
+                dtim_interval = bi * dtim_period;
+                dtim_tsf = entry.tsf.wrapping_add(dtim_off);
+                dtim_time = entry.gp2.wrapping_add(dtim_off as u32);
+                break;
+            }
+        }
+
         let cmd = IwxMacCtxCmd {
             id_and_color,
             action: IWX_FW_CTXT_ACTION_MODIFY,
@@ -4980,11 +5276,11 @@ impl WifiPhy for IwlWifiGen3Card {
             ],
             sta: IwxMacDataSta {
                 is_assoc: 1,
-                dtim_time: 0,
-                dtim_tsf: 0,
-                bi: 100,
+                dtim_time,
+                dtim_tsf,
+                bi,
                 _reserved1: 0,
-                dtim_interval: 100,
+                dtim_interval,
                 data_policy: 0,
                 listen_interval: 10,
                 assoc_id: (aid & 0x3FFF) as u32,
@@ -4999,6 +5295,53 @@ impl WifiPhy for IwlWifiGen3Card {
         if ok {
             self.mac_is_assoc = true;
             self.session_prot_active = false;
+
+            // Gửi MCAST_FILTER (0xD0, MVM_GROUP_LEGACY): cho phép khung multicast qua BSSID này.
+            // Kiểm tra phản hồi firmware: nếu bị từ chối (flags & 0x40) thì log warn để chẩn đoán
+            // nguyên nhân AP gửi Deauth/Disassoc sau khi kết nối.
+            let mcast_cmd = IwxMcastFilterCmd {
+                filter_own: 1,
+                port_id: 0,
+                count: 0,
+                pass_all: 1,
+                bssid,
+                _pad: [0, 0],
+            };
+            let mcast_ok = self.send_packed_cmd(MVM_CMD_MCAST_FILTER, MVM_GROUP_LEGACY, &mcast_cmd, 60);
+            if !mcast_ok || self.fw_crashed {
+                log_warn!("[IWL3] MCAST_FILTER (0xD0) bị firmware từ chối hoặc crash");
+            }
+
+            // Gửi MAC_PM_POWER_TABLE (0xA9, MVM_GROUP_LEGACY): CAM (không sleep),
+            // keep_alive_seconds = 25 để firmware tự phát keep-alive giữ kết nối AP Mesh.
+            // Toàn bộ các trường còn lại (timeout, U-APSD, snooze, threshold...) = 0.
+            let power_cmd = IwxMacPowerCmd {
+                id_and_color,
+                flags: 0,
+                keep_alive_seconds: 25,
+                rx_data_timeout: 0,
+                tx_data_timeout: 0,
+                rx_data_timeout_uapsd: 0,
+                tx_data_timeout_uapsd: 0,
+                lprx_rssi_threshold: 0,
+                skip_dtim_periods: 0,
+                snooze_interval: 0,
+                snooze_window: 0,
+                snooze_step: 0,
+                qndp_tid: 0,
+                uapsd_ac_flags: 0,
+                uapsd_max_sp: 0,
+                heavy_tx_thld_packets: 0,
+                heavy_rx_thld_packets: 0,
+                heavy_tx_thld_percentage: 0,
+                heavy_rx_thld_percentage: 0,
+                limited_ps_threshold: 0,
+                reserved: 0,
+            };
+            let power_ok = self.send_packed_cmd(MVM_CMD_MAC_PM_POWER_TABLE, MVM_GROUP_LEGACY, &power_cmd, 60);
+            if !power_ok || self.fw_crashed {
+                log_warn!("[IWL3] MAC_PM_POWER_TABLE (0xA9) bị firmware từ chối hoặc crash");
+            }
         }
     }
 

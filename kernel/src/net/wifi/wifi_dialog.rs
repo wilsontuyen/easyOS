@@ -160,11 +160,13 @@ impl WifiManagerView {
         self.selected_btn = btn;
         match btn {
             0 => {
+                self.notice = "";
                 self.notice = "Đang yêu cầu quét mạng Wi-Fi...";
                 return WifiUiAction::EnsureFirmwareAndScan;
             }
             1 => self.initiate_connect_selected(),
             2 => {
+                self.notice = "";
                 network::wifi_disconnect();
                 self.notice = "Đã ngắt kết nối Wi-Fi.";
             }
@@ -577,12 +579,23 @@ impl WifiManagerView {
             }
         }
 
+        // Khi đã kết nối hoặc đã ngắt (Idle), ẩn thông báo tiến trình cũ để
+        // không treo dòng "Đang xác thực..." ở đáy cửa sổ — khung trên (dòng 2)
+        // đã hiển thị đầy đủ trạng thái, tên SSID và IP.
+        let notice_display = if snap.state == WifiState::Connected
+            || (snap.state == WifiState::Idle && !self.entering_password)
+        {
+            ""
+        } else {
+            self.notice
+        };
+
         // Dòng thông báo & hướng dẫn phím tắt
-        if !self.notice.is_empty() {
+        if !notice_display.is_empty() {
             canvas.draw_text(
                 x + 18,
                 y + 356,
-                crate::i18n::tr(self.notice),
+                crate::i18n::tr(notice_display),
                 crate::theme::AMBER_400,
                 bg,
             );

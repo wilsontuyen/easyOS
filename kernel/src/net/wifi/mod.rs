@@ -27,6 +27,7 @@ pub mod iwlwifi_gen2;
 pub mod iwlwifi_gen3;
 pub mod mlme;
 pub mod wpa2;
+pub mod wifi_dialog;
 use self::{
     frame::{
         classify_dot11, dot11_to_ether, ether_to_dot11, Dot11FrameKind, FrameConvertError,
@@ -588,13 +589,10 @@ impl<P: WifiPhy> WifiNetAdapter<P> {
         self.wpa2_hs = None;
         self.wpa2_keys = None;
         self.ccmp_tx_pn = 1;
-        self.current_ssid = target.ssid;
-        self.current_bssid = target.bssid;
-        self.current_channel = target.channel.max(1);
-        self.current_security = effective_sec;
-        self.qos_tid = None;
 
-        // Nếu đang ở trạng thái kết nối cũ, dọn sạch ngữ cảnh trạm trước khi bắt đầu mới.
+        // Nếu đang ở trạng thái kết nối cũ, dọn sạch ngữ cảnh trạm TRƯỚC khi gán
+        // thông tin mạng mới — tránh disconnect() gửi Deauth nhầm sang BSSID mới
+        // và xóa trắng current_ssid/current_bssid/current_channel vừa gán.
         if matches!(
             self.state,
             WifiState::Authenticating
@@ -604,6 +602,13 @@ impl<P: WifiPhy> WifiNetAdapter<P> {
         ) {
             self.disconnect();
         }
+
+        self.current_ssid = target.ssid;
+        self.current_bssid = target.bssid;
+        self.current_channel = target.channel.max(1);
+        self.current_security = effective_sec;
+        self.qos_tid = None;
+
         self.mlme_deadline_tick = 0;
         self.keepalive_next_tick = 0;
 

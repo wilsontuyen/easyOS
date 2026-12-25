@@ -7,7 +7,7 @@ use crate::net::wifi::iwlwifi::IwlBringupStage;
 use crate::network::{self, IpMode};
 use crate::ps2::{InputEvent, KeyEvent};
 use crate::vfs::Vfs;
-use crate::wifi_dialog::{WifiManagerView, WifiUiAction};
+use crate::net::wifi::wifi_dialog::{WifiManagerView, WifiUiAction};
 use core::fmt::{self, Write};
 
 const WIDTH: usize = 600;
