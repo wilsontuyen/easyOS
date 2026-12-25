@@ -1024,7 +1024,7 @@ pub fn run_wifi_probe_matrix() {
                                     pnvm_blob.len(),
                                 );
                             }
-                            card.pnvm_len = pnvm_blob.len();
+                            card.pnvm_data_len = pnvm_blob.len();
                             (card.pnvm_phys, pnvm_blob.len() as u32)
                         } else {
                             (0, 0)
@@ -1136,6 +1136,8 @@ pub fn run_wifi_probe_matrix() {
             let mut sw_err_hw_err = false;
             let mut pc20: u32 = 0;   // UMAC PC tại ms=20
             let mut pc150: u32 = 0;  // UMAC PC tại ms=150
+            let mut alive_int_handled = false;
+            let mut seen_csr_int: u32 = 0;
             while waited_ms < 400 {
                 // Chỉ grab_nic_access tại các mốc 20/150 ms để đọc PRPH an toàn.
                 if waited_ms == 20 || waited_ms == 150 {
@@ -1167,7 +1169,18 @@ pub fn run_wifi_probe_matrix() {
 
                 // Kiểm tra SW_ERR/HW_ERR qua CSR_INT và MSIX HW causes (0x2808).
                 let csr_int = card.r32(CSR_INT);
+                seen_csr_int |= csr_int;
                 let msix_hw = card.r32(0x2808);
+                if (csr_int & CSR_INT_BIT_ALIVE) != 0 && !alive_int_handled {
+                    // Ack ngắt ALIVE và rung doorbell RX theo iwx_intr() trong if_iwx.c:9545-9552.
+                    card.w32(CSR_INT, csr_int);
+                    card.w32(RFH_Q0_FRBDCB_WIDX_TRG, 8);
+                    alive_int_handled = true;
+                }
+                if (csr_int & (1u32 << 31)) != 0 {
+                    card.w32(CSR_INT, 1u32 << 31);
+                    card.w32(CSR_FH_INT_STATUS, u32::MAX);
+                }
                 if (csr_int | msix_hw) & (CSR_INT_BIT_SW_ERR | CSR_INT_BIT_HW_ERR) != 0 {
                     sw_err_hw_err = true;
                     break;
@@ -1209,7 +1222,8 @@ pub fn run_wifi_probe_matrix() {
 
             // Đọc iml_resp (CSR 0x12C).
             let iml_resp = card.r32(0x012C);
-            let final_csr_int = card.r32(CSR_INT);
+            // Dùng seen_csr_int (đã ghi nhận trước khi ack) thay vì đọc lại CSR_INT (sẽ về 0 sau ack).
+            let final_csr_int = seen_csr_int;
             let final_msix_hw = card.r32(0x2808);
             let final_msix_fh = card.r32(0x2800);
             // Đọc số frame RX đã dùng từ rx_status (offset 0).
