@@ -32,8 +32,10 @@ pub enum FirmwareError {
 pub enum IntelDmaGen {
     /// Thế hệ 1 — FH (Fetch Handler) 16/20-queue DMA (dòng AC 7260, 7265, 8260, 8265, 9260).
     Gen1Fh,
-    /// Thế hệ 2 — TFH / Context Info 64-bit DMA (dòng 9560 CNVi, Wi-Fi 6 AX200/AX201, Wi-Fi 6E AX210/AX211).
+    /// Thế hệ 2 — TFH / Context Info 64-bit DMA (dòng 9560 CNVi, Wi-Fi 6 AX200/AX201).
     Gen2Tfh,
+    /// Thế hệ 3 — Context Info Gen 3 / IML + PNVM + PRPH scratch DMA (Wi-Fi 6E AX210/AX211 / 22560+).
+    Gen3,
 }
 
 /// Phân họ mờ (Fuzzy) silicon Intel Wireless dựa trên thanh ghi MMIO `CSR_HW_REV` (`BAR0 + 0x028`),
@@ -114,9 +116,8 @@ impl IntelSiliconFamily {
             Self::Iwl7260 | Self::Iwl7265 | Self::Iwl8260 | Self::Iwl8265 | Self::Iwl9260 => {
                 IntelDmaGen::Gen1Fh
             }
-            Self::IwlQuZ9560Ax201 | Self::IwlAx200Cc | Self::IwlAx210Ty | Self::IwlAx211So => {
-                IntelDmaGen::Gen2Tfh
-            }
+            Self::IwlQuZ9560Ax201 | Self::IwlAx200Cc => IntelDmaGen::Gen2Tfh,
+            Self::IwlAx210Ty | Self::IwlAx211So => IntelDmaGen::Gen3,
         }
     }
 
@@ -177,8 +178,11 @@ impl IntelSiliconFamily {
                 "iwl-ax200.ucode",
             ],
             Self::IwlAx210Ty => &[
-                "iwlwifi-ty-a0-gf-a0-89.ucode",
+                // iwlwifi-ty-a0-gf-a0-77.ucode không có sẵn trên kernel.org (404);
+                // bản gần nhất có sẵn là -78.ucode (tải từ lumag/linux-firmware).
+                "iwlwifi-ty-a0-gf-a0-78.ucode",
                 "iwlwifi-ty-a0-gf-a0-77.ucode",
+                "iwlwifi-ty-a0-gf-a0-89.ucode",
                 "iwl-ax210.ucode",
             ],
             Self::IwlAx211So => &[
@@ -196,6 +200,16 @@ impl IntelSiliconFamily {
         match (self, device_id) {
             (Self::IwlQuZ9560Ax201, 0x06F0) => &["iwlwifi-QuZ-a0-hr-b0-77.ucode"],
             _ => self.firmware_candidates(),
+        }
+    }
+
+    /// Tên tệp PNVM (Platform NVM) tương ứng với họ silicon này, nếu có.
+    /// Trả `None` cho các dòng cũ không dùng PNVM riêng (QuZ/AX201 và 이전).
+    pub const fn pnvm_candidate(self) -> Option<&'static str> {
+        match self {
+            Self::IwlAx210Ty => Some("iwlwifi-ty-a0-gf-a0.pnvm"),
+            Self::IwlAx211So => Some("iwlwifi-so-a0-gf-a0.pnvm"),
+            _ => None,
         }
     }
 }

@@ -18,6 +18,7 @@ use crate::{
             ath9k::Ath9kCard,
             iwlwifi::{IwlBringupStage, IwlWifiCard},
             iwlwifi_gen2::IwlWifiGen2Card,
+            iwlwifi_gen3::IwlWifiGen3Card,
             AnyWifiCard, ScannedNetwork, Ssid, WifiNetAdapter, WifiPhy, WifiSecurity, WifiState,
         },
     },
@@ -554,6 +555,16 @@ fn probe_wifi_candidate(
     mapper: &mut OffsetPageTable<'_>,
 ) -> Option<WifiNetAdapter<AnyWifiCard>> {
     if item.vendor_id == 0x8086 {
+        // Gen 3 (AX210/AX211/22560+) được probe trước Gen 2/Gen 1 vì dma_gen() phân biệt rõ ràng.
+        match IwlWifiGen3Card::probe_fuzzy(item, mapper) {
+            Ok(Some(gen3)) => {
+                return Some(WifiNetAdapter::new(AnyWifiCard::IntelGen3(gen3)));
+            }
+            Ok(None) => {}
+            Err(err) => {
+                crate::serial_println!("[IWLWIFI-GEN3] Probe error: {}", err);
+            }
+        }
         match IwlWifiGen2Card::probe_fuzzy(item, mapper) {
             Ok(Some(gen2)) => {
                 return Some(WifiNetAdapter::new(AnyWifiCard::IntelGen2(gen2)));
@@ -1472,6 +1483,40 @@ pub fn wifi_status_snapshot() -> WifiStatusSnapshot {
             active_as_primary: false,
             ipv4: None,
         }
+    }
+}
+
+/// Gọi `f` với tham chiếu trực tiếp đến `IwlWifiGen2Card` đã được khởi tạo lúc boot
+/// (nếu có), không tạo instance mới trên stack. Dùng cho module `network_probling`
+/// để tái sử dụng DMA regions đã cấp phát, tránh rò rỉ DMA và tràn stack.
+pub fn with_gen2_card<F, R>(f: F) -> Option<R>
+where
+    F: FnOnce(&mut IwlWifiGen2Card) -> R,
+{
+    let mut state = STATE.lock();
+    let Some(w) = state.wifi.as_mut() else {
+        return None;
+    };
+    match &mut w.phy {
+        AnyWifiCard::IntelGen2(card) => Some(f(card)),
+        _ => None,
+    }
+}
+
+/// Gọi `f` với tham chiếu trực tiếp đến `IwlWifiGen3Card` đã được khởi tạo lúc boot
+/// (nếu có), không tạo instance mới trên stack. Dùng cho module `network_probling`
+/// để tái sử dụng DMA regions đã cấp phát, tránh rò rỉ DMA và tràn stack.
+pub fn with_gen3_card<F, R>(f: F) -> Option<R>
+where
+    F: FnOnce(&mut IwlWifiGen3Card) -> R,
+{
+    let mut state = STATE.lock();
+    let Some(w) = state.wifi.as_mut() else {
+        return None;
+    };
+    match &mut w.phy {
+        AnyWifiCard::IntelGen3(card) => Some(f(card)),
+        _ => None,
     }
 }
 

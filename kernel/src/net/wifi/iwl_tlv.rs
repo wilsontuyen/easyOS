@@ -45,6 +45,7 @@ const TLV_NUM_OF_CPU: u32 = 27;
 const TLV_API_CHANGES_SET: u32 = 29;
 const TLV_ENABLED_CAPA: u32 = 30;
 const TLV_N_SCAN_CHANNELS: u32 = 31;
+const TLV_IML: u32 = 52;
 const TLV_CMD_VERSIONS: u32 = 48;
 const CAPA_DQA_SUPPORT_BIT: u32 = 1 << 12;
 pub const DEFAULT_N_SCAN_CHANNELS: u8 = 40;
@@ -227,6 +228,10 @@ pub struct ParsedIwlFirmware {
     pub init_calib_event: u32,
     pub rt_calib_flow: u32,
     pub rt_calib_event: u32,
+    /// Offset và độ dài của ảnh Image Loader (IML, TLV type 52) trong buffer blob gốc.
+    /// Chỉ có giá trị khi firmware chứa section IML (phổ biến trên Gen 3 / AX210+).
+    pub iml_offset: u32,
+    pub iml_len: u32,
     pub cmd_versions: [IwxFwCmdVersion; MAX_CMD_VERSIONS],
     pub cmd_versions_count: usize,
     pub init_img: FwSectionSet,
@@ -281,6 +286,21 @@ impl ParsedIwlFirmware {
         }
         None
     }
+
+    /// Trả về slice zero-copy của ảnh Image Loader (IML) trong buffer `.ucode` gốc,
+    /// hoặc `None` nếu tệp không chứa section IML (iml_len == 0).
+    #[inline]
+    pub fn iml_slice<'a>(&self, blob: &'a [u8]) -> Option<&'a [u8]> {
+        if self.iml_len == 0 {
+            return None;
+        }
+        let start = self.iml_offset as usize;
+        let end = start.checked_add(self.iml_len as usize)?;
+        if end > blob.len() {
+            return None;
+        }
+        Some(&blob[start..end])
+    }
 }
 
 /// Phân tích toàn bộ tệp `.ucode` trong `blob` mà không cấp phát động hay sao chép payload.
@@ -324,6 +344,8 @@ pub fn parse_iwl_ucode(blob: &[u8]) -> Result<ParsedIwlFirmware, TlvParseError> 
         init_calib_event: 0,
         rt_calib_flow: 0,
         rt_calib_event: 0,
+        iml_offset: 0,
+        iml_len: 0,
         cmd_versions: [IwxFwCmdVersion::EMPTY; MAX_CMD_VERSIONS],
         cmd_versions_count: 0,
         init_img: FwSectionSet::EMPTY,
@@ -476,6 +498,12 @@ pub fn parse_iwl_ucode(blob: &[u8]) -> Result<ParsedIwlFirmware, TlvParseError> 
             TLV_N_SCAN_CHANNELS if val.len() >= 4 => {
                 let n = u32::from_le_bytes([val[0], val[1], val[2], val[3]]);
                 parsed.n_scan_channels = n.clamp(1, MAX_N_SCAN_CHANNELS as u32) as u8;
+            }
+            TLV_IML => {
+                // Payload của TLV_IML (type 52) chính là toàn bộ ảnh nhị phân IML
+                // (Image Loader), KHÔNG có 8-byte header offset/len ở đầu.
+                parsed.iml_offset = val_start as u32;
+                parsed.iml_len = val.len() as u32;
             }
             TLV_CMD_VERSIONS => {
                 // Mỗi entry là 4 byte (cmd, group, cmd_ver, notif_ver).
@@ -658,5 +686,101 @@ mod tests {
             assert_eq!(p.lookup_cmd_ver(0x05, 0x0F), Some(4), "{}: TLC_MNG_CONFIG ver", name);
             assert_eq!(p.lookup_cmd_ver(0x05, 0x17), Some(3), "{}: SCD_QUEUE_CFG_V3 ver", name);
         }
+    }
+
+    #[test]
+    fn parse_gen3_ty_a0_gf_a0_78_has_iml_and_rt() {
+        let blob = read_fw("iwlwifi-ty-a0-gf-a0-78.ucode");
+        let p = parse_iwl_ucode(&blob).expect(&format!("parse_iwl_ucode(78) thất bại"));
+
+        assert!(p.rt_img.count > 0, "78.ucode không có section RT");
+        assert!(p.phy_sku != 0, "78.ucode phy_sku bằng 0");
+        // Firmware Gen 3 (AX210+) phải chứa ảnh Image Loader (IML, TLV type 52).
+        assert!(
+            p.iml_len > 0,
+            "78.ucode không chứa section IML (iml_len={})",
+            p.iml_len
+        );
+        assert!(
+            p.iml_len > 1024,
+            "78.ucode iml_len ({}) quá nhỏ, không phải ảnh IML thật",
+            p.iml_len
+        );
+        assert!(
+            p.iml_slice(&blob).is_some(),
+            "78.ucode iml_slice() trả về None"
+        );
+        println!(
+            "PARSE_GEN3_OK 78 len={} ver={} build={} cpus={} rt={} init={} iml_off=0x{:08x} iml_len={} phy_sku=0x{:08x}",
+            blob.len(),
+            p.version_str(),
+            p.raw_ver,
+            p.num_cpus,
+            p.rt_img.count,
+            p.init_img.count,
+            p.iml_offset,
+            p.iml_len,
+            p.phy_sku
+        );
+    }
+
+    #[test]
+    fn dump_gen3_ty_a0_gf_a0_78_tlv_sections() {
+        let blob = read_fw("iwlwifi-ty-a0-gf-a0-78.ucode");
+        let p = parse_iwl_ucode(&blob).expect("parse_iwl_ucode(78) dump failed");
+
+        println!("=== GEN 3 TLV SECTION DUMP: iwlwifi-ty-a0-gf-a0-78.ucode ===");
+        println!("File len: {} bytes", blob.len());
+        println!("Version: {} (raw=0x{:08x}, build={})", p.version_str(), p.raw_ver, p.build);
+        println!("Num CPUs: {}", p.num_cpus);
+        println!("PHY SKU: 0x{:08x}", p.phy_sku);
+        println!("IML: offset=0x{:08x} len={}", p.iml_offset, p.iml_len);
+        println!("RT sections: {}", p.rt_img.count);
+        println!("INIT sections: {}", p.init_img.count);
+        println!();
+
+        println!("--- RT sections ---");
+        for (i, sec) in p.rt_img.active_sections().iter().enumerate() {
+            let raw = sec.slice(&blob);
+            println!(
+                "  RT[{}] sram=0x{:08X} data_off=0x{:08X} data_len={} cpu={} paging={} first4=0x{:08X}",
+                i,
+                sec.sram_offset,
+                sec.data_offset,
+                sec.data_len,
+                sec.cpu_index,
+                sec.is_paging,
+                if raw.len() >= 4 {
+                    u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]])
+                } else {
+                    0
+                }
+            );
+        }
+
+        println!("--- INIT sections ---");
+        for (i, sec) in p.init_img.active_sections().iter().enumerate() {
+            let raw = sec.slice(&blob);
+            println!(
+                "  INIT[{}] sram=0x{:08X} data_off=0x{:08X} data_len={} cpu={} paging={} first4=0x{:08X}",
+                i,
+                sec.sram_offset,
+                sec.data_offset,
+                sec.data_len,
+                sec.cpu_index,
+                sec.is_paging,
+                if raw.len() >= 4 {
+                    u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]])
+                } else {
+                    0
+                }
+            );
+        }
+
+        println!("=== END TLV SECTION DUMP ===");
+
+        // Sanity checks
+        assert!(p.rt_img.count > 0, "No RT sections found");
+        assert!(p.iml_len > 0, "No IML section found");
     }
 }

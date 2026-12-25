@@ -16,18 +16,20 @@ const ROWS: [MenuRow; 6] = [
     MenuRow::Item("Tắt máy", Command::Power(Action::Shutdown)),
 ];
 
-const SYSTEM_WITH_SETUP: [MenuRow; 6] = [
+const SYSTEM_WITH_SETUP: [MenuRow; 7] = [
     MenuRow::Item("Máy tính", Command::Computer),
     MenuRow::Item("Mạng", Command::NetworkSettings),
+    MenuRow::Item("Thám sát Mạng", Command::NetworkProber),
     MenuRow::Item("Nhật ký hệ thống", Command::Logs),
     MenuRow::Item("Cài đặt Easy OS", Command::Setup),
     MenuRow::Item("Cài đặt màn hình", Command::DisplaySettings),
     MenuRow::Item("Ngôn ngữ / Language", Command::LanguageSettings),
 ];
 
-const SYSTEM_INSTALLED: [MenuRow; 5] = [
+const SYSTEM_INSTALLED: [MenuRow; 6] = [
     MenuRow::Item("Máy tính", Command::Computer),
     MenuRow::Item("Mạng", Command::NetworkSettings),
+    MenuRow::Item("Thám sát Mạng", Command::NetworkProber),
     MenuRow::Item("Nhật ký hệ thống", Command::Logs),
     MenuRow::Item("Cài đặt màn hình", Command::DisplaySettings),
     MenuRow::Item("Ngôn ngữ / Language", Command::LanguageSettings),
@@ -39,6 +41,7 @@ const NOTES: [MenuRow; 1] = [MenuRow::Item("Ghi chú", Command::Notepad)];
 pub enum Command {
     Computer,
     NetworkSettings,
+    NetworkProber,
     Notepad,
     Logs,
     Setup,

@@ -19,6 +19,11 @@ pub const HIGHER_HALF_BASE: u64 = 0x10000000000;
 /// da duoc anh xa -> map_to bi bo qua (PageAlreadyMapped) -> khoi tao ngay lap tuc, khong het frame.
 pub const HIGHER_HALF_MAP_SIZE: u64 = 256 * 1024 * 1024;
 
+/// Physical memory offset (Higher-Half), gán bởi `main.rs` sau khi đọc từ boot_info.
+/// Dùng để dựng `OffsetPageTable` tạm khi module probe (network_probling) cần ánh xạ MMIO/DMA
+/// sau khi kernel đã khởi động xong.
+pub static mut PHYS_MEMORY_OFFSET: u64 = 0;
+
 /// Số lượng khung trang (4KiB) quản lý tối đa trong Bitmap (2,097,152 frames = 8 GiB RAM)
 const MAX_FRAMES: usize = 2_097_152;
 const BITMAP_WORDS: usize = MAX_FRAMES / 64; // 32,768 u64 = 256 KiB

@@ -32,20 +32,20 @@ impl ExportPending {
 /// Trạng thái chọn ổ xuất log (hiện khi nhấn X / nút "Xuất [X]").
 /// Danh sách o duoc lay toan bo (khong gioi han so luong) va khong tốn stack
 /// GUI 16 KiB nhu mang static [Option<Drive>; 64] cu.
-struct DrivePicker {
-    drives: Vec<Drive>,
-    selected: usize,
-    scroll_offset: usize,
-    scroll: crate::scrollbar::ScrollState,
+pub(crate) struct DrivePicker {
+    pub(crate) drives: Vec<Drive>,
+    pub(crate) selected: usize,
+    pub(crate) scroll_offset: usize,
+    pub(crate) scroll: crate::scrollbar::ScrollState,
 }
 
 /// So luong o hien thi cung luc trong dialog (cao dialog duoc giu nguyen dh = 220).
-const PICKER_VISIBLE_ROWS: usize = 3;
+pub(crate) const PICKER_VISIBLE_ROWS: usize = 3;
 
 impl DrivePicker {
     /// Quét danh sách tất cả các phân vùng đã quét (FAT32, NTFS, Btrfs, Ext, HFS…)
     /// để người dùng chọn nơi xuất log. Chỉ phân vùng FAT32 mới ghi được.
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         // begin_rescan chay start_locked, da bao gom xhci.poll_hotplug() + usb_msd::poll_and_register().
         crate::drive_manager::begin_rescan();
         // Cho quet chay den khi khong con trang thai Scanning
@@ -65,13 +65,13 @@ impl DrivePicker {
     }
 
     /// ổ hiện đang được chọn (None nếu danh sách trống).
-    fn selected_drive(&self) -> Option<Drive> {
+    pub(crate) fn selected_drive(&self) -> Option<Drive> {
         self.drives.get(self.selected).copied()
     }
 
     /// Đảm bảo mục đang chọn nằm trong khung hiển thị PICKER_VISIBLE_ROWS dòng;
     /// cuon scroll_offset khi can de luon duoc thay o.
-    fn ensure_selected_visible(&mut self) {
+    pub(crate) fn ensure_selected_visible(&mut self) {
         let total = self.drives.len();
         if total == 0 {
             self.scroll_offset = 0;
@@ -89,7 +89,7 @@ impl DrivePicker {
 /// Geometrie chung cho dialog chon o: kich thước khong thay doi
 /// (dw = (w-80).min(520), dh = 220). Tra ve (dx, dy, dw, row_w, co_thanh_cuon).
 /// Khi qua 3 o: thu nghien row_w bo con cho thanh cuon doc ben phai.
-fn picker_layout(picker: &DrivePicker, x: usize, y: usize, w: usize, h: usize) -> (usize, usize, usize, usize, bool) {
+pub(crate) fn picker_layout(picker: &DrivePicker, x: usize, y: usize, w: usize, h: usize) -> (usize, usize, usize, usize, bool) {
     let dw = w.saturating_sub(80).min(520);
     let dh = 220;
     let dx = x + (w.saturating_sub(dw)) / 2;

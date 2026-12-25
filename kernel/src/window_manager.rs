@@ -6,7 +6,7 @@ use crate::log::LogLevel;
 use crate::context_menu::{ContextAction, ContextTarget, CtxRedraw, DesktopContextMenu};
 use crate::desktop_menu::{Command, DesktopMenu, MenuRedraw, STATUS_WIDTH, TASK_START};
 use crate::dialog::{ActiveDialog, Dialog, DialogButtons, DialogIcon, DialogOwner, DialogQueue, DialogResult, MessageBoxParams};
-use crate::explorer::{DesktopIcon, EasyExplorer, EasyNotepad};
+use crate::explorer::{DesktopIcon, EasyExplorer, EasyNotepad, NetworkProbeApp};
 use crate::timer;
 use crate::vfs::{Vfs,NodeId};
 use crate::power::Action;
@@ -46,6 +46,7 @@ enum Kind {
     Notepad,
     Log,
     Network,
+    NetworkProber,
     Setup,
 }
 impl Kind {
@@ -55,6 +56,7 @@ impl Kind {
             Self::Notepad => crate::i18n::tr("Ghi chú"),
             Self::Log => crate::i18n::tr("Nhật ký hệ thống"),
             Self::Network => crate::i18n::tr("Mạng"),
+            Self::NetworkProber => crate::i18n::tr("Thám sát Mạng"),
             Self::Setup => crate::i18n::tr("Cài đặt Easy OS"),
         }
     }
@@ -65,6 +67,7 @@ impl Kind {
             Self::Notepad => "Easy Note",
             Self::Log => "System Log",
             Self::Network => "Network",
+            Self::NetworkProber => "Network Prober",
             Self::Setup => "Easy OS Setup",
         }
     }
@@ -249,6 +252,7 @@ impl WindowManager {
                 app.begin_drive_scan();
             }
             Kind::Log => app.system_log = Some(SystemLog::new()),
+            Kind::NetworkProber => app.network_probe = Some(NetworkProbeApp::new()),
             Kind::Setup => {
                 installer_gui::open_singleton();
                 app.is_setup = true;
@@ -391,7 +395,7 @@ impl WindowManager {
         if self.dialogs.cancel_owner(match kind {
             Kind::Explorer => DialogOwner::Explorer,
             Kind::Log => DialogOwner::SystemLog,
-            Kind::Notepad | Kind::Network | Kind::Setup => DialogOwner::System,
+            Kind::Notepad | Kind::Network | Kind::NetworkProber | Kind::Setup => DialogOwner::System,
         }) {
             self.repaint_all = true;
         }
@@ -1318,6 +1322,16 @@ impl WindowManager {
                 },
                 Some(Command::Notepad) => self.open(Kind::Notepad, None, fs),
                 Some(Command::Logs) => self.open(Kind::Log, None, fs),
+                Some(Command::NetworkProber) => {
+                    let existing = self
+                        .windows
+                        .iter()
+                        .position(|w| w.as_ref().map_or(false, |w| w.kind == Kind::NetworkProber));
+                    match existing {
+                        Some(slot) => self.focus(slot),
+                        None => self.open(Kind::NetworkProber, None, fs),
+                    }
+                },
                 Some(Command::Setup) => self.open(Kind::Setup, None, fs),
                 Some(Command::LanguageChanged) => {
                     self.repaint_all = true;
@@ -1627,6 +1641,7 @@ impl WindowManager {
             Kind::Notepad => window.app.notepad.is_none(),
             Kind::Log => window.app.system_log.is_none(),
             Kind::Network => window.app.network_settings.is_none(),
+            Kind::NetworkProber => window.app.network_probe.is_none(),
             Kind::Setup => !window.app.is_setup,
             Kind::Explorer => !window.app.is_visible,
         };
@@ -1697,6 +1712,11 @@ impl WindowManager {
                             if net_dlg.poll_live_updates() {
                                 w = true;
                             }
+                        }
+                    }
+                    if window.kind == Kind::NetworkProber {
+                        if window.app.poll_network_probe().dirty {
+                            w = true;
                         }
                     }
                     // Quét ổ nền DÙNG CHUNG (lõi trong drive_manager): mỗi khung
@@ -2135,6 +2155,14 @@ impl WindowManager {
                 canvas.fill_rect(gx + 8, gy + 5, 4, 2, crate::theme::NEUTRAL_300);
                 canvas.fill_rect(gx + 4, gy + 9, 3, 2, crate::theme::AMBER_400);
                 canvas.fill_rect(gx + 8, gy + 9, 4, 2, crate::theme::NEUTRAL_300);
+            }
+            Kind::NetworkProber => {
+                canvas.fill_round_rect(gx + 1, gy + 1, 14, 15, 2, crate::theme::ACCENT_MID);
+                canvas.fill_rect(gx + 3, gy + 4, 4, 2, crate::theme::WHITE);
+                canvas.fill_rect(gx + 8, gy + 4, 4, 2, crate::theme::WHITE);
+                canvas.fill_rect(gx + 6, gy + 9, 4, 2, crate::theme::WHITE);
+                canvas.fill_rect(gx + 3, gy + 12, 4, 2, crate::theme::WHITE);
+                canvas.fill_rect(gx + 8, gy + 12, 4, 2, crate::theme::WHITE);
             }
             Kind::Setup => {
                 canvas.fill_round_rect(gx, gy + 2, 16, 13, 2, crate::theme::ACCENT);

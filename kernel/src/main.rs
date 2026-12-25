@@ -344,6 +344,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
             loop { x86_64::instructions::hlt(); }
         }
     };
+    unsafe { memory::PHYS_MEMORY_OFFSET = phys_offset_virt.as_u64(); }
 
     // nvme::init (sau phys_offset_virt đã có sẵn).
     let boot_t_nvme_start = crate::timer::ticks() * 10;

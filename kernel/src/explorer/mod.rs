@@ -1,17 +1,21 @@
 use crate::ahci::DiskSource;
 use crate::block::BlockDevice;
-use crate::log::LogLevel;
-use core::fmt::Write;
 use crate::canvas::GuiCanvas;
 use crate::drive_manager::{Drive, DriveFs};
+use crate::fat32::Volume;
+use crate::i18n;
 use crate::install_disk::SECTORS_PER_MIB;
 use crate::installer_gui::{self, SetupOutcome};
+use crate::log::{self, ExportResult, LogLevel};
 use crate::power::Action;
 use crate::remote::desktop as remote_desktop;
 use crate::ps2::{InputEvent, KeyEvent};
 use crate::serial_println;
-use crate::system_log::SystemLog;
+use crate::system_log::{self, DrivePicker, PICKER_VISIBLE_ROWS, picker_layout, SystemLog};
 use crate::text_navigation;
+use crate::theme;
+use alloc::vec::Vec;
+use core::fmt::Write;
 use crate::ui::app::{App, AppContext};
 use crate::ui::dialogs::InputDialogResult;
 use crate::ui::geom::Rect;
@@ -423,6 +427,7 @@ pub struct EasyExplorer {
     pub is_visible: bool,
     pub notepad: Option<EasyNotepad>,
     pub(crate) system_log: Option<SystemLog>,
+    pub(crate) network_probe: Option<NetworkProbeApp>,
     pub(crate) is_setup: bool,
     pub(crate) setup_power: Option<Action>,
     pub network_settings: Option<crate::network_settings::NetworkSettings>,
@@ -551,6 +556,13 @@ pub struct SystemLogPoll {
     pub export_done: Option<Result<(), &'static str>>,
 }
 
+/// Ket qua mot lan poll cua app Thám sát Mạng (tra ve boi poll_network_probe).
+pub struct NetworkProbePoll {
+    pub dirty: bool,
+    /// Ket qua xuat file neu buoc 2 hoan tat o khung nay.
+    pub export_done: Option<Result<(), &'static str>>,
+}
+
 impl EasyExplorer {
     pub fn new(screen_w: usize, screen_h: usize) -> Self {
         let win_w = 760.min(screen_w.saturating_sub(40));
@@ -645,6 +657,7 @@ impl EasyExplorer {
             is_visible: true,
             notepad: None,
             system_log: None,
+            network_probe: None,
             is_setup: false,
             setup_power: None,
             network_settings: None,
@@ -1240,6 +1253,40 @@ impl EasyExplorer {
             return;
         }
 
+        // Cửa sổ "Thám sát Mạng" (Network Prober): xử lý sự kiện như SystemLog.
+        if let Some(ref mut viewer) = self.network_probe {
+            match event {
+                InputEvent::MouseLeftUp(_, _) => {
+                    viewer.handle_up();
+                    return;
+                }
+                InputEvent::MouseMove(mx, my) => {
+                    if viewer.handle_move(mx, my, self.win_x, self.win_y, self.win_w, self.win_h) {
+                        *need_window_redraw = true;
+                    }
+                    return;
+                }
+                _ => {}
+            }
+            let close = match event {
+                InputEvent::Key(key) => viewer.handle_key(key, self.win_w, self.win_h),
+                InputEvent::MouseLeftClick(mx, my) => viewer.handle_click(mx, my, self.win_x, self.win_y, self.win_w, self.win_h),
+                InputEvent::MouseWheel(_, _, delta) => {
+                    for _ in 0..delta.unsigned_abs() as usize * 3 {
+                        viewer.handle_key(if delta < 0 { KeyEvent::Up } else { KeyEvent::Down }, self.win_w, self.win_h);
+                    }
+                    false
+                }
+                _ => false,
+            };
+            if viewer.export_requested() {
+                ctx.show_progress(crate::i18n::tr("Xuất nhật ký mạng"), "Đang ghi ra ổ USB...");
+            }
+            if close { self.network_probe = None; }
+            *need_window_redraw = true;
+            return;
+        }
+
         // 1. Nếu đang mở Easy Notepad: ủy quyền sự kiện cho Notepad
         if let Some(ref mut notepad) = self.notepad {
             match event {
@@ -1801,6 +1848,9 @@ impl EasyExplorer {
         else if let Some(ref mut viewer) = self.system_log {
             viewer.render(canvas, self.win_x, self.win_y, self.win_w, self.win_h);
         }
+        else if let Some(ref mut viewer) = self.network_probe {
+            viewer.render(canvas, self.win_x, self.win_y, self.win_w, self.win_h);
+        }
         else if let Some(ref notepad) = self.notepad {
             notepad.render(canvas);
         }
@@ -2346,6 +2396,620 @@ impl EasyExplorer {
             poll.export_done = Some(result);
         }
         poll
+    }
+
+    /// Poll app "Thám sát Mạng" (Network Prober): xử lý trạng thái chạy, xuất file…
+    pub fn poll_network_probe(&mut self) -> NetworkProbePoll {
+        let dirty = self
+            .network_probe
+            .as_mut()
+            .map_or(false, |viewer| viewer.poll());
+        let mut poll = NetworkProbePoll { dirty, export_done: None };
+        if let Some(result) = self
+            .network_probe
+            .as_mut()
+            .and_then(|viewer| viewer.run_pending_export())
+        {
+            poll.dirty = true;
+            poll.export_done = Some(result);
+        }
+        poll
+    }
+}
+
+// ============================================================================
+// Ứng dụng "Thám sát Mạng" (Network Prober)
+// ============================================================================
+
+/// Ứng dụng "Thám sát Mạng" — cửa sổ độc lập hiển thị log probe và các nút chức năng.
+pub struct NetworkProbeApp {
+    /// Cuộn log (chỉ số dòng đầu tiên đang hiển thị).
+    log_scroll: usize,
+    /// Chỉ số nút đang focus (0..=5).
+    button_focus: usize,
+    /// Đang chạy probe (không cho nhấn nút khác).
+    is_running: bool,
+    /// Thông báo trạng thái.
+    status_msg: Option<&'static str>,
+    /// Thông báo kết quả xuất.
+    export_msg: Option<&'static str>,
+    /// Dialog chọn ổ đang mở (bước 1 của xuất file).
+    export_picker: Option<DrivePicker>,
+}
+
+/// Nhãn 6 nút chức năng (tiếng Việt / tiếng Anh).
+const BUTTON_LABELS: [(&str, &str); 6] = [
+    ("Quét thiết bị", "Scan Devices"),
+    ("Test Wi-Fi", "Probe Wi-Fi"),
+    ("Test LAN", "Probe LAN"),
+    ("Xóa", "Clear"),
+    ("Xuất", "Export"),
+    ("Đóng", "Close"),
+];
+
+/// Buffer văn bản tĩnh nhỏ để format chuỗi khi vẽ (không tốn stack GUI 16 KiB).
+struct FmtBuf([u8; 128], usize);
+impl FmtBuf {
+    fn new() -> Self { Self([0; 128], 0) }
+    fn text(&self) -> &str { core::str::from_utf8(&self.0[..self.1]).unwrap_or("") }
+}
+impl core::fmt::Write for FmtBuf {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        let n = s.len().min(self.0.len().saturating_sub(self.1));
+        self.0[self.1..self.1 + n].copy_from_slice(s.as_bytes());
+        self.1 += n;
+        Ok(())
+    }
+}
+
+impl NetworkProbeApp {
+    pub fn new() -> Self {
+        Self {
+            log_scroll: 0,
+            button_focus: 0,
+            is_running: false,
+            status_msg: None,
+            export_msg: None,
+            export_picker: None,
+        }
+    }
+
+    /// Xóa log.
+    fn clear_log(&mut self) {
+        crate::net::network_probling::probe_log_clear();
+        self.log_scroll = 0;
+        self.status_msg = Some("Đã xóa log.");
+    }
+
+    /// Chạy quét thiết bị mạng.
+    fn run_scan_devices(&mut self) {
+        self.is_running = true;
+        self.status_msg = Some("Đang quét thiết bị…");
+        crate::net::network_probling::probe_scan_all_net_devices();
+        self.is_running = false;
+        self.status_msg = Some("Quét thiết bị xong.");
+    }
+
+    /// Chạy test Wi-Fi (ma trận Gen 3).
+    fn run_probe_wifi(&mut self) {
+        if crate::net::network_probling::AUTO_RUN_ON_BOOT {
+            self.status_msg = Some("Test Wi-Fi đang chạy lúc boot.");
+        } else {
+            self.is_running = true;
+            self.status_msg = Some("Đang chạy ma trận test Wi-Fi…");
+            crate::net::network_probling::run_wifi_probe_matrix();
+            self.is_running = false;
+            self.status_msg = Some("Ma trận test Wi-Fi xong.");
+        }
+    }
+
+    /// Chạy test LAN.
+    fn run_probe_lan(&mut self) {
+        self.is_running = true;
+        self.status_msg = Some("Đang thám sát LAN…");
+        crate::net::network_probling::probe_lan_controllers();
+        self.is_running = false;
+        self.status_msg = Some("Thám sát LAN xong.");
+    }
+
+    /// Mở dialog chọn ổ xuất file (bước 1).
+    fn request_export(&mut self) {
+        let picker = DrivePicker::new();
+        if picker.drives.is_empty() {
+            self.status_msg = Some("Không tìm thấy phân vùng nào để xuất.");
+        } else {
+            self.export_picker = Some(picker);
+            self.status_msg = Some("Chọn ổ để xuất net_probe_test.log.");
+        }
+    }
+
+    /// Thực thi xuất file ngay sau khi người dùng chọn ổ (không qua ProgressDialog).
+    fn export_selected_drive(&mut self, picker: DrivePicker) {
+        if let Some(drive) = picker.selected_drive() {
+            match drive.fs {
+                DriveFs::Fat32 => {
+                    let part_start = drive.partition.start;
+                    let part_sectors = drive.partition.sectors;
+                    let mut disk = drive.disk;
+                    match self.do_export_probe_log(&mut disk, part_start, part_sectors) {
+                        Ok(()) => {
+                            self.export_msg = Some("Đã xuất net_probe_test.log.");
+                        }
+                        Err(e) => {
+                            self.export_msg = Some(e);
+                        }
+                    }
+                }
+                DriveFs::Ntfs => {
+                    self.export_msg = Some("Chỉ có thể xuất ra ổ FAT32.");
+                }
+                _ => {
+                    self.export_msg = Some("Chỉ có thể xuất ra ổ FAT32.");
+                }
+            }
+        } else {
+            self.export_msg = Some("Không có ổ để chọn.");
+        }
+    }
+
+    /// Ghi toàn bộ log probe vào tệp `net_probe_test.log` trên phân vùng FAT32.
+    fn do_export_probe_log(
+        &mut self,
+        disk: &mut crate::ahci::DiskSource,
+        part_start: u64,
+        part_sectors: u64,
+    ) -> Result<(), &'static str> {
+        use crate::fat32::Volume;
+
+        let log = crate::net::network_probling::probe_log_snapshot();
+        if log.is_empty() {
+            return Err("Log trống, không có gì để xuất.");
+        }
+
+        let vol = Volume::mount(disk, part_start, part_sectors)
+            .map_err(|e| e)?;
+
+        const FILENAME: &str = "net_probe_test.log";
+
+        // Thử tạo file mới.
+        match vol.create(disk, vol.root, FILENAME, false) {
+            Ok(mut entry) => {
+                vol.write_file(disk, &mut entry, log)
+                    .map_err(|e| e)?;
+                disk.flush().map_err(|e| e)?;
+                return Ok(());
+            }
+            Err("Tên tệp/thư mục đã tồn tại.") => {}
+            Err(e) => return Err(e),
+        }
+
+        // File đã tồn tại: tìm entry cũ rồi ghi đè nội dung qua write_file (rewrite).
+        let mut found: Option<crate::fat32::Entry> = None;
+        vol.list(disk, vol.root, |e| {
+            if e.name() == FILENAME {
+                found = Some(e);
+            }
+            Ok(())
+        }).map_err(|e| e)?;
+
+        match found {
+            Some(mut entry) => {
+                vol.write_file(disk, &mut entry, log)
+                    .map_err(|e| e)?;
+                disk.flush().map_err(|e| e)?;
+                Ok(())
+            }
+            None => Err("Không tìm thấy file để ghi đè."),
+        }
+    }
+
+    /// Kiểm tra có yêu cầu xuất đang chờ không (luôn false vì xuất ngay lập tức).
+    pub fn export_requested(&self) -> bool {
+        false
+    }
+
+    /// Thực thi xuất file (bước 2): không dùng vì xuất ngay khi chọn ổ.
+    pub fn run_pending_export(&mut self) -> Option<Result<(), &'static str>> {
+        None
+    }
+
+    /// Poll trạng thái (trả về dirty nếu cần vẽ lại).
+    pub fn poll(&mut self) -> bool {
+        true
+    }
+
+    /// Xử lý phím bấm.
+    pub fn handle_key(&mut self, key: crate::ps2::KeyEvent, _w: usize, _h: usize) -> bool {
+        // Khi dialog chọn ổ đang mở: chỉ xử lý phím điều khiển picker.
+        if self.export_picker.is_some() {
+            return self.handle_picker_key(key);
+        }
+
+        match key {
+            crate::ps2::KeyEvent::Esc => {
+                return true; // đóng cửa sổ
+            }
+            crate::ps2::KeyEvent::Enter => {
+                self.execute_button();
+                return false; // KHÔNG đóng cửa sổ
+            }
+            crate::ps2::KeyEvent::Up => {
+                if self.log_scroll > 0 {
+                    self.log_scroll -= 1;
+                }
+                return true;
+            }
+            crate::ps2::KeyEvent::Down => {
+                self.log_scroll = self.log_scroll.saturating_add(1);
+                return true;
+            }
+            crate::ps2::KeyEvent::PageUp => {
+                self.log_scroll = self.log_scroll.saturating_sub(10);
+                return true;
+            }
+            crate::ps2::KeyEvent::PageDown => {
+                self.log_scroll = self.log_scroll.saturating_add(10);
+                return true;
+            }
+            _ => {}
+        }
+        false
+    }
+
+    /// Xử lý phím khi dialog chọn ổ đang mở.
+    fn handle_picker_key(&mut self, key: crate::ps2::KeyEvent) -> bool {
+        let picker = self.export_picker.as_mut().unwrap();
+        match key {
+            crate::ps2::KeyEvent::Esc => {
+                self.export_picker = None;
+                self.status_msg = Some("Hủy chọn ổ xuất.");
+                false // KHÔNG đóng cửa sổ chính, chỉ đóng picker
+            }
+            crate::ps2::KeyEvent::Up => {
+                picker.selected = picker.selected.saturating_sub(1);
+                picker.ensure_selected_visible();
+                false
+            }
+            crate::ps2::KeyEvent::Down => {
+                let last = picker.drives.len().saturating_sub(1);
+                picker.selected = (picker.selected + 1).min(last);
+                picker.ensure_selected_visible();
+                false
+            }
+            crate::ps2::KeyEvent::PageUp => {
+                picker.selected = picker.selected.saturating_sub(PICKER_VISIBLE_ROWS);
+                picker.ensure_selected_visible();
+                false
+            }
+            crate::ps2::KeyEvent::PageDown => {
+                let last = picker.drives.len().saturating_sub(1);
+                picker.selected = (picker.selected + PICKER_VISIBLE_ROWS).min(last);
+                picker.ensure_selected_visible();
+                false
+            }
+            crate::ps2::KeyEvent::Home | crate::ps2::KeyEvent::CtrlHome => {
+                picker.selected = 0;
+                picker.ensure_selected_visible();
+                false
+            }
+            crate::ps2::KeyEvent::End | crate::ps2::KeyEvent::CtrlEnd => {
+                picker.selected = picker.drives.len().saturating_sub(1);
+                picker.ensure_selected_visible();
+                false
+            }
+            crate::ps2::KeyEvent::Enter => {
+                let picker = self.export_picker.take().unwrap();
+                self.export_selected_drive(picker);
+                false // KHÔNG đóng cửa sổ chính
+            }
+            _ => false,
+        }
+    }
+
+    /// Thực hiện nút đang focus.
+    fn execute_button(&mut self) {
+        if self.is_running {
+            return;
+        }
+        match self.button_focus {
+            0 => self.run_scan_devices(),
+            1 => self.run_probe_wifi(),
+            2 => self.run_probe_lan(),
+            3 => self.clear_log(),
+            4 => self.request_export(),
+            5 => {} // Đóng - xử lý ở caller (close = true)
+            _ => {}
+        }
+    }
+
+    /// Xử lý click chuột.
+    pub fn handle_click(
+        &mut self,
+        mx: usize,
+        my: usize,
+        x: usize,
+        y: usize,
+        w: usize,
+        h: usize,
+    ) -> bool {
+        // Khi dialog chọn ổ đang mở: xử lý click trên dialog (không đóng cửa sổ chính).
+        if self.export_picker.is_some() {
+            self.handle_picker_click(mx, my, x, y, w, h);
+            return false;
+        }
+
+        // Nút nằm ở phía trên cửa sổ (dưới thanh tiêu đề).
+        let btn_y = y + crate::theme::TITLE_BAR_H + 10;
+        let btn_h = 28;
+        let btn_w = 100;
+        let gap = 10;
+        let start_x = x + 10;
+        for i in 0..6 {
+            let bx = start_x + i * (btn_w + gap);
+            if mx >= bx && mx < bx + btn_w && my >= btn_y && my < btn_y + btn_h {
+                self.button_focus = i;
+                self.execute_button();
+                // Chỉ đóng cửa sổ khi bấm nút "Đóng" (index 5).
+                return i == 5;
+            }
+        }
+        false
+    }
+
+    /// Xử lý click khi dialog chọn ổ đang mở (trả về false: không đóng cửa sổ chính).
+    fn handle_picker_click(
+        &mut self,
+        mx: usize,
+        my: usize,
+        x: usize,
+        y: usize,
+        w: usize,
+        h: usize,
+    ) {
+        let picker = self.export_picker.as_ref().unwrap();
+        let (dx, dy, dw, _row_w, _has_scrollbar) = picker_layout(picker, x, y, w, h);
+        let dh: usize = 220;
+        // Nút X ở góc trên phải của dialog.
+        let close_x = dx + dw.saturating_sub(28);
+        let close_y = dy + 5;
+        if mx >= close_x && mx < close_x + 22 && my >= close_y && my < close_y + 22 {
+            self.export_picker = None;
+            self.status_msg = Some("Hủy chọn ổ xuất.");
+            return;
+        }
+        // Click chọn dòng ổ trong danh sách.
+        let mut ly = dy + 80;
+        for (idx, _drive) in picker.drives.iter().enumerate().skip(picker.scroll_offset).take(PICKER_VISIBLE_ROWS) {
+            if mx >= dx + 18 && mx < dx + 18 + dw.saturating_sub(36)
+                && my >= ly && my < ly + 30
+            {
+                // Cập nhật selected rồi export (không lấy picker ra ngoài).
+                if let Some(mut p) = self.export_picker.take() {
+                    p.selected = idx; // idx đã là chỉ số tuyệt đối (skip qua scroll_offset)
+                    p.ensure_selected_visible();
+                    self.export_selected_drive(p);
+                }
+                return;
+            }
+            ly += 34;
+            if ly > dy + dh - 40 { break; }
+        }
+    }
+
+    /// Xử lý di chuyển chuột (hover nút).
+    pub fn handle_move(
+        &mut self,
+        mx: usize,
+        my: usize,
+        x: usize,
+        y: usize,
+        _w: usize,
+        _h: usize,
+    ) -> bool {
+        if self.export_picker.is_some() {
+            return self.handle_picker_move(mx, my, x, y);
+        }
+
+        let btn_y = y + crate::theme::TITLE_BAR_H + 10;
+        let btn_h = 28;
+        let btn_w = 100;
+        let gap = 10;
+        let start_x = x + 10;
+        let mut changed = false;
+        for i in 0..6 {
+            let bx = start_x + i * (btn_w + gap);
+            if mx >= bx && mx < bx + btn_w && my >= btn_y && my < btn_y + btn_h {
+                if self.button_focus != i {
+                    self.button_focus = i;
+                    changed = true;
+                }
+                return changed;
+            }
+        }
+        changed
+    }
+
+    /// Xử lý di chuyển chuột khi dialog chọn ổ đang opened.
+    fn handle_picker_move(&mut self, _mx: usize, _my: usize, _x: usize, _y: usize) -> bool {
+        false
+    }
+
+    /// Xử lý nhả chuột.
+    pub fn handle_up(&mut self) {
+        if let Some(picker) = self.export_picker.as_mut() {
+            picker.scroll.on_up();
+            return;
+        }
+    }
+
+    /// Xử lý cuộn chuột khi dialog chọn ổ đang opened.
+    pub fn poll_hover(&mut self, _w: usize, _h: usize) -> bool {
+        if let Some(picker) = self.export_picker.as_mut() {
+            if let Some(next) = picker.scroll.poll_hover(picker.scroll_offset, picker.drives.len(), PICKER_VISIBLE_ROWS) {
+                picker.scroll_offset = next;
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Xóa trạng thái hover khi dialog chọn ổ đang opened.
+    pub fn clear_hover(&mut self) -> bool {
+        if let Some(picker) = self.export_picker.as_mut() {
+            return picker.scroll.clear_hover();
+        }
+        false
+    }
+
+    /// Vẽ cửa sổ Network Prober.
+    pub fn render(
+        &mut self,
+        canvas: &mut crate::canvas::GuiCanvas,
+        x: usize,
+        y: usize,
+        w: usize,
+        h: usize,
+    ) {
+        // Khi dialog chọn ổ đang opened: vẽ dialog picker overlay.
+        if let Some(picker) = self.export_picker.as_ref() {
+            self.render_picker_dialog(canvas, picker, x, y, w, h);
+            return;
+        }
+
+        // Vẽ 6 nút chức năng.
+        let btn_y = y + crate::theme::TITLE_BAR_H + 10;
+        let btn_h = 28;
+        let btn_w = 100;
+        let gap = 10;
+        let start_x = x + 10;
+        let lang = crate::i18n::language();
+        for i in 0..6 {
+            let bx = start_x + i * (btn_w + gap);
+            let focused = self.button_focus == i;
+            let label = if lang == crate::i18n::Language::English {
+                BUTTON_LABELS[i].1
+            } else {
+                BUTTON_LABELS[i].0
+            };
+            let color = if focused {
+                crate::theme::ACCENT_LIGHT
+            } else {
+                crate::theme::NEUTRAL_200
+            };
+            canvas.fill_round_rect(bx, btn_y, btn_w, btn_h, 4, color);
+            canvas.stroke_round_rect(bx, btn_y, btn_w, btn_h, 4, crate::theme::NEUTRAL_400);
+            // Vẽ nhãn nút (căn giữa).
+            let text_w = label.len() * 8; // 8px/ký tự (xấp xỉ)
+            let tx = bx + (btn_w.saturating_sub(text_w)) / 2;
+            let ty = btn_y + (btn_h.saturating_sub(16)) / 2;
+            canvas.draw_text(tx, ty, label, crate::theme::BLACK, crate::theme::WHITE);
+        }
+
+        // Vẽ vùng log (có thanh cuộn).
+        let log_y = y + crate::theme::TITLE_BAR_H + 10 + btn_h + 10;
+        let log_h = h.saturating_sub(log_y - y).saturating_sub(30); // để chỗ cho status bar
+        let log_x = x + 10;
+        let log_w = w.saturating_sub(20);
+
+        // Vẽ khung log.
+        canvas.fill_rect(log_x, log_y, log_w, log_h, crate::theme::WHITE);
+        canvas.stroke_round_rect(log_x, log_y, log_w, log_h, 4, crate::theme::NEUTRAL_300);
+
+        // Vẽ các dòng log.
+        let snapshot = crate::net::network_probling::probe_log_snapshot();
+        let text = core::str::from_utf8(snapshot).unwrap_or("");
+        let lines: Vec<&str> = text.split('\n').collect();
+        let visible_lines = log_h / 16;
+        let start = self.log_scroll.min(lines.len().saturating_sub(1));
+        let end = (start + visible_lines).min(lines.len());
+
+        let mut line_y = log_y + 4;
+        for idx in start..end {
+            if line_y + 16 > log_y + log_h {
+                break;
+            }
+            canvas.draw_text(log_x + 4, line_y, lines[idx], crate::theme::BLACK, crate::theme::WHITE);
+            line_y += 16;
+        }
+
+        // Vẽ thanh cuộn nếu cần.
+        if lines.len() > visible_lines {
+            let sb_x = log_x + log_w - 6;
+            let sb_h = log_h * visible_lines / lines.len();
+            let sb_y = log_y + (log_h.saturating_sub(sb_h)) * self.log_scroll / lines.len().saturating_sub(1).max(1);
+            canvas.fill_rect(sb_x, sb_y, 6, sb_h, crate::theme::ACCENT_MID);
+        }
+
+        // Vẽ status bar.
+        let status_y = y + h - 24;
+        canvas.fill_rect(x, status_y, w, 24, crate::theme::NEUTRAL_100);
+        let status_text = self.status_msg
+            .or(self.export_msg)
+            .unwrap_or(if self.is_running { "Đang chạy…" } else { "Sẵn sàng" });
+        canvas.draw_text(x + 4, status_y + 4, status_text, crate::theme::BLACK, crate::theme::WHITE);
+    }
+
+    /// Vẽ dialog chọn ổ xuất file (overlay).
+    fn render_picker_dialog(
+        &self,
+        canvas: &mut crate::canvas::GuiCanvas,
+        picker: &DrivePicker,
+        x: usize,
+        y: usize,
+        w: usize,
+        h: usize,
+    ) {
+        let ink = crate::theme::NEUTRAL_800;
+        let white = crate::theme::WHITE;
+        canvas.fill_rect(x, y, w, h, crate::theme::NEUTRAL_100);
+        let (dx, dy, dw, _row_w, has_scrollbar) = picker_layout(picker, x, y, w, h);
+        let dh: usize = 220;
+        canvas.fill_rect(dx, dy, dw, dh, crate::theme::NEUTRAL_200);
+        canvas.draw_border(dx, dy, dw, dh, crate::theme::NEUTRAL_600);
+        canvas.fill_rect(dx, dy, dw, 34, crate::theme::NEUTRAL_700);
+        canvas.draw_text(dx + 14, dy + 9, crate::i18n::tr("Chọn ổ xuất nhật ký"), white, crate::theme::NEUTRAL_700);
+        canvas.fill_rect(dx + dw - 28, dy + 5, 22, 22, crate::theme::CRITICAL);
+        canvas.draw_text(dx + dw - 22, dy + 8, "X", white, crate::theme::CRITICAL);
+        canvas.draw_text(dx + 14, dy + 48,
+            crate::i18n::tr("Lên/Xuống: chọn  Enter: xuất ở đây  Esc: hủy"),
+            ink, crate::theme::NEUTRAL_200);
+        let mut ly = dy + 80;
+        for (idx, drive) in picker.drives.iter().enumerate().skip(picker.scroll_offset).take(PICKER_VISIBLE_ROWS) {
+            let selected = idx == picker.selected;
+            let row_bg = if selected { crate::theme::ACCENT } else { white };
+            let fg = if selected { white } else { ink };
+            canvas.fill_rect(dx + 18, ly, dw.saturating_sub(36), 30, row_bg);
+            let mut line = FmtBuf::new();
+            let _ = core::write!(
+                line,
+                "<{}>  {}  |  {} MiB  |  LBA {}",
+                drive.code.text(), drive.fs.name(),
+                drive.partition.sectors / 2048,
+                drive.partition.start
+            );
+            canvas.draw_text(dx + 24, ly + 6, line.text(), fg, row_bg);
+            ly += 34;
+            if ly > dy + dh - 40 { break; }
+        }
+        if has_scrollbar {
+            let sb_x = dx + dw.saturating_sub(29);
+            let sb_h = dh.saturating_sub(120);
+            crate::scrollbar::draw_with_state(
+                canvas,
+                sb_x,
+                dy + 80,
+                sb_h,
+                picker.scroll_offset,
+                picker.drives.len(),
+                PICKER_VISIBLE_ROWS,
+                picker.scroll.hover,
+            );
+        }
+        if picker.drives.is_empty() {
+            canvas.draw_text(dx + 14, dy + dh - 30,
+                crate::i18n::tr("Không có phân vùng nào."),
+                crate::theme::NEUTRAL_500, crate::theme::NEUTRAL_200);
+        }
     }
 }
 
