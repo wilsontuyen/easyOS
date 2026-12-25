@@ -1471,10 +1471,14 @@ pub fn round_up_to(val: usize, align: usize) -> usize {
     (val + align - 1) & !(align - 1)
 }
 
-/// Tính độ dài header Dot11 (luôn 24 byte cho khung dữ liệu/quản lý thường).
+/// Tính độ dài header Dot11: 24 byte cho khung thường, 26 byte cho khung QoS Data
+/// (bit QoS trong Frame Control set, loại Data) cần 2 byte QC sau MAC header.
 #[inline]
 pub fn dot11_hdrlen(frame: &[u8]) -> usize {
-    let _ = frame;
+    if frame.len() >= 2 && (frame[0] & 0x8C) == 0x88 {
+        // 0x8C = QoS bit (0x80) | Data type bit (0x08) trong byte 0 của Frame Control.
+        return 26;
+    }
     24
 }
 
@@ -2955,7 +2959,7 @@ impl IwlWifiGen3Card {
         );
 
         // PHY_CONTEXT (ADD phy id=0, UHB nếu IWL_CAPA_ULTRA_HB_CHANNELS).
-        self.send_phy_ctxt_gen3(1)?;
+        self.send_phy_ctxt_gen3(1, IWX_FW_CTXT_ACTION_ADD)?;
         if self.fw_crashed {
             return Err("iwlwifi-gen3: firmware crash sau PHY_CONTEXT");
         }
@@ -3404,65 +3408,48 @@ impl IwlWifiGen3Card {
         }
     }
 
-    /// Gửi PHY_CONTEXT (ADD phy id=0, struct UHB nếu IWL_CAPA_ULTRA_HB_CHANNELS)
+    /// Gửi PHY_CONTEXT (ADD/MODIFY/REMOVE phy id=0, struct UHB nếu IWL_CAPA_ULTRA_HB_CHANNELS)
     /// theo iwx_phy_ctxt_cmd_uhb_v3_v4() trong if_iwx.c:5081.
-    fn send_phy_ctxt_gen3(&mut self, channel: u8) -> Result<(), &'static str> {
+    /// `action` là một trong `IWX_FW_CTXT_ACTION_ADD/MODIFY/REMOVE`.
+    fn send_phy_ctxt_gen3(&mut self, channel: u8, action: u32) -> Result<(), &'static str> {
         let id_and_color: u32 = 0; // id=0, color=0
-        let lmac_id: u32 = if channel <= 14 || self.capa_flags[1] & (1u32 << (IWL_CAPA_CDB_SUPPORT - 32)) == 0 {
+        let band: u8 = if channel <= 14 { 1 } else { 0 };
+        // lmac_id: 0 nếu 2.4 GHz hoặc bit IWL_CAPA_CDB_SUPPORT không bật, ngược lại 1.
+        let lmac_id: u32 = if band == 1
+            || self.capa_flags[1] & (1u32 << (IWL_CAPA_CDB_SUPPORT - 32)) == 0
+        {
             0
         } else {
             1
         };
         let rxchain_info = self.phy_ctxt_cmd_rxchain_info();
-        let use_uhb = self.capa_flags[1] & (1u32 << (IWL_CAPA_ULTRA_HB_CHANNELS - 32)) != 0;
-        let band: u8 = if channel <= 14 { 1 } else { 0 };
 
-        if use_uhb && self.phy_ctxt_ver >= 3 {
-            let cmd = IwxPhyContextCmdUhb {
-                id_and_color,
-                action: IWX_FW_CTXT_ACTION_ADD,
-                ci: IwxFwChannelInfo {
-                    channel: channel as u32,
-                    band,
-                    width: 0,
-                    ctrl_pos: 0,
-                    reserved: 0,
-                },
-                lmac_id,
-                rxchain_info,
-                dsp_cfg_flags: 0,
+        let cmd = IwxPhyContextCmdUhb {
+            id_and_color,
+            action,
+            ci: IwxFwChannelInfo {
+                channel: channel as u32,
+                band,
+                width: 0,
+                ctrl_pos: 0,
                 reserved: 0,
-            };
-            let payload: [u8; 32] = unsafe { core::mem::transmute(cmd) };
-            let ok = self.send_host_cmd_sync(MVM_CMD_PHY_CONTEXT, MVM_GROUP_LONG, &payload, 300);
-            if !ok || self.fw_crashed {
-                return Err("PHY_CONTEXT (UHB) thất bại");
-            }
-        } else {
-            // Fallback: không có UHB — vẫn gửi PHY_CONTEXT dạng 32 byte.
-            let cmd = IwxPhyContextCmdUhb {
-                id_and_color,
-                action: IWX_FW_CTXT_ACTION_ADD,
-                ci: IwxFwChannelInfo {
-                    channel: channel as u32,
-                    band,
-                    width: 0,
-                    ctrl_pos: 0,
-                    reserved: 0,
-                },
-                lmac_id,
-                rxchain_info,
-                dsp_cfg_flags: 0,
-                reserved: 0,
-            };
-            let payload: [u8; 32] = unsafe { core::mem::transmute(cmd) };
-            let ok = self.send_host_cmd_sync(MVM_CMD_PHY_CONTEXT, MVM_GROUP_LONG, &payload, 300);
-            if !ok || self.fw_crashed {
-                return Err("PHY_CONTEXT thất bại");
-            }
+            },
+            lmac_id,
+            rxchain_info,
+            dsp_cfg_flags: 0,
+            reserved: 0,
+        };
+        let payload: [u8; 32] = unsafe { core::mem::transmute(cmd) };
+        let ok = self.send_host_cmd_sync(MVM_CMD_PHY_CONTEXT, MVM_GROUP_LONG, &payload, 300);
+        if !ok || self.fw_crashed {
+            return Err("PHY_CONTEXT thất bại");
         }
-        self.phy_ctxt_added = true;
-        self.phy_ctxt_band = band;
+        if action == IWX_FW_CTXT_ACTION_ADD {
+            self.phy_ctxt_added = true;
+            self.phy_ctxt_band = band;
+        } else if action == IWX_FW_CTXT_ACTION_REMOVE {
+            self.phy_ctxt_added = false;
+        }
         Ok(())
     }
 
@@ -3591,10 +3578,10 @@ impl IwlWifiGen3Card {
         if !ok || self.fw_crashed {
             return Err("SCD_QUEUE_CFG v3 thất bại");
         }
-        if self.last_cmd_rsp_len >= 4 {
-            // struct iwx_tx_queue_cfg_rsp: queue_number(0), write_pointer(2)
+        if self.last_cmd_rsp_len >= 6 {
+            // struct iwx_tx_queue_cfg_rsp v3: queue_number(0-1), flags(2-3), write_pointer(4-5)
             let fwqid = u16::from_le_bytes([self.last_cmd_rsp[0], self.last_cmd_rsp[1]]) as u16;
-            let wr_idx = u16::from_le_bytes([self.last_cmd_rsp[2], self.last_cmd_rsp[3]]) as u16;
+            let wr_idx = u16::from_le_bytes([self.last_cmd_rsp[4], self.last_cmd_rsp[5]]) as u16;
             self.data_tx_qid = fwqid as u16;
             self.data_tx_write_idx = wr_idx as u8;
             self.data_tx_cons_idx = wr_idx as u8;
@@ -3849,22 +3836,154 @@ impl IwlWifiGen3Card {
         Ok(())
     }
 
+    /// Xóa ngữ cảnh trạm cũ theo thứ tự ngược `iwx_deauth()` trong if_iwx.c:
+    /// 1) SESSION_PROTECTION REMOVE, 2) SCD_QUEUE_CFG v3 REMOVE,
+    /// 3) REMOVE_STA, 4) BINDING REMOVE, 5) MAC_CONTEXT REMOVE.
+    /// Gửi best-effort (bỏ qua lỗi phản hồi), sau đó cờ trạng thái được reset.
     fn stop_station_context(&mut self) {
-        // TODO: gửi REMOVE cho MAC_CONTEXT, BINDING, ADD_STA
-        self.mac_ctxt_added = false;
-        self.binding_added = false;
-        self.ap_sta_added = false;
-        self.data_txq_enabled = false;
+        let id_and_color = self.mac_id | (self.mac_color << 8);
+        let mut had_context = false;
+
+        // 1) SESSION_PROTECTION REMOVE (Nhóm MAC_CONF, cmd 0x05).
+        if self.session_prot_active {
+            had_context = true;
+            let unprot = IwxSessionProtCmd {
+                id_and_color,
+                action: IWX_FW_CTXT_ACTION_REMOVE,
+                conf_id: 0,
+                duration_tu: 0,
+                repetition_count: 0,
+                interval: 0,
+            };
+            let _ = self.send_packed_cmd(
+                MVM_CMD_SESSION_PROTECTION,
+                MVM_GROUP_MAC_CONF,
+                &unprot,
+                60,
+            );
+            self.session_prot_active = false;
+        }
+
+        // 2) SCD_QUEUE_CFG v3 REMOVE (12 byte operation/sta_mask/tid trong payload 36 byte).
+        if self.data_txq_enabled {
+            had_context = true;
+            let mut rm = [0u8; 36];
+            rm[0..4].copy_from_slice(&1u32.to_le_bytes()); // IWX_SCD_QUEUE_REMOVE
+            rm[4..8].copy_from_slice(&(1u32 << self.sta_id).to_le_bytes());
+            rm[8..12].copy_from_slice(&(IWX_MGMT_TID as u32).to_le_bytes());
+            let _ = self.send_host_cmd_sync(
+                MVM_CMD_SCD_QUEUE_CFG_V3,
+                MVM_GROUP_DATA_PATH,
+                &rm,
+                60,
+            );
+            self.data_txq_enabled = false;
+        }
+
+        // 3) REMOVE_STA (4 byte: sta_id + 3 byte reserve).
+        if self.ap_sta_added {
+            had_context = true;
+            let rm_sta: [u8; 4] = [self.sta_id, 0, 0, 0];
+            let _ = self.send_host_cmd_sync(MVM_CMD_REMOVE_STA, MVM_GROUP_LEGACY, &rm_sta, 60);
+            self.ap_sta_added = false;
+        }
+
+        // 4) BINDING REMOVE (id_and_color = 0, action = REMOVE).
+        if self.binding_added {
+            had_context = true;
+            let cmd = IwxBindingCmd {
+                id_and_color: 0,
+                action: IWX_FW_CTXT_ACTION_REMOVE,
+                macs: [id_and_color, IWX_FW_CTXT_INVALID, IWX_FW_CTXT_INVALID],
+                phy: 0,
+                lmac_id: 0,
+            };
+            let _ = self.send_packed_cmd(MVM_CMD_BINDING_CMD, MVM_GROUP_LEGACY, &cmd, 60);
+            self.binding_added = false;
+        }
+
+        // 5) MAC_CONTEXT REMOVE (toàn bộ payload 148 byte = 0 sau id_and_color/action).
+        if self.mac_ctxt_added {
+            had_context = true;
+            let mut rm_mac = [0u8; 148];
+            rm_mac[0..4].copy_from_slice(&id_and_color.to_le_bytes());
+            rm_mac[4..8].copy_from_slice(&IWX_FW_CTXT_ACTION_REMOVE.to_le_bytes());
+            let _ = self.send_host_cmd_sync(MVM_CMD_MAC_CONTEXT, MVM_GROUP_LEGACY, &rm_mac, 60);
+            self.mac_ctxt_added = false;
+        }
+
         self.mac_is_assoc = false;
-        self.session_prot_active = false;
+        if had_context {
+            log_info!("[IWL3] Ngữ cảnh trạm cũ đã xóa (best-effort)");
+        }
     }
 
-    fn program_radio_channel(&mut self, _channel: u8) -> Result<(), NetError> {
+    /// Đặt kênh radio: đối chiếu `iwx_phy_ctxt_update()` trong if_iwx.c.
+    /// - Nếu PHY_CONTEXT id=0 đã thêm và đổi băng tần (có IWL_CAPA_BINDING_CDB_SUPPORT):
+    ///   gửi PHY_CONTEXT REMOVE (kênh cũ) rồi ADD (kênh mới).
+    /// - Ngược lại: gửi PHY_CONTEXT MODIFY (đã thêm) hoặc ADD (chưa thêm).
+    /// Nếu `rlc_ver == 2`, gửi thêm RLC_CONFIG_CMD. Cập nhật `active_channel`/`phy_ctxt_band`.
+    fn program_radio_channel(&mut self, channel: u8) -> Result<(), NetError> {
+        let new_band: u8 = if channel <= 14 { 1 } else { 0 };
+        let lmac_id: u32 = if new_band == 1
+            || self.capa_flags[1] & (1u32 << (IWL_CAPA_CDB_SUPPORT - 32)) == 0
+        {
+            0
+        } else {
+            1
+        };
+
+        // Đổi băng tần + BINDING_CDB_SUPPORT: xóa PHY_CONTEXT cũ trước khi ADD mới.
+        if self.phy_ctxt_added && new_band != self.phy_ctxt_band
+            && self.capa_flags[1] & (1u32 << (IWL_CAPA_BINDING_CDB_SUPPORT - 32)) != 0
+        {
+            self.send_phy_ctxt_gen3(self.active_channel, IWX_FW_CTXT_ACTION_REMOVE)
+                .map_err(|e| NetError::Hardware(e))?;
+        }
+
+        let action = if self.phy_ctxt_added {
+            IWX_FW_CTXT_ACTION_MODIFY
+        } else {
+            IWX_FW_CTXT_ACTION_ADD
+        };
+        self.send_phy_ctxt_gen3(channel, action)
+            .map_err(|e| NetError::Hardware(e))?;
+
+        if self.rlc_ver == 2 {
+            self.send_rlc_config_gen3(0).map_err(|e| NetError::Hardware(e))?;
+        }
+
+        self.active_channel = channel;
+        self.phy_ctxt_band = new_band;
+        log_info!(
+            "[IWL3] program_radio_channel ch={} band={} lmac={} action={}",
+            channel,
+            new_band,
+            lmac_id,
+            action
+        );
         Ok(())
     }
 
-    fn tx_rate_n_flags(&self, _frame: &[u8]) -> u32 {
-        IWX_RATE_MCS_LEGACY_OFDM_MSK | (6 << 0) // 6 Mbps OFDM
+    /// Định dạng `rate_n_flags` theo TX_CMD (iwx_tx_fill_cmd trong if_iwx.c):
+    /// Ant A (bit 14), rate index 0 — OFDM 6 Mbps cho Data unicast, CCK 1 Mbps trên
+    /// 2.4 GHz cho khung quản lý/multicast (tx_rate_n_flags_ver >= 2). KHÔNG dùng index 6.
+    fn tx_rate_n_flags(&self, dot11_frame: &[u8]) -> u32 {
+        let ant_msk: u32 = IWX_RATE_MCS_ANT_A_MSK; // Ant A, rate index 0
+        let is_2g = self.active_channel <= 14;
+        let is_data = dot11_frame.len() >= 24 && (dot11_frame[0] & 0x0C) == 0x08;
+        let is_multicast = dot11_frame.len() >= 10 && (dot11_frame[4] & 0x01) != 0;
+        let use_cck_1m = is_2g && (!is_data || is_multicast);
+        match self.tx_rate_n_flags_ver {
+            2 => {
+                if use_cck_1m {
+                    ant_msk // CCK 1 Mbps (mod_type=0, rate_idx=0)
+                } else {
+                    ant_msk | IWX_RATE_MCS_LEGACY_OFDM_MSK // OFDM 6 Mbps (mod_type=1, rate_idx=0)
+                }
+            }
+            _ => ant_msk | IWX_RATE_MCS_LEGACY_OFDM_MSK, // OFDM 6 Mbps, rate index 0
+        }
     }
 
 
@@ -4217,12 +4336,10 @@ impl WifiPhy for IwlWifiGen3Card {
         // preq.mac_header: offset=0, len=26
         pr.preq.mac_header.offset = 0;
         pr.preq.mac_header.len = 26;
-        // preq.band_data[0]: offset=26, len=8
+        // preq.band_data[0]: offset=26 (len gán lại = 10 bên dưới)
         pr.preq.band_data[0].offset = 26;
-        pr.preq.band_data[0].len = 8;
-        // preq.band_data[1]: offset=34, len=8
+        // preq.band_data[1]: offset=34 (len gán lại = 10 bên dưới)
         pr.preq.band_data[1].offset = 34;
-        pr.preq.band_data[1].len = 8;
         // preq.band_data[2]: offset=0, len=0
         pr.preq.band_data[2].offset = 0;
         pr.preq.band_data[2].len = 0;
@@ -4386,14 +4503,28 @@ impl WifiPhy for IwlWifiGen3Card {
         let hdr2 = idx as u8;
         let hdr3 = self.data_tx_qid as u8;
         let tx_len: u16 = dot11_frame.len() as u16;
+        let is_mgmt = (dot11_frame[0] & 0x0C) == 0x00;
         let is_data = (dot11_frame[0] & 0x0C) == 0x08;
+        let is_multicast = dot11_frame.len() >= 10 && (dot11_frame[4] & 0x01) != 0;
         let is_eapol = is_data
             && (dot11_frame[1] & 0x40) == 0
             && dot11_frame.len() >= hdrlen + 8
             && dot11_frame[hdrlen + 6] == 0x88
             && dot11_frame[hdrlen + 7] == 0x8E;
-        let tx_flags: u16 =
-            (if is_eapol { IWX_TX_FLAGS_ENCRYPT_DIS as u16 } else { 0 }) | IWX_TX_FLAGS_HIGH_PRI as u16;
+        // uses_hw_ccmp() == false (mã hóa mềm) → LUÔN bật ENCRYPT_DIS cho mọi khung,
+        // kể cả khung không bật bit Protected (byte 1 bit 0x40).
+        // CMD_RATE cho khung quản lý/multicast/EAPOL; HIGH_PRI cho Mgmt/EAPOL.
+        let tx_flags: u32 = IWX_TX_FLAGS_ENCRYPT_DIS
+            | if !is_data || is_multicast || is_eapol {
+                IWX_TX_FLAGS_CMD_RATE
+            } else {
+                0
+            }
+            | if is_mgmt || is_eapol {
+                IWX_TX_FLAGS_HIGH_PRI
+            } else {
+                0
+            };
         let tx_offload: u32 = offload_assist_u32;
         let tx_rate: u32 = rate_n_flags;
 
@@ -4407,7 +4538,7 @@ impl WifiPhy for IwlWifiGen3Card {
             // tx_cmd len (2 byte LE)
             write_volatile(hdr.add(4) as *mut u16, tx_len);
             // tx_cmd flags (2 byte LE)
-            write_volatile(hdr.add(6) as *mut u16, tx_flags);
+            write_volatile(hdr.add(6) as *mut u16, tx_flags as u16);
             // tx_cmd offload_assist (4 byte LE)
             write_volatile(hdr.add(8) as *mut u32, tx_offload);
             // tx_cmd dram_info (8 byte zero)
@@ -4472,28 +4603,98 @@ impl WifiPhy for IwlWifiGen3Card {
     }
 
     fn receive_80211(&mut self, buf: &mut [u8]) -> Result<usize, NetError> {
+        if self.fw_crashed {
+            return Err(NetError::Hardware("Firmware Gen 3 bị lỗi"));
+        }
+        if self.stage != IwlGen3BringupStage::RuntimeReady {
+            return Err(NetError::WouldBlock);
+        }
+        // Kiểm tra và ack CSR_INT (giống poll_scanned_network trong if_iwx.c):
+        // đọc SW_ERR/HW_ERR TRƯỚC khi ack, rồi dump bảng lỗi firmware.
+        let csr_int = self.r32(CSR_INT);
+        if csr_int != u32::MAX && (csr_int & (CSR_INT_BIT_SW_ERR | CSR_INT_BIT_HW_ERR)) != 0 {
+            self.fw_crashed = true;
+            log_warn!("[IWL3] RX lỗi CSR_INT=0x{:08x} fw_crashed=true", csr_int);
+            if csr_int != 0 {
+                self.w32(CSR_INT, csr_int);
+                if (csr_int & CSR_INT_BIT_FH_RX) != 0 {
+                    self.w32(CSR_FH_INT_STATUS, u32::MAX);
+                }
+            }
+            if self.grab_nic_access() {
+                self.dump_fw_error_tables();
+                self.release_nic_access();
+            }
+            return Err(NetError::Hardware("Firmware Gen 3 bị lỗi"));
+        }
+        if csr_int != 0 && csr_int != u32::MAX {
+            self.w32(CSR_INT, csr_int); // ack các bit ngắt đã đọc
+            if (csr_int & CSR_INT_BIT_FH_RX) != 0 {
+                self.w32(CSR_FH_INT_STATUS, u32::MAX);
+            }
+        }
+
         for _ in 0..32 {
-            let (dot11_virt, dot11_len) = match self.pop_next_rx_packet() {
+            let (pkt_virt, dot11_len) = match self.pop_next_rx_packet() {
                 Some(p) => p,
                 None => return Err(NetError::WouldBlock),
             };
-            // Gen 3: frame_off = 8 + 64 (cmd_hdr + desc_v3) theo iwx_rx_mpdu / receive path.
-            const FRAME_OFF: usize = 8 + RX_MPDU_DESC_V3_SIZE;
-            if dot11_len <= FRAME_OFF {
+            if dot11_len < 8 + RX_MPDU_DESC_V3_SIZE {
                 continue;
             }
-            let payload_len = dot11_len - FRAME_OFF;
-            if buf.len() < payload_len {
+            let pkt =
+                unsafe { core::slice::from_raw_parts(pkt_virt as *const u8, dot11_len) };
+            self.handle_common_notif(pkt);
+
+            // MVM_REPLY_TX (0x1C): giải phóng chỗ TFD trong vòng data TX, bỏ qua.
+            if pkt[4] == MVM_REPLY_TX
+                && pkt[5] != MVM_GROUP_LONG
+                && (pkt[7] & 0x7F) == self.data_tx_qid as u8
+            {
+                self.data_tx_cons_idx = pkt[6].wrapping_add(1);
+                continue;
+            }
+            // Chỉ xử lý RX_MPDU (0xC1, group 0).
+            if pkt[4] != MVM_REPLY_RX_MPDU || pkt[5] != 0 {
+                continue;
+            }
+            // Đọc struct iwx_rx_mpdu_desc (v3) từ &pkt[8..] bằng read_unaligned.
+            let desc: IwxRxMpduDesc =
+                unsafe { read_unaligned(pkt[8..].as_ptr() as *const IwxRxMpduDesc) };
+            let frame_off: usize = 8 + RX_MPDU_DESC_V3_SIZE;
+            let mpdu_len = desc.mpdu_len as usize;
+            if (desc.status & 0x03) != 0x03
+                || mpdu_len < 10
+                || frame_off + mpdu_len > dot11_len
+            {
+                continue;
+            }
+            let frame = &pkt[frame_off..frame_off + mpdu_len];
+            let fc = u16::from_le_bytes([frame[0], frame[1]]);
+            let mtype = (fc >> 2) & 0x03;
+            let msubtype = (fc >> 4) & 0x0F;
+            // Bỏ qua Beacon trong đường dẫn nhận dữ liệu (MLME chờ Auth/Assoc/EAPOL/Data);
+            // Beacon vẫn được xử lý quét qua buffer_or_scan_rx_mpdu_during_cmd().
+            if mtype == 0 && msubtype == 8 {
+                continue;
+            }
+            let pad = if desc.mac_flags2 & 0x20 != 0 { 2 } else { 0 };
+            let clean_len = mpdu_len.saturating_sub(pad);
+            if buf.len() < clean_len {
                 return Err(NetError::InvalidFrame);
             }
-            unsafe {
-                core::ptr::copy_nonoverlapping(
-                    (dot11_virt as *const u8).add(FRAME_OFF),
-                    buf.as_mut_ptr(),
-                    payload_len,
-                );
+            if pad != 0 {
+                // 2 byte PAD nằm SAU MAC header: copy header rồi body (bo qua 2 byte pad).
+                let hdrlen = dot11_hdrlen(frame);
+                if hdrlen + 2 > mpdu_len {
+                    continue;
+                }
+                buf[..hdrlen].copy_from_slice(&frame[..hdrlen]);
+                buf[hdrlen..clean_len].copy_from_slice(&frame[hdrlen + 2..mpdu_len]);
+            } else {
+                buf[..clean_len].copy_from_slice(&frame[..mpdu_len]);
             }
-            return Ok(payload_len);
+            return Ok(clean_len);
         }
         Err(NetError::WouldBlock)
     }
@@ -4646,7 +4847,7 @@ impl WifiPhy for IwlWifiGen3Card {
         self.binding_added = true;
 
         let sta_cmd = IwxAddStaCmd {
-            add_modify: 1,
+            add_modify: 0, // ADD mới (add_modify = 1 chỉ dùng trong on_associated() khi UPDATE)
             awake_acs: 0,
             tid_disable_tx: 0,
             mac_id_n_color: id_and_color,
@@ -4681,6 +4882,26 @@ impl WifiPhy for IwlWifiGen3Card {
         if self.fw_crashed {
             return Err(NetError::LinkDown);
         }
+
+        // Xóa thống kê firmware (bỏ qua lỗi nhẹ nếu không crash).
+        let _ = self.send_clear_statistics_gen3();
+
+        // Gửi SESSION_PROTECTION ADD (conf_id = 0, duration_tu = 900) theo iwx_auth() trong if_iwx.c.
+        let id_and_color = self.mac_id | (self.mac_color << 8);
+        let prot_cmd = IwxSessionProtCmd {
+            id_and_color,
+            action: IWX_FW_CTXT_ACTION_ADD,
+            conf_id: 0,
+            duration_tu: 900,
+            repetition_count: 0,
+            interval: 0,
+        };
+        let ok = self
+            .send_packed_cmd(MVM_CMD_SESSION_PROTECTION, MVM_GROUP_MAC_CONF, &prot_cmd, 300);
+        if !ok || self.fw_crashed {
+            return Err(NetError::LinkDown);
+        }
+        self.session_prot_active = true;
 
         Ok(())
     }
