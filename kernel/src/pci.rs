@@ -277,3 +277,25 @@ pub fn disable_msi_msix(dev: Device) {
         cap = ((header >> 8) & 0xFC) as u8;
     }
 }
+
+/// Gọi `cb` với MỌI thiết bị PCI có mặt trên bus (bất kể lớp/subclass).
+/// Dùng để dò bổ sung thiết bị Wi-Fi bị gán sai lớp PCI.
+pub fn for_each_device(mut cb: impl FnMut(Device)) {
+    for bus in 0..=255 {
+        for slot in 0..32 {
+            let first = Device { bus, slot, function: 0 };
+            if first.read(0) as u16 == 0xffff {
+                continue;
+            }
+            let functions = if first.read(12) & 0x0080_0000 != 0 {
+                8
+            } else {
+                1
+            };
+            for function in 0..functions {
+                let device = Device { bus, slot, function };
+                cb(device);
+            }
+        }
+    }
+}

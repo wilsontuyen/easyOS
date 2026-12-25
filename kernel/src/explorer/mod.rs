@@ -944,6 +944,7 @@ impl EasyExplorer {
         // không áp dụng cho Cài đặt, Nhật ký, Mạng hay Ghi chú).
         if !self.is_setup
             && self.system_log.is_none()
+            && self.network_probe.is_none()
             && self.network_settings.is_none()
             && self.notepad.is_none()
         {
@@ -1998,6 +1999,7 @@ impl EasyExplorer {
         if !self.is_setup
             && self.notepad.is_none()
             && self.system_log.is_none()
+            && self.network_probe.is_none()
             && self.network_settings.is_none()
         {
             self.drives.render_scan_status(canvas, self.win_x, self.win_y, self.win_w, self.win_h);
@@ -2262,7 +2264,7 @@ impl EasyExplorer {
 
     pub fn modal(&self) -> bool {
         // Cửa sổ "Mạng" (Kind::Network) là cửa sổ chuẩn, KHÔNG phải hộp thoại modal.
-        if self.network_settings.is_some() {
+        if self.network_settings.is_some() || self.network_probe.is_some() || self.system_log.is_some() {
             return false;
         }
         self.drives.modal()
@@ -2287,6 +2289,9 @@ impl EasyExplorer {
     pub fn clear_all_hovers(&mut self) -> bool {
         let mut changed = false;
         if let Some(ref mut viewer) = self.system_log {
+            changed |= viewer.clear_hover();
+        }
+        if let Some(ref mut viewer) = self.network_probe {
             changed |= viewer.clear_hover();
         }
         if let Some(ref mut notepad) = self.notepad {
@@ -2315,6 +2320,9 @@ impl EasyExplorer {
             return false;
         }
         if let Some(ref mut viewer) = self.system_log {
+            return viewer.poll_hover(self.win_w, self.win_h);
+        }
+        if let Some(ref mut viewer) = self.network_probe {
             return viewer.poll_hover(self.win_w, self.win_h);
         }
         if let Some(ref mut notepad) = self.notepad {
@@ -2462,6 +2470,95 @@ impl core::fmt::Write for FmtBuf {
     }
 }
 
+/// Bộ đệm tin nhắn xuất tĩnh để hiển thị tên file động (không alloc).
+static mut EXPORT_MSG_BUF: [u8; 64] = [0; 64];
+static mut EXPORT_MSG_LEN: usize = 0;
+
+/// Ghi `args` vào bộ đệm thông báo xuất tĩnh.
+fn set_export_msg(args: core::fmt::Arguments) {
+    unsafe {
+        EXPORT_MSG_LEN = 0;
+        let _ = write!(&mut ExportMsgWriter, "{}", args);
+    }
+}
+
+/// Trả về nội dung thông báo xuất hiện tại dưới dạng `&'static str`.
+fn export_msg_str() -> &'static str {
+    unsafe { core::str::from_utf8_unchecked(&EXPORT_MSG_BUF[..EXPORT_MSG_LEN]) }
+}
+
+struct ExportMsgWriter;
+impl core::fmt::Write for ExportMsgWriter {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        let b = s.as_bytes();
+        let n = b.len().min(64 - unsafe { EXPORT_MSG_LEN });
+        unsafe {
+            EXPORT_MSG_BUF[EXPORT_MSG_LEN..EXPORT_MSG_LEN + n].copy_from_slice(&b[..n]);
+            EXPORT_MSG_LEN += n;
+        }
+        Ok(())
+    }
+}
+
+/// Tìm tên file log chưa tồn tại trên thư mục gốc của ổ FAT32:
+/// `net_probe_test1.log` .. `net_probe_test999.log`.
+/// Format tên vào buffer `[u8; 32]` trên stack (không alloc), dùng `core::fmt::Write`.
+/// Trả về tên đầu tiên chưa tồn tại; nếu hết thì về `net_probe_test999.log`.
+fn find_available_probe_log_name<'a>(
+    disk: &mut crate::ahci::DiskSource,
+    vol: &crate::fat32::Volume,
+    root: u32,
+    name_buf: &'a mut [u8; 32],
+) -> Result<&'a str, &'static str> {
+    struct FixedBuf<'b> {
+        buf: &'b mut [u8],
+        len: usize,
+    }
+    impl<'b> core::fmt::Write for FixedBuf<'b> {
+        fn write_str(&mut self, s: &str) -> core::fmt::Result {
+            let b = s.as_bytes();
+            let n = b.len().min(self.buf.len().saturating_sub(self.len));
+            self.buf[self.len..self.len + n].copy_from_slice(&b[..n]);
+            self.len += n;
+            Ok(())
+        }
+    }
+
+    for idx in 1u32..=999 {
+        for b in name_buf.iter_mut() {
+            *b = 0;
+        }
+        let mut w = FixedBuf { buf: name_buf, len: 0 };
+        let _ = write!(&mut w, "net_probe_test{}.log", idx);
+        let len = w.len;
+        let name =
+            core::str::from_utf8(&name_buf[..len]).map_err(|_| "Tên tệp không hợp lệ.")?;
+
+        // Kiểm tra file đã tồn tại chưa.
+        let mut exists = false;
+        vol.list(disk, root, |e| {
+            if e.name().eq_ignore_ascii_case(name) {
+                exists = true;
+            }
+            Ok(())
+        })
+        .map_err(|e| e)?;
+
+        if !exists {
+            return Ok(name);
+        }
+    }
+
+    // Tất cả 1..999 đều tồn tại: dùng net_probe_test999.log (sẽ ghi đè).
+    for b in name_buf.iter_mut() {
+        *b = 0;
+    }
+    let mut w = FixedBuf { buf: name_buf, len: 0 };
+    let _ = write!(&mut w, "net_probe_test999.log");
+    let len = w.len;
+    Ok(core::str::from_utf8(&name_buf[..len]).map_err(|_| "Tên tệp không hợp lệ.")?)
+}
+
 impl NetworkProbeApp {
     pub fn new() -> Self {
         Self {
@@ -2519,7 +2616,7 @@ impl NetworkProbeApp {
             self.status_msg = Some("Không tìm thấy phân vùng nào để xuất.");
         } else {
             self.export_picker = Some(picker);
-            self.status_msg = Some("Chọn ổ để xuất net_probe_test.log.");
+            self.status_msg = Some("Chọn ổ để xuất log Thám sát Mạng.");
         }
     }
 
@@ -2533,7 +2630,7 @@ impl NetworkProbeApp {
                     let mut disk = drive.disk;
                     match self.do_export_probe_log(&mut disk, part_start, part_sectors) {
                         Ok(()) => {
-                            self.export_msg = Some("Đã xuất net_probe_test.log.");
+                            // Tên file thực tế đã được ghi vào export_msg bởi do_export_probe_log.
                         }
                         Err(e) => {
                             self.export_msg = Some(e);
@@ -2552,7 +2649,7 @@ impl NetworkProbeApp {
         }
     }
 
-    /// Ghi toàn bộ log probe vào tệp `net_probe_test.log` trên phân vùng FAT32.
+    /// Ghi toàn bộ log probe vào tệp `net_probe_testN.log` (N tự động tăng) trên phân vùng FAT32.
     fn do_export_probe_log(
         &mut self,
         disk: &mut crate::ahci::DiskSource,
@@ -2569,37 +2666,20 @@ impl NetworkProbeApp {
         let vol = Volume::mount(disk, part_start, part_sectors)
             .map_err(|e| e)?;
 
-        const FILENAME: &str = "net_probe_test.log";
+        // Tìm tên file chưa tồn tại: net_probe_test1.log .. net_probe_test999.log.
+        let mut name_buf = [0u8; 32];
+        let name = find_available_probe_log_name(disk, &vol, vol.root, &mut name_buf)?;
 
-        // Thử tạo file mới.
-        match vol.create(disk, vol.root, FILENAME, false) {
+        // Tạo file mới và ghi log.
+        match vol.create(disk, vol.root, name, false) {
             Ok(mut entry) => {
-                vol.write_file(disk, &mut entry, log)
-                    .map_err(|e| e)?;
+                vol.write_file(disk, &mut entry, log).map_err(|e| e)?;
                 disk.flush().map_err(|e| e)?;
+                set_export_msg(format_args!("Đã xuất: {}.", name));
+                self.export_msg = Some(export_msg_str());
                 return Ok(());
             }
-            Err("Tên tệp/thư mục đã tồn tại.") => {}
             Err(e) => return Err(e),
-        }
-
-        // File đã tồn tại: tìm entry cũ rồi ghi đè nội dung qua write_file (rewrite).
-        let mut found: Option<crate::fat32::Entry> = None;
-        vol.list(disk, vol.root, |e| {
-            if e.name() == FILENAME {
-                found = Some(e);
-            }
-            Ok(())
-        }).map_err(|e| e)?;
-
-        match found {
-            Some(mut entry) => {
-                vol.write_file(disk, &mut entry, log)
-                    .map_err(|e| e)?;
-                disk.flush().map_err(|e| e)?;
-                Ok(())
-            }
-            None => Err("Không tìm thấy file để ghi đè."),
         }
     }
 
@@ -2631,25 +2711,38 @@ impl NetworkProbeApp {
             }
             crate::ps2::KeyEvent::Enter => {
                 self.execute_button();
-                return false; // KHÔNG đóng cửa sổ
+                // Đóng cửa sổ nếu focus nút "Đóng" (index 5), đồng nhất với chuột.
+                return self.button_focus == 5;
             }
             crate::ps2::KeyEvent::Up => {
                 if self.log_scroll > 0 {
                     self.log_scroll -= 1;
                 }
-                return true;
+                return false;
             }
             crate::ps2::KeyEvent::Down => {
                 self.log_scroll = self.log_scroll.saturating_add(1);
-                return true;
+                return false;
             }
             crate::ps2::KeyEvent::PageUp => {
                 self.log_scroll = self.log_scroll.saturating_sub(10);
-                return true;
+                return false;
             }
             crate::ps2::KeyEvent::PageDown => {
                 self.log_scroll = self.log_scroll.saturating_add(10);
-                return true;
+                return false;
+            }
+            crate::ps2::KeyEvent::Left => {
+                self.button_focus = self.button_focus.wrapping_sub(1) % BUTTON_LABELS.len();
+                return false;
+            }
+            crate::ps2::KeyEvent::Right => {
+                self.button_focus = (self.button_focus + 1) % BUTTON_LABELS.len();
+                return false;
+            }
+            crate::ps2::KeyEvent::Char('\t') => {
+                self.button_focus = (self.button_focus + 1) % BUTTON_LABELS.len();
+                return false;
             }
             _ => {}
         }
@@ -2891,18 +2984,20 @@ impl NetworkProbeApp {
             } else {
                 BUTTON_LABELS[i].0
             };
-            let color = if focused {
-                crate::theme::ACCENT_LIGHT
+            let (bg_color, text_color) = if focused {
+                // Nút focus: nền xanh dương đậm, chữ trắng.
+                (crate::theme::ACCENT_DEEP, crate::theme::WHITE)
             } else {
-                crate::theme::NEUTRAL_200
+                // Nút thường: nền xám nhạt, chữ đen.
+                (crate::theme::NEUTRAL_200, crate::theme::BLACK)
             };
-            canvas.fill_round_rect(bx, btn_y, btn_w, btn_h, 4, color);
+            canvas.fill_round_rect(bx, btn_y, btn_w, btn_h, 4, bg_color);
             canvas.stroke_round_rect(bx, btn_y, btn_w, btn_h, 4, crate::theme::NEUTRAL_400);
-            // Vẽ nhãn nút (căn giữa).
+            // Vẽ nhãn nút (căn giữa), nền chữ khớp với nền nút.
             let text_w = label.len() * 8; // 8px/ký tự (xấp xỉ)
             let tx = bx + (btn_w.saturating_sub(text_w)) / 2;
             let ty = btn_y + (btn_h.saturating_sub(16)) / 2;
-            canvas.draw_text(tx, ty, label, crate::theme::BLACK, crate::theme::WHITE);
+            canvas.draw_text_clipped(tx, ty, label, text_color, bg_color, btn_w.saturating_sub(8));
         }
 
         // Vẽ vùng log (có thanh cuộn).
@@ -2928,7 +3023,7 @@ impl NetworkProbeApp {
             if line_y + 16 > log_y + log_h {
                 break;
             }
-            canvas.draw_text(log_x + 4, line_y, lines[idx], crate::theme::BLACK, crate::theme::WHITE);
+            canvas.draw_text_clipped(log_x + 4, line_y, lines[idx], crate::theme::BLACK, crate::theme::WHITE, log_w.saturating_sub(14));
             line_y += 16;
         }
 
@@ -2943,10 +3038,10 @@ impl NetworkProbeApp {
         // Vẽ status bar.
         let status_y = y + h - 24;
         canvas.fill_rect(x, status_y, w, 24, crate::theme::NEUTRAL_100);
-        let status_text = self.status_msg
-            .or(self.export_msg)
+        let status_text = self.export_msg
+            .or(self.status_msg)
             .unwrap_or(if self.is_running { "Đang chạy…" } else { "Sẵn sàng" });
-        canvas.draw_text(x + 4, status_y + 4, status_text, crate::theme::BLACK, crate::theme::WHITE);
+        canvas.draw_text_clipped(x + 4, status_y + 4, status_text, crate::theme::BLACK, crate::theme::NEUTRAL_100, w.saturating_sub(8));
     }
 
     /// Vẽ dialog chọn ổ xuất file (overlay).

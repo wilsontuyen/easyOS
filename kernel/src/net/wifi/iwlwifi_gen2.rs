@@ -1,5 +1,5 @@
 //! Driver phần cứng Gen 2 TFH/RFH cho dòng Intel Wireless 9000+ / Wi-Fi 6
-//! (Intel Wireless-AC 9560, AC 9260, Wi-Fi 6 AX200, AX201, AX210, AX211).
+//! (Intel Wireless-AC 9560, AC 9260, Wi-Fi 6 AX200, AX201).
 //! Sử dụng `iwl_context_info` + các vòng RFH (RX) và TFD Gen 2 (TX), nạp firmware qua
 //! địa chỉ vật lý 64-bit ghi vào `CSR_CTXT_INFO_BA`, rồi kích `UREG_CPU_INIT_RUN`.
 //! Đối chiếu 1:1 với đặc tả phần cứng OpenBSD `if_iwx.c` / `if_iwxreg.h`.
@@ -864,18 +864,6 @@ struct IwxTxCmdGen2 {
 }
 const _: () = assert!(core::mem::size_of::<IwxTxCmdGen2>() == 20);
 
-/// struct iwx_tx_cmd_gen3 (TX_CMD = 0x1C cho AX210/AX211+, 28 byte).
-#[repr(C, packed)]
-#[derive(Clone, Copy)]
-struct IwxTxCmdGen3 {
-    len: u16,
-    flags: u16,
-    offload_assist: u32,
-    dram_info: IwxDramSecInfo,
-    rate_n_flags: u32,
-    reserved: [u8; 8],
-}
-const _: () = assert!(core::mem::size_of::<IwxTxCmdGen3>() == 28);
 
 /// struct iwx_tlc_config_cmd_v4 (TLC_MNG_CONFIG_CMD = 0x0F nhóm DATA_PATH, 30 byte).
 #[repr(C, packed)]
@@ -1434,20 +1422,10 @@ impl IwlWifiGen2Card {
         self.clear_bit(CSR_GP_CNTRL, CSR_GP_CNTRL_MAC_ACCESS_REQ);
     }
 
-    #[inline]
-    fn is_ax210_or_newer(&self) -> bool {
-        matches!(
-            self.family,
-            IntelSiliconFamily::IwlAx210Ty | IntelSiliconFamily::IwlAx211So
-        )
-    }
 
     /// Cấu hình radio step/dash/type vào `CSR_HW_IF_CONFIG_REG` cho các chip < AX210
     /// (theo `iwx_nic_config()` trong `ref/iwx/if_iwx.c`).
     fn nic_config(&self) {
-        if self.is_ax210_or_newer() {
-            return;
-        }
         let radio_cfg_type = self.phy_sku & 0x03;
         let radio_cfg_step = (self.phy_sku >> 2) & 0x03;
         let radio_cfg_dash = (self.phy_sku >> 4) & 0x03;
@@ -1475,20 +1453,12 @@ impl IwlWifiGen2Card {
     /// Mặt nạ địa chỉ PRPH: 24-bit (0x00FF_FFFF) chỉ cho dòng 22560+ (AX210/AX211),
     /// 20-bit (0x000F_FFFF) cho 22000/QuZ/AX200/AX201 và dòng 9000 cũ.
     fn prph_mask(&self) -> u32 {
-        if self.is_ax210_or_newer() {
-            0x00FF_FFFF
-        } else {
-            0x000F_FFFF
-        }
+        0x000F_FFFF
     }
 
-    /// Offset PRPH của UMAC (`umac_prph_offset = 0x300000`) chỉ cho dòng 22560+ (AX210/AX211),
-    /// 0 cho 22000/QuZ/AX200/AX201 và dòng 9000 cũ.
+    /// Offset PRPH của UMAC: 0 cho dòng Gen 2 (22000/QuZ/AX200/AX201 và dòng 9000).
     fn umac_prph_offset(&self) -> u32 {
-        match self.family {
-            IntelSiliconFamily::IwlAx210Ty | IntelSiliconFamily::IwlAx211So => 0x0030_0000,
-            _ => 0,
-        }
+        0
     }
 
     /// Pre-fill `rfh_free_bd` RAM với 32 RX buffer (địa chỉ vật lý thuần, KHÔNG nhúng rbid).
@@ -3939,7 +3909,7 @@ impl IwlWifiGen2Card {
     ///   Nếu PAD flag (mac_flags2 bit5 = 0x20) được set, 2 byte pad nằm SAU header 802.11
     ///   (tại 56 + hdrlen), không phải trước pkt[56] (theo iwx_rx_mpdu_mq trong if_iwx.c).
     fn handle_rx_mpdu(&mut self, pkt: &[u8]) -> Option<usize> {
-        let frame_off: usize = if self.is_ax210_or_newer() { 8 + 60 } else { 8 + 48 };
+        let frame_off: usize = 8 + 48;
         if pkt.len() < frame_off + 10 {
             return None;
         }
@@ -3957,11 +3927,8 @@ impl IwlWifiGen2Card {
         // Kiểm tra status (offset 12-13 của desc = pkt[20], pkt[21]):
         // bỏ gói nếu (status & 0x03) != 0x03 (CRC_OK | OVERRUN_OK).
         let status = u16::from_le_bytes([pkt[20], pkt[21]]);
-        let (energy_a_off, energy_b_off, chan_off, gp2_off) = if self.is_ax210_or_newer() {
-            (48usize, 49usize, 50usize, 52usize)
-        } else {
-            (40usize, 41usize, 42usize, 44usize)
-        };
+        let (energy_a_off, energy_b_off, chan_off, gp2_off) =
+            (40usize, 41usize, 42usize, 44usize);
         if (status & 0x03) != 0x03 {
             if self.data_txq_enabled && self.mpdus_dropped < 16 {
                 self.mpdus_dropped += 1;
@@ -4049,7 +4016,7 @@ impl IwlWifiGen2Card {
     /// Trả về `Some((clean_len, frame_control))` nếu hợp lệ.
     fn extract_clean_rx_mpdu_into(&mut self, pkt: &[u8], dst: &mut [u8]) -> Option<(usize, u16)> {
         let clean_len = self.handle_rx_mpdu(pkt)?;
-        let frame_off: usize = if self.is_ax210_or_newer() { 8 + 60 } else { 8 + 48 };
+        let frame_off: usize = 8 + 48;
         let mpdu_len = u16::from_le_bytes([pkt[8], pkt[9]]) as usize;
         if frame_off + mpdu_len > pkt.len() || clean_len > dst.len() || clean_len < 10 {
             return None;
@@ -4622,8 +4589,7 @@ impl WifiPhy for IwlWifiGen2Card {
         let pad = (4 - (hdrlen & 3)) & 3;
         // body_len = phần sau MAC header, KHÔNG trừ pad (theo iwx_tx_update_byte_tbl).
         let body_len = dot11_frame.len() - hdrlen;
-        let is_gen3_tx = self.is_ax210_or_newer();
-        let txcmd_hdr_off: usize = if is_gen3_tx { 4 + 28 } else { 4 + 20 }; // cmd_hdr(4) + tx_cmd(28 hoặc 20)
+        let txcmd_hdr_off: usize = 4 + 20; // cmd_hdr(4) + tx_cmd(20) cho Gen 2
         if txcmd_hdr_off + dot11_frame.len() + pad > 2048 {
             return Err(NetError::InvalidFrame);
         }
@@ -4658,32 +4624,17 @@ impl WifiPhy for IwlWifiGen2Card {
             write_volatile(hdr.add(1), 0);               // flags
             write_volatile(hdr.add(2), idx as u8);       // idx
             write_volatile(hdr.add(3), self.data_tx_qid as u8); // qid
-            if is_gen3_tx {
-                let tx_ptr = hdr.add(4) as *mut IwxTxCmdGen3;
-                write_volatile(
-                    tx_ptr,
-                    IwxTxCmdGen3 {
-                        len: dot11_frame.len() as u16,
-                        flags: tx_flags as u16,
-                        offload_assist: offload_assist_u32,
-                        dram_info: IwxDramSecInfo { pn_low: 0, pn_high: 0, aux_info: 0 },
-                        rate_n_flags,
-                        reserved: [0; 8],
-                    },
-                );
-            } else {
-                let tx_ptr = hdr.add(4) as *mut IwxTxCmdGen2;
-                write_volatile(
-                    tx_ptr,
-                    IwxTxCmdGen2 {
-                        len: dot11_frame.len() as u16,
-                        offload_assist: offload_assist_u32 as u16,
-                        flags: tx_flags,
-                        dram_info: IwxDramSecInfo { pn_low: 0, pn_high: 0, aux_info: 0 },
-                        rate_n_flags,
-                    },
-                );
-            }
+            let tx_ptr = hdr.add(4) as *mut IwxTxCmdGen2;
+            write_volatile(
+                tx_ptr,
+                IwxTxCmdGen2 {
+                    len: dot11_frame.len() as u16,
+                    offload_assist: offload_assist_u32 as u16,
+                    flags: tx_flags,
+                    dram_info: IwxDramSecInfo { pn_low: 0, pn_high: 0, aux_info: 0 },
+                    rate_n_flags,
+                },
+            );
             // Copy khung 802.11 (+ PAD bịt) vào tx_buf[txcmd_hdr_off..]:
             // header 802.11, rồi PAD (nếu có), rồi body — KHÔNG được ghi đè body.
             copy_nonoverlapping(dot11_frame.as_ptr(), hdr.add(txcmd_hdr_off), hdrlen);
@@ -4734,15 +4685,11 @@ impl WifiPhy for IwlWifiGen2Card {
         let num_fetch_chunks = (filled_tfd_size + 63) / 64 - 1;
         let len_dw = (dot11_frame.len() + 3) / 4;
         let bc_idx = idx % BC_TBL_ENTRIES;
-        let bc_entry: u16 = if is_gen3_tx {
-            (dot11_frame.len() as u16) | ((num_fetch_chunks as u16) << 14)
-        } else {
-            (len_dw as u16) | ((num_fetch_chunks as u16) << 12)
-        };
+        let bc_entry: u16 = (len_dw as u16) | ((num_fetch_chunks as u16) << 12);
         unsafe {
             let bc_ptr = self.bc_tbl_virt as *mut u16;
             write_volatile(bc_ptr.add(bc_idx), bc_entry);
-            if !is_gen3_tx && bc_idx < 64 {
+            if bc_idx < 64 {
                 write_volatile(bc_ptr.add(BC_TBL_ENTRIES + bc_idx), bc_entry);
             }
         }
@@ -5388,7 +5335,7 @@ impl WifiPhy for IwlWifiGen2Card {
                 awake_acs: 0,
                 tid_disable_tx: 0,
                 mac_id_n_color: id_and_color,
-                addr: [0; 6],
+                addr: bssid,
                 _reserved2: 0,
                 sta_id: self.sta_id,
                 modify_mask: 0,
