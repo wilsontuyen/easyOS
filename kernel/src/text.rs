@@ -74,8 +74,8 @@ pub fn configure_scaled_font(logic_w: usize, logic_h: usize, phys_w: usize, phys
     PHYS_H.store(phys_h, Ordering::Relaxed);
 
     if logic_w == phys_w && logic_h == phys_h {
-        // Che do 1:1: tat font dong, giai phong cache.
-        FONT.lock().take();
+        // Che do 1:1: tat font dong, xoa cache (giu font da nap trong FONT de
+        // tranh giai phong/nap lai nhieu MiB moi lan doi do phan giai qua lai).
         FONT_CACHE.lock().clear();
         PX_SIZE.store(0, Ordering::Relaxed);
         PX_SIZE_X10.store(0, Ordering::Relaxed);

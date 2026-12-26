@@ -7,8 +7,9 @@ use core::cell::UnsafeCell;
 use core::ptr;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-/// Kích thước heap (4 MiB)
-const HEAP_SIZE: usize = 4 * 1024 * 1024;
+/// Kích thước heap (16 MiB) — đủ chứa đối tượng fontdue (JetBrains Mono decode
+/// toàn bộ TTF lên heap khi bật font động) mà không gây OOM.
+const HEAP_SIZE: usize = 16 * 1024 * 1024;
 
 /// Đệm heap căn lề 4 KiB, nằm trong vùng higher-half đã ánh xạ (0x10000000000 -> 0x0).
 /// Vì kernel ánh xạ 1:1 (virt = phys + HIGHER_HALF_BASE), ta có thể đổi qua phys

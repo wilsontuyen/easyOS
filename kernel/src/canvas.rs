@@ -983,8 +983,8 @@ impl GuiCanvas {
                 let cell_left = self.map_x(cur_x);
                 let cell_top = self.map_y(y);
                 crate::text::with_scaled_glyph(c, |g| {
-                    let mut gx = cell_left as i32 + g.offset_x;
-                    let mut gy = cell_top as i32 + g.offset_y;
+                    let gx = cell_left as i32 + g.offset_x;
+                    let gy = cell_top as i32 + g.offset_y;
                     for row in 0..g.height {
                         let py = gy + row as i32;
                         if py as usize >= self.phys_h { continue; }
@@ -1066,8 +1066,8 @@ impl GuiCanvas {
                 let cell_left = self.map_x(cur_x);
                 let cell_top = self.map_y(y);
                 crate::text::with_scaled_glyph(c, |g| {
-                    let mut gx = cell_left as i32 + g.offset_x + shadow_dx as i32;
-                    let mut gy = cell_top as i32 + g.offset_y + shadow_dy as i32;
+                    let gx = cell_left as i32 + g.offset_x + shadow_dx as i32;
+                    let gy = cell_top as i32 + g.offset_y + shadow_dy as i32;
                     for row in 0..g.height {
                         let py = gy + row as i32;
                         if py as usize >= self.phys_h { continue; }
@@ -1349,8 +1349,8 @@ impl GuiCanvas {
                 let cell_left = self.map_x(cur_x);
                 let cell_top = self.map_y(y);
                 crate::text::with_scaled_glyph(c, |g| {
-                    let mut gx = cell_left as i32 + g.offset_x;
-                    let mut gy = cell_top as i32 + g.offset_y;
+                    let gx = cell_left as i32 + g.offset_x;
+                    let gy = cell_top as i32 + g.offset_y;
                     for row in 0..g.height {
                         let py = gy + row as i32;
                         if py as usize >= self.phys_h { continue; }
