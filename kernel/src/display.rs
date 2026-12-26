@@ -1824,6 +1824,22 @@ pub fn set_mode(canvas: &mut GuiCanvas, width: usize, height: usize) -> Result<(
         // stride/width/height (và có thể cả base) đã đổi: cập nhật đường khẩn
         // để màn hình lỗi không tính địa chỉ dòng theo thông số cũ.
         sync_emergency_screen(canvas);
+        // HiDPI 2×: nếu vật lý đúng gấp đôi logic (ví dụ 3840×2160 phys vs 1920×1080 logic),
+        // bật ui_scale = 2 để vẽ sắc nét 4K, chép 1:1 back_buf→vram không scale ảnh.
+        let is_hidpi = canvas.phys_w == canvas.info.width.saturating_mul(2)
+            && canvas.phys_h == canvas.info.height.saturating_mul(2);
+        canvas.ui_scale = if is_hidpi { 2 } else { 1 };
+        if is_hidpi {
+            crate::log_info!(
+                "[DISPLAY] HiDPI 2× bật: logic {}x{} -> vật lý {}x{}, vẽ glyph {}x{} sắc nét",
+                canvas.info.width,
+                canvas.info.height,
+                canvas.phys_w,
+                canvas.phys_h,
+                crate::text::FONT_WIDTH_2X,
+                crate::text::FONT_HEIGHT_2X
+            );
+        }
     }
     result
 }
@@ -1896,6 +1912,10 @@ fn set_mode_inner(canvas: &mut GuiCanvas, width: usize, height: usize) -> Result
         canvas.info = boot_fb;
         canvas.info.width = width;
         canvas.info.height = height;
+        // HiDPI 2×: info giữ kích thước logic, phys giữ kích thước vật lý của boot fb.
+        canvas.phys_w = boot_fb.width;
+        canvas.phys_h = boot_fb.height;
+        canvas.phys_stride = boot_fb.stride;
         canvas.active_len = hw_len;
         return Ok(());
     }
