@@ -67,10 +67,19 @@ pub const CURSOR_BITMAP: [[u8; CURSOR_W]; CURSOR_H] = [
 const SCALE_ROW_SIZE: usize = 4096 * 4; // 16 KiB: mot dong vat ly toi da 4096 px @ 32 bpp
 static mut SCALE_ROW: [u8; SCALE_ROW_SIZE] = [0; SCALE_ROW_SIZE];
 
-/// Scale một dòng nguồn `src_y` từ `back_buf` vào `scale_row` (trỏ vào `SCALE_ROW`)
-/// cho các cột vật lý `[dx0, dx1)`. Fixed-point 16.16: `acc_x += step_x`,
-/// pixel nguồn = `acc_x >> 16`. Đọc/ghi theo `u32` (4 byte) khi `bpp == 4`,
-/// fallback 3 byte khi `bpp == 3`.
+/// Nội suy 8-bit: `lerp8(a, b, t) = (a*(255-t) + b*t + 127) / 255`, làm tròn nearest.
+#[inline(always)]
+fn lerp8(a: u8, b: u8, t: u32) -> u8 {
+    ((a as u32 * (255u32 - t) + b as u32 * t + 127) / 255) as u8
+}
+
+/// Scale một dòng nguồn vào `scale_row` (trỏ vào `SCALE_ROW`).
+/// - `dx0..dx1`: cột vật lý đích, kết quả ghi vào `scale_row[(dx-dx0)*bpp ..]`.
+/// - Fixed-point 16.16: `acc_x += step_x`, pixel nguồn = `acc_x >> 16`.
+/// - Khi `bilinear = true`: nội suy Bilinear 2 chiều (4 pixel lân cận, clamp vào
+///   [0, lw-1] x [0, lh-1]) dùng `acc_y_fixed` cho phần thập phân dọc.
+/// - Đọc/ghi theo `u32` (4 byte) khi `bpp == 4`, fallback 3 byte khi `bpp == 3`.
+/// KHÔNG cấp phát stack: caller truyền `&mut SCALE_ROW[..]`.
 fn scale_row_into(
     back_buf: &[u8],
     scale_row: &mut [u8],
@@ -78,32 +87,100 @@ fn scale_row_into(
     src_stride: usize,
     dx0: usize,
     dx1: usize,
+    lw: usize,
     lh: usize,
     bpp: usize,
     acc_x_start: u64,
     step_x: u64,
+    bilinear: bool,
+    acc_y_fixed: u64,
 ) {
     let src_y = src_y.min(lh.saturating_sub(1));
     let src_row_byte = src_y * src_stride * bpp;
+    // Hàng bên dưới cho Bilinear (clamp vào lh-1).
+    let src_y_next = (src_y + 1).min(lh.saturating_sub(1));
+    let src_row_byte_next = src_y_next * src_stride * bpp;
+    let fy = ((acc_y_fixed >> 8) & 0xFF) as u32;
     let mut acc_x = acc_x_start;
     if bpp == 4 {
         for dx in dx0..dx1 {
-            let sx = (acc_x >> 16) as usize;
-            let src_off = src_row_byte + sx * 4;
-            let dst_off = dx * 4;
-            scale_row[dst_off..dst_off + 4]
-                .copy_from_slice(&back_buf[src_off..src_off + 4]);
+            let rel = dx - dx0;
+            let dst_off = rel * 4;
+            if bilinear {
+                let sx = (acc_x >> 16) as usize;
+                let fx = ((acc_x >> 8) & 0xFF) as u32;
+                let sx0 = sx.min(lw.saturating_sub(1));
+                let sx1 = (sx + 1).min(lw.saturating_sub(1));
+                let o00 = src_row_byte + sx0 * 4;
+                let o01 = src_row_byte + sx1 * 4;
+                let o10 = src_row_byte_next + sx0 * 4;
+                let o11 = src_row_byte_next + sx1 * 4;
+                let r = lerp8(
+                    lerp8(back_buf[o00], back_buf[o01], fx),
+                    lerp8(back_buf[o10], back_buf[o11], fx),
+                    fy,
+                );
+                let g = lerp8(
+                    lerp8(back_buf[o00 + 1], back_buf[o01 + 1], fx),
+                    lerp8(back_buf[o10 + 1], back_buf[o11 + 1], fx),
+                    fy,
+                );
+                let b = lerp8(
+                    lerp8(back_buf[o00 + 2], back_buf[o01 + 2], fx),
+                    lerp8(back_buf[o10 + 2], back_buf[o11 + 2], fx),
+                    fy,
+                );
+                scale_row[dst_off] = r;
+                scale_row[dst_off + 1] = g;
+                scale_row[dst_off + 2] = b;
+                scale_row[dst_off + 3] = back_buf[o00 + 3];
+            } else {
+                let sx = (acc_x >> 16) as usize;
+                let src_off = src_row_byte + sx * 4;
+                scale_row[dst_off..dst_off + 4]
+                    .copy_from_slice(&back_buf[src_off..src_off + 4]);
+            }
             acc_x += step_x;
         }
     } else {
         // bpp == 3
         for dx in dx0..dx1 {
-            let sx = (acc_x >> 16) as usize;
-            let src_off = src_row_byte + sx * 3;
-            let dst_off = dx * 3;
-            scale_row[dst_off] = back_buf[src_off];
-            scale_row[dst_off + 1] = back_buf[src_off + 1];
-            scale_row[dst_off + 2] = back_buf[src_off + 2];
+            let rel = dx - dx0;
+            let dst_off = rel * 3;
+            if bilinear {
+                let sx = (acc_x >> 16) as usize;
+                let fx = ((acc_x >> 8) & 0xFF) as u32;
+                let sx0 = sx.min(lw.saturating_sub(1));
+                let sx1 = (sx + 1).min(lw.saturating_sub(1));
+                let o00 = src_row_byte + sx0 * 3;
+                let o01 = src_row_byte + sx1 * 3;
+                let o10 = src_row_byte_next + sx0 * 3;
+                let o11 = src_row_byte_next + sx1 * 3;
+                let r = lerp8(
+                    lerp8(back_buf[o00], back_buf[o01], fx),
+                    lerp8(back_buf[o10], back_buf[o11], fx),
+                    fy,
+                );
+                let g = lerp8(
+                    lerp8(back_buf[o00 + 1], back_buf[o01 + 1], fx),
+                    lerp8(back_buf[o10 + 1], back_buf[o11 + 1], fx),
+                    fy,
+                );
+                let b = lerp8(
+                    lerp8(back_buf[o00 + 2], back_buf[o01 + 2], fx),
+                    lerp8(back_buf[o10 + 2], back_buf[o11 + 2], fx),
+                    fy,
+                );
+                scale_row[dst_off] = r;
+                scale_row[dst_off + 1] = g;
+                scale_row[dst_off + 2] = b;
+            } else {
+                let sx = (acc_x >> 16) as usize;
+                let src_off = src_row_byte + sx * 3;
+                scale_row[dst_off] = back_buf[src_off];
+                scale_row[dst_off + 1] = back_buf[src_off + 1];
+                scale_row[dst_off + 2] = back_buf[src_off + 2];
+            }
             acc_x += step_x;
         }
     }
@@ -882,6 +959,10 @@ impl GuiCanvas {
         let src_stride = self.info.stride;
         let dst_stride = self.phys_stride;
         let row_bytes = pw * bpp;
+        // Tỷ lệ nguyên (ví dụ 1920x1080 -> 3840x2160 là 2x) giữ nearest-neighbor để
+        // nét sắc, không nhòe; tỷ lệ không nguyên (ví dụ 2560x1440 -> 3840x2160)
+        // dùng nội suy Bilinear fixed-point 16.16 để chữ không bị nét dày nét mỏng.
+        let integer_scale = pw % lw == 0 && ph % lh == 0;
         if row_bytes > SCALE_ROW_SIZE {
             // SCALE_ROW quá nhỏ: fallback per-pixel.
             let mut src_y = 0usize;
@@ -922,7 +1003,7 @@ impl GuiCanvas {
             if last_src_y != Some(src_y) {
                 scale_row_into(
                     &self.back_buf[..], scale_row, src_y, src_stride,
-                    0, pw, lh, bpp, 0, step_x,
+                    0, pw, lw, lh, bpp, 0, step_x, !integer_scale, acc_y,
                 );
                 last_src_y = Some(src_y);
             }
@@ -1042,19 +1123,30 @@ impl GuiCanvas {
         let dst_stride = self.phys_stride;
         let step_x = ((lw as u64) << 16) / (pw as u64);
         let step_y = ((lh as u64) << 16) / (ph as u64);
-        // Ranh giới vật lý của vùng dirty logic (làm tròn lên để không bỏ sót pixel biên).
-        let px0 = (x * pw + lw - 1) / lw;
+        // Tỷ lệ nguyên giữ nearest-neighbor; tỷ lệ không nguyên dùng Bilinear.
+        let integer_scale = pw % lw == 0 && ph % lh == 0;
+        // Ranh giới vật lý của vùng dirty logic. Làm tròn xuống trái/trên để không
+        // bỏ sót cột/dòng đầu; làm tròn lên phải/dưới (và mở rộng 1 px khi Bilinear
+        // để lọc mút 2x2 không sót vệt), clamp vào pw/ph.
+        let px0 = (x * pw) / lw;
         let px1 = ((max_x * pw) + lw - 1) / lw;
-        let py0 = (y * ph + lh - 1) / lh;
+        let py0 = (y * ph) / lh;
         let py1 = ((max_y * ph) + lh - 1) / lh;
-        let px1 = px1.min(pw);
-        let py1 = py1.min(ph);
+        let mut px1 = px1.min(pw);
+        let mut py1 = py1.min(ph);
+        if !integer_scale {
+            if px1 < pw {
+                px1 += 1;
+            }
+            if py1 < ph {
+                py1 += 1;
+            }
+        }
         if px0 >= px1 || py0 >= py1 {
             return;
         }
         let row_bytes = (px1 - px0) * bpp;
-        let full_row_bytes = pw * bpp;
-        if full_row_bytes > SCALE_ROW_SIZE {
+        if row_bytes > SCALE_ROW_SIZE {
             // SCALE_ROW quá nhỏ: fallback copy 1:1 vào vùng giao.
             let mx = max_x.min(pw);
             let my = max_y.min(ph);
@@ -1080,7 +1172,7 @@ impl GuiCanvas {
             crate::display::flush_rect(dx0, dy0, mx - dx0, my - dy0);
             return;
         }
-        let scale_row = unsafe { &mut SCALE_ROW[..full_row_bytes] };
+        let scale_row = unsafe { &mut SCALE_ROW[..row_bytes] };
         // Bắt đầu acc_y tại py0 để không phải lặp từ 0.
         let mut acc_y = (py0 as u64) * step_y;
         let mut last_src_y: Option<usize> = None;
@@ -1093,7 +1185,7 @@ impl GuiCanvas {
                 let acc_x_start = (px0 as u64) * step_x;
                 scale_row_into(
                     &self.back_buf[..], scale_row, src_y, src_stride,
-                    px0, px1, lh, bpp, acc_x_start, step_x,
+                    px0, px1, lw, lh, bpp, acc_x_start, step_x, !integer_scale, acc_y,
                 );
                 last_src_y = Some(src_y);
             }
@@ -1102,8 +1194,7 @@ impl GuiCanvas {
             if dst_end > self.vram.len() {
                 break;
             }
-            self.vram[dst_start..dst_end]
-                .copy_from_slice(&scale_row[px0 * bpp..px1 * bpp]);
+            self.vram[dst_start..dst_end].copy_from_slice(&scale_row[..row_bytes]);
             acc_y += step_y;
         }
         crate::display::flush_rect(px0, py0, px1 - px0, py1 - py0);
