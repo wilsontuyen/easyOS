@@ -240,6 +240,10 @@ const MVM_CMD_REMOVE_STA: u8 = 0x19;
 const MVM_CMD_TX: u8 = 0x1C;
 const MVM_CMD_SCD_QUEUE_CFG: u8 = 0x1D; // SCD_QUEUE_CFG v0 (nhóm 0, promoted LONG) — fallback khi firmware không hỗ trợ v3
 const MVM_CMD_SCD_QUEUE_CFG_V3: u8 = 0x17; // SCD_QUEUE_CFG v3, nhóm DATA_PATH (0x05) theo if_iwxreg.h
+/// TXPATH_FLUSH (cmd = 0x1E, MVM_GROUP_LEGACY → promoted LONG): flush toàn bộ TID của
+/// sta_id trước khi xóa queue TX, tránh LMAC SYSASSERT 0x125F khi khung Deauth/Data
+/// vẫn còn trong hàng đợi TX. Layout theo `struct iwl_tx_path_flush_cmd` trong if_iwx.c.
+const MVM_CMD_TXPATH_FLUSH: u8 = 0x1E;
 const MVM_CMD_MAC_CONTEXT: u8 = 0x28;
 const MVM_CMD_TIME_EVENT: u8 = 0x29;
 const MVM_CMD_PHY_CONFIGURATION: u8 = 0x6A;
@@ -838,6 +842,17 @@ const _: () = assert!(core::mem::size_of::<IwxScdQueueRemoveCmd>() == 12);
 const _: () = assert!(core::mem::offset_of!(IwxScdQueueRemoveCmd, operation) == 0);
 const _: () = assert!(core::mem::offset_of!(IwxScdQueueRemoveCmd, sta_mask) == 4);
 const _: () = assert!(core::mem::offset_of!(IwxScdQueueRemoveCmd, tid) == 8);
+
+/// struct iwl_tx_path_flush_cmd (TXPATH_FLUSH = 0x1E, 8 byte theo if_iwx.c):
+/// flush toàn bộ TID của sta_id trước khi xóa queue TX.
+#[repr(C, packed)]
+#[derive(Clone, Copy)]
+struct IwxTxPathFlushCmd {
+    sta_id: u32,      // ID trạm cần flush (IWX_STATION_ID = 0)
+    tid_mask: u16,    // 0xFFFF = flush tất cả TID
+    _reserved: u16,
+}
+const _: () = assert!(core::mem::size_of::<IwxTxPathFlushCmd>() == 8);
 
 /// struct iwx_tx_queue_cfg_cmd v0 (24 byte).
 #[repr(C, packed)]
@@ -3370,6 +3385,10 @@ impl IwlWifiGen2Card {
                 60,
             );
             self.session_prot_active = false;
+            if self.fw_crashed {
+                log_warn!("[IWL2] firmware crash sau SESSION_PROTECTION REMOVE, dừng stop_station_context");
+                return;
+            }
         }
         if self.mac_ctxt_added && self.mac_is_assoc {
             let new_band: u8 = if self.active_channel <= 14 { 1 } else { 0 };
@@ -3417,6 +3436,67 @@ impl IwlWifiGen2Card {
             };
             let _ = self.send_packed_cmd(MVM_CMD_MAC_CONTEXT, MVM_GROUP_LEGACY, &disassoc_cmd, 60);
             self.mac_is_assoc = false;
+            if self.fw_crashed {
+                log_warn!("[IWL2] firmware crash sau MAC_CONTEXT MODIFY, dừng stop_station_context");
+                return;
+            }
+        }
+        if self.data_txq_enabled && !self.fw_crashed {
+            // --- TX drain: chờ khung Deauth/Data đang bay thoát khỏi hàng đợi TX ---
+            let mut waited = 0u32;
+            while waited < 48 && !self.fw_crashed {
+                while let Some((buf_virt, total_bytes)) = self.pop_next_rx_packet() {
+                    if total_bytes >= 8 {
+                        let pkt =
+                            unsafe { core::slice::from_raw_parts(buf_virt as *const u8, total_bytes) };
+                        self.handle_common_notif(pkt);
+                        // Cập nhật data_tx_cons_idx từ TX_RESP nếu có.
+                        if pkt.len() >= 8
+                            && pkt[4] == MVM_REPLY_TX
+                            && pkt[5] != MVM_GROUP_LONG
+                            && (pkt[7] & 0x7F) == self.data_tx_qid as u8
+                        {
+                            self.data_tx_cons_idx = pkt[6].wrapping_add(1);
+                        }
+                    }
+                }
+                let csr_int = self.r32(CSR_INT);
+                if csr_int != u32::MAX
+                    && (csr_int & (CSR_INT_BIT_SW_ERR | CSR_INT_BIT_HW_ERR)) != 0
+                {
+                    self.fw_crashed = true;
+                    self.w32(CSR_INT, csr_int);
+                    log_warn!(
+                        "[IWL2] SW_ERR/HW_ERR phát hiện khi drain TX, dừng stop_station_context"
+                    );
+                    return;
+                }
+                if csr_int != 0 && csr_int != u32::MAX {
+                    self.w32(CSR_INT, csr_int);
+                }
+                if self.data_tx_cons_idx == self.data_tx_write_idx {
+                    break;
+                }
+                delay_ms(2);
+                waited += 2;
+            }
+            // --- Gửi TXPATH_FLUSH để flush toàn bộ TID của sta_id ---
+            let flush_cmd = IwxTxPathFlushCmd {
+                sta_id: self.sta_id as u32,
+                tid_mask: 0xFFFFu16,
+                _reserved: 0,
+            };
+            let ok = self.send_packed_cmd(MVM_CMD_TXPATH_FLUSH, MVM_GROUP_LEGACY, &flush_cmd, 100);
+            if !ok || self.fw_crashed {
+                log_warn!(
+                    "[IWL2] TXPATH_FLUSH thất bại hoặc firmware crash, dừng stop_station_context"
+                );
+                return;
+            }
+            log_info!(
+                "[IWL2] TXPATH_FLUSH OK sta_id={} tid_mask=0xFFFF",
+                self.sta_id
+            );
         }
         if self.data_txq_enabled {
             let _ = match self.scd_queue_cfg_ver {
@@ -3449,10 +3529,18 @@ impl IwlWifiGen2Card {
                     60,
                 ),
             };
+            if self.fw_crashed {
+                log_warn!("[IWL2] firmware crash sau SCD_QUEUE_CFG REMOVE, dừng stop_station_context");
+                return;
+            }
         }
         if self.ap_sta_added {
             let rm_sta: [u8; 4] = [self.sta_id, 0, 0, 0];
             let _ = self.send_host_cmd_sync(MVM_CMD_REMOVE_STA, MVM_GROUP_LEGACY, &rm_sta, 60);
+            if self.fw_crashed {
+                log_warn!("[IWL2] firmware crash sau REMOVE_STA, dừng stop_station_context");
+                return;
+            }
         }
         if self.binding_added {
             let cmd = IwxBindingCmd {
@@ -3463,6 +3551,10 @@ impl IwlWifiGen2Card {
                 lmac_id: 0,
             };
             let _ = self.send_packed_cmd(MVM_CMD_BINDING_CMD, MVM_GROUP_LEGACY, &cmd, 60);
+            if self.fw_crashed {
+                log_warn!("[IWL2] firmware crash sau BINDING REMOVE, dừng stop_station_context");
+                return;
+            }
         }
         if self.mac_ctxt_added {
             // Theo `iwx_mac_ctxt_cmd_common()` trong `if_iwx.c:6921`: khi `action == REMOVE`,
@@ -3471,6 +3563,10 @@ impl IwlWifiGen2Card {
             rm_mac[0..4].copy_from_slice(&id_and_color.to_le_bytes());
             rm_mac[4..8].copy_from_slice(&IWX_FW_CTXT_ACTION_REMOVE.to_le_bytes());
             let _ = self.send_host_cmd_sync(MVM_CMD_MAC_CONTEXT, MVM_GROUP_LEGACY, &rm_mac, 60);
+            if self.fw_crashed {
+                log_warn!("[IWL2] firmware crash sau MAC_CONTEXT REMOVE, dừng stop_station_context");
+                return;
+            }
         }
         let had_context = self.data_txq_enabled || self.ap_sta_added || self.binding_added || self.mac_ctxt_added;
         self.data_txq_enabled = false;
@@ -4091,21 +4187,58 @@ impl IwlWifiGen2Card {
 
     /// Nếu firmware trước đó bị crash (`fw_crashed == true`), tự động khởi động lại firmware nhúng sẵn
     /// để người dùng bấm Quét sóng / Kết nối lại mà không cần reboot máy.
+    /// Tự phục hồi firmware khi phát hiện SW_ERR / crash.
+    /// Kích hoạt khi `self.fw_crashed || self.cmd_timeouts >= 3`. Giới hạn 1 lần thử
+    /// mỗi lần gọi để tránh vòng lặp vô hạn. Thử boot từ firmware nhúng sẵn trước,
+    /// rồi fallback nạp lại từ vùng `fw_raw_virt` (blob .ucode đã đọc từ VFS).
     fn recover_if_crashed(&mut self) -> Result<(), NetError> {
-        if !self.fw_crashed {
+        if !self.fw_crashed && self.cmd_timeouts < 3 {
             return Ok(());
         }
+        if self.fw_crashed {
+            log_warn!("[IWL2] Bắt đầu recovery firmware sau SW_ERR / crash (fw_crashed=true)...");
+        } else {
+            log_warn!(
+                "[IWL2] Bắt đầu recovery firmware sau cmd_timeouts={} >= 3",
+                self.cmd_timeouts
+            );
+        }
+
+        // Reset trạng thái crash trước khi thử boot lại.
+        self.fw_crashed = false;
+        self.cmd_timeouts = 0;
+
+        // Thử từng firmware nhúng sẵn phù hợp với thiết bị này.
         let candidates = self.family.firmware_candidates_with_device(self.device_id);
         for &cand in candidates {
             if let Some((fw_name, fw_blob)) = lookup_bundled_firmware(&[cand]) {
-                log_warn!("[IWL2] Tự phục hồi firmware sau lỗi: {}", fw_name);
+                log_info!("[IWL2] recovery: thử boot bundled ucode: {}", fw_name);
                 if self.boot_ucode(fw_blob).is_ok() {
                     self.loaded_fw_name = fw_name;
+                    log_info!("[IWL2] recovery firmware thành công: {}", fw_name);
                     return Ok(());
                 }
             }
         }
-        Err(NetError::Hardware("Firmware Gen 2 bị lỗi"))
+
+        // Fallback: nạp lại từ blob .ucode đã đọc từ VFS (nếu có vùng staging DMA).
+        if self.fw_raw_virt != 0 && self.fw_raw_len > 0 {
+            let image_slice = unsafe {
+                core::slice::from_raw_parts(self.fw_raw_virt as *const u8, self.fw_raw_len)
+            };
+            match self.boot_ucode(image_slice) {
+                Ok(()) => {
+                    self.loaded_fw_name = "gen2-fw-vfs";
+                    log_info!("[IWL2] recovery firmware thành công từ VFS blob");
+                    return Ok(());
+                }
+                Err(e) => {
+                    log_warn!("[IWL2] recovery: boot từ VFS blob thất bại: {}", e);
+                }
+            }
+        }
+
+        Err(NetError::Hardware("Firmware Gen 2 bị lỗi, không thể khôi phục"))
     }
 
     /// Hàng đợi kết quả quét Gen 2 (dedup theo BSSID).
@@ -4553,9 +4686,7 @@ impl WifiPhy for IwlWifiGen2Card {
     }
 
     fn set_channel(&mut self, channel: u8) -> Result<(), NetError> {
-        if self.fw_crashed {
-            return Err(NetError::Hardware("Firmware Gen 2 bị lỗi"));
-        }
+        self.recover_if_crashed()?;
         if self.stage != IwlGen2BringupStage::RuntimeReady {
             return Err(NetError::Hardware("Firmware Gen 2 chưa khởi động (ALIVE)."));
         }
@@ -4973,9 +5104,7 @@ impl WifiPhy for IwlWifiGen2Card {
     }
 
     fn restart_umac_scan(&mut self) -> Result<(), NetError> {
-        if self.fw_crashed {
-            return Err(NetError::Hardware("Firmware Gen 2 bị lỗi"));
-        }
+        self.recover_if_crashed()?;
         if self.stage != IwlGen2BringupStage::RuntimeReady {
             return Err(NetError::Hardware("Firmware Gen 2 chưa khởi động (ALIVE)."));
         }

@@ -4146,6 +4146,20 @@ impl WifiPhy for Ath9kCard {
         Err(NetError::WouldBlock)
     }
 
+    fn clear_station_context(&mut self) {
+        if self.stage == AthBringupStage::RadioReady && self.mmio != 0 {
+            // Chờ tối đa ~5 ms cho khung Deauth trong hàng đợi TX hoàn tất.
+            let _ = self.wait_reg(AR_Q_TXE, 1, 0, 5_000);
+            // Reset trạng thái liên kết và BSSID.
+            self.associated = false;
+            self.assoc_aid = 0;
+            self.active_bssid = [0xFF; 6];
+            // Khôi phục AR_BSS_ID0/1 và bật lại AR_RX_PROM trong AR_RX_FILTER.
+            self.program_mac_addresses_and_filter();
+            log_info!("[ATH9K] clear_station_context: đã reset trạng thái liên kết");
+        }
+    }
+
     fn stop_hw(&mut self, dev: pci::Device) {
         if self.mmio != 0 {
             self.disable_hw_interrupts();

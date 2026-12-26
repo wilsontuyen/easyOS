@@ -1,9 +1,11 @@
 use bootloader_api::info::{MemoryRegionKind, MemoryRegions};
 use spin::Mutex;
+use x86_64::instructions::tlb;
 use x86_64::registers::control::Cr3;
+use x86_64::registers::model_specific::Msr;
 use x86_64::structures::paging::{
     FrameAllocator, FrameDeallocator, Mapper, OffsetPageTable, Page, PageTable, PageTableFlags,
-    PhysFrame, Size4KiB,
+    PageSize, PhysFrame, Size2MiB, Size4KiB,
 };
 use x86_64::{PhysAddr, VirtAddr};
 
@@ -482,4 +484,167 @@ pub fn init(
     }
 
     mapper
+}
+
+// ==== Write-Combining (PAT) cho Framebuffer VRAM ====
+// Gán kiểu bộ nhớ Write-Combining cho vùng framebuffer qua MSR IA32_PAT (0x277):
+// CPU ghi ghép (write-combine) các lần viết liên tiếp vào VRAM thay vì đọc-để-đối-phối
+// (read-for-ownership) -> loại lằn quét từ trên xuống dưới ("kéo rèm") khi khởi động
+// và vẽ màn hình trên phần cứng thật (NVIDIA RTX + 4K, v.v.).
+
+/// MSR IA32_PAT: chứa 8 khe 8 bit (PA0..PA7), mỗi khe chọn một loại bộ nhớ.
+const IA32_PAT_MSR: u32 = 0x277;
+
+/// Mã loại bộ nhớ (giống MTRR) nằm ở bits 2:0 của mỗi khe PAT.
+const PAT_MEM_UC: u8 = 0x00; // Uncacheable
+const PAT_MEM_WC: u8 = 0x01; // Write Combining (mục tiêu cho framebuffer)
+const PAT_MEM_WT: u8 = 0x04; // Write Through (giá trị mặc định của PA1 sau reset)
+
+/// Kiểm tra CPU có hỗ trợ Page Attribute Table (PAT) hay không (CPUID leaf 1, EDX bit 16).
+fn cpuid_pat_available() -> bool {
+    let regs = unsafe { core::arch::x86_64::__cpuid(1) };
+    (regs.edx >> 16) & 1 == 1
+}
+
+/// Trả về giá trị 8 bit của khe PAT thứ `index` (0..=7) trong IA32_PAT.
+#[inline]
+fn pat_entry(pat: u64, index: usize) -> u8 {
+    (pat >> (index * 8)) as u8
+}
+
+/// Ghi giá trị `value` vào khe PAT thứ `index`, giữ nguyên các khe khác.
+///
+/// # Safety
+/// Ghi MSR thay đổi kiểu bộ nhớ của CPU hiện tại.
+unsafe fn write_pat_entry(index: usize, value: u8) {
+    let mut msr = Msr::new(IA32_PAT_MSR);
+    let pat = msr.read();
+    let new_pat = (pat & !(0xFFu64 << ((index * 8) as u32)))
+        | ((value as u64) << ((index * 8) as u32));
+    msr.write(new_pat);
+}
+
+/// Đặt vùng framebuffer `[virt_start, virt_start + size_bytes)` sang kiểu bộ nhớ
+/// Write-Combining qua IA32_PAT:
+///   - Khe PA1 (mặc định WT sau reset) được đặt thành WC (0x01). Nếu PA1 đã được firmware
+///     dùng cho mục đích khác, dự phòng sang khe PA5 (entry trang dùng cờ NO_CACHE + PAT;
+///     mặc định là WC).
+///   - Cờ PAT (bit 7 của PTE 4 KiB / bit 12 của PDE 2 MiB) được bật trên mọi entry ánh xạ
+///     vùng, sau đó flush TLB.
+///
+/// Trả về true nếu đã áp dụng, false nếu bỏ qua (CPU không hỗ trợ PAT hoặc khe PAT không
+/// khả dụng).
+///
+/// # Safety
+/// `physical_memory_offset` phải là offset ánh xạ toàn bộ bộ nhớ vật lý và vùng đã được
+/// ánh xạ trong bảng trang hiện tại.
+pub unsafe fn set_framebuffer_write_combining(
+    physical_memory_offset: VirtAddr,
+    virt_start: VirtAddr,
+    size_bytes: usize,
+) -> bool {
+    if size_bytes == 0 {
+        return true;
+    }
+    if !cpuid_pat_available() {
+        crate::log_warn!(
+            "[DISPLAY] CPU không hỗ trợ PAT (Page Attribute Table), bỏ qua Write-Combining cho framebuffer"
+        );
+        return false;
+    }
+
+    // Chọn khe PAT và cờ bổ sung của entry trang.
+    let mut pat_index: usize = 1;
+    let mut pte_extra_flags: u64 = 0; // cờ PAT (1 << 7) luôn được bật bên dưới
+    let pat = Msr::new(IA32_PAT_MSR).read();
+    let pa1 = pat_entry(pat, 1);
+    if pa1 == PAT_MEM_WT {
+        // Mặc định sau reset: PA1 = WT -> ghi WC (0x01).
+        unsafe { write_pat_entry(1, PAT_MEM_WC); }
+    } else if pa1 != PAT_MEM_WC {
+        // PA1 đã được firmware dùng cho mục đích khác -> dự phòng khe PA5
+        // (index 5 = PCD=1, PWT=0, PAT=1 -> entry trang cần NO_CACHE + PAT; mặc định là WC).
+        pat_index = 5;
+        pte_extra_flags = 1 << 4; // NO_CACHE
+        let pa5 = pat_entry(pat, 5);
+        if pa5 != PAT_MEM_UC && pa5 != PAT_MEM_WT && pa5 != PAT_MEM_WC {
+            crate::log_warn!(
+                "[DISPLAY] Khe PAT PA1 và PA5 đã được dùng, bỏ qua Write-Combining cho framebuffer"
+            );
+            return false;
+        }
+        if pa5 != PAT_MEM_WC {
+            unsafe { write_pat_entry(5, PAT_MEM_WC); }
+        }
+    }
+    // (pa1 == PAT_MEM_WC: đã WC, giữ nguyên, không cần ghi MSR)
+
+    // Duyệt bảng trang và bật cờ PAT trên mọi entry ánh xạ vùng.
+    let (pml4_frame, _) = Cr3::read();
+    let pml4 = &mut *((physical_memory_offset + pml4_frame.start_address().as_u64())
+        .as_mut_ptr::<PageTable>());
+
+    let mut addr = virt_start.as_u64();
+    let end = addr.checked_add(size_bytes as u64).expect("phạm vi framebuffer tràn");
+    let mut updated = false;
+
+    while addr < end {
+        let vaddr = VirtAddr::new(addr);
+
+        let p4e = &mut pml4[vaddr.p4_index()];
+        if !p4e.flags().contains(PageTableFlags::PRESENT) {
+            addr += Size4KiB::SIZE;
+            continue;
+        }
+        let pdpt = &mut *((physical_memory_offset + p4e.addr().as_u64())
+            .as_mut_ptr::<PageTable>());
+        let p3e = &mut pdpt[vaddr.p3_index()];
+        if !p3e.flags().contains(PageTableFlags::PRESENT) {
+            addr += Size4KiB::SIZE;
+            continue;
+        }
+        if p3e.flags().contains(PageTableFlags::HUGE_PAGE) {
+            // Trang 1 GiB (không dùng cho framebuffer) — nhảy sang trang 1 GiB tiếp theo.
+            addr = (addr + (1u64 << 30)) & !((1u64 << 30) - 1);
+            continue;
+        }
+        let pd = &mut *((physical_memory_offset + p3e.addr().as_u64())
+            .as_mut_ptr::<PageTable>());
+        let p2e = &mut pd[vaddr.p2_index()];
+        let p2_flags = p2e.flags();
+        if p2_flags.contains(PageTableFlags::PRESENT)
+            && p2_flags.contains(PageTableFlags::HUGE_PAGE)
+        {
+            // Trang 2 MiB: cờ PAT là bit 12 của PDE.
+            p2e.set_flags(p2_flags | PageTableFlags::from_bits_truncate(1 << 12));
+            updated = true;
+            addr = (addr + Size2MiB::SIZE) & !(Size2MiB::SIZE - 1);
+            continue;
+        }
+        if !p2_flags.contains(PageTableFlags::PRESENT) {
+            addr += Size4KiB::SIZE;
+            continue;
+        }
+        let pt = &mut *((physical_memory_offset + p2e.addr().as_u64())
+            .as_mut_ptr::<PageTable>());
+        let p1e = &mut pt[vaddr.p1_index()];
+        if p1e.flags().contains(PageTableFlags::PRESENT) {
+            // Trang 4 KiB: cờ PAT là bit 7 của PTE.
+            p1e.set_flags(
+                p1e.flags() | PageTableFlags::from_bits_truncate((1 << 7) | pte_extra_flags),
+            );
+            updated = true;
+        }
+        addr += Size4KiB::SIZE;
+    }
+
+    tlb::flush_all();
+    if updated {
+        crate::log_info!(
+            "[DISPLAY] Framebuffer VRAM bật Write-Combining (PAT khe PA{}, {} bytes)",
+            pat_index,
+            size_bytes
+        );
+    }
+    updated
 }

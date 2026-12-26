@@ -74,6 +74,9 @@ pub enum MenuRedraw {
     None,
     /// Vẽ lại chỉ các dòng/menu con trong khung (x, y, w, h).
     RowsOnly(usize, usize, usize, usize),
+    /// Vẽ lại khung menu con vừa mở (không full repaint): khung + các hàng
+    /// trong vùng dirty (x, y, w, h).
+    SubmenuOpen(usize, usize, usize, usize),
     /// Vẽ lại toàn màn hình (mở/đóng menu, dialog, lệnh…).
     Full,
 }
@@ -190,12 +193,99 @@ impl DesktopMenu {
             (6, Self::menu_y(height))
         }
     }
-    /// Khung bao gồm tất cả các hàng của menu chính (trừ submenu), dùng cho
-    /// `RowsOnly` khi chỉ thay đổi dòng highlight. Trả (x, y, w, h).
-    fn main_menu_rect(width: usize, height: usize, _selected: usize) -> (usize, usize, usize, usize) {
-        let mh = Self::menu_height();
-        let (mx, y) = (6, Self::menu_y(height));
-        (mx, y, MENU_WIDTH, mh)
+    /// Khung vẽ của một hàng, không bao gồm bóng/viền của khung menu.
+    fn row_rect(x: usize, y: usize, row: MenuRow) -> (usize, usize, usize, usize) {
+        match row {
+            MenuRow::Separator => (x + 18, y + 5, MENU_WIDTH - 36, 1),
+            MenuRow::Group(_, _) | MenuRow::Item(_, _) => {
+                (x + 8, y, MENU_WIDTH - 16, 34)
+            }
+        }
+    }
+    fn rect_union(
+        a: (usize, usize, usize, usize),
+        b: (usize, usize, usize, usize),
+    ) -> (usize, usize, usize, usize) {
+        let x = a.0.min(b.0);
+        let y = a.1.min(b.1);
+        let right = a.0.saturating_add(a.2).max(b.0.saturating_add(b.2));
+        let bottom = a.1.saturating_add(a.3).max(b.1.saturating_add(b.3));
+        (x, y, right.saturating_sub(x), bottom.saturating_sub(y))
+    }
+    fn rect_intersects(
+        a: (usize, usize, usize, usize),
+        b: (usize, usize, usize, usize),
+    ) -> bool {
+        a.0 < b.0.saturating_add(b.2)
+            && b.0 < a.0.saturating_add(a.2)
+            && a.1 < b.1.saturating_add(b.3)
+            && b.1 < a.1.saturating_add(a.3)
+    }
+    fn add_rect(
+        dirty: &mut Option<(usize, usize, usize, usize)>,
+        rect: (usize, usize, usize, usize),
+    ) {
+        *dirty = Some(match dirty.take() {
+            Some(current) => Self::rect_union(current, rect),
+            None => rect,
+        });
+    }
+    fn main_row_rect(&self, width: usize, height: usize, row: usize) -> (usize, usize, usize, usize) {
+        let (mx, y) = self.menu_pos(width, height);
+        Self::row_rect(mx, Self::row_y(y, row), Self::rows()[row])
+    }
+    fn main_rows_rect(
+        &self,
+        width: usize,
+        height: usize,
+        first: usize,
+        second: usize,
+    ) -> (usize, usize, usize, usize) {
+        Self::rect_union(
+            self.main_row_rect(width, height, first),
+            self.main_row_rect(width, height, second),
+        )
+    }
+    fn submenu_row_rect(&self, width: usize, height: usize, row: usize) -> Option<(usize, usize, usize, usize)> {
+        let group = self.submenu?;
+        let item = *group.rows().get(row)?;
+        let (sx, sy, _) = self.submenu_rect(width, height);
+        Some(Self::row_rect(
+            sx,
+            sy + MENU_TOP_PADDING + row * 38,
+            item,
+        ))
+    }
+    /// Khung menu con mo rong voi blur anh duong tat ca 4 phia va dich xuong blur/3,
+    /// khong trong gioi han man hinh. Dung khi vua mo menu con de tinh dirty rect nho.
+    fn submenu_frame_dirty_rect(&self, width: usize, height: usize) -> (usize, usize, usize, usize) {
+        let blur = crate::theme::POPUP_SHADOW_BLUR;
+        let (sx, sy, sh) = self.submenu_rect(width, height);
+        let expanded = (
+            sx.saturating_sub(blur),
+            sy.saturating_sub(blur).saturating_add(blur / 3),
+            MENU_WIDTH.saturating_add(blur * 2),
+            sh.saturating_add(blur * 2).saturating_sub(blur / 3),
+        );
+        (
+            expanded.0.min(width),
+            expanded.1.min(height),
+            (expanded.0 + expanded.2).min(width).saturating_sub(expanded.0),
+            (expanded.1 + expanded.3).min(height).saturating_sub(expanded.1),
+        )
+    }
+    /// Hop hai hang menu con (x, y, w, h) cua hai chi muc.
+    fn submenu_rows_rect(
+        &self,
+        width: usize,
+        height: usize,
+        first: usize,
+        second: usize,
+    ) -> (usize, usize, usize, usize) {
+        Self::rect_union(
+            self.submenu_row_rect(width, height, first).unwrap_or_default(),
+            self.submenu_row_rect(width, height, second).unwrap_or_default(),
+        )
     }
     /// Toa do y cua hang row (dem theo index trong rows, gom ca Group).
     fn row_y(y: usize, row: usize) -> usize {
@@ -335,6 +425,7 @@ impl DesktopMenu {
                         redraw = MenuRedraw::Full;
                     }
                 }
+                InputEvent::MouseMove(_, _) => consumed = true,
                 _ => {}
             }
             if apply {
@@ -360,7 +451,7 @@ impl DesktopMenu {
                 _ => {}
             }
             consumed = true;
-            if was_error {
+            if was_error && self.error.is_none() {
                 redraw = MenuRedraw::Full;
             }
             return (consumed, redraw, None);
@@ -462,31 +553,62 @@ impl DesktopMenu {
                 }
             }
             InputEvent::Key(KeyEvent::Down) => {
+                let previous_selected = self.selected;
+                let prev_sub = self.submenu_selected;
+                let had_submenu = self.submenu.is_some();
                 self.move_selection(true);
                 consumed = true;
-                if !self.submenu_focused && self.submenu.is_none() {
+                if self.submenu_focused && self.submenu.is_some() && self.submenu_selected != prev_sub {
+                    // Di chuyen highlight trong menu con: chi ve lai hang cu/moi.
+                    let (rx, ry, rw, rh) =
+                        self.submenu_rows_rect(width, height, prev_sub, self.submenu_selected);
+                    redraw = MenuRedraw::RowsOnly(rx, ry, rw, rh);
+                } else if !self.submenu_focused && self.submenu.is_none() && !had_submenu {
                     // Chỉ thay đổi hàng được highlight trên menu chính.
-                    let (rx, ry, rw, rh) = Self::main_menu_rect(width, height, self.selected);
+                    let (rx, ry, rw, rh) =
+                        self.main_rows_rect(width, height, previous_selected, self.selected);
                     redraw = MenuRedraw::RowsOnly(rx, ry, rw, rh);
                 } else {
+                    // Di chuyển từ submenu về menu chính cũng phải xóa submenu cũ.
                     redraw = MenuRedraw::Full;
                 }
             }
             InputEvent::Key(KeyEvent::Up) => {
+                let previous_selected = self.selected;
+                let prev_sub = self.submenu_selected;
+                let had_submenu = self.submenu.is_some();
                 self.move_selection(false);
                 consumed = true;
-                if !self.submenu_focused && self.submenu.is_none() {
-                    let (rx, ry, rw, rh) = Self::main_menu_rect(width, height, self.selected);
+                if self.submenu_focused && self.submenu.is_some() && self.submenu_selected != prev_sub {
+                    let (rx, ry, rw, rh) =
+                        self.submenu_rows_rect(width, height, prev_sub, self.submenu_selected);
+                    redraw = MenuRedraw::RowsOnly(rx, ry, rw, rh);
+                } else if !self.submenu_focused && self.submenu.is_none() && !had_submenu {
+                    let (rx, ry, rw, rh) =
+                        self.main_rows_rect(width, height, previous_selected, self.selected);
                     redraw = MenuRedraw::RowsOnly(rx, ry, rw, rh);
                 } else {
                     redraw = MenuRedraw::Full;
                 }
             }
             InputEvent::Key(KeyEvent::Right) => {
+                let prev_sub = self.submenu;
                 if let MenuRow::Group(_, group) = rows[self.selected] {
                     if !self.submenu_focused {
                         self.open_submenu(group, true);
-                        redraw = MenuRedraw::Full;
+                        if prev_sub.is_none() {
+                            // Vua mo menu con moi: ve khung + hang, khong full repaint.
+                            let mut dirty_rect = None;
+                            Self::add_rect(
+                                &mut dirty_rect,
+                                self.submenu_frame_dirty_rect(width, height),
+                            );
+                            if let Some((rx, ry, rw, rh)) = dirty_rect {
+                                redraw = MenuRedraw::SubmenuOpen(rx, ry, rw, rh);
+                            }
+                        } else {
+                            redraw = MenuRedraw::Full;
+                        }
                     }
                 }
                 consumed = true;
@@ -501,18 +623,23 @@ impl DesktopMenu {
             }
             InputEvent::Key(KeyEvent::Home) => {
                 if self.submenu_focused {
+                    let prev_sub = self.submenu_selected;
                     if self.submenu_selected != 0 {
                         self.submenu_selected = 0;
-                        redraw = MenuRedraw::Full;
+                        let (rx, ry, rw, rh) =
+                            self.submenu_rows_rect(width, height, prev_sub, 0);
+                        redraw = MenuRedraw::RowsOnly(rx, ry, rw, rh);
                     }
                 } else {
                     let was_selected = self.selected;
+                    let had_submenu = self.submenu.is_some();
                     self.selected = 0;
                     self.submenu = None;
-                    if was_selected != 0 || self.submenu.is_some() {
+                    if had_submenu {
                         redraw = MenuRedraw::Full;
-                    } else {
-                        let (rx, ry, rw, rh) = Self::main_menu_rect(width, height, 0);
+                    } else if was_selected != self.selected {
+                        let (rx, ry, rw, rh) =
+                            self.main_rows_rect(width, height, was_selected, self.selected);
                         redraw = MenuRedraw::RowsOnly(rx, ry, rw, rh);
                     }
                 }
@@ -521,18 +648,23 @@ impl DesktopMenu {
             InputEvent::Key(KeyEvent::End) => {
                 if self.submenu_focused {
                     let last = self.submenu.unwrap().rows().len() - 1;
+                    let prev_sub = self.submenu_selected;
                     if self.submenu_selected != last {
                         self.submenu_selected = last;
-                        redraw = MenuRedraw::Full;
+                        let (rx, ry, rw, rh) =
+                            self.submenu_rows_rect(width, height, prev_sub, last);
+                        redraw = MenuRedraw::RowsOnly(rx, ry, rw, rh);
                     }
                 } else {
                     let was_selected = self.selected;
+                    let had_submenu = self.submenu.is_some();
                     self.selected = rows.len() - 1;
                     self.submenu = None;
-                    if was_selected != self.selected || self.submenu.is_some() {
+                    if had_submenu {
                         redraw = MenuRedraw::Full;
-                    } else {
-                        let (rx, ry, rw, rh) = Self::main_menu_rect(width, height, self.selected);
+                    } else if was_selected != self.selected {
+                        let (rx, ry, rw, rh) =
+                            self.main_rows_rect(width, height, was_selected, self.selected);
                         redraw = MenuRedraw::RowsOnly(rx, ry, rw, rh);
                     }
                 }
@@ -545,7 +677,11 @@ impl DesktopMenu {
             }
             InputEvent::MouseMove(mx, my) | InputEvent::MouseLeftClick(mx, my) => {
                 let click = matches!(event, InputEvent::MouseLeftClick(_, _));
-                let moving_toward_submenu = mx > self.last_mouse_x;
+                let moving_toward_submenu = if self.submenu.is_some() {
+                    mx >= self.last_mouse_x
+                } else {
+                    mx > self.last_mouse_x
+                };
                 self.last_mouse_x = mx;
                 consumed = true;
 
@@ -580,8 +716,25 @@ impl DesktopMenu {
                         } else if self.submenu_selected != prev_submenu_selected
                             || self.submenu_focused != prev_submenu_focused
                         {
-                            // Chỉ vẽ lại khung submenu (hover giữa các dòng).
-                            redraw = MenuRedraw::RowsOnly(sx, sy, MENU_WIDTH, sh);
+                            // Chỉ vẽ lại các hàng submenu vừa đổi highlight.
+                            let mut dirty_rect = None;
+                            if prev_submenu_focused {
+                                if let Some(rect) =
+                                    self.submenu_row_rect(width, height, prev_submenu_selected)
+                                {
+                                    Self::add_rect(&mut dirty_rect, rect);
+                                }
+                            }
+                            if self.submenu_focused {
+                                if let Some(rect) =
+                                    self.submenu_row_rect(width, height, self.submenu_selected)
+                                {
+                                    Self::add_rect(&mut dirty_rect, rect);
+                                }
+                            }
+                            if let Some((rx, ry, rw, rh)) = dirty_rect {
+                                redraw = MenuRedraw::RowsOnly(rx, ry, rw, rh);
+                            }
                         }
                         return (consumed, redraw, command);
                     }
@@ -633,11 +786,53 @@ impl DesktopMenu {
                         || self.submenu_selected != prev_submenu_selected
                         || self.submenu_focused != prev_submenu_focused
                         || self.open != prev_open;
-                if self.open != prev_open || self.submenu != prev_submenu || command.is_some() {
+                if self.open != prev_open || command.is_some() {
+                    redraw = MenuRedraw::Full;
+                } else if prev_submenu.is_none() && self.submenu.is_some() {
+                    // Vua mo menu con moi: ve khung menu con + hang chinh vua doi,
+                    // khong ep full repaint toan man hinh.
+                    let mut dirty_rect = None;
+                    Self::add_rect(
+                        &mut dirty_rect,
+                        self.submenu_frame_dirty_rect(width, height),
+                    );
+                    if prev_selected != self.selected {
+                        Self::add_rect(
+                            &mut dirty_rect,
+                            self.main_rows_rect(width, height, prev_selected, self.selected),
+                        );
+                    }
+                    if let Some((rx, ry, rw, rh)) = dirty_rect {
+                        redraw = MenuRedraw::SubmenuOpen(rx, ry, rw, rh);
+                    }
+                } else if self.submenu != prev_submenu {
                     redraw = MenuRedraw::Full;
                 } else if changed {
-                    // Hover chỉ thay đổi hàng highlight → vẽ lại khung menu chính.
-                    redraw = MenuRedraw::RowsOnly(menu_x, y, MENU_WIDTH, menu_h);
+                    // Hover chỉ thay đổi hàng highlight → vẽ lại các hàng cũ/mới.
+                    let mut dirty_rect = None;
+                    if prev_selected != self.selected {
+                        Self::add_rect(
+                            &mut dirty_rect,
+                            self.main_rows_rect(width, height, prev_selected, self.selected),
+                        );
+                    }
+                    if prev_submenu_focused {
+                        if let Some(rect) =
+                            self.submenu_row_rect(width, height, prev_submenu_selected)
+                        {
+                            Self::add_rect(&mut dirty_rect, rect);
+                        }
+                    }
+                    if self.submenu_focused {
+                        if let Some(rect) =
+                            self.submenu_row_rect(width, height, self.submenu_selected)
+                        {
+                            Self::add_rect(&mut dirty_rect, rect);
+                        }
+                    }
+                    if let Some((rx, ry, rw, rh)) = dirty_rect {
+                        redraw = MenuRedraw::RowsOnly(rx, ry, rw, rh);
+                    }
                 }
             }
             _ => {}
@@ -771,27 +966,87 @@ impl DesktopMenu {
     /// Chi ve lai cac hang (dong) cua menu chinh va submenu (neu dang mo),
     /// KHONG goi drop_shadow / fill_round_rect khung ngoai hay draw_desktop.
     /// Dung cho Dirty-Rect khi chi thay doi dong hover.
-    pub fn render_rows_only(&self, canvas: &mut GuiCanvas, width: usize, height: usize) {
+    pub fn render_rows_only(
+        &self,
+        canvas: &mut GuiCanvas,
+        width: usize,
+        height: usize,
+        dirty: (usize, usize, usize, usize),
+    ) {
         if !self.open {
             return;
         }
         let rows = Self::rows();
-        let menu_h = Self::menu_height();
         let (menu_x, y) = self.menu_pos(width, height);
         for (row, item) in rows.iter().enumerate() {
-            let ry = Self::row_y(y, row);
-            Self::render_row(canvas, menu_x, ry, *item, row == self.selected);
+            let row_y = Self::row_y(y, row);
+            if Self::rect_intersects(Self::row_rect(menu_x, row_y, *item), dirty) {
+                Self::render_row(canvas, menu_x, row_y, *item, row == self.selected);
+            }
         }
         if let Some(group) = self.submenu {
-            let (sx, sy, sh) = self.submenu_rect(width, height);
+            let (sx, sy, _) = self.submenu_rect(width, height);
             for (index, row) in group.rows().iter().enumerate() {
-                Self::render_row(
-                    canvas,
-                    sx,
-                    sy + MENU_TOP_PADDING + index * 38,
-                    *row,
-                    self.submenu_focused && self.submenu_selected == index,
-                );
+                let row_y = sy + MENU_TOP_PADDING + index * 38;
+                if Self::rect_intersects(Self::row_rect(sx, row_y, *row), dirty) {
+                    Self::render_row(
+                        canvas,
+                        sx,
+                        row_y,
+                        *row,
+                        self.submenu_focused && self.submenu_selected == index,
+                    );
+                }
+            }
+        }
+    }
+
+    /// Ve lai hang menu chinh giao voi dirty va khung menu con hien tai (neu co),
+    /// khong ve lai nen desktop. Dung khi vua mo menu con de tranh full repaint.
+    pub fn render_submenu_open(
+        &self,
+        canvas: &mut GuiCanvas,
+        width: usize,
+        height: usize,
+        dirty: (usize, usize, usize, usize),
+    ) {
+        if !self.open {
+            return;
+        }
+        let rows = Self::rows();
+        let (menu_x, y) = self.menu_pos(width, height);
+        // Ve lai cac hang menu chinh giao voi dirty.
+        for (row, item) in rows.iter().enumerate() {
+            let row_y = Self::row_y(y, row);
+            if Self::rect_intersects(Self::row_rect(menu_x, row_y, *item), dirty) {
+                Self::render_row(canvas, menu_x, row_y, *item, row == self.selected);
+            }
+        }
+        // Ve khung menu con + cac hang neu dang mo.
+        if let Some(group) = self.submenu {
+            let panel = crate::theme::FLYOUT_BG;
+            let (sx, sy, sh) = self.submenu_rect(width, height);
+            canvas.drop_shadow(sx, sy, MENU_WIDTH, sh);
+            canvas.fill_round_rect(sx, sy, MENU_WIDTH, sh, crate::theme::RADIUS_WINDOW, panel);
+            canvas.stroke_round_rect(
+                sx,
+                sy,
+                MENU_WIDTH,
+                sh,
+                crate::theme::RADIUS_WINDOW,
+                crate::theme::NEUTRAL_600,
+            );
+            for (index, row) in group.rows().iter().enumerate() {
+                let row_y = sy + MENU_TOP_PADDING + index * 38;
+                if Self::rect_intersects(Self::row_rect(sx, row_y, *row), dirty) {
+                    Self::render_row(
+                        canvas,
+                        sx,
+                        row_y,
+                        *row,
+                        self.submenu_focused && self.submenu_selected == index,
+                    );
+                }
             }
         }
     }

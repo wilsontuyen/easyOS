@@ -257,7 +257,10 @@ const MVM_NOTIF_SCAN_COMPLETE_UMAC: u8 = 0x0F;
 const MVM_CMD_ADD_STA: u8 = 0x18;
 const MVM_CMD_REMOVE_STA: u8 = 0x19;
 const MVM_CMD_TX: u8 = 0x1C;
+const MVM_REPLY_TX: u8 = 0x1C;
 const MVM_CMD_SCD_QUEUE_CFG: u8 = 0x1D;
+/// TXPATH_FLUSH (cmd = 0x1E, grp = 0): flush toàn bộ TID của sta_id trước khi xóa queue TX.
+const MVM_CMD_TXPATH_FLUSH: u8 = 0x1E;
 const MVM_CMD_MAC_CONTEXT: u8 = 0x28;
 const MVM_CMD_TIME_EVENT: u8 = 0x29;
 const MVM_CMD_BINDING_CONTEXT: u8 = 0x2B;
@@ -402,6 +405,8 @@ pub struct IwlWifiCard {
     fw_virt: u64,
     paging_phys: u64,
     paging_virt: u64,
+    /// Độ dài thực tế của blob .ucode đã đọc từ VFS vào `fw_virt` (dùng cho recovery fallback).
+    fw_raw_len: usize,
     calib_db_used: usize,
     init_calib_received: bool,
     init_complete_received: bool,
@@ -753,6 +758,7 @@ impl IwlWifiCard {
                 fw_virt: 0,
                 paging_phys: 0,
                 paging_virt: 0,
+                fw_raw_len: 0,
                 calib_db_used: 0,
                 init_calib_received: false,
                 init_complete_received: false,
@@ -855,6 +861,7 @@ impl IwlWifiCard {
             fw_virt,
             paging_phys,
             paging_virt,
+            fw_raw_len: 0,
             calib_db_used: 0,
             init_calib_received: false,
             init_complete_received: false,
@@ -3160,12 +3167,154 @@ impl IwlWifiCard {
                 })?
         };
 
+        self.fw_raw_len = loaded_len;
         let matched_name = candidates[matched_idx];
         let image_copy_ptr = self.fw_virt as *const u8;
         let image_slice = unsafe { core::slice::from_raw_parts(image_copy_ptr, loaded_len) };
         self.boot_ucode(image_slice)?;
         self.loaded_fw_name = matched_name;
         Ok(matched_name)
+    }
+
+    /// Tự phục hồi firmware khi phát hiện SW_ERR / crash.
+    /// Kích hoạt khi `self.fw_crashed || self.cmd_timeouts >= 3`. Giới hạn 1 lần thử
+    /// mỗi lần gọi để tránh vòng lặp vô hạn. Thử boot từ firmware nhúng sẵn trước,
+    /// rồi fallback nạp lại từ vùng `fw_virt` (blob .ucode đã đọc từ VFS).
+    fn recover_if_crashed(&mut self) -> Result<(), NetError> {
+        if !self.fw_crashed && self.cmd_timeouts < 3 {
+            return Ok(());
+        }
+        if self.fw_crashed {
+            log_warn!("[IWL] Bắt đầu recovery firmware sau SW_ERR / crash (fw_crashed=true)...");
+        } else {
+            log_warn!(
+                "[IWL] Bắt đầu recovery firmware sau cmd_timeouts={} >= 3",
+                self.cmd_timeouts
+            );
+        }
+
+        self.fw_crashed = false;
+        self.cmd_timeouts = 0;
+
+        // Thử firmware nhúng sẵn.
+        let candidates = self.family.firmware_candidates();
+        if let Some((bundled_name, bundled_blob)) = lookup_bundled_firmware(candidates) {
+            log_info!("[IWL] recovery: thử boot bundled ucode: {}", bundled_name);
+            if self.boot_ucode(bundled_blob).is_ok() {
+                self.loaded_fw_name = bundled_name;
+                log_info!("[IWL] recovery firmware thành công: {}", bundled_name);
+                return Ok(());
+            }
+        }
+
+        // Fallback: nạp lại từ blob .ucode đã đọc từ VFS.
+        if self.fw_virt != 0 && self.fw_raw_len > 0 {
+            let image_slice = unsafe {
+                core::slice::from_raw_parts(self.fw_virt as *const u8, self.fw_raw_len)
+            };
+            match self.boot_ucode(image_slice) {
+                Ok(()) => {
+                    self.loaded_fw_name = "gen1-fw-vfs";
+                    log_info!("[IWL] recovery firmware thành công từ VFS blob");
+                    return Ok(());
+                }
+                Err(e) => {
+                    log_warn!("[IWL] recovery: boot từ VFS blob thất bại: {}", e);
+                }
+            }
+        }
+
+        Err(NetError::Hardware("Firmware Wi-Fi bị lỗi, không thể khôi phục"))
+    }
+
+    /// Xóa ngữ cảnh trạm cũ trước khi ngắt kết nối / chuyển SSID.
+    /// Trước khi gỡ hàng đợi TX (SCD_QUEUE_CFG enable=0), chờ khung Deauth kịp phát xong
+    /// rồi gửi TXPATH_FLUSH để tránh firmware assert khi queue vẫn còn gói.
+    fn stop_station_context(&mut self) {
+        if self.fw_crashed {
+            return;
+        }
+
+        // Chờ ngắn (~30–50 ms) để khung Deauth kiché phát xong trong hàng đợi TX.
+        let mut waited = 0u32;
+        while waited < 48 && !self.fw_crashed {
+            self.ack_csr_ints();
+            while let Some((off, total_bytes)) = self.pop_next_rx_packet() {
+                if total_bytes >= 8 {
+                    let pkt = unsafe {
+                        core::slice::from_raw_parts(
+                            (self.ctrl_virt + off as u64) as *const u8,
+                            total_bytes,
+                        )
+                    };
+                    self.handle_common_notif(pkt);
+                    // Cập nhật client_tx_write_idx từ TX_RESP nếu có.
+                    if pkt.len() >= 8
+                        && pkt[4] == MVM_REPLY_TX
+                        && pkt[5] == 0
+                        && (pkt[7] & 0x7F) == (self.cmd_qid as u8)
+                    {
+                        // Gen 1 TX_RESP: pkt[6] = idx, cập nhật con trỏ TX.
+                        self.client_tx_write_idx = pkt[6].wrapping_add(1);
+                    }
+                }
+            }
+            if self.client_tx_write_idx == 0 {
+                break; // không có gói nào đang bay
+            }
+            delay_ms(2);
+            waited += 2;
+        }
+
+        // Gửi TXPATH_FLUSH trước khi tắt queue.
+        if self.ap_sta_added || self.client_txq_enabled {
+            let flush_payload: [u8; 8] = [
+                AP_STA_ID, // sta_id = 0
+                0xFF,      // tid_mask low (flush tất cả TID)
+                0xFF,      // tid_mask high
+                0, 0, 0, 0, 0,
+            ];
+            let _ = self.send_host_cmd_sync(MVM_CMD_TXPATH_FLUSH, 0, &flush_payload, 100);
+        }
+
+        // Gỡ hàng đợi TX (SCD_QUEUE_CFG enable=0) cho DQA_CLIENT_QUEUE_ID.
+        if self.dqa_mode && self.client_txq_enabled {
+            let remove_cfg: [u8; 12] = [
+                0, // token
+                AP_STA_ID,
+                8, // tid = IWM_MGMT_TID = 8
+                DQA_CLIENT_QUEUE_ID as u8,
+                0, // enable = 0 (gỡ hàng đợi)
+                0, // aggregate = 0
+                TX_FIFO_BE,
+                0, // window
+                0, 0, 0, 0,
+            ];
+            let _ = self.send_host_cmd_sync(MVM_CMD_SCD_QUEUE_CFG, 0, &remove_cfg, 60);
+            self.client_txq_enabled = false;
+            self.client_tx_write_idx = 0;
+        }
+
+        // Gỡ STA (AP_STA_ID).
+        if self.ap_sta_added {
+            let remove_sta = [AP_STA_ID, 0, 0, 0];
+            let _ = self.send_host_cmd_sync(MVM_CMD_REMOVE_STA, 0, &remove_sta, 40);
+            self.ap_sta_added = false;
+        }
+
+        // Hạ trạng thái MAC_CONTEXT.
+        if self.mac_ctxt_added && !self.fw_crashed {
+            self.update_mac_context(false, 0);
+        }
+
+        // Reset sạch cờ trạng thái.
+        self.ap_sta_added = false;
+        self.client_txq_enabled = false;
+        self.client_tx_write_idx = 0;
+        self.active_bssid = [0; 6];
+        if self.fw_crashed {
+            log_warn!("[IWL] stop_station_context: firmware crash trong quá trình teardown");
+        }
     }
 }
 
@@ -3297,9 +3446,7 @@ impl WifiPhy for IwlWifiCard {
     }
 
     fn start_scan(&mut self) -> Result<(), NetError> {
-        if self.fw_crashed {
-            return Err(NetError::Hardware("Firmware Wi-Fi bị lỗi SW_ERR"));
-        }
+        self.recover_if_crashed()?;
         if self.stage != IwlBringupStage::FirmwareAlive {
             return Err(NetError::Hardware("Firmware Wi-Fi chưa khởi động (ALIVE)."));
         }
@@ -3325,9 +3472,7 @@ impl WifiPhy for IwlWifiCard {
     }
 
     fn set_channel(&mut self, channel: u8) -> Result<(), NetError> {
-        if self.fw_crashed {
-            return Err(NetError::Hardware("Firmware Wi-Fi bị lỗi SW_ERR"));
-        }
+        self.recover_if_crashed()?;
         if self.stage != IwlBringupStage::FirmwareAlive {
             return Err(NetError::Hardware("Firmware Wi-Fi chưa khởi động (ALIVE)."));
         }
@@ -3357,9 +3502,7 @@ impl WifiPhy for IwlWifiCard {
     }
 
     fn restart_umac_scan(&mut self) -> Result<(), NetError> {
-        if self.fw_crashed {
-            return Err(NetError::Hardware("Firmware Wi-Fi bị lỗi SW_ERR"));
-        }
+        self.recover_if_crashed()?;
         if self.stage != IwlBringupStage::FirmwareAlive {
             return Err(NetError::Hardware("Firmware Wi-Fi chưa khởi động (ALIVE)."));
         }
@@ -3377,29 +3520,12 @@ impl WifiPhy for IwlWifiCard {
     }
 
     fn prepare_station_context(&mut self, bssid: [u8; 6], channel: u8) -> Result<(), NetError> {
+        self.recover_if_crashed()?;
         self.abort_umac_scan_if_active();
-        // Nếu đang chuyển từ BSSID cũ sang BSSID mới: gỡ trạm AP cũ trước khi thêm mới.
-        if self.ap_sta_added && self.active_bssid != bssid {
-            if self.dqa_mode && self.client_txq_enabled {
-                // Gỡ hàng đợi SCD cũ của trạm AP.
-                let remove_cfg: [u8; 12] = [
-                    0, // token
-                    AP_STA_ID,
-                    8, // tid = IWM_MGMT_TID = 8
-                    DQA_CLIENT_QUEUE_ID as u8,
-                    0, // enable = 0 (gỡ hàng đợi)
-                    0, // aggregate = 0
-                    TX_FIFO_BE,
-                    0, // window
-                    0, 0, 0, 0,
-                ];
-                let _ = self.send_host_cmd_sync(MVM_CMD_SCD_QUEUE_CFG, 0, &remove_cfg, 60);
-                self.client_txq_enabled = false;
-                self.client_tx_write_idx = 0;
-            }
-            let remove_sta = [AP_STA_ID, 0, 0, 0];
-            let _ = self.send_host_cmd_sync(MVM_CMD_REMOVE_STA, 0, &remove_sta, 40);
-            self.ap_sta_added = false;
+        // Hêche thay đổi hay giữ nguyên BSSID: hễ có ngữ cảnh trạm cũ còn cờ thì gỡ hết
+        // trước khi cấu hình lại, tránh trùng trạng thái DQA queue/STA.
+        if self.ap_sta_added || self.client_txq_enabled {
+            self.stop_station_context();
         }
         self.active_bssid = bssid;
 
@@ -3657,6 +3783,10 @@ impl WifiPhy for IwlWifiCard {
         }
 
         Err(NetError::WouldBlock)
+    }
+
+    fn clear_station_context(&mut self) {
+        self.stop_station_context();
     }
 
     fn stop_hw(&mut self, dev: pci::Device) {

@@ -1,8 +1,9 @@
 use bootloader_api::info::{FrameBufferInfo, PixelFormat};
 
-/// Kích thước tối đa cho back buffer (1440p @ 32 bpp). Chỉ dùng làm giới hạn
+/// Kích thước tối đa cho back buffer (2160p @ 32 bpp). Chỉ dùng làm giới hạn
 /// an toàn khi cấp phát động — BACK_BUFFER không còn là mảng tĩnh trong `.bss`.
-pub const MAX_BUFFER_SIZE: usize = 2560 * 1440 * 4;
+/// 4096 * 2160 * 4 = 35.389.440 byte, chia het boi 4096 (8640 trang).
+pub const MAX_BUFFER_SIZE: usize = 4096 * 2160 * 4;
 
 type Rgb = crate::theme::Rgb;
 
@@ -59,10 +60,11 @@ pub const CURSOR_BITMAP: [[u8; CURSOR_W]; CURSOR_H] = [
 ];
 
 /// Buffer tĩnh 1 dòng dùng để escala nearest-neighbor trong `present_full`/`present_rect`.
-/// Kích thước 2560 × 4 = 10 KiB: đủ cho một dòng vật lý tối đa 2560 px @ 32 bpp.
-/// KHÔNG được đặt trên stack — GUI chạy trên stack syscall 16 KiB, một mảng 10 KiB
-/// tự động sẽ tràn stack. Chỉ được truy cập từ chuỗi GUI đơn luồng.
-const SCALE_ROW_SIZE: usize = 2560 * 4; // 10 KiB: một dòng vật lý tối đa 2560 px @ 32 bpp
+/// Kích thước 4096 × 4 = 16 KiB: đủ cho một dòng vật lý tối đa 4096 px @ 32 bpp
+/// (stride chan le 4096 o che do UEFI GOP 4K).
+/// KHÔNG được đặt trên stack — GUI chạy trên stack syscall 16 KiB, mot mang 16 KiB
+/// tu dong se tran stack. Chi duoc truy cap tu chuoi GUI don luong.
+const SCALE_ROW_SIZE: usize = 4096 * 4; // 16 KiB: mot dong vat ly toi da 4096 px @ 32 bpp
 static mut SCALE_ROW: [u8; SCALE_ROW_SIZE] = [0; SCALE_ROW_SIZE];
 
 /// Scale một dòng nguồn `src_y` từ `back_buf` vào `scale_row` (trỏ vào `SCALE_ROW`)

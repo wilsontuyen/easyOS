@@ -26,9 +26,17 @@ const TRAY_WIDTH: usize = CLOCK_WIDTH + NET_ICON_WIDTH;
 
 /// Hop thoai "Cai dat man hinh".
 const DISPLAY_DIALOG_W: usize = 480;
-const DISPLAY_DIALOG_H: usize = 356;
 
-/// Runtime modes supported by the Bochs DISPI driver.
+/// Toa do/layout o trong hop thoai cai dat man hinh (tinh tu y cua khung dialog).
+const DISPLAY_ROW_FIRST: usize = 96;
+const DISPLAY_ROW_PITCH: usize = 29;
+const DISPLAY_ROW_H: usize = 26;
+const DISPLAY_HINT_GAP: usize = 16;
+const DISPLAY_BTN_GAP: usize = 28;
+const DISPLAY_BTN_H: usize = 32;
+const DISPLAY_BOTTOM_PAD: usize = 16;
+
+/// Runtime modes supported by the Bochs DISPI driver (bo sung do phan giai cao hon 1080p).
 const DISPLAY_PRESETS: &[(usize, usize, &'static str)] = &[
     (640, 480, "640 x 480"),
     (800, 600, "800 x 600"),
@@ -37,7 +45,18 @@ const DISPLAY_PRESETS: &[(usize, usize, &'static str)] = &[
     (1280, 1024, "1280 x 1024"),
     (1360, 768, "1360 x 768"),
     (1920, 1080, "1920 x 1080"),
+    (2560, 1440, "2560 x 1440"),
+    (2560, 1600, "2560 x 1600"),
+    (3840, 2160, "3840 x 2160"),
 ];
+
+/// Chieu cao dialog duoc tinh dong de chua toan bo danh sach preset, dong huong dan
+/// va 2 nut Ap dung / Huy, con duoi 600 px de hien toan tren che do cuu ho (800x600).
+const DISPLAY_ROWS_END: usize =
+    DISPLAY_ROW_FIRST + (DISPLAY_PRESETS.len() - 1) * DISPLAY_ROW_PITCH + DISPLAY_ROW_H;
+const DISPLAY_HINT_Y: usize = DISPLAY_ROWS_END + DISPLAY_HINT_GAP;
+const DISPLAY_BTN_Y: usize = DISPLAY_HINT_Y + DISPLAY_BTN_GAP;
+const DISPLAY_DIALOG_H: usize = DISPLAY_BTN_Y + DISPLAY_BTN_H + DISPLAY_BOTTOM_PAD;
 
 /// Mot bai trong dialog duy nhat cua WindowManager: owner + tag + dialog.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -129,6 +148,8 @@ pub struct WindowManager {
     /// Khung dirty rect cua menu chuot phai chi can ve lai cac hang (khong full repaint).
     /// `None` khi can ve toan man hinh hoac khong co ctx_menu dirty.
     ctx_dirty_rect: Option<(usize, usize, usize, usize)>,
+    /// Co bao menu con vua mo can ve lai trong render_scene (khong full repaint).
+    menu_open_submenu_pending: bool,
     power_request: Option<Action>,
     clock: crate::rtc::DateTime,
     clock_marker: u8,
@@ -180,6 +201,7 @@ impl WindowManager {
             ctx_menu: DesktopContextMenu::new(),
             menu_dirty_rect: None,
             ctx_dirty_rect: None,
+            menu_open_submenu_pending: false,
             power_request: None,
             clock: crate::rtc::DateTime::empty(),
             clock_marker: 255,
@@ -200,6 +222,22 @@ impl WindowManager {
             pending_power: None,
             app_ctx: AppContext::new(),
         }
+    }
+
+    fn union_rect(
+        dirty: &mut Option<(usize, usize, usize, usize)>,
+        rect: (usize, usize, usize, usize),
+    ) {
+        *dirty = Some(match dirty.take() {
+            Some((x, y, w, h)) => {
+                let left = x.min(rect.0);
+                let top = y.min(rect.1);
+                let right = x.saturating_add(w).max(rect.0.saturating_add(rect.2));
+                let bottom = y.saturating_add(h).max(rect.1.saturating_add(rect.3));
+                (left, top, right.saturating_sub(left), bottom.saturating_sub(top))
+            }
+            None => rect,
+        });
     }
 
     pub fn init(&mut self, width: usize, height: usize, _fs: &mut Vfs) {
@@ -556,7 +594,7 @@ impl WindowManager {
             self.notice = error;
             self.display_open = false;
             self.display_rescue = false;
-            crate::serial_println!("[DISPLAY] rejected {} x {}: {}", w, h, error);
+            crate::log_warn!("[DISPLAY] rejected {} x {}: {}", w, h, error);
             return;
         }
         self.screen_w = w;
@@ -585,7 +623,7 @@ impl WindowManager {
         } else {
             "Đã đổi độ phân giải màn hình."
         };
-        crate::serial_println!("[DISPLAY] applied {} x {} persisted={}", w, h, persisted);
+        crate::log_info!("[DISPLAY] applied {} x {} persisted={}", w, h, persisted);
     }
 
     fn display_dialog_rect(screen_w: usize, screen_h: usize, rescue: bool) -> (usize, usize) {
@@ -607,8 +645,8 @@ impl WindowManager {
     ) -> Option<usize> {
         let (x, y) = Self::display_dialog_rect(screen_w, screen_h, rescue);
         for i in 0..DISPLAY_PRESETS.len() {
-            let ry = y + 96 + i * 29;
-            if (x + 18..x + 18 + 444).contains(&mx) && (ry..ry + 26).contains(&my) {
+            let ry = y + DISPLAY_ROW_FIRST + i * DISPLAY_ROW_PITCH;
+            if (x + 18..x + 18 + 444).contains(&mx) && (ry..ry + DISPLAY_ROW_H).contains(&my) {
                 return Some(i);
             }
         }
@@ -634,7 +672,7 @@ impl WindowManager {
             return Some(DisplayClick::Select(i));
         }
         // Nut Ap dung / Huy o duoi cung.
-        if (y + 322..y + 322 + 32).contains(&my) {
+        if (y + DISPLAY_BTN_Y..y + DISPLAY_BTN_Y + DISPLAY_BTN_H).contains(&my) {
             if (x + 18..x + 218).contains(&mx) {
                 return Some(DisplayClick::Apply);
             }
@@ -740,7 +778,7 @@ impl WindowManager {
         canvas.draw_text(x + 18, y + 72, crate::i18n::tr("Chọn độ phân giải:"), muted, panel);
 
         for (i, (w, h, label)) in DISPLAY_PRESETS.iter().enumerate() {
-            let ry = y + 96 + i * 29;
+            let ry = y + DISPLAY_ROW_FIRST + i * DISPLAY_ROW_PITCH;
             let is_current = *w == screen_w && *h == screen_h;
             let is_sel = selected == i;
             let bg = if is_sel { crate::theme::FLYOUT_HOVER } else { panel };
@@ -753,19 +791,43 @@ impl WindowManager {
             canvas.draw_text(x + 36, ry + 5, line.text(), white, bg);
         }
 
-        let btn_h = 32;
-        let btn_y = y + 318;
         let apply_label = crate::i18n::tr("Áp dụng [Enter]");
         let cancel_label = crate::i18n::tr("Hủy");
-        canvas.fill_round_rect(x + 18, btn_y, 204, btn_h, crate::theme::RADIUS_CONTROL, crate::theme::ACCENT);
-        canvas.draw_text(x + 18 + 204usize.saturating_sub(GuiCanvas::text_width(apply_label)) / 2, btn_y + 8, apply_label, white, crate::theme::ACCENT);
-        canvas.fill_round_rect(x + 242, btn_y, 220, btn_h, crate::theme::RADIUS_CONTROL, crate::theme::FLYOUT_HOVER);
-        canvas.stroke_round_rect(x + 242, btn_y, 220, btn_h, crate::theme::RADIUS_CONTROL, crate::theme::NEUTRAL_600);
-        canvas.draw_text(x + 242 + 220usize.saturating_sub(GuiCanvas::text_width(cancel_label)) / 2, btn_y + 8, cancel_label, white, crate::theme::FLYOUT_HOVER);
+        canvas.fill_round_rect(x + 18, y + DISPLAY_BTN_Y, 204, DISPLAY_BTN_H, crate::theme::RADIUS_CONTROL, crate::theme::ACCENT);
+        canvas.draw_text(
+            x + 18 + 204usize.saturating_sub(GuiCanvas::text_width(apply_label)) / 2,
+            y + DISPLAY_BTN_Y + 8,
+            apply_label,
+            white,
+            crate::theme::ACCENT,
+        );
+        canvas.fill_round_rect(
+            x + 242,
+            y + DISPLAY_BTN_Y,
+            220,
+            DISPLAY_BTN_H,
+            crate::theme::RADIUS_CONTROL,
+            crate::theme::FLYOUT_HOVER,
+        );
+        canvas.stroke_round_rect(
+            x + 242,
+            y + DISPLAY_BTN_Y,
+            220,
+            DISPLAY_BTN_H,
+            crate::theme::RADIUS_CONTROL,
+            crate::theme::NEUTRAL_600,
+        );
+        canvas.draw_text(
+            x + 242 + 220usize.saturating_sub(GuiCanvas::text_width(cancel_label)) / 2,
+            y + DISPLAY_BTN_Y + 8,
+            cancel_label,
+            white,
+            crate::theme::FLYOUT_HOVER,
+        );
 
         canvas.draw_text(
             x + 18,
-            y + 298,
+            y + DISPLAY_HINT_Y,
             crate::i18n::tr("Lên/Xuống: chọn   Enter: Áp dụng & Lưu   Esc: Hủy"),
             muted,
             panel,
@@ -1211,7 +1273,7 @@ impl WindowManager {
             CtxRedraw::RowsOnly(rx, ry, rw, rh) => {
                 // Chi thay doi hang highlight cua menu chuot phai -> dirty rect nho,
                 // khong ep full repaint toan man hinh.
-                self.ctx_dirty_rect = Some((rx, ry, rw, rh));
+                Self::union_rect(&mut self.ctx_dirty_rect, (rx, ry, rw, rh));
                 *full = true;
             }
             CtxRedraw::None => {}
@@ -1298,8 +1360,18 @@ impl WindowManager {
                     *full = true;
                 }
                 MenuRedraw::RowsOnly(rx, ry, rw, rh) => {
-                    // Chỉ thay đổi hàng highlight → dirty rect nho, không full repaint.
-                    self.menu_dirty_rect = Some((rx, ry, rw, rh));
+                    // Gộp vùng bẩn mới vào vùng bẩn đang chờ để không sot hàng
+                    // khi USB HID đọc nhiều gói trước render.
+                    Self::union_rect(&mut self.menu_dirty_rect, (rx, ry, rw, rh));
+                    *full = true;
+                }
+                MenuRedraw::SubmenuOpen(rx, ry, rw, rh) => {
+                    // Mo menu con moi: chi ve lai khung menu con va hang chinh vua doi,
+                    // khong ep full repaint toan man hinh.
+                    if !self.repaint_all {
+                        Self::union_rect(&mut self.menu_dirty_rect, (rx, ry, rw, rh));
+                        self.menu_open_submenu_pending = true;
+                    }
                     *full = true;
                 }
                 MenuRedraw::None => {
@@ -1387,6 +1459,9 @@ impl WindowManager {
             }
             InputEvent::MouseMove(mx, my) => {
                 *cursor = true;
+                if self.menu.visible() || self.ctx_menu.visible() {
+                    return;
+                }
                 if let Some((slot, dx, dy)) = self.dragging {
                     let app = &mut self.windows[slot].as_mut().unwrap().app;
                     let x = mx
@@ -1737,9 +1812,14 @@ impl WindowManager {
                     win_dirty |= window.app.poll_hover_scroll(fs);
                 } else if !window.app.is_dragging_scrollbar() && window.app.clear_all_hovers() {
                     win_dirty = true;
-                    self.repaint_all = true;
+                    if !menus_open {
+                        self.repaint_all = true;
+                    }
                 }
-                if win_dirty {
+                // Menu đang phủ lên desktop: vẫn cập nhật trạng thái app nền,
+                // nhưng trì hoãn việc vẽ lại cửa sổ cho tới khi menu đóng. Nếu
+                // không, render_scene sẽ đi vào nhánh full repaint vì menu.visible().
+                if win_dirty && !menus_open {
                     dirty = true;
                     if self.focused != Some(slot) {
                         self.repaint_all = true;
@@ -1993,6 +2073,10 @@ impl WindowManager {
 
     pub fn needs_full_repaint(&self) -> bool {
         self.repaint_all
+    }
+
+    pub fn menu_or_context_visible(&self) -> bool {
+        self.menu.visible() || self.ctx_menu.visible()
     }
 
     /// Có cửa sổ hoặc hộp thoại nào đang hiển thị trên Desktop (không phải Desktop trống).
@@ -2323,12 +2407,33 @@ impl WindowManager {
         canvas: &mut GuiCanvas,
         fs: &mut Vfs,
     ) -> (usize, usize, usize, usize) {
+        // Fast-path: chi can ve lai khung menu con vua mo (khong full repaint)
+        // khi menu_open_submenu_pending duoc dat boi handle_event va khong co repaint_all.
+        if !self.repaint_all && self.menu_open_submenu_pending {
+            if let Some((mx, my, mw, mh)) = self.menu_dirty_rect.take() {
+                self.menu_open_submenu_pending = false;
+                if self.menu.visible() {
+                    self.menu.render_submenu_open(
+                        canvas,
+                        canvas.info.width,
+                        canvas.info.height,
+                        (mx, my, mw, mh),
+                    );
+                }
+                return (mx, my, mw, mh);
+            }
+        }
         // Fast-path: chi can ve lai cac hang menu (khong full repaint) khi co
         // menu_dirty_rect duoc dat boi handle_event va khong co repaint_all.
         if !self.repaint_all {
             if let Some((mx, my, mw, mh)) = self.menu_dirty_rect.take() {
                 if self.menu.visible() {
-                    self.menu.render_rows_only(canvas, canvas.info.width, canvas.info.height);
+                    self.menu.render_rows_only(
+                        canvas,
+                        canvas.info.width,
+                        canvas.info.height,
+                        (mx, my, mw, mh),
+                    );
                 }
                 return (mx, my, mw, mh);
             }
@@ -2420,6 +2525,9 @@ impl WindowManager {
             }
             self.toast.render(canvas, canvas.info.width, canvas.info.height);
             self.repaint_all = false;
+            self.menu_dirty_rect = None;
+            self.ctx_dirty_rect = None;
+            self.menu_open_submenu_pending = false;
             (0, 0, canvas.info.width, canvas.info.height)
         } else {
             let foc_slot = self.focused.unwrap();

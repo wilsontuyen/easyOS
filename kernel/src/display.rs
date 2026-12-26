@@ -47,8 +47,8 @@ static BOOT_LOGO_ALPHA: AtomicU8 = AtomicU8::new(0);
 /// Cho phép IRQ cập nhật animation logo; tắt trong stop_boot_loading.
 static LOGO_ANIM_ACTIVE: AtomicBool = AtomicBool::new(false);
 
-/// Kích thước row buffer tĩnh dùng để tô nền boot splash (2560 × 4 = 10 KiB).
-const SPLASH_BG_ROW_SIZE: usize = 2560 * 4;
+/// Kích thước row buffer tĩnh dùng để tô nền boot splash (3840 × 4 = 15 KiB).
+const SPLASH_BG_ROW_SIZE: usize = 3840 * 4;
 
 /// Row buffer tĩnh dùng để tô nền boot splash. KHÔNG đặt trên stack.
 static mut SPLASH_BG_ROW: [u8; SPLASH_BG_ROW_SIZE] = [0; SPLASH_BG_ROW_SIZE];
@@ -1074,7 +1074,7 @@ pub fn decode_config(b: &Sector) -> Option<(u64, usize, usize)> {
     let seq = u64::from_le_bytes(b[16..24].try_into().ok()?);
     let w = u16::from_le_bytes([b[24], b[25]]) as usize;
     let h = u16::from_le_bytes([b[26], b[27]]) as usize;
-    if !(640..=1920).contains(&w) || !(480..=1200).contains(&h) || w % 8 != 0 {
+    if !(640..=3840).contains(&w) || !(480..=2160).contains(&h) || w % 8 != 0 {
         return None;
     }
     Some((seq, w, h))
@@ -1135,7 +1135,7 @@ pub fn load_saved_mode() -> Option<(usize, usize)> {
 /// Persist the chosen screen resolution into alternating CRC-protected reserved sectors
 /// on the first eligible Easy OS FAT32 volume.
 pub fn save_mode(width: usize, height: usize) -> bool {
-    if !(640..=1920).contains(&width) || !(480..=1200).contains(&height) || width % 8 != 0 {
+    if !(640..=3840).contains(&width) || !(480..=2160).contains(&height) || width % 8 != 0 {
         return false;
     }
     PENDING_MODE.store(((width as u32) << 16) | (height as u32), Ordering::Release);
@@ -1434,7 +1434,7 @@ fn init_vmware(
     VMWARE_IO_BASE.store(io_base, Ordering::Release);
     VMWARE_FIFO_READY.store(1, Ordering::Release);
 
-    crate::serial_println!(
+    crate::log_info!(
         "[DISPLAY] adapter=VMware SVGA II id={:#x} io={:#x} caps={:#x} vram={} mapped={} fifo={}..{} boot={}x{} pitch={} offset={}",
         svga_id,
         io_base,
@@ -1514,32 +1514,40 @@ pub fn flush_rect(x: usize, y: usize, w: usize, h: usize) {
 }
 
 /// Called before process page tables are cloned, using the existing kernel mapper.
+/// `physical_memory_offset` là offset ánh xạ toàn bộ bộ nhớ vật lý (từ boot_info),
+/// dùng để duyệt bảng trang khi bật Write-Combining (PAT) cho framebuffer.
 pub fn init(
     boot: &mut bootloader_api::BootInfo,
     mapper: &mut x86_64::structures::paging::OffsetPageTable<'_>,
+    physical_memory_offset: Option<u64>,
 ) {
     let Some(fb) = boot.framebuffer.as_mut() else {
         return;
     };
     *BOOT_FB.lock() = Some(fb.info());
+
+    // Theo dõi xem framebuffer LFB thực tế đã được dùng chưa (bỏ qua virtio-gpu:
+    // driver đó vẽ vào backing buffer riêng, không phải LFB VRAM).
+    let mut lfb_used = false;
+
     // Lưu ý P2: VirtualBox VMSVGA mạo danh 15AD:0405 (VMware SVGA II) nên nhánh
     // dưới đây tự bao phủ cả VMSVGA; 80EE:CAFE là thiết bị Guest Service của VBox,
     // không phải GPU. I/O base của VMSVGA nằm ở 0xd010 (khác VMware Workstation).
     if let Some(vmware_dev) = crate::pci::find(0x15ad, 0x0405) {
         if init_vmware(vmware_dev, fb, mapper) {
-            return;
+            lfb_used = true;
         }
     }
     // virtio-gpu (P1): cần ở trước DISPI vì khi QEMU chạy `-vga std -device virtio-gpu-pci`
     // cả hai đều hiện diện; người dùng thêm virtio là muốn dùng virtio.
-    if crate::virtio_gpu::init(fb, mapper) {
+    if !lfb_used && crate::virtio_gpu::init(fb, mapper) {
         if let Some(info) = crate::virtio_gpu::boot_info() {
             *BOOT_FB.lock() = Some(info);
         }
-        return;
+        return; // virtio dùng backing buffer riêng -> không áp PAT vào LFB
     }
-    if !available() {
-        crate::serial_println!(
+    if !lfb_used && !available() {
+        crate::log_info!(
             "[DISPLAY] native VBE/GOP framebuffer={}x{} stride={} bpp={} byte_len={}",
             fb.info().width,
             fb.info().height,
@@ -1547,42 +1555,60 @@ pub fn init(
             fb.info().bytes_per_pixel,
             fb.info().byte_len
         );
-        return;
+        lfb_used = true;
     }
-    let Some(device) =
-        crate::pci::find(0x1234, 0x1111).or_else(|| crate::pci::find(0x80ee, 0xbeef))
-    else {
-        return;
-    };
-    let bar = device.read(0x10);
-    if bar & 1 != 0 || bar & 6 != 0 {
-        return;
-    } // Current supported devices have a 32-bit memory BAR.
-    let physical = (bar & !15) as u64;
-    let virtual_start = VirtAddr::from_ptr(fb.buffer());
-    if mapper.translate_addr(virtual_start) != Some(PhysAddr::new(physical)) {
-        return;
+    if !lfb_used {
+        let Some(device) =
+            crate::pci::find(0x1234, 0x1111).or_else(|| crate::pci::find(0x80ee, 0xbeef))
+        else {
+            return;
+        };
+        let bar = device.read(0x10);
+        if bar & 1 != 0 || bar & 6 != 0 {
+            return;
+        } // Current supported devices have a 32-bit memory BAR.
+        let physical = (bar & !15) as u64;
+        let virtual_start = VirtAddr::from_ptr(fb.buffer());
+        if mapper.translate_addr(virtual_start) != Some(PhysAddr::new(physical)) {
+            return;
+        }
+        // QEMU register 0xA is VIDEO_MEMORY_64K. On VBoxVGA that same 16-bit
+        // register reports the monitor count (usually 1), NOT video memory.
+        let is_vbox = device.read(0) == 0xbeef_80ee;
+        let video_bytes = if is_vbox { vbox_video_bytes() } else { read(10) as usize * 65536 };
+        crate::log_info!("[DISPLAY] adapter={} id={:04X} vram={} boot={}x{} mapped={}",
+            if is_vbox {"VBoxVGA"} else {"QEMU VGA"}, read(0), video_bytes,
+            fb.info().width, fb.info().height, fb.info().byte_len);
+        if let Some(len) = extend_framebuffer_mapping(
+            mapper,
+            virtual_start,
+            physical,
+            fb.buffer().len(),
+            video_bytes,
+        ) {
+            if len > fb.buffer().len() {
+                crate::serial_println!(
+                    "[DISPLAY] framebuffer mapped bytes={} id={:x}",
+                    len,
+                    read(0)
+                );
+            }
+        }
+        lfb_used = true;
     }
-    // QEMU register 0xA is VIDEO_MEMORY_64K. On VBoxVGA that same 16-bit
-    // register reports the monitor count (usually 1), NOT video memory.
-    let is_vbox = device.read(0) == 0xbeef_80ee;
-    let video_bytes = if is_vbox { vbox_video_bytes() } else { read(10) as usize * 65536 };
-    crate::serial_println!("[DISPLAY] adapter={} id={:04X} vram={} boot={}x{} mapped={}",
-        if is_vbox {"VBoxVGA"} else {"QEMU VGA"}, read(0), video_bytes,
-        fb.info().width, fb.info().height, fb.info().byte_len);
-    if let Some(len) = extend_framebuffer_mapping(
-        mapper,
-        virtual_start,
-        physical,
-        fb.buffer().len(),
-        video_bytes,
-    ) {
-        if len > fb.buffer().len() {
-            crate::serial_println!(
-                "[DISPLAY] framebuffer mapped bytes={} id={:x}",
-                len,
-                read(0)
-            );
+
+    // Bật Write-Combining (PAT) cho framebuffer VRAM trước khi vẽ logo boot,
+    // giúp hết lằn quét từ trên xuống trên phần cứng thật.
+    if lfb_used {
+        if let Some(offset) = physical_memory_offset {
+            let offset = VirtAddr::new(offset);
+            unsafe {
+                let _ = crate::memory::set_framebuffer_write_combining(
+                    offset,
+                    VirtAddr::from_ptr(fb.buffer()),
+                    fb.buffer().len(),
+                );
+            }
         }
     }
 }
@@ -1645,22 +1671,64 @@ fn set_mode_vmware(
     width: usize,
     height: usize,
 ) -> Result<(), &'static str> {
-    let base_len = width
+    let base_len = match width
         .checked_mul(height)
         .and_then(|v| v.checked_mul(4))
-        .ok_or("Độ phân giải vượt giới hạn bộ đệm.")?;
+    {
+        Some(v) => v,
+        None => {
+            crate::log_warn!(
+                "[DISPLAY] set_mode VMware req={}x{}: vượt giới hạn bộ đệm (overflow)",
+                width,
+                height
+            );
+            return Err("Độ phân giải vượt giới hạn bộ đệm.");
+        }
+    };
     if base_len > canvas.vram.len() || base_len > canvas.back_buf.len() {
+        crate::log_warn!(
+            "[DISPLAY] set_mode VMware req={}x{}: vượt khả năng framebuffer (vram={} back_buf={} need={})",
+            width,
+            height,
+            canvas.vram.len(),
+            canvas.back_buf.len(),
+            base_len
+        );
         return Err("Chế độ này vượt khả năng framebuffer đã ánh xạ.");
     }
     let (fifo_min, fifo_max) = *VMWARE_FIFO_BOUNDS.lock();
     if fifo_min == 0 || fifo_max <= fifo_min {
+        crate::log_warn!(
+            "[DISPLAY] set_mode VMware req={}x{}: FIFO chưa sẵn sàng",
+            width,
+            height
+        );
         return Err("VMware SVGA II FIFO chưa sẵn sàng.");
+    }
+
+    let vram_size = unsafe { svga_read(io_base, SVGA_REG_VRAM_SIZE) } as usize;
+    if base_len > vram_size {
+        crate::log_warn!(
+            "[DISPLAY] set_mode VMware req={}x{}: VRAM không đủ (vram={} need={})",
+            width,
+            height,
+            vram_size,
+            base_len
+        );
+        return Err("VRAM của VMware SVGA II không đủ cho độ phân giải đã chọn.");
     }
 
     x86_64::instructions::interrupts::without_interrupts(|| unsafe {
         let max_w = svga_read(io_base, SVGA_REG_MAX_WIDTH) as usize;
         let max_h = svga_read(io_base, SVGA_REG_MAX_HEIGHT) as usize;
         if (max_w > 0 && width > max_w) || (max_h > 0 && height > max_h) {
+            crate::log_warn!(
+                "[DISPLAY] set_mode VMware req={}x{}: vượt MAX_WIDTH/MAX_HEIGHT (max={}x{})",
+                width,
+                height,
+                max_w,
+                max_h
+            );
             return Err("Chế độ này vượt độ phân giải tối đa của VMware SVGA II.");
         }
 
@@ -1699,6 +1767,17 @@ fn set_mode_vmware(
             || total_bytes > canvas.vram.len()
             || total_bytes > canvas.back_buf.len()
         {
+            crate::log_warn!(
+                "[DISPLAY] set_mode VMware req={}x{}: phần cứng từ chối (actual={}x{} pitch={} total={} vram={} back_buf={})",
+                width,
+                height,
+                actual_w,
+                actual_h,
+                pitch,
+                total_bytes,
+                canvas.vram.len(),
+                canvas.back_buf.len()
+            );
             svga_write(io_base, SVGA_REG_ENABLE, 0);
             svga_write(io_base, SVGA_REG_WIDTH, old_w);
             svga_write(io_base, SVGA_REG_HEIGHT, old_h);
@@ -1748,6 +1827,11 @@ pub fn set_mode(canvas: &mut GuiCanvas, width: usize, height: usize) -> Result<(
 
 fn set_mode_inner(canvas: &mut GuiCanvas, width: usize, height: usize) -> Result<(), &'static str> {
     if width % 8 != 0 {
+        crate::log_warn!(
+            "[DISPLAY] set_mode req={}x{}: chiều rộng không chia hết cho 8",
+            width,
+            height
+        );
         return Err("Chiều rộng phải chia hết cho 8.");
     }
     let vmware_io = VMWARE_IO_BASE.load(Ordering::Acquire);
@@ -1762,9 +1846,21 @@ fn set_mode_inner(canvas: &mut GuiCanvas, width: usize, height: usize) -> Result
         // allow switching to any preset viewport fitting inside the native boot framebuffer
         // (supports both 24bpp and 32bpp VBE/GOP modes as well as hardware stride padding).
         let Some(boot_fb) = *BOOT_FB.lock() else {
+            crate::log_warn!(
+                "[DISPLAY] set_mode req={}x{}: không hỗ trợ đổi độ phân giải (không có boot_fb)",
+                width,
+                height
+            );
             return Err("Card màn hình chưa hỗ trợ đổi độ phân giải.");
         };
         if width > boot_fb.width || height > boot_fb.height {
+            crate::log_warn!(
+                "[DISPLAY] set_mode req={}x{}: lớn hơn khung VBE gốc (boot={}x{})",
+                width,
+                height,
+                boot_fb.width,
+                boot_fb.height
+            );
             return Err("Chế độ này lớn hơn khung hình VBE gốc của máy thật.");
         }
         let hw_len = canvas
@@ -1778,6 +1874,17 @@ fn set_mode_inner(canvas: &mut GuiCanvas, width: usize, height: usize) -> Result
             .saturating_add(width)
             .saturating_mul(boot_fb.bytes_per_pixel);
         if needed > hw_len {
+            crate::log_warn!(
+                "[DISPLAY] set_mode req={}x{}: vượt khả năng khung hình (need={} hw_len={} boot={}x{} stride={} bpp={})",
+                width,
+                height,
+                needed,
+                hw_len,
+                boot_fb.width,
+                boot_fb.height,
+                boot_fb.stride,
+                boot_fb.bytes_per_pixel
+            );
             return Err("Chế độ này vượt khả năng framebuffer đã ánh xạ.");
         }
         canvas.saved_pos = None;
@@ -1789,13 +1896,26 @@ fn set_mode_inner(canvas: &mut GuiCanvas, width: usize, height: usize) -> Result
         canvas.active_len = hw_len;
         return Ok(());
     }
-    let len = width
-        .checked_mul(height)
-        .and_then(|v| v.checked_mul(4))
-        .ok_or("Độ phân giải vượt giới hạn bộ đệm.")?;
+    let len = match width.checked_mul(height).and_then(|v| v.checked_mul(4)) {
+        Some(v) => v,
+        None => {
+            crate::log_warn!(
+                "[DISPLAY] set_mode req={}x{}: vượt giới hạn bộ đệm (overflow)",
+                width,
+                height
+            );
+            return Err("Độ phân giải vượt giới hạn bộ đệm.");
+        }
+    };
     if len > canvas.vram.len() || len > canvas.back_buf.len() {
-        crate::serial_println!("[DISPLAY] capacity rejected {}x{} needed={} mapped={} buffer={}",
-            width,height,len,canvas.vram.len(),canvas.back_buf.len());
+        crate::log_warn!(
+            "[DISPLAY] set_mode req={}x{}: vượt khả năng framebuffer (mapped={} back_buf={} need={})",
+            width,
+            height,
+            canvas.vram.len(),
+            canvas.back_buf.len(),
+            len
+        );
         return Err("Chế độ này vượt khả năng framebuffer đã ánh xạ.");
     }
     x86_64::instructions::interrupts::without_interrupts(|| {
@@ -1830,6 +1950,11 @@ fn set_mode_inner(canvas: &mut GuiCanvas, width: usize, height: usize) -> Result
                 write(index, value);
             }
             write(4, old[3]);
+            crate::log_warn!(
+                "[DISPLAY] set_mode req={}x{}: bỏ chấp nhận độ phân giải (DISPI)",
+                width,
+                height
+            );
             return Err("Card màn hình từ chối độ phân giải đã chọn.");
         }
         canvas.saved_pos = None;

@@ -289,7 +289,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     let boot_t_mem_display_start = rdtsc();
     let phys_mem_offset = boot_info.physical_memory_offset.into_option();
     let mut mapper = memory::init(&boot_info.memory_regions, phys_mem_offset);
-    display::init(boot_info, &mut mapper);
+    display::init(boot_info, &mut mapper, phys_mem_offset);
     serial_println!("[DEBUG] Memory init xong");
     crate::log_info!("Hệ thống bộ nhớ ảo + Frame Allocator đã khởi tạo");
 
@@ -927,6 +927,7 @@ pub fn run_gui(boot_info: &'static mut BootInfo) -> ! {
                 _ => (usize::MAX, usize::MAX),
             };
             let remote_mouse_hit = remote::desktop::is_initialized()
+                && !explorer.menu_or_context_visible()
                 && (remote::desktop::is_dragging()
                     || (remote::desktop::is_visible()
                         && !remote::desktop::is_minimized()
@@ -951,7 +952,7 @@ pub fn run_gui(boot_info: &'static mut BootInfo) -> ! {
             if matches!(event, InputEvent::MouseMove(_, _)) {
                 need_cursor_redraw = true;
             }
-            if remote::desktop::is_initialized() {
+            if remote::desktop::is_initialized() && !explorer.menu_or_context_visible() {
                 let before_ui = remote::desktop::ui_snapshot();
                 let before_overlay = remote::desktop::has_overlay();
                 if remote::desktop::handle_event(event, screen_w, screen_h) {
@@ -1000,6 +1001,7 @@ pub fn run_gui(boot_info: &'static mut BootInfo) -> ! {
                     _ => (usize::MAX, usize::MAX),
                 };
                 let remote_mouse_hit = remote::desktop::is_initialized()
+                    && !explorer.menu_or_context_visible()
                     && (remote::desktop::is_dragging()
                         || (remote::desktop::is_visible()
                             && !remote::desktop::is_minimized()
@@ -1024,7 +1026,7 @@ pub fn run_gui(boot_info: &'static mut BootInfo) -> ! {
                 if matches!(event, InputEvent::MouseMove(_, _)) {
                     need_cursor_redraw = true;
                 }
-                if remote::desktop::is_initialized() {
+                if remote::desktop::is_initialized() && !explorer.menu_or_context_visible() {
                     let before_ui = remote::desktop::ui_snapshot();
                     let before_overlay = remote::desktop::has_overlay();
                     if remote::desktop::handle_event(event, screen_w, screen_h) {
@@ -1084,6 +1086,7 @@ pub fn run_gui(boot_info: &'static mut BootInfo) -> ! {
                     ps2.mouse_y = my;
                 }
                 let remote_mouse_hit = remote::desktop::is_initialized()
+                    && !explorer.menu_or_context_visible()
                     && (remote::desktop::is_dragging()
                         || (remote::desktop::is_visible()
                             && !remote::desktop::is_minimized()
@@ -1108,7 +1111,7 @@ pub fn run_gui(boot_info: &'static mut BootInfo) -> ! {
                 if matches!(event, InputEvent::MouseMove(_, _)) {
                     need_cursor_redraw = true;
                 }
-                if remote::desktop::is_initialized() {
+                if remote::desktop::is_initialized() && !explorer.menu_or_context_visible() {
                     let before_ui = remote::desktop::ui_snapshot();
                     let before_overlay = remote::desktop::has_overlay();
                     if remote::desktop::handle_event(event, screen_w, screen_h) {
@@ -1137,10 +1140,13 @@ pub fn run_gui(boot_info: &'static mut BootInfo) -> ! {
             }
         }
         let bg_dirty = explorer.poll_background(ps2.mouse_x, ps2.mouse_y, fs);
+        let menus_open = explorer.menu_or_context_visible();
         if bg_dirty || net_changed || sig_changed || sess_changed {
             let net_needs_full = net_changed
+                && !menus_open
                 && explorer.has_visible_windows_or_dialogs();
             let remote_needs_full = (sig_changed || sess_changed)
+                && !menus_open
                 && remote::desktop::is_visible()
                 && !remote::desktop::is_minimized();
             if bg_dirty || net_needs_full || remote_needs_full {
@@ -1167,6 +1173,7 @@ pub fn run_gui(boot_info: &'static mut BootInfo) -> ! {
                 _ => (usize::MAX, usize::MAX),
             };
             let remote_mouse_hit = remote::desktop::is_initialized()
+                && !explorer.menu_or_context_visible()
                 && (remote::desktop::is_dragging()
                     || (remote::desktop::is_visible()
                         && !remote::desktop::is_minimized()
@@ -1191,7 +1198,7 @@ pub fn run_gui(boot_info: &'static mut BootInfo) -> ! {
             if matches!(event, InputEvent::MouseMove(_, _)) {
                 need_cursor_redraw = true;
             }
-            if remote::desktop::is_initialized() {
+            if remote::desktop::is_initialized() && !explorer.menu_or_context_visible() {
                 let before_ui = remote::desktop::ui_snapshot();
                 let before_overlay = remote::desktop::has_overlay();
                 if remote::desktop::handle_event(event, screen_w, screen_h) {
@@ -1257,7 +1264,7 @@ pub fn run_gui(boot_info: &'static mut BootInfo) -> ! {
                 let session = remote::desktop::snapshot();
                 let sig_state = remote::signaling::state();
                 let ui = remote::desktop::ui_snapshot();
-                if ui.visible && !ui.minimized {
+                if ui.visible && !ui.minimized && full_scene {
                     remote::desktop::render_panel(
                         &mut canvas,
                         ui.frame,

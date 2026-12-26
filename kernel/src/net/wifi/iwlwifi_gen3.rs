@@ -1087,6 +1087,18 @@ struct IwxMcastFilterCmd {
 }
 const _: () = assert!(core::mem::size_of::<IwxMcastFilterCmd>() == 12);
 
+/// struct iwl_txpath_flush_cmd (TXPATH_FLUSH = 0x1E, grp=0x0): flush toàn bộ TID của
+/// sta_id trước khi xóa queue TX. Layout tương ứng với firmware AX210 API 78.
+#[repr(C, packed)]
+#[derive(Clone, Copy)]
+struct IwxTxpathFlushCmd {
+    queues: u32,      // bitmask queue cần flush (0xFFFF_FFFF = flush tất cả)
+    sta_id: u8,       // ID trạm (IWX_STATION_ID = 0)
+    tid: u8,          // TID cần flush (0xFF = tất cả TID)
+    _reserved: [u8; 2],
+}
+const _: () = assert!(core::mem::size_of::<IwxTxpathFlushCmd>() == 8);
+
 /// struct iwx_mac_power_cmd (MVM_CMD_MAC_PM_POWER_TABLE = 0xA9, MVM_GROUP_LEGACY, 40 byte).
 /// Khớp 1:1 với `struct iwx_mac_power_cmd` trong ref/iwx/if_iwxreg.h (CLIENT_PM_POWER_TABLE_S_VER_1).
 #[repr(C, packed)]
@@ -1131,6 +1143,9 @@ const MVM_CMD_REMOVE_STA: u8 = 0x19;
 const MVM_CMD_TX: u8 = 0x1C;
 const MVM_CMD_SCD_QUEUE_CFG: u8 = 0x1D;
 const MVM_CMD_SCD_QUEUE_CFG_V3: u8 = 0x17;
+/// TXPATH_FLUSH (grp=0x0 = MVM_GROUP_LEGACY, cmd=0x1E): flush toàn bộ TID của STA/queue
+/// đang dùng trước khi xóa queue, tránh firmware SYSASSERT 0x125F khi queue vẫn còn gói.
+const MVM_CMD_TXPATH_FLUSH: u8 = 0x1E;
 const MVM_CMD_MAC_CONTEXT: u8 = 0x28;
 const MVM_CMD_TIME_EVENT: u8 = 0x29;
 const MVM_CMD_PHY_CONFIGURATION: u8 = 0x6A;
@@ -1449,6 +1464,8 @@ pub struct IwlWifiGen3Card {
     pub staged_paging: usize,
     /// Chẩn đoán: fw_dram đã bị truncate (hết chỗ) trong vòng staging hay không.
     pub staged_truncated: bool,
+    /// Đã thử recovery firmware 1 lần cho vận hành kết nối/quét hiện tại (giới hạn tránh vòng lặp).
+    pub recovery_attempted: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -1723,6 +1740,7 @@ impl IwlWifiGen3Card {
             staged_umac: 0,
             staged_paging: 0,
             staged_truncated: false,
+            recovery_attempted: false,
         };
 
         let alloc_dma =
@@ -3942,12 +3960,63 @@ impl IwlWifiGen3Card {
         }
     }
 
+    /// Tự động khôi phục firmware khi phát hiện SW_ERR / firmware crash.
+    /// Trước khi `prepare_station_context()` hoặc `start_scan()` thực hiện, nếu `fw_crashed == true`:
+    ///   - Reset phần cứng (stop_master_and_reset), dọn sạch TX/RX ring, con trỏ wr_idx,
+    ///     danh sách queue/STA/MAC/PHY/Binding context cũ.
+    ///   - Chạy lại quy trình nạp bundled ucode + PNVM và khởi tạo runtime (giống lúc boot).
+    /// Giới hạn 1 lần thử recovery cho mỗi vận hành kết nối/quét (theo `recovery_attempted`).
+    /// Ghi log rõ qua log_warn!/log_info! khi bắt đầu và kết thúc recovery.
     fn recover_if_crashed(&mut self) -> Result<(), NetError> {
-        if self.fw_crashed {
-            self.stage = IwlGen3BringupStage::FirmwareLoadFailed("firmware crash");
-            return Err(NetError::Hardware("firmware Gen 3 đã crash"));
+        if !self.fw_crashed {
+            return Ok(());
         }
-        Ok(())
+        if self.recovery_attempted {
+            self.stage = IwlGen3BringupStage::FirmwareLoadFailed("firmware crash, đã thử recovery");
+            return Err(NetError::Hardware(
+                "firmware Gen 3 đã crash, đã thử recovery 1 lần",
+            ));
+        }
+        self.recovery_attempted = true;
+
+        log_warn!(
+            "[IWL3] Bắt đầu recovery firmware sau SW_ERR / crash (fw_crashed=true)..."
+        );
+
+        // Đặt lại cờ crash trước khi thử boot lại (boot_ucode cũng đặt fw_crashed = false).
+        self.fw_crashed = false;
+
+        // Tìm firmware nhúng sẵn phù hợp với thiết bị này.
+        let candidates = self.family.firmware_candidates_with_device(self.device_id);
+        let mut last_err: Option<&'static str> = None;
+        for &cand in candidates {
+            if let Some((name, blob)) = lookup_bundled_firmware(&[cand]) {
+                log_info!("[IWL3] recovery: thử boot bundled ucode: {}", name);
+                match self.boot_ucode(blob) {
+                    Ok(()) => {
+                        self.loaded_fw_name = name;
+                        self.stage = IwlGen3BringupStage::RuntimeReady;
+                        log_info!("[IWL3] recovery firmware thành công: {}", name);
+                        return Ok(());
+                    }
+                    Err(e) => {
+                        last_err = Some(e);
+                        log_warn!(
+                            "[IWL3] recovery: boot bundled ucode thất bại: {} err={}",
+                            name,
+                            e
+                        );
+                    }
+                }
+            }
+        }
+
+        log_warn!(
+            "[IWL3] recovery firmware thất bại: {}",
+            last_err.unwrap_or("không tìm thấy firmware nhúng sẵn")
+        );
+        self.stage = IwlGen3BringupStage::FirmwareLoadFailed("recovery failed");
+        Err(NetError::Hardware("không thể khôi phục firmware Gen 3"))
     }
 
     /// Xóa ngữ cảnh trạm cũ theo thứ tự ngược `iwx_deauth()` trong if_iwx.c:
@@ -4013,6 +4082,10 @@ impl IwlWifiGen3Card {
             };
             let _ = self.send_packed_cmd(MVM_CMD_MAC_CONTEXT, MVM_GROUP_LEGACY, &disassoc_cmd, 60);
             self.mac_is_assoc = false;
+            if self.fw_crashed {
+                log_warn!("[IWL3] firmware crash sau MAC_CONTEXT MODIFY trong stop_station_context, dừng teardown");
+                return;
+            }
         }
 
         // 1) SESSION_PROTECTION REMOVE (Nhóm MAC_CONF, cmd 0x05).
@@ -4033,6 +4106,10 @@ impl IwlWifiGen3Card {
                 60,
             );
             self.session_prot_active = false;
+            if self.fw_crashed {
+                log_warn!("[IWL3] firmware crash sau SESSION_PROTECTION REMOVE, dừng teardown");
+                return;
+            }
         }
 
         // 2) SCD_QUEUE_CFG v3 REMOVE (12 byte operation/sta_mask/tid trong payload 36 byte).
@@ -4049,6 +4126,10 @@ impl IwlWifiGen3Card {
                 60,
             );
             self.data_txq_enabled = false;
+            if self.fw_crashed {
+                log_warn!("[IWL3] firmware crash sau SCD_QUEUE_CFG REMOVE, dừng teardown");
+                return;
+            }
         }
 
         // 3) REMOVE_STA (4 byte: sta_id + 3 byte reserve).
@@ -4057,6 +4138,10 @@ impl IwlWifiGen3Card {
             let rm_sta: [u8; 4] = [self.sta_id, 0, 0, 0];
             let _ = self.send_host_cmd_sync(MVM_CMD_REMOVE_STA, MVM_GROUP_LEGACY, &rm_sta, 60);
             self.ap_sta_added = false;
+            if self.fw_crashed {
+                log_warn!("[IWL3] firmware crash sau REMOVE_STA, dừng teardown");
+                return;
+            }
         }
 
         // 4) BINDING REMOVE (id_and_color = 0, action = REMOVE).
@@ -4079,6 +4164,10 @@ impl IwlWifiGen3Card {
             };
             let _ = self.send_packed_cmd(MVM_CMD_BINDING_CMD, MVM_GROUP_LONG, &cmd, 60);
             self.binding_added = false;
+            if self.fw_crashed {
+                log_warn!("[IWL3] firmware crash sau BINDING REMOVE, dừng teardown");
+                return;
+            }
         }
 
         // 5) MAC_CONTEXT REMOVE (toàn bộ payload 148 byte = 0 sau id_and_color/action).
@@ -4089,6 +4178,10 @@ impl IwlWifiGen3Card {
             rm_mac[4..8].copy_from_slice(&IWX_FW_CTXT_ACTION_REMOVE.to_le_bytes());
             let _ = self.send_host_cmd_sync(MVM_CMD_MAC_CONTEXT, MVM_GROUP_LEGACY, &rm_mac, 60);
             self.mac_ctxt_added = false;
+            if self.fw_crashed {
+                log_warn!("[IWL3] firmware crash sau MAC_CONTEXT REMOVE, dừng teardown");
+                return;
+            }
         }
 
         self.mac_is_assoc = false;
@@ -4445,6 +4538,8 @@ impl WifiPhy for IwlWifiGen3Card {
     }
 
     fn start_scan(&mut self) -> Result<(), NetError> {
+        // Mỗi lần quét mới: reset cờ recovery để có thể thử lại nếu firmware crash.
+        self.recovery_attempted = false;
         self.recover_if_crashed()?;
         if self.stage != IwlGen3BringupStage::RuntimeReady {
             return Err(NetError::Hardware("Firmware Gen 3 chưa khởi động (ALIVE)."));
@@ -5010,6 +5105,8 @@ impl WifiPhy for IwlWifiGen3Card {
     }
 
     fn prepare_station_context(&mut self, bssid: [u8; 6], channel: u8) -> Result<(), NetError> {
+        // Mỗi lần kết nối mới: reset cờ recovery để có thể thử lại nếu firmware crash.
+        self.recovery_attempted = false;
         self.recover_if_crashed()?;
         if self.stage != IwlGen3BringupStage::RuntimeReady {
             return Err(NetError::LinkDown);
@@ -5345,7 +5442,68 @@ impl WifiPhy for IwlWifiGen3Card {
         }
     }
 
+    /// Dọn ngữ cảnh trạm sau khi ngắt kết nối (Deauth đã được gửi bởi mod.rs::disconnect()).
+    /// Thứ tự teardown chuẩn iwlwifi:
+    ///   0) Chờ ngắn (~30–50 ms) + poll RX để khung Deauth thoát khỏi hàng đợi TX.
+    ///   1) TXPATH_FLUSH (grp=0x0, cmd=0x1E) flush toàn bộ TID của sta_id=0.
+    ///   2) SCD_QUEUE_CFG (0x17) xóa hàng đợi TX (trong stop_station_context).
+    ///   3) REMOVE_STA (0x19), 4) BINDING_REMOVE (0x2B), 5) MAC_CONTEXT_REMOVE (0x28).
+    /// Nếu bất kỳ lệnh nào phát hiện SW_ERR/firmware lỗi → dừng ngay, đánh dấu fw_crashed
+    /// để recovery tự động khôi phục sau này.
     fn clear_station_context(&mut self) {
+        // 0) Chờ ngắn (~30–50 ms) để khung Deauth vừa gửi kịp thoát khỏi hàng đợi TX.
+        //    Poll vòng RX để xử lý TX_CMD response / notification đang về.
+        let mut waited = 0u32;
+        while waited < 48 && !self.fw_crashed {
+            while let Some((buf_virt, total_bytes)) = self.pop_next_rx_packet() {
+                if total_bytes >= 8 {
+                    let pkt =
+                        unsafe { core::slice::from_raw_parts(buf_virt as *const u8, total_bytes) };
+                    self.handle_common_notif(pkt);
+                    self.buffer_or_scan_rx_mpdu_during_cmd(pkt);
+                }
+            }
+            let csr_int = self.r32(CSR_INT);
+            if csr_int != u32::MAX
+                && (csr_int & (CSR_INT_BIT_SW_ERR | CSR_INT_BIT_HW_ERR)) != 0
+            {
+                self.fw_crashed = true;
+                self.w32(CSR_INT, csr_int);
+                log_warn!(
+                    "[IWL3] SW_ERR/HW_ERR phát hiện khi chờ drain TX, dừng clear_station_context"
+                );
+                return;
+            }
+            if csr_int != 0 && csr_int != u32::MAX {
+                self.w32(CSR_INT, csr_int);
+            }
+            delay_ms(2);
+            waited += 2;
+        }
+        if self.fw_crashed {
+            return;
+        }
+
+        // 1) Gửi TXPATH_FLUSH để flush toàn bộ TID của sta_id=0 trước khi xóa queue TX.
+        let flush_cmd = IwxTxpathFlushCmd {
+            queues: 0xFFFF_FFFF,
+            sta_id: self.sta_id,
+            tid: IWX_MGMT_TID,
+            _reserved: [0, 0],
+        };
+        let ok = self.send_packed_cmd(MVM_CMD_TXPATH_FLUSH, MVM_GROUP_LEGACY, &flush_cmd, 100);
+        if !ok || self.fw_crashed {
+            log_warn!(
+                "[IWL3] TXPATH_FLUSH thất bại hoặc firmware crash, dừng clear_station_context"
+            );
+            return;
+        }
+        log_info!(
+            "[IWL3] TXPATH_FLUSH OK sta_id={} tid=MGMT(15)",
+            self.sta_id
+        );
+
+        // 2-5) Dọn ngữ cảnh trạm theo thứ tự chuẩn iwlwifi (trong stop_station_context).
         self.stop_station_context();
     }
 }
