@@ -1000,7 +1000,7 @@ impl GuiCanvas {
             if src_y >= lh {
                 src_y = lh - 1;
             }
-            if last_src_y != Some(src_y) {
+            if !integer_scale || last_src_y != Some(src_y) {
                 scale_row_into(
                     &self.back_buf[..], scale_row, src_y, src_stride,
                     0, pw, lw, lh, bpp, 0, step_x, !integer_scale, acc_y,
@@ -1128,23 +1128,28 @@ impl GuiCanvas {
         // Ranh giới vật lý của vùng dirty logic. Làm tròn xuống trái/trên để không
         // bỏ sót cột/dòng đầu; làm tròn lên phải/dưới (và mở rộng 1 px khi Bilinear
         // để lọc mút 2x2 không sót vệt), clamp vào pw/ph.
-        let px0 = (x * pw) / lw;
+        let mut px0 = (x * pw) / lw;
         let px1 = ((max_x * pw) + lw - 1) / lw;
-        let py0 = (y * ph) / lh;
+        let mut py0 = (y * ph) / lh;
         let py1 = ((max_y * ph) + lh - 1) / lh;
         let mut px1 = px1.min(pw);
         let mut py1 = py1.min(ph);
         if !integer_scale {
+            // Mở rộng 1 px trên cả 4 biên để lọc mút 2x2 không sót vệt quanh
+            // con trỏ chuột / dirty-rect, clamp vào pw/ph.
             if px1 < pw {
                 px1 += 1;
             }
             if py1 < ph {
                 py1 += 1;
             }
+            px0 = px0.saturating_sub(1);
+            py0 = py0.saturating_sub(1);
         }
         if px0 >= px1 || py0 >= py1 {
             return;
         }
+        // Tính row_bytes SAU khi đã mở rộng cả 4 biên.
         let row_bytes = (px1 - px0) * bpp;
         if row_bytes > SCALE_ROW_SIZE {
             // SCALE_ROW quá nhỏ: fallback copy 1:1 vào vùng giao.
@@ -1181,7 +1186,7 @@ impl GuiCanvas {
             if src_y >= lh {
                 src_y = lh - 1;
             }
-            if last_src_y != Some(src_y) {
+            if !integer_scale || last_src_y != Some(src_y) {
                 let acc_x_start = (px0 as u64) * step_x;
                 scale_row_into(
                     &self.back_buf[..], scale_row, src_y, src_stride,
