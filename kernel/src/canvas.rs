@@ -212,6 +212,26 @@ pub struct GuiCanvas {
     /// Giữ nền dưới con trỏ chế độ 1:1 (stack-an toàn, kích thước cố định).
     pub saved_under: [[(u8, u8, u8); CURSOR_W]; CURSOR_H],
     pub saved_pos: Option<(usize, usize)>,
+
+    /// Buffer chụp toàn bộ nền tĩnh phía sau cửa sổ đang kéo (không đặt trên stack).
+    pub drag_bg_buf: Option<&'static mut [u8]>,
+    /// Buffer chụp bitmap cửa sổ đang kéo, lưu liên tiếp theo hàng (không stack).
+    pub drag_win_buf: Option<&'static mut [u8]>,
+    /// Kích thước vật lý (pixel) của vùng cửa sổ đã chụp lần cuối.
+    pub drag_win_phys_w: usize,
+    pub drag_win_phys_h: usize,
+    /// Số byte mỗi hàng trong `drag_win_buf`.
+    pub drag_win_row_bytes: usize,
+    /// bytes_per_pixel của lần chụp cửa sổ lần cuối.
+    pub drag_win_bpp: usize,
+    /// Vị trí vật lý (topleft) của lần chụp/restore cuối, dùng sửa sai 1px HiDPI tỷ lệ lẻ.
+    pub drag_last_phys_pos: Option<(usize, usize)>,
+
+    /// Buffer cache toàn bộ hình nền tĩnh (không đặt trên stack), dùng để không vẽ lại
+    /// tông màuGradient wallpaper mỗi khung khi kéo cửa sổ.
+    pub wallpaper_buf: Option<&'static mut [u8]>,
+    /// `true` sau khi `wallpaper_buf` đã được dựng toàn màn hình với độ phân giải/stride hiện tại.
+    pub wallpaper_cached: bool,
 }
 
 /// Pha 1 pixel `fg` lên `bg` với độ đục `alpha` (0..=255), dùng phép dịch bit
@@ -232,6 +252,9 @@ impl GuiCanvas {
         back_buf: &'static mut [u8],
         mut info: FrameBufferInfo,
         direct_phys: bool,
+        drag_bg_buf: Option<&'static mut [u8]>,
+        drag_win_buf: Option<&'static mut [u8]>,
+        wallpaper_buf: Option<&'static mut [u8]>,
     ) -> Self {
         // Thông số màn hình vật lý (bootloader / native output) — không đổi sau khi tạo,
         // ngay cả khi `info` sau này được gộp xuống thành một viewport logic nhỏ hơn.
@@ -261,7 +284,21 @@ impl GuiCanvas {
             saved_phys_size: None,
             saved_under: [[(0, 0, 0); CURSOR_W]; CURSOR_H],
             saved_pos: None,
+            drag_bg_buf,
+            drag_win_buf,
+            drag_win_phys_w: 0,
+            drag_win_phys_h: 0,
+            drag_win_row_bytes: 0,
+            drag_win_bpp: info.bytes_per_pixel,
+            drag_last_phys_pos: None,
+            wallpaper_buf,
+            wallpaper_cached: false,
         }
+    }
+
+    /// Bỏ cache hình nền (gọi khi đổi độ phân giải để hình nền được dựng lại khớp mới).
+    pub fn invalidate_wallpaper_cache(&mut self) {
+        self.wallpaper_cached = false;
     }
 
     /// Ánh xạ tọa độ logic X sang vật lý.
@@ -782,13 +819,101 @@ impl GuiCanvas {
     }
 
     /// Desktop wallpaper (deterministic; any sub-rectangle can be repainted).
+    /// Vẽ vùng `(x, y, w, h)` của hình nền tĩnh vào `back_buf`. Khi `wallpaper_buf` có sẵn,
+    /// toàn màn hình hình nền chỉ được tính toán MỘT LẦN DUY NHẤT vào `wallpaper_buf`
+    /// (lưu `wallpaper_cached = true`), các lần sau chỉ `copy_from_slice` vùng cần thiết.
+    /// Nếu thiếu RAM (`wallpaper_buf == None`), giữ fallback tính toán trực tiếp qua
+    /// `fill_with` như cũ.
     pub fn fill_wallpaper(&mut self, x: usize, y: usize, w: usize, h: usize) {
-        let (sw, sh) = if self.direct_phys {
-            (self.phys_w, self.phys_h)
+        let bpp = self.info.bytes_per_pixel;
+        let is_rgb = matches!(self.info.pixel_format, PixelFormat::Rgb);
+        let (sw, sh, stride): (usize, usize, usize) = if self.direct_phys {
+            (self.phys_w, self.phys_h, self.phys_stride)
         } else {
-            (self.info.width, self.info.height)
+            (self.info.width, self.info.height, self.info.stride)
         };
-        self.fill_with(x, y, w, h, |px, py| crate::theme::wallpaper_pixel(px, py, sw, sh));
+        let active_len = self.active_len;
+        let full_screen = x == 0 && y == 0 && w >= self.info.width && h >= self.info.height;
+        // Tinh toan vuc dich (vat lý neu direct_phys) vao locals TRUOC khi muon wallpaper_buf,
+        // de tranh borow conflict (map_rect muon self khong the cung luc voi wp muon self.wallpaper_buf).
+        let region: Option<(usize, usize, usize, usize)> = if full_screen {
+            Some((0, 0, sw, sh))
+        } else if self.direct_phys {
+            self.map_rect(x, y, w, h)
+        } else {
+            let x1 = (x + w).min(self.info.width);
+            let y1 = (y + h).min(self.info.height);
+            if x >= x1 || y >= y1 {
+                None
+            } else {
+                Some((x, x1, y, y1))
+            }
+        };
+        let Some((bx0, bx1, by0, by1)) = region else {
+            return;
+        };
+        let row_bytes = (bx1 - bx0) * bpp;
+        let dst_stride = if self.direct_phys {
+            self.phys_stride
+        } else {
+            self.info.stride
+        };
+
+        let Some(wp) = self.wallpaper_buf.as_deref_mut() else {
+            // Thieu RAM: tinh toan truc tiep moi lan goi.
+            self.fill_with(x, y, w, h, |px, py| crate::theme::wallpaper_pixel(px, py, sw, sh));
+            return;
+        };
+        // Dựng toàn bộ hình nền một lần duy nhất khi chưa cache (hoặc sau invalidate_wallpaper_cache).
+        if !self.wallpaper_cached {
+            for py in 0..sh {
+                let row_start = py * stride * bpp;
+                if row_start >= wp.len() {
+                    break;
+                }
+                let mut off = row_start;
+                for px in 0..sw {
+                    if off + 3 > wp.len() {
+                        break;
+                    }
+                    let (r, g, b) = crate::theme::wallpaper_pixel(px, py, sw, sh);
+                    if is_rgb {
+                        wp[off] = r;
+                        wp[off + 1] = g;
+                        wp[off + 2] = b;
+                    } else {
+                        wp[off] = b;
+                        wp[off + 1] = g;
+                        wp[off + 2] = r;
+                    }
+                    if bpp == 4 {
+                        wp[off + 3] = 0xFF;
+                    }
+                    off += bpp;
+                }
+            }
+            self.wallpaper_cached = true;
+        }
+        // Neu yeu cau ve trọn toàn man hinh: chep mot khoi lien tuoc.
+        if full_screen {
+            self.back_buf[..active_len].copy_from_slice(&wp[..active_len]);
+            return;
+        }
+        // Ngược lại: chep tung hang tu wallpaper_buf sang back_buf.
+        for r in 0..(by1 - by0) {
+            let row = by0 + r;
+            let src_start = row * dst_stride * bpp + bx0 * bpp;
+            if src_start >= wp.len() {
+                break;
+            }
+            let dst_start = row * dst_stride * bpp + bx0 * bpp;
+            if dst_start >= active_len {
+                break;
+            }
+            let n = row_bytes.min(wp.len() - src_start).min(active_len - dst_start);
+            self.back_buf[dst_start..dst_start + n]
+                .copy_from_slice(&wp[src_start..src_start + n]);
+        }
     }
 
     /// Taskbar acrylic: wallpaper seen through a dark tint.
@@ -1437,6 +1562,176 @@ impl GuiCanvas {
                 }
                 cur_x += char_w;
             }
+        }
+    }
+
+    /// Có cả hai buffer chụp kéo cửa sổ hay không.
+    pub fn has_drag_cache(&self) -> bool {
+        self.drag_bg_buf.is_some() && self.drag_win_buf.is_some()
+    }
+
+    /// Chụp phần đang dùng (`active_len`) của `back_buf` vào `drag_bg_buf`
+    /// (toàn bộ nền tĩnh, copy một khối qua `copy_from_slice`).
+    pub fn capture_drag_bg(&mut self) {
+        let Some(dst) = self.drag_bg_buf.as_mut() else { return; };
+        let src = &self.back_buf[..self.active_len];
+        if src.len() <= dst.len() {
+            dst[..src.len()].copy_from_slice(src);
+        }
+    }
+
+    /// Chụp vùng `(x, y, w, h)` (tọa độ logic; quy đổi sang vật lý khi
+    /// `direct_phys`) vào `drag_win_buf`, lưu liên tiếp theo hàng. Lưu lại
+    /// kích thước vật lý `drag_win_phys_w/h`, `drag_win_row_bytes`, `drag_win_bpp`.
+    pub fn capture_drag_window(&mut self, x: usize, y: usize, w: usize, h: usize) {
+        if w == 0 || h == 0 {
+            return;
+        }
+        let bpp = self.info.bytes_per_pixel;
+        let (bx0, bx1, by0, by1): (usize, usize, usize, usize) = if self.direct_phys {
+            match self.map_rect(x, y, w, h) {
+                Some(r) => r,
+                None => return,
+            }
+        } else {
+            let x1 = (x + w).min(self.info.width);
+            let y1 = (y + h).min(self.info.height);
+            if x >= x1 || y >= y1 {
+                return;
+            }
+            (x, x1, y, y1)
+        };
+        let pw = bx1 - bx0;
+        let ph = by1 - by0;
+        if pw == 0 || ph == 0 {
+            return;
+        }
+        let row_bytes = pw * bpp;
+        let stride = if self.direct_phys {
+            self.phys_stride
+        } else {
+            self.info.stride
+        };
+        let Some(dst) = self.drag_win_buf.as_mut() else { return; };
+        self.drag_win_phys_w = pw;
+        self.drag_win_phys_h = ph;
+        self.drag_win_row_bytes = row_bytes;
+        self.drag_win_bpp = bpp;
+        self.drag_last_phys_pos = Some((bx0, by0));
+        for r in 0..ph {
+            let row = by0 + r;
+            let src_start = (row * stride + bx0) * bpp;
+            if src_start >= self.active_len {
+                break;
+            }
+            let n = row_bytes.min(self.active_len - src_start);
+            let dst_start = r * row_bytes;
+            if dst_start + n > dst.len() {
+                break;
+            }
+            dst[dst_start..dst_start + n]
+                .copy_from_slice(&self.back_buf[src_start..src_start + n]);
+        }
+    }
+
+    /// Phục hồi vùng `(x, y, w, h)` từ `drag_bg_buf` đè lại vào `back_buf`
+    /// (clamp biên cẩn thận). `drag_bg_buf` là bản chụp đầy đủ của `back_buf`,
+    /// nên cùng một khu buffer dùng cho nguồn và đích.
+    pub fn restore_drag_bg_rect(&mut self, x: usize, y: usize, w: usize, h: usize) {
+        if w == 0 || h == 0 {
+            return;
+        }
+        let bpp = self.info.bytes_per_pixel;
+        // Khi direct_phys: dùng vị trí vật lý đã lưu (drag_last_phys_pos) để tránh
+        // sai 1px do map_rect tính lại ở tỷ lệ lẻ; ngược lại tính lại từ (x,y,w,h).
+        let (bx0, bx1, by0, by1): (usize, usize, usize, usize) =
+            if self.direct_phys {
+                if let Some((px0, py0)) = self.drag_last_phys_pos {
+                    let px1 = (px0 + self.drag_win_phys_w).min(self.phys_w);
+                    let py1 = (py0 + self.drag_win_phys_h).min(self.phys_h);
+                    (px0, px1, py0, py1)
+                } else {
+                    match self.map_rect(x, y, w, h) {
+                        Some(r) => r,
+                        None => return,
+                    }
+                }
+            } else {
+                let x1 = (x + w).min(self.info.width);
+                let y1 = (y + h).min(self.info.height);
+                if x >= x1 || y >= y1 {
+                    return;
+                }
+                (x, x1, y, y1)
+            };
+        let row_bytes = (bx1 - bx0) * bpp;
+        let stride = if self.direct_phys {
+            self.phys_stride
+        } else {
+            self.info.stride
+        };
+        let Some(src) = self.drag_bg_buf.as_ref() else { return; };
+        for r in 0..(by1 - by0) {
+            let row = by0 + r;
+            let start = (row * stride + bx0) * bpp;
+            if start >= self.active_len {
+                break;
+            }
+            let n = row_bytes.min(self.active_len - start);
+            self.back_buf[start..start + n].copy_from_slice(&src[start..start + n]);
+        }
+    }
+
+    /// Vẽ bitmap cửa sổ đã chụp (`drag_win_buf`) vào `back_buf` tại vị trí mới
+    /// `(x, y)` (tọa độ logic, quy đổi vật lý khi `direct_phys`), dùng đúng
+    /// `drag_win_phys_w/h` đã chụp và clamp biên màn hình.
+    pub fn blit_drag_window(&mut self, x: usize, y: usize) {
+        if self.drag_win_phys_w == 0 || self.drag_win_phys_h == 0 {
+            return;
+        }
+        let bpp = self.drag_win_bpp;
+        let row_bytes = self.drag_win_row_bytes;
+        if bpp == 0 || row_bytes == 0 {
+            return;
+        }
+        let (bx0, by0): (usize, usize) = if self.direct_phys {
+            (self.map_x(x), self.map_y(y))
+        } else {
+            (x, y)
+        };
+        let Some(src) = self.drag_win_buf.as_ref() else { return; };
+        let pw = self.drag_win_phys_w;
+        let ph = self.drag_win_phys_h;
+        let stride = if self.direct_phys {
+            self.phys_stride
+        } else {
+            self.info.stride
+        };
+        let max_x = if self.direct_phys { self.phys_w } else { self.info.width };
+        let max_y = if self.direct_phys { self.phys_h } else { self.info.height };
+        let avail_x = max_x.saturating_sub(bx0);
+        let copy_w = pw.min(avail_x);
+        if copy_w == 0 || bx0 >= max_x || by0 >= max_y {
+            return;
+        }
+        self.drag_last_phys_pos = Some((bx0, by0));
+        let copy_bytes = copy_w * bpp;
+        for r in 0..ph {
+            let row = by0 + r;
+            if row >= max_y {
+                break;
+            }
+            let start = (row * stride + bx0) * bpp;
+            if start >= self.active_len {
+                break;
+            }
+            let n = copy_bytes.min(self.active_len - start);
+            let src_start = r * row_bytes;
+            if src_start + n > src.len() {
+                break;
+            }
+            self.back_buf[start..start + n]
+                .copy_from_slice(&src[src_start..src_start + n]);
         }
     }
 

@@ -1816,6 +1816,7 @@ fn set_mode_vmware(
         canvas.phys_w = width;
         canvas.phys_h = height;
         canvas.phys_stride = pitch / 4;
+        canvas.wallpaper_cached = false;
         Ok(())
     })
 }
@@ -1831,6 +1832,9 @@ pub fn set_mode(canvas: &mut GuiCanvas, width: usize, height: usize) -> Result<(
         let is_direct = canvas.phys_w > canvas.info.width
             || canvas.phys_h > canvas.info.height;
         canvas.direct_phys = is_direct;
+        // Đổi độ phân giải (và có thể bật/tắt direct_phys) làm hỏng cache hình nền:
+        // wallpaper_buf phải được dựng lại khớp thông số mới.
+        canvas.invalidate_wallpaper_cache();
         crate::text::configure_scaled_font(
             canvas.info.width,
             canvas.info.height,

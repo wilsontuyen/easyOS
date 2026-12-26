@@ -133,6 +133,12 @@ pub struct WindowManager {
     focused: Option<usize>,
     hovered: Option<usize>,
     dragging: Option<(usize, usize, usize)>,
+    /// Vừa bắt đầu kéo: cần chụp snapshot ở khung `render_scene` kế tiếp.
+    drag_cache_pending: bool,
+    /// Đã chụp xong nền + cửa sổ: đang ở chế độ blit nhanh.
+    drag_cache_active: bool,
+    /// Vị trí logic của cửa sổ ở khung kéo trước.
+    drag_last_rect: Option<(usize, usize, usize, usize)>,
     caption_hover: Option<(usize, u8)>,
     selected_icon: DesktopIcon,
     next_id: u64,
@@ -190,6 +196,9 @@ impl WindowManager {
             focused: None,
             hovered: None,
             dragging: None,
+            drag_cache_pending: false,
+            drag_cache_active: false,
+            drag_last_rect: None,
             caption_hover: None,
             selected_icon: DesktopIcon::None,
             next_id: 1,
@@ -426,6 +435,9 @@ impl WindowManager {
         self.count -= 1;
         self.focused = self.top_visible();
         self.dragging = None;
+        self.drag_cache_pending = false;
+        self.drag_cache_active = false;
+        self.drag_last_rect = None;
         self.selected_icon = DesktopIcon::None;
         self.repaint_all = true;
         self.notice = "";
@@ -461,6 +473,9 @@ impl WindowManager {
         crate::serial_println!("[WM] minimized id={}", window.id);
         self.focused = self.top_visible();
         self.dragging = None;
+        self.drag_cache_pending = false;
+        self.drag_cache_active = false;
+        self.drag_last_rect = None;
         self.selected_icon = DesktopIcon::None;
         self.repaint_all = true;
         if let Some(slot) = self.focused {
@@ -492,6 +507,9 @@ impl WindowManager {
             true
         };
         self.dragging = None;
+        self.drag_cache_pending = false;
+        self.drag_cache_active = false;
+        self.drag_last_rect = None;
         self.repaint_all = true;
         crate::serial_println!(
             "[WM] resized id={} maximized={} x={} y={} w={} h={}",
@@ -600,6 +618,9 @@ impl WindowManager {
         self.screen_w = w;
         self.screen_h = h;
         self.dragging = None;
+        self.drag_cache_pending = false;
+        self.drag_cache_active = false;
+        self.drag_last_rect = None;
         for window in self.windows.iter_mut().flatten() {
             let app = &mut window.app;
             app.address.close();
@@ -1093,6 +1114,9 @@ impl WindowManager {
             self.pending_power = None;
             self.ctx_menu.close();
             self.dragging = None;
+            self.drag_cache_pending = false;
+            self.drag_cache_active = false;
+            self.drag_last_rect = None;
             if let Some(slot) = self.focused {
                 if let Some(win) = self.windows[slot].as_mut() {
                     win.app.address.close();
@@ -1342,6 +1366,9 @@ impl WindowManager {
         if consumed {
             self.ctx_menu.close();
             self.dragging = None;
+            self.drag_cache_pending = false;
+            self.drag_cache_active = false;
+            self.drag_last_rect = None;
             if matches!(event, InputEvent::MouseMove(_, _)) {
                 *cursor = true;
             }
@@ -1472,7 +1499,10 @@ impl WindowManager {
                         .min(self.screen_h.saturating_sub(theme::TASKBAR_H + app.win_h + 8));
                     if x != app.win_x || y != app.win_y {
                         app.set_position(x, y);
-                        self.repaint_all = true;
+                        // Bat dau chup cache o khung render_scene ke tiep (lan dau chuyen dong).
+                        if !self.drag_cache_active && !self.drag_cache_pending {
+                            self.drag_cache_pending = true;
+                        }
                         *full = true;
                     }
                 } else {
@@ -1501,11 +1531,16 @@ impl WindowManager {
                                 && window.app.clear_all_hovers()
                             {
                                 *full = true;
-                                self.repaint_all = true;
+                                // Cửa sổ đang focus nằm trên cùng → không cần repaint_all.
+                                if Some(slot) != self.focused {
+                                    self.repaint_all = true;
+                                }
                             }
                         }
                     }
-                    if *full && (hovered != self.focused || previous_hover != self.focused) {
+                    let hovered_other = hovered.is_some() && hovered != self.focused;
+                    let left_other = previous_hover.is_some() && previous_hover != self.focused;
+                    if *full && (hovered_other || left_other) {
                         self.repaint_all = true;
                     }
                 }
@@ -1521,7 +1556,17 @@ impl WindowManager {
                         window.app.win_y
                     );
                 }
+                let did_drag_move = self.drag_cache_active || self.drag_cache_pending;
                 self.dragging = None;
+                self.drag_cache_pending = false;
+                self.drag_cache_active = false;
+                self.drag_last_rect = None;
+                if did_drag_move {
+                    // Vẽ lại 1 khung hoàn chỉnh: soft_shadow, bo góc cuon cua so
+                    // va các lớp phủ (Hỗ trợ từ xa nếu đang mở) hiện lại đầy đủ.
+                    self.repaint_all = true;
+                    *full = true;
+                }
                 if let Some(slot) = self.focused {
                     self.app_ctx.clear();
                     self.windows[slot].as_mut().unwrap().app.handle_event(event, fs, &mut self.app_ctx, full, input, cursor);
@@ -1600,6 +1645,13 @@ impl WindowManager {
                             }
                         } else if window.restore_rect.is_none() {
                             self.dragging = Some((slot, mx - app.win_x, my - app.win_y));
+                            // Luu vi tri ban đầu de tinh vung hop nhat khi chup cache.
+                            self.drag_last_rect = Some((app.win_x, app.win_y, app.win_w, app.win_h));
+                            // Khong dat drag_cache_pending ngay luc click: tranh chup cache vo ích
+                            // neu nguoi dung chi focus cua so khong keo. Chi bat dau chup khi chuot
+                            // thuc su di chuyen (xem MouseMove duoi).
+                            self.drag_cache_pending = false;
+                            self.drag_cache_active = false;
                         }
                         *full = true;
                         return;
@@ -1812,7 +1864,9 @@ impl WindowManager {
                     win_dirty |= window.app.poll_hover_scroll(fs);
                 } else if !window.app.is_dragging_scrollbar() && window.app.clear_all_hovers() {
                     win_dirty = true;
-                    if !menus_open {
+                    // Cửa sổ đang focus nằm trên cùng → vẽ lại qua fast-path của render_scene,
+                    // không cần repaint_all toàn màn hình.
+                    if !menus_open && self.focused != Some(slot) {
                         self.repaint_all = true;
                     }
                 }
@@ -2075,8 +2129,18 @@ impl WindowManager {
         self.repaint_all
     }
 
+    /// Cửa sổ nào đang bị kéo chuột hay không.
+    pub fn is_dragging(&self) -> bool {
+        self.dragging.is_some()
+    }
+
     pub fn menu_or_context_visible(&self) -> bool {
         self.menu.visible() || self.ctx_menu.visible()
+    }
+
+    /// Yêu cầu vẽ lại toàn bộ scene (wallpaper + cửa sổ + taskbar) ở khung `render_scene` kế tiếp.
+    pub fn request_full_repaint(&mut self) {
+        self.repaint_all = true;
     }
 
     /// Có cửa sổ hoặc hộp thoại nào đang hiển thị trên Desktop (không phải Desktop trống).
@@ -2200,7 +2264,15 @@ impl WindowManager {
         self.repaint_all = true;
     }
 
-    fn decorate(canvas: &mut GuiCanvas, window: &Window, focused: bool, hovered_ctrl: Option<u8>) {
+    /// `rounded` = false dùng khi chụp/vẽ cửa sổ đang kéo trong giai đoạn cache:
+    /// bỏ bo góc và soft_shadow để tránh dính màu nền cũ ở 4 góc khi di chuyển.
+    fn decorate(
+        canvas: &mut GuiCanvas,
+        window: &Window,
+        focused: bool,
+        hovered_ctrl: Option<u8>,
+        rounded: bool,
+    ) {
         let app = &window.app;
         let background = if focused { crate::theme::TITLE_BG_ACTIVE } else { crate::theme::TITLE_BG_INACTIVE };
         let foreground = if focused { crate::theme::TITLE_TEXT } else { crate::theme::TITLE_TEXT_INACTIVE };
@@ -2305,8 +2377,12 @@ impl WindowManager {
         }
         let stroke = if focused { crate::theme::WINDOW_STROKE_ACTIVE } else { crate::theme::WINDOW_STROKE };
         if window.restore_rect.is_none() {
-            canvas.round_corners(app.win_x, app.win_y, app.win_w, app.win_h, &window.corners);
-            canvas.stroke_round_rect(app.win_x, app.win_y, app.win_w, app.win_h, crate::theme::RADIUS_WINDOW, stroke);
+            if rounded {
+                canvas.round_corners(app.win_x, app.win_y, app.win_w, app.win_h, &window.corners);
+                canvas.stroke_round_rect(app.win_x, app.win_y, app.win_w, app.win_h, crate::theme::RADIUS_WINDOW, stroke);
+            } else {
+                canvas.draw_border(app.win_x, app.win_y, app.win_w, app.win_h, stroke);
+            }
         } else {
             canvas.draw_border(
                 app.win_x,
@@ -2454,6 +2530,118 @@ impl WindowManager {
             }
         }
 
+        // ------------------------------------------------------------------
+        // Kéo cửa sổ bằng cache nền + snapshot cửa sổ:
+        // khong ve lai nen, khong ve lai chu/noi dung cua so, khong tinh soft_shadow
+        // khi dang keo; chi memcpy trong RAM roi present vung hop nhat cu + moi.
+        // ------------------------------------------------------------------
+
+        // Nhia A: khoi tao cache o khung render_scene dau tien sau khi bam vao thanh tieu de.
+        if self.drag_cache_pending {
+            if let Some(drag_slot) = self.dragging.map(|(s, _, _)| s) {
+                if canvas.has_drag_cache() {
+                    let was_repaint_all = self.repaint_all;
+                    let prev_rect = self.drag_last_rect;
+                    let rect = {
+                        let app = &self.windows[drag_slot].as_ref().unwrap().app;
+                        (app.win_x, app.win_y, app.win_w, app.win_h)
+                    };
+
+                    // 1. Nen tinh: wallpaper + icon desktop + tat ca cua so KHONG
+                    //    phai cua so dang keo (full shadow va bo goc nhu binh thuong).
+                    //    fill_wallpaper bây giờ chỉ copy_from_slice tu wallpaper_buf
+                    //    (duoc dung mot lan duy nhất), khong vẽ lại gradient chaque khung.
+                    canvas.fill_wallpaper(0, 0, canvas.info.width, canvas.info.height);
+                    crate::explorer::draw_desktop_icons(canvas, self.selected_icon);
+                    for &slot in &self.order[..self.count] {
+                        if slot == drag_slot {
+                            continue;
+                        }
+                        let window = self.windows[slot].as_mut().unwrap();
+                        if window.minimized {
+                            continue;
+                        }
+                        let cap_hover = self.caption_hover.and_then(|(s, c)| (s == slot).then_some(c));
+                        Self::paint_window(canvas, window, fs, true);
+                        Self::decorate(canvas, window, self.focused == Some(slot), cap_hover, true);
+                    }
+                    self.taskbar(canvas);
+                    canvas.capture_drag_bg();
+
+                    // 2. Cua so dang keo: noi dung + tieu de + vien, KHONG soft_shadow
+                    //    va KHONG bo goc (tranh dinh mau nen cu o 4 goc khi di chuyen).
+                    let drag_window = self.windows[drag_slot].as_mut().unwrap();
+                    Self::paint_window(canvas, drag_window, fs, false);
+                    Self::decorate(canvas, drag_window, true, None, false);
+                    canvas.capture_drag_window(rect.0, rect.1, rect.2, rect.3);
+
+                    self.drag_last_rect = Some(rect);
+                    self.drag_cache_pending = false;
+                    self.drag_cache_active = true;
+                    self.repaint_all = false;
+                    self.menu_dirty_rect = None;
+                    self.ctx_dirty_rect = None;
+                    self.menu_open_submenu_pending = false;
+                    // Tinh vung tra ve de present:
+                    //  - neu khung truoc da full repaint: tra toan man hinh.
+                    //  - neu khong: tra hop nhat giua cu so cu (mo rong de xoa bot cu)
+                    //    va cu so moi, thay khong phai toan man hinh.
+                    if was_repaint_all {
+                        return (0, 0, canvas.info.width, canvas.info.height);
+                    }
+                    let prev_rect = prev_rect.unwrap_or(rect);
+                    let pad = crate::theme::WINDOW_SHADOW_BLUR + 4;
+                    let ox = prev_rect.0.saturating_sub(pad);
+                    let oy = prev_rect.1.saturating_sub(pad);
+                    let ow = (prev_rect.0 + prev_rect.2 + pad)
+                        .saturating_sub(ox)
+                        .min(canvas.info.width);
+                    let oh = (prev_rect.1 + prev_rect.3 + pad)
+                        .saturating_sub(oy)
+                        .min(canvas.info.height);
+                    let (nx, ny, nw, nh) = rect;
+                    let left = ox.min(nx);
+                    let top = oy.min(ny);
+                    let right = (ox + ow).max(nx + nw).min(canvas.info.width);
+                    let bottom = (oy + oh).max(ny + nh).min(canvas.info.height);
+                    return (left, top, right.saturating_sub(left), bottom.saturating_sub(top));
+                }
+            }
+            // Thieu RAM cap buffer: tat cache, ve binh thuong.
+            self.drag_cache_pending = false;
+            self.drag_cache_active = false;
+            self.drag_last_rect = None;
+            self.repaint_all = true;
+        }
+
+        // Nhia B: blit siêu nhanh moi khung keo.
+        if self.drag_cache_active && !self.repaint_all {
+            if let Some(drag_slot) = self.dragging.map(|(s, _, _)| s) {
+                let app = &self.windows[drag_slot].as_ref().unwrap().app;
+                let new_rect = (app.win_x, app.win_y, app.win_w, app.win_h);
+                let old_rect = self.drag_last_rect.unwrap_or(new_rect);
+                if old_rect != new_rect {
+                    canvas.restore_drag_bg_rect(old_rect.0, old_rect.1, old_rect.2, old_rect.3);
+                    canvas.blit_drag_window(new_rect.0, new_rect.1);
+                    self.drag_last_rect = Some(new_rect);
+                    let (ox, oy, ow, oh) = old_rect;
+                    let (nx, ny, nw, nh) = new_rect;
+                    let left = ox.min(nx);
+                    let top = oy.min(ny);
+                    let right = (ox + ow).max(nx + nw).min(canvas.info.width);
+                    let bottom = (oy + oh).max(ny + nh).min(canvas.info.height);
+                    return (left, top, right.saturating_sub(left), bottom.saturating_sub(top));
+                }
+                return (0, 0, 0, 0);
+            }
+            self.drag_cache_active = false;
+        }
+        if !canvas.has_drag_cache() {
+            self.drag_cache_pending = false;
+            self.drag_cache_active = false;
+            self.drag_last_rect = None;
+        }
+
         if self.repaint_all
             || self.focused.is_none()
             || self.menu.visible()
@@ -2474,14 +2662,18 @@ impl WindowManager {
             canvas.fill_wallpaper(0, 0, canvas.info.width, canvas.info.height);
             crate::explorer::draw_desktop_icons(canvas, self.selected_icon);
             let t_win = timer::ticks();
+            let drag_slot = self.dragging.map(|(s, _, _)| s);
             for &slot in &self.order[..self.count] {
                 let window = self.windows[slot].as_mut().unwrap();
                 if window.minimized {
                     continue;
                 }
                 let cap_hover = self.caption_hover.and_then(|(s, c)| (s == slot).then_some(c));
-                Self::paint_window(canvas, window, fs, true);
-                Self::decorate(canvas, window, self.focused == Some(slot), cap_hover);
+                // Fallback khi không đủ RAM cho cache: cửa sổ đang kéo không vẽ
+                // soft_shadow và không bo góc (khung sẽ khôi phục đầy đủ khi thả).
+                let is_drag_slot = drag_slot == Some(slot);
+                Self::paint_window(canvas, window, fs, !is_drag_slot);
+                Self::decorate(canvas, window, self.focused == Some(slot), cap_hover, !is_drag_slot);
             }
             self.taskbar(canvas);
             let unsaved = self
@@ -2524,6 +2716,13 @@ impl WindowManager {
                 dlg.render(canvas, canvas.info.width, canvas.info.height);
             }
             self.toast.render(canvas, canvas.info.width, canvas.info.height);
+            // Được gián đoạn bởi full repaint (repaint_all) khi dang chay che do blit
+            // nhanh: tat drag_cache_active, giu drag_cache_pending neu cua so van dang
+            // bi keo de co the chup lai cache o khung ke tiep.
+            if self.drag_cache_active {
+                self.drag_cache_active = false;
+                self.drag_cache_pending = self.dragging.is_some();
+            }
             self.repaint_all = false;
             self.menu_dirty_rect = None;
             self.ctx_dirty_rect = None;
@@ -2534,7 +2733,7 @@ impl WindowManager {
             let cap_hover = self.caption_hover.and_then(|(s, c)| (s == foc_slot).then_some(c));
             let window = self.windows[foc_slot].as_mut().unwrap();
             Self::paint_window(canvas, window, fs, false);
-            Self::decorate(canvas, window, true, cap_hover);
+            Self::decorate(canvas, window, true, cap_hover, true);
             (
                 window.app.win_x,
                 window.app.win_y,
@@ -2561,7 +2760,7 @@ impl WindowManager {
             // The editor's status strip reaches into the rounded corners. Paint
             // fresh window pixels before compositing the saved background once.
             Self::paint_window(canvas, window, fs, false);
-            Self::decorate(canvas, window, true, cap_hover);
+            Self::decorate(canvas, window, true, cap_hover, true);
             (
                 window.app.win_x,
                 window.app.win_y,

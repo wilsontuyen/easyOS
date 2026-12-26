@@ -732,6 +732,52 @@ fn allocate_back_buffer(phys_offset: u64) -> &'static mut [u8] {
     slice
 }
 
+/// Vung VA cap cho buffer ke cua so (khong trung BACK_BUFFER_VA_BASE).
+const DRAG_BG_VA_BASE: u64 = 0xFFFF_8080_0000_0000;
+const DRAG_WIN_VA_BASE: u64 = 0xFFFF_80A0_0000_0000;
+/// Vung VA cap cho bo nho dem hinh nen tĩnh (khong trung cac VA da su dung o tren).
+const WALLPAPER_VA_BASE: u64 = 0xFFFF_80C0_0000_0000;
+
+/// Cap phat mot buffer ke cua so (khong panic neu het RAM: tra None va GUI
+/// fallback ve ve lai binh thuong). `va_base` phai khac BACK_BUFFER_VA_BASE
+/// va khong trung vung da su dung.
+fn allocate_drag_buffer(phys_offset: u64, va_base: u64) -> Option<&'static mut [u8]> {
+    use x86_64::structures::paging::{Mapper, Page, PageTableFlags};
+    use x86_64::VirtAddr;
+
+    let len = crate::canvas::MAX_BUFFER_SIZE;
+    let num_frames = len / 4096;
+    if num_frames == 0 {
+        return None;
+    }
+
+    let va_base = VirtAddr::new(va_base);
+    let phys_offset_virt = VirtAddr::new(phys_offset);
+    let mut mapper = unsafe { crate::memory::init_offset_page_table(phys_offset_virt) };
+    let flags =
+        PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::NO_EXECUTE;
+
+    {
+        let mut allocator = crate::memory::FRAME_ALLOCATOR.lock();
+        for i in 0..num_frames {
+            let frame = match allocator.allocate_frame() {
+                Some(f) => f,
+                None => return None,
+            };
+            let page = Page::containing_address(va_base + (i as u64) * 4096u64);
+            match unsafe { mapper.map_to(page, frame, flags, &mut *allocator) } {
+                Ok(flush) => flush.flush(),
+                Err(_) => return None,
+            }
+        }
+    }
+
+    let slice: &'static mut [u8] =
+        unsafe { core::slice::from_raw_parts_mut(va_base.as_mut_ptr(), len) };
+    slice.fill(0);
+    Some(slice)
+}
+
 /// Áp dụng yêu cầu đổi độ phân giải từ GUI và đồng bộ đồng nhất tất cả nguồn nhập liệu
 /// (PS/2, USB HID, I2C-HID) lẫn Remote Desktop.
 fn handle_display_request(
@@ -828,7 +874,28 @@ pub fn run_gui(boot_info: &'static mut BootInfo) -> ! {
     let back_buf = allocate_back_buffer(phys_offset);
     gui_ticks = boot_perf_ms("run_gui::allocate_back_buffer", gui_t_alloc_start);
     let back_buf_ptr = back_buf.as_ptr();
-    let mut canvas = GuiCanvas::new(vram, back_buf, info, false);
+
+    // 3 buffer bo dem: nen tinh, bitmap cua so ke + cache hinh nen tĩnh (co the None neu het RAM).
+    // Chi cap bo nho cho drag_win_buf neu drag_bg_buf duoc cap thanh cong (tranh cap thua).
+    let drag_bg_buf = allocate_drag_buffer(phys_offset, DRAG_BG_VA_BASE);
+    let drag_win_buf = if drag_bg_buf.is_some() {
+        allocate_drag_buffer(phys_offset, DRAG_WIN_VA_BASE)
+    } else {
+        None
+    };
+    let wallpaper_buf = allocate_drag_buffer(phys_offset, WALLPAPER_VA_BASE);
+    if drag_bg_buf.is_none() || drag_win_buf.is_none() || wallpaper_buf.is_none() {
+        crate::log_warn!("[GUI] het RAM cap buffer ve man hinh, fallback ve lai binh thuong");
+    }
+    let mut canvas = GuiCanvas::new(
+        vram,
+        back_buf,
+        info,
+        false,
+        drag_bg_buf,
+        drag_win_buf,
+        wallpaper_buf,
+    );
     display::arm_emergency_screen(vram_ptr, info);
 
     let fs = vfs();
@@ -977,6 +1044,7 @@ pub fn run_gui(boot_info: &'static mut BootInfo) -> ! {
                         || after_ui.minimized != before_ui.minimized
                         || before_overlay || after_overlay
                     {
+                        explorer.request_full_repaint();
                         need_window_redraw = true;
                     } else {
                         need_remote_redraw = true;
@@ -1051,6 +1119,7 @@ pub fn run_gui(boot_info: &'static mut BootInfo) -> ! {
                             || after_ui.minimized != before_ui.minimized
                             || before_overlay || after_overlay
                         {
+                            explorer.request_full_repaint();
                             need_window_redraw = true;
                         } else {
                             need_remote_redraw = true;
@@ -1136,6 +1205,7 @@ pub fn run_gui(boot_info: &'static mut BootInfo) -> ! {
                             || after_ui.minimized != before_ui.minimized
                             || before_overlay || after_overlay
                         {
+                            explorer.request_full_repaint();
                             need_window_redraw = true;
                         } else {
                             need_remote_redraw = true;
@@ -1153,18 +1223,29 @@ pub fn run_gui(boot_info: &'static mut BootInfo) -> ! {
                 );
             }
         }
-        let bg_dirty = explorer.poll_background(ps2.mouse_x, ps2.mouse_y, fs);
+        // Khi dang keo cua so: bo qua quet nen (64 cua so) trong khung nay.
+        let bg_dirty = if explorer.is_dragging() {
+            false
+        } else {
+            explorer.poll_background(ps2.mouse_x, ps2.mouse_y, fs)
+        };
         let menus_open = explorer.menu_or_context_visible();
         if bg_dirty || net_changed || sig_changed || sess_changed {
             let net_needs_full = net_changed
                 && !menus_open
                 && explorer.has_visible_windows_or_dialogs();
-            let remote_needs_full = (sig_changed || sess_changed)
+            if bg_dirty || net_needs_full {
+                need_window_redraw = true;
+            }
+            // Chi co sig_changed/sess_changed (khong co su khac): cap nhat thanh trang
+            // thai cua "Hỗ trợ từ xa" can than ma khong can ve lai toan man hinh (luon
+            // hoat dong ngay lap tuc ngay lap tuc ngay khi cua so khac dang focus).
+            if (sig_changed || sess_changed)
                 && !menus_open
                 && remote::desktop::is_visible()
-                && !remote::desktop::is_minimized();
-            if bg_dirty || net_needs_full || remote_needs_full {
-                need_window_redraw = true;
+                && !remote::desktop::is_minimized()
+            {
+                need_remote_redraw = true;
             }
         }
 
@@ -1223,6 +1304,7 @@ pub fn run_gui(boot_info: &'static mut BootInfo) -> ! {
                         || after_ui.minimized != before_ui.minimized
                         || before_overlay || after_overlay
                     {
+                        explorer.request_full_repaint();
                         need_window_redraw = true;
                     } else {
                         need_remote_redraw = true;
@@ -1272,20 +1354,38 @@ pub fn run_gui(boot_info: &'static mut BootInfo) -> ! {
             let old_cur = canvas.restore_cursor_bg();
             let (dx, dy, dw, dh) = explorer.render_scene(&mut canvas, fs);
             let full_scene = (dx, dy, dw, dh) == (0, 0, screen_w, screen_h);
+            let mut remote_rect: Option<(usize, usize, usize, usize)> = None;
 
             if remote::desktop::is_initialized() {
                 remote::desktop::place_centered(screen_w, screen_h);
                 let session = remote::desktop::snapshot();
                 let sig_state = remote::signaling::state();
                 let ui = remote::desktop::ui_snapshot();
-                if ui.visible && !ui.minimized && full_scene {
-                    remote::desktop::render_panel(
-                        &mut canvas,
-                        ui.frame,
-                        &session,
-                        sig_state,
-                        ui.chrome,
-                    );
+                if ui.visible && !ui.minimized {
+                    // Khi khung khong full nhung vung thay doi (hoac co overlay) giao
+                    // voi khung "Hỗ trợ từ xa", ve lai panel de cua so phia duoi
+                    // (vi du "May tinh" khi hover) khong ve de len tren panel.
+                    let overlaps = full_scene
+                        || need_remote_redraw
+                        || remote::desktop::has_overlay()
+                        || (dw > 0
+                            && dh > 0
+                            && dx < ui.frame.x + ui.frame.w
+                            && dx + dw > ui.frame.x
+                            && dy < ui.frame.y + ui.frame.h
+                            && dy + dh > ui.frame.y);
+                    if overlaps {
+                        remote::desktop::render_panel(
+                            &mut canvas,
+                            ui.frame,
+                            &session,
+                            sig_state,
+                            ui.chrome,
+                        );
+                        if !full_scene {
+                            remote_rect = Some((ui.frame.x, ui.frame.y, ui.frame.w, ui.frame.h));
+                        }
+                    }
                 }
             }
             let clock_rect = (need_clock_redraw && !full_scene)
@@ -1294,21 +1394,29 @@ pub fn run_gui(boot_info: &'static mut BootInfo) -> ! {
                 .then(|| explorer.render_net_tray_only(&mut canvas));
             canvas.draw_cursor(ps2.mouse_x, ps2.mouse_y);
 
-            x86_64::instructions::interrupts::without_interrupts(|| {
+            // Vung cua so thay doi (keo cache co the tra ve (0,0,0,0) neu khong di chuyen):
+            // chi present khi co vung, tranh copy rong. KHONG giu khoa ngat khi copy
+            // vung lon vao VRAM: de ngat CPU (chuot PS/2, PIT timer) hoat binh thuong
+            // trong luc flush, tranh roi goi chuot va khung PIT timer khi keo cua so.
+            if dw > 0 && dh > 0 {
                 canvas.present_rect(dx, dy, dw, dh);
-                if let Some((cx, cy, cw, ch)) = clock_rect {
-                    canvas.present_rect(cx, cy, cw, ch);
+            }
+            if let Some((rx, ry, rw, rh)) = remote_rect {
+                canvas.present_rect(rx, ry, rw, rh);
+            }
+            // Dong ho / khay mang vung nho, hien thi neu can (khi cua so khong di chuyen).
+            if let Some((cx, cy, cw, ch)) = clock_rect {
+                canvas.present_rect(cx, cy, cw, ch);
+            }
+            if let Some((nx, ny, nw, nh)) = tray_rect {
+                canvas.present_rect(nx, ny, nw, nh);
+            }
+            if !full_scene {
+                if let Some((ox, oy)) = old_cur {
+                    canvas.present_rect(ox, oy, CURSOR_W, CURSOR_H);
                 }
-                if let Some((nx, ny, nw, nh)) = tray_rect {
-                    canvas.present_rect(nx, ny, nw, nh);
-                }
-                if !full_scene {
-                    if let Some((ox, oy)) = old_cur {
-                        canvas.present_rect(ox, oy, CURSOR_W, CURSOR_H);
-                    }
-                    canvas.present_rect(ps2.mouse_x, ps2.mouse_y, CURSOR_W, CURSOR_H);
-                }
-            });
+                canvas.present_rect(ps2.mouse_x, ps2.mouse_y, CURSOR_W, CURSOR_H);
+            }
             need_window_redraw = false;
             need_input_only_redraw = false;
             need_clock_redraw = false;

@@ -1047,7 +1047,15 @@ mod tests {
             pixel_format: PixelFormat::Rgb,
             bytes_per_pixel: 4,
         };
-        let mut canvas = GuiCanvas::new(unsafe { &mut VRAM }, unsafe { &mut BACK }, info);
+        let mut canvas = GuiCanvas::new(
+            unsafe { &mut VRAM },
+            unsafe { &mut BACK },
+            info,
+            false,
+            None,
+            None,
+            None,
+        );
 
         let it = &test_items();
         let mut state = PopupMenuState::default();
