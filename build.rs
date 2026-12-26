@@ -50,8 +50,13 @@ fn main() {
     );
 
     // Cùng BootConfig cho cả BIOS và UEFI (frame_buffer_logging: false).
+    // Yêu cầu bootloader chủ động chọn độ phân giải 4K (3840x2160) trên máy
+    // thật có màn hình 4K (UEFI GOP). Nếu máy không hỗ trợ 4K, bootloader sẽ
+    // fallback về độ phân giải nhỏ hơn.
     let mut boot_config = bootloader::BootConfig::default();
     boot_config.frame_buffer_logging = false;
+    boot_config.frame_buffer.minimum_framebuffer_width = Some(3840);
+    boot_config.frame_buffer.minimum_framebuffer_height = Some(2160);
 
     // Tạo file ảnh đĩa chuẩn BIOS (.img) gọn nhẹ (MBR + phân vùng FAT chứa kernel,
     // boot-stage-3/4, kernel-x86_64, boot.json), KHÔNG ramdisk.
