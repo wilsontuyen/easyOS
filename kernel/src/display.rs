@@ -1803,6 +1803,8 @@ fn set_mode_vmware(
         VMWARE_FIFO_READY.store(1, Ordering::Release);
 
         canvas.saved_pos = None;
+        canvas.saved_phys_pos = None;
+        canvas.saved_phys_size = None;
         canvas.info.width = width;
         canvas.info.height = height;
         canvas.info.stride = pitch / 4;
@@ -1911,6 +1913,8 @@ fn set_mode_inner(canvas: &mut GuiCanvas, width: usize, height: usize) -> Result
             return Err("Chế độ này vượt khả năng framebuffer đã ánh xạ.");
         }
         canvas.saved_pos = None;
+        canvas.saved_phys_pos = None;
+        canvas.saved_phys_size = None;
         canvas.back_buf[..hw_len].fill(0);
         canvas.vram[..hw_len].fill(0);
         canvas.info = boot_fb;
@@ -1985,6 +1989,8 @@ fn set_mode_inner(canvas: &mut GuiCanvas, width: usize, height: usize) -> Result
             return Err("Card màn hình từ chối độ phân giải đã chọn.");
         }
         canvas.saved_pos = None;
+        canvas.saved_phys_pos = None;
+        canvas.saved_phys_size = None;
         canvas.info.width = width;
         canvas.info.height = height;
         canvas.info.stride = width;

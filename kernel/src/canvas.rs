@@ -393,11 +393,13 @@ impl GuiCanvas {
             if let Some(((old_x, old_y), (cw, ch))) = self.saved_phys_pos.zip(self.saved_phys_size) {
                 let bpp = self.info.bytes_per_pixel;
                 let stride = self.phys_stride;
+                let sx = self.map_x(old_x);
+                let sy = self.map_y(old_y);
                 let mut idx = 0usize;
                 for r in 0..ch {
                     for c in 0..cw {
-                        let px = old_x + c;
-                        let py = old_y + r;
+                        let px = sx + c;
+                        let py = sy + r;
                         if px >= self.phys_w || py >= self.phys_h {
                             idx += 1;
                             continue;
@@ -740,7 +742,7 @@ impl GuiCanvas {
                     let mut off = row_start;
                     let mut px = sx;
                     while off + 2 < row_end {
-                        let (r, g, b) = f(px, py - sy + y);
+                        let (r, g, b) = f(px, py);
                         if is_rgb {
                             self.back_buf[off] = r;
                             self.back_buf[off + 1] = g;
@@ -781,13 +783,21 @@ impl GuiCanvas {
 
     /// Desktop wallpaper (deterministic; any sub-rectangle can be repainted).
     pub fn fill_wallpaper(&mut self, x: usize, y: usize, w: usize, h: usize) {
-        let (sw, sh) = (self.info.width, self.info.height);
+        let (sw, sh) = if self.direct_phys {
+            (self.phys_w, self.phys_h)
+        } else {
+            (self.info.width, self.info.height)
+        };
         self.fill_with(x, y, w, h, |px, py| crate::theme::wallpaper_pixel(px, py, sw, sh));
     }
 
     /// Taskbar acrylic: wallpaper seen through a dark tint.
     pub fn fill_taskbar(&mut self, x: usize, y: usize, w: usize, h: usize) {
-        let (sw, sh) = (self.info.width, self.info.height);
+        let (sw, sh) = if self.direct_phys {
+            (self.phys_w, self.phys_h)
+        } else {
+            (self.info.width, self.info.height)
+        };
         self.fill_with(x, y, w, h, |px, py| crate::theme::taskbar_pixel(px, py, sw, sh));
     }
 
@@ -974,9 +984,7 @@ impl GuiCanvas {
                 let cell_top = self.map_y(y);
                 crate::text::with_scaled_glyph(c, |g| {
                     let mut gx = cell_left as i32 + g.offset_x;
-                    if gx < 0 { gx = 0; }
                     let mut gy = cell_top as i32 + g.offset_y;
-                    if gy < 0 { gy = 0; }
                     for row in 0..g.height {
                         let py = gy + row as i32;
                         if py as usize >= self.phys_h { continue; }
@@ -1059,9 +1067,7 @@ impl GuiCanvas {
                 let cell_top = self.map_y(y);
                 crate::text::with_scaled_glyph(c, |g| {
                     let mut gx = cell_left as i32 + g.offset_x + shadow_dx as i32;
-                    if gx < 0 { gx = 0; }
                     let mut gy = cell_top as i32 + g.offset_y + shadow_dy as i32;
-                    if gy < 0 { gy = 0; }
                     for row in 0..g.height {
                         let py = gy + row as i32;
                         if py as usize >= self.phys_h { continue; }
@@ -1094,9 +1100,6 @@ impl GuiCanvas {
                 });
                 cur_x += crate::text::FONT_WIDTH;
             }
-            self.draw_text_blend(x, y, text, fg);
-            return;
-
             self.draw_text_blend(x, y, text, fg);
             return;
         }
@@ -1347,9 +1350,7 @@ impl GuiCanvas {
                 let cell_top = self.map_y(y);
                 crate::text::with_scaled_glyph(c, |g| {
                     let mut gx = cell_left as i32 + g.offset_x;
-                    if gx < 0 { gx = 0; }
                     let mut gy = cell_top as i32 + g.offset_y;
-                    if gy < 0 { gy = 0; }
                     for row in 0..g.height {
                         let py = gy + row as i32;
                         if py as usize >= self.phys_h { continue; }
@@ -1363,9 +1364,6 @@ impl GuiCanvas {
                             if byte_offset + bpp > self.active_len { continue; }
                             let alpha = intensity as u16;
                             let inv = 255 - alpha;
-                            let b0 = self.back_buf[byte_offset];
-                            let b1 = self.back_buf[byte_offset + 1];
-                            let b2 = self.back_buf[byte_offset + 2];
                             let (r, g2, b) = (
                                 ((fg.0 as u16 * alpha + bg.0 as u16 * inv) / 255) as u8,
                                 ((fg.1 as u16 * alpha + bg.1 as u16 * inv) / 255) as u8,
@@ -1552,8 +1550,8 @@ impl GuiCanvas {
             let bpp = self.info.bytes_per_pixel;
             let sx0 = x.saturating_sub(2);
             let sy0 = y.saturating_sub(2);
-            let ex0 = (x + w).min(self.info.width);
-            let ey0 = (y + h).min(self.info.height);
+            let ex0 = (x + w + 2).min(self.info.width);
+            let ey0 = (y + h + 2).min(self.info.height);
             if let Some((sx, ex, sy, ey)) = self.map_rect(sx0, sy0, ex0 - sx0, ey0 - sy0) {
                 for py in sy..ey {
                     let src_start = (py * self.phys_stride + sx) * bpp;

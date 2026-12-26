@@ -42,6 +42,8 @@ static LOGIC_H: AtomicUsize = AtomicUsize::new(0);
 static PHYS_W: AtomicUsize = AtomicUsize::new(0);
 static PHYS_H: AtomicUsize = AtomicUsize::new(0);
 static PX_SIZE: AtomicUsize = AtomicUsize::new(0);
+/// Ty le px da nhan 10 (giu do chinh xac 0.1 px cho ty le le nhu 1.5x).
+static PX_SIZE_X10: AtomicUsize = AtomicUsize::new(0);
 
 /// Glyph raster động đã lưu trong cache.
 pub struct CachedGlyph {
@@ -72,41 +74,44 @@ pub fn configure_scaled_font(logic_w: usize, logic_h: usize, phys_w: usize, phys
     PHYS_H.store(phys_h, Ordering::Relaxed);
 
     if logic_w == phys_w && logic_h == phys_h {
-        // Chế độ 1:1: tắt font động, giải phóng cache.
+        // Che do 1:1: tat font dong, giai phong cache.
         FONT.lock().take();
         FONT_CACHE.lock().clear();
         PX_SIZE.store(0, Ordering::Relaxed);
+        PX_SIZE_X10.store(0, Ordering::Relaxed);
         return;
     }
 
-    // Nạp font một lần.
+    // Nap font mot lan.
     {
         let mut font_guard = FONT.lock();
         if font_guard.is_none() {
             *font_guard = Some(
                 Font::from_bytes(FONT_TTF, fontdue::FontSettings::default())
-                    .expect("Không thể nạp font JetBrains Mono"),
+                    .expect("Khong the nap font JetBrains Mono"),
             );
         }
     }
 
-    // Kích thước ô ký tự vật lý mục tiêu; chọn px_size sao chữ cao gần cell_h_phys.
-    let cell_h_phys = (FONT_HEIGHT * phys_h) / logic_h;
-    let cell_w_phys = (FONT_WIDTH * phys_w) / logic_w;
-    let px = cell_h_phys.max(cell_w_phys).max(8);
-    PX_SIZE.store(px, Ordering::Relaxed);
+    // JetBrains Mono co advance ~0.6x px, chon px sao chu vua chieu ngang o
+    // vat ly va khong tran chieu cao o. Luu px_x10 de raster chinh xac ty le le.
+    let cell_w_phys = (FONT_WIDTH as f32 * phys_w as f32) / logic_w as f32;
+    let cell_h_phys = (FONT_HEIGHT as f32 * phys_h as f32) / logic_h as f32;
+    let px = (cell_w_phys / 0.6).min(cell_h_phys * 0.75).max(8.0);
+    PX_SIZE.store(px as usize, Ordering::Relaxed);
+    PX_SIZE_X10.store((px * 10.0) as usize, Ordering::Relaxed);
 
     if changed {
         FONT_CACHE.lock().clear();
     }
 }
 
-/// Trả true nếu font động đang bật (logic < phys).
+/// Tra true neu font dong dang bat (logic < phys).
 pub fn scaled_font_active() -> bool {
-    PX_SIZE.load(Ordering::Relaxed) > 0
+    PX_SIZE_X10.load(Ordering::Relaxed) > 0
 }
 
-/// Chiều cao ô ký tự vật lý hiện tại (0 nếu font động tắt).
+/// Chieu cao o ky tu vat ly hien tai (0 neu font dong tat).
 pub fn scaled_cell_h() -> usize {
     let lw = LOGIC_W.load(Ordering::Relaxed);
     let lh = LOGIC_H.load(Ordering::Relaxed);
@@ -119,7 +124,7 @@ pub fn scaled_cell_h() -> usize {
     }
 }
 
-/// Chiều rộng ô ký tự vật lý hiện tại (0 nếu font động tắt).
+/// Chieu rong o ky tu vat ly hien tai (0 neu font dong tat).
 pub fn scaled_cell_w() -> usize {
     let lw = LOGIC_W.load(Ordering::Relaxed);
     let lw_phys = PHYS_W.load(Ordering::Relaxed);
@@ -132,7 +137,7 @@ pub fn scaled_cell_w() -> usize {
     }
 }
 
-/// Baseline của ô ký tự tính từ đỉnh ô (pixel vật lý), 0 nếu font động tắt.
+/// Baseline cua o ky tu tinh tu dinh o (pixel vat ly), 0 neu font dong tat.
 pub fn scaled_baseline() -> usize {
     let lh = LOGIC_H.load(Ordering::Relaxed);
     let ph = PHYS_H.load(Ordering::Relaxed);
@@ -143,34 +148,45 @@ pub fn scaled_baseline() -> usize {
     }
 }
 
-/// Lấy glyph động theo ký tự, tạo raster 1 lần nếu chưa có rồi gọi `f`.
-/// Tránh clone `Vec<u8>` mỗi lần vẽ.
+/// Lay glyph dong theo ky tu, tao raster 1 lan neu chua co roi goi f.
+/// Tranh clone Vec<u8> moi lan ve.
 pub fn with_scaled_glyph<R>(c: char, f: impl FnOnce(&CachedGlyph) -> R) -> Option<R> {
     if !scaled_font_active() {
         return None;
     }
-    let px = PX_SIZE.load(Ordering::Relaxed) as f32;
+    // 1. Kiem tra cache TRUOC - neu da co thi tra ngay, khong cham FONT/rasterize.
+    {
+        let cache = FONT_CACHE.lock();
+        if let Some(entry) = cache.get(&c) {
+            return Some(f(entry));
+        }
+    }
+    // 2. Cache miss: raster dung 1 lan, fallback sang '?' neu ky tu khong co trong font.
+    let px = PX_SIZE_X10.load(Ordering::Relaxed) as f32 / 10.0;
     let font_guard = FONT.lock();
     let font = font_guard.as_ref()?;
-    let (metrics, bitmap) = font.rasterize(c, px);
-    let line_metrics = font.horizontal_line_metrics(px);
-    let ascent = line_metrics.map(|m| m.ascent as i32).unwrap_or(0);
+    let actual_c = if font.lookup_glyph_index(c) == 0 { '?' } else { c };
+    let (metrics, bitmap) = font.rasterize(actual_c, px);
     drop(font_guard);
 
+    // Can baseline theo fontdue metrics: metrics.ymin la khoang cach tu baseline
+    // den canh duoi bitmap (am neu net keo xuong nhu g, y, p).
+    let baseline_phys = scaled_baseline() as i32;
+    let offset_y = baseline_phys - metrics.ymin - metrics.height as i32;
+
     let mut cache = FONT_CACHE.lock();
-    let entry = cache.entry(c).or_insert_with(|| CachedGlyph {
+    let entry = cache.entry(actual_c).or_insert_with(|| CachedGlyph {
         width: metrics.width,
         height: metrics.height,
         offset_x: metrics.xmin,
-        offset_y: -ascent,
+        offset_y,
         bitmap: Vec::new(),
     });
-    // Cập nhật lại bitmap nếu px_size thay đổi giữa các lần gọi (an toàn).
     if entry.width != metrics.width || entry.height != metrics.height {
         entry.width = metrics.width;
         entry.height = metrics.height;
         entry.offset_x = metrics.xmin;
-        entry.offset_y = -ascent;
+        entry.offset_y = offset_y;
         entry.bitmap = bitmap;
     } else if entry.bitmap.is_empty() {
         entry.bitmap = bitmap;
