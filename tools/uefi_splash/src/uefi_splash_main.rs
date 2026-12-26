@@ -225,6 +225,53 @@ unsafe fn get_pixel(
     if is_rgb { (b0, b1, b2) } else { (b2, b1, b0) }
 }
 
+/// Công thức bố cục boot logo theo chiều cao màn hình, đồng bộ giữa UEFI GOP và kernel.
+/// Logo luôn chiếm ~20–22% chiều cao; không bị giật cỡ khi chuyển từ UEFI sang kernel.
+#[derive(Clone, Copy)]
+struct BootLayout {
+    flower_scale: usize,
+    text_scale: usize,
+    circle_radius: usize,
+    circle_y: usize,
+    text_y: usize,
+    dot_spacing: isize,
+}
+
+impl BootLayout {
+    fn for_height(height: usize) -> Self {
+        let (flower_scale, text_scale) = if height >= 2000 {
+            // 4K / 2160p
+            (12, 4)
+        } else if height >= 1300 {
+            // 1440p
+            (8, 3)
+        } else if height >= 950 {
+            // 1080p
+            (6, 2)
+        } else {
+            // <= 900p
+            (4, 1)
+        };
+        let s = flower_scale;
+        let circle_radius = 20 * s;
+        let circle_y = (height / 2).saturating_sub(30 * s / 4);
+        let text_y = circle_y + circle_radius + (30 * s / 4);
+        Self {
+            flower_scale,
+            text_scale,
+            circle_radius,
+            circle_y,
+            text_y,
+            dot_spacing: (24 * s / 4) as isize,
+        }
+    }
+
+    /// Vị trí dọc của 3 chấm loading (UEFI dùng hằng số 14 thay cho FONT_HEIGHT của kernel).
+    fn dots_y(&self) -> usize {
+        self.text_y + (14 * self.text_scale) + (24 * self.flower_scale / 4)
+    }
+}
+
 unsafe fn draw_easyos_splash(gop: *const GraphicsOutputProtocol) {
     if gop.is_null() {
         return;
@@ -248,21 +295,21 @@ unsafe fn draw_easyos_splash(gop: *const GraphicsOutputProtocol) {
         return;
     }
 
-    // 1. Nền xanh đen đậm (NEUTRAL_900)
-    let bg_color = (0x0Bu8, 0x1Eu8, 0x3Fu8);
+    // 1. Nền đen tuyền (khớp BOOT_BG trong display.rs)
+    let bg_color = (0u8, 0u8, 0u8);
     for y in 0..height {
         for x in 0..width {
             put_pixel(fb, fb_len, stride, is_rgb, x, y, bg_color);
         }
     }
 
+    let layout = BootLayout::for_height(height);
     let center_x = width / 2;
-    let center_y = height / 2;
-    let circle_radius: isize = 80;
     let circle_x = center_x as isize;
-    let circle_y = center_y.saturating_sub(30) as isize;
+    let circle_y = layout.circle_y as isize;
+    let circle_radius = layout.circle_radius as isize;
 
-    // 2. Vòng tròn gradient hồng-tím sau hoa
+    // 2. Vòng tròn gradient hồng-tím sau hoa, edge_alpha tan mượt vào nền
     let radius_sq = circle_radius * circle_radius;
     for dy in -circle_radius..=circle_radius {
         for dx in -circle_radius..=circle_radius {
@@ -271,14 +318,16 @@ unsafe fn draw_easyos_splash(gop: *const GraphicsOutputProtocol) {
                 let px = circle_x + dx;
                 let py = circle_y + dy;
                 if px >= 0 && py >= 0 && (px as usize) < width && (py as usize) < height {
-                    let t_num = dist_sq as u32;
-                    let t_den = radius_sq as u32;
-                    let inv = t_den - t_num;
-                    let base_r = ((0xE8u32 * inv + 0x0Bu32 * t_num) / t_den) as u8;
-                    let base_g = ((0x6Cu32 * inv + 0x1Eu32 * t_num) / t_den) as u8;
-                    let base_b = ((0x9Au32 * inv + 0x3Fu32 * t_num) / t_den) as u8;
+                    let t = dist_sq as f32 / radius_sq as f32;
+                    // Quầng sáng hồng-tím: tâm hồng sáng (0xFF, 0x5C, 0xA8), rìa tím hồng (0x78, 0x1E, 0x62).
+                    let base_r = (0xFFu32 as f32 * (1.0 - t) + 0x78u32 as f32 * t) as u8;
+                    let base_g = (0x5Cu32 as f32 * (1.0 - t) + 0x1Eu32 as f32 * t) as u8;
+                    let base_b = (0xA8u32 as f32 * (1.0 - t) + 0x62u32 as f32 * t) as u8;
+                    // Alpha giảm dần về 0 ở rìa để quầng sáng tan mượt vào nền,
+                    // không lộ mép tròn khi chuyển sang kernel.
+                    let edge_alpha = ((1.0 - t) * (1.0 - t) * 220.0) as u8;
                     let base = get_pixel(fb, fb_len, stride, is_rgb, px as usize, py as usize);
-                    let blended = blend(base, (base_r, base_g, base_b), 80);
+                    let blended = blend(base, (base_r, base_g, base_b), edge_alpha);
                     put_pixel(fb, fb_len, stride, is_rgb, px as usize, py as usize, blended);
                 }
             }
@@ -286,8 +335,8 @@ unsafe fn draw_easyos_splash(gop: *const GraphicsOutputProtocol) {
     }
 
     // 3. Hoa mai 4 cánh Gemini với 4x4 supersampling + nền trong suốt
-    const SCALE: i32 = 4;
-    let draw_radius = 9 * SCALE + 4 * SCALE;
+    let s = layout.flower_scale as i32;
+    let draw_radius = 9 * s + 4 * s;
     for py in -draw_radius..=draw_radius {
         for px in -draw_radius..=draw_radius {
             let mut acc_r = 0u32;
@@ -303,23 +352,23 @@ unsafe fn draw_easyos_splash(gop: *const GraphicsOutputProtocol) {
                     let ax = x.unsigned_abs() as i32;
                     let r2 = ax * ax + ay * ay;
 
-                    let (cr, cg, cb, ca) = if r2 <= (14 * SCALE) * (14 * SCALE) {
-                        if r2 <= (8 * SCALE) * (8 * SCALE) {
+                    let (cr, cg, cb, ca) = if r2 <= (14 * s) * (14 * s) {
+                        if r2 <= (8 * s) * (8 * s) {
                             (0xFFu32, 0xECu32, 0x70u32, 255u32)
                         } else {
                             (0xFFu32, 0xDFu32, 0x45u32, 255u32)
                         }
-                    } else if r2 <= (18 * SCALE) * (18 * SCALE) {
+                    } else if r2 <= (18 * s) * (18 * s) {
                         (0, 0, 0, 0)
                     } else {
                         let u_i = ax + ay;
                         let v_i = ax.abs_diff(ay) as i32;
-                        let du = u_i - 57 * SCALE;
-                        let in_petal = du * du + v_i * v_i <= (40 * SCALE) * (40 * SCALE)
-                            || (u_i <= 57 * SCALE && v_i * 57 * SCALE <= u_i * 19 * SCALE);
+                        let du = u_i - 57 * s;
+                        let in_petal = du * du + v_i * v_i <= (40 * s) * (40 * s)
+                            || (u_i <= 57 * s && v_i * 57 * s <= u_i * 19 * s);
                         if in_petal {
-                            let num = (x * 65 - y * 75 + 7200 * SCALE).clamp(0, 14400 * SCALE) as u32;
-                            let half = (7200 * SCALE) as u32;
+                            let num = (x * 65 - y * 75 + 7200 * s).clamp(0, 14400 * s) as u32;
+                            let half = (7200 * s) as u32;
                             if num <= half {
                                 let inv = half - num;
                                 (
@@ -372,15 +421,24 @@ unsafe fn draw_easyos_splash(gop: *const GraphicsOutputProtocol) {
     }
 
     // 4. Vẽ 3 chấm tròn loading tĩnh ban đầu bên dưới logo (khớp vị trí với kernel)
-    let dots_y = circle_y + circle_radius + 30 + 14 + 24;
+    //    Màu tông vàng tươi giống nhụy cánh hoa mai.
+    let dots_y = layout.dots_y();
     for i in 0..3isize {
-        let cx = center_x as isize + (i - 1) * 24;
-        let cy = dots_y + if i == 0 { -3 } else { 0 };
-        let r: isize = if i == 0 { 5 } else { 4 };
-        let color = if i == 0 { (255, 255, 255) } else { (100, 160, 220) };
-        let alpha = if i == 0 { 255 } else { 120 };
-        for dy in -r..=r {
-            for dx in -r..=r {
+        let scale_f = layout.flower_scale as f32 / 4.0;
+        let cx = center_x as isize + (i - 1) * layout.dot_spacing;
+        let cy = dots_y as isize + if i == 0 { (-3.0 * scale_f) as isize } else { 0 };
+        let r: isize = if i == 0 {
+            (5.5 * scale_f) as isize
+        } else {
+            (4.0 * scale_f) as isize
+        };
+        let (color, alpha) = if i == 0 {
+            ((0xFF, 0xEC, 0x70), 255u8) // Vàng sáng rực (tâm nhụy)
+        } else {
+            ((0xB8, 0x92, 0x28), 120u8) // Vàng trầm ấm (khi nghỉ)
+        };
+        for dy in -(r + 2)..=(r + 2) {
+            for dx in -(r + 2)..=(r + 2) {
                 if dx * dx + dy * dy <= r * r {
                     let px = cx + dx;
                     let py = cy + dy;

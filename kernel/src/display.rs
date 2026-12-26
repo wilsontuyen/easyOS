@@ -6,7 +6,7 @@ use crate::canvas::GuiCanvas;
 use crate::install_disk::{crc32, FatLayout};
 use crate::partitions::Partition;
 use crate::text::{cells, font_glyph, FONT_HEIGHT, FONT_WIDTH};
-use crate::theme::{blend, ACCENT, ACCENT_LIGHT, NEUTRAL_100, WHITE};
+use crate::theme::{blend, WHITE};
 use bootloader_api::info::{FrameBufferInfo, PixelFormat};
 use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{fence, AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicUsize, Ordering};
@@ -25,20 +25,76 @@ static BOOT_SPLASH_FB: Mutex<Option<BootSplashFb>> = Mutex::new(None);
 static BOOT_LOADING_STEP: AtomicUsize = AtomicUsize::new(0);
 static BOOT_LOADING_TICKS: AtomicUsize = AtomicUsize::new(0);
 
-/// Logo boot: khung vuông 162 × 162 px (vòng tròn bán kính 80 + hoa mai) pre-render
-/// một lần vào RAM đệm. KHÔNG được đặt trên stack — run_gui chạy trên stack syscall
-/// 16 KiB, hai mảng ~154 KiB tự động sẽ tràn stack.
-const LOGO_SIZE: usize = 162;
-const LOGO_CENTER: usize = 81;
-const LOGO_RADIUS: usize = 80;
+/// Logo boot: khung vuông tối đa 482 × 482 px (vòng tròn bán kính 240 + hoa mai) pre-render
+/// một lần vào RAM đệm (.bss). KHÔNG được đặt trên stack — run_gui chạy trên stack syscall
+/// 16 KiB, hai mảng lớn tự động sẽ tràn stack nếu đặt trên stack.
+const MAX_LOGO_SIZE: usize = 482;
+/// Kích thước thực tế đang dùng (cập nhật trong build_logo_cache), <= MAX_LOGO_SIZE.
+static mut LOGO_CUR_SIZE: usize = 0;
 
 /// Màu nền màn hình khởi động (boot logo): đen tuyền.
 const BOOT_BG: (u8, u8, u8) = (0, 0, 0);
 
-/// Lớp 1: nền BOOT_BG + vòng tròn gradient bán kính 80 (RGB).
-static mut HALO_CACHE: [u8; LOGO_SIZE * LOGO_SIZE * 3] = [0; LOGO_SIZE * LOGO_SIZE * 3];
+/// Lớp 1: nền BOOT_BG + vòng tròn gradient (RGB), kích thước tối đa MAX_LOGO_SIZE.
+static mut HALO_CACHE: [u8; MAX_LOGO_SIZE * MAX_LOGO_SIZE * 3] = [0; MAX_LOGO_SIZE * MAX_LOGO_SIZE * 3];
 /// Lớp 2: hoa mai pre-render thô (RGBA), không blend với nền.
-static mut FLOWER_CACHE: [u8; LOGO_SIZE * LOGO_SIZE * 4] = [0; LOGO_SIZE * LOGO_SIZE * 4];
+static mut FLOWER_CACHE: [u8; MAX_LOGO_SIZE * MAX_LOGO_SIZE * 4] = [0; MAX_LOGO_SIZE * MAX_LOGO_SIZE * 4];
+/// Row buffer tĩnh dùng để blit logo (tối đa MAX_LOGO_SIZE × 4 bpp ≈ 1,9 KiB).
+/// KHÔNG đặt trên stack syscall 16 KiB.
+static mut LOGO_ROW_BUF: [u8; MAX_LOGO_SIZE * 4] = [0; MAX_LOGO_SIZE * 4];
+
+/// Công thức bố cục boot logo theo chiều cao màn hình, đồng bộ giữa UEFI GOP và kernel.
+/// Logo luôn chiếm ~20–22% chiều cao; không bị giật cỡ khi chuyển từ UEFI sang kernel.
+#[derive(Clone, Copy)]
+struct BootLayout {
+    flower_scale: usize,
+    text_scale: usize,
+    circle_radius: usize,
+    logo_size: usize,
+    logo_center: usize,
+    circle_y: usize,
+    text_y: usize,
+    dot_spacing: isize,
+}
+
+impl BootLayout {
+    fn for_height(height: usize) -> Self {
+        let (flower_scale, text_scale) = if height >= 2000 {
+            // 4K / 2160p
+            (12, 4)
+        } else if height >= 1300 {
+            // 1440p
+            (8, 3)
+        } else if height >= 950 {
+            // 1080p
+            (6, 2)
+        } else {
+            // <= 900p
+            (4, 1)
+        };
+        let s = flower_scale;
+        let circle_radius = 20 * s;
+        let logo_size = circle_radius * 2 + 2;
+        let logo_center = circle_radius + 1;
+        let circle_y = (height / 2).saturating_sub(30 * s / 4);
+        let text_y = circle_y + circle_radius + (30 * s / 4);
+        Self {
+            flower_scale,
+            text_scale,
+            circle_radius,
+            logo_size,
+            logo_center,
+            circle_y,
+            text_y,
+            dot_spacing: (24 * s / 4) as isize,
+        }
+    }
+
+    /// Vị trí dọc của 3 chấm loading (dựa trên FONT_HEIGHT của kernel; UEFI dùng 14).
+    fn dots_y(&self, font_height: usize) -> usize {
+        self.text_y + (font_height * self.text_scale) + (24 * self.flower_scale / 4)
+    }
+}
 static mut LOGO_READY: bool = false;
 static mut LOGO_X0: usize = 0;
 static mut LOGO_Y0: usize = 0;
@@ -74,18 +130,15 @@ pub fn draw_boot_logo(fb: &mut bootloader_api::info::FrameBuffer) -> bool {
     let buffer = fb.buffer_mut();
     let byte_len = buffer.len();
 
+    let layout = BootLayout::for_height(height);
+
     // Màu sắc cho logo
     let bg_color: (u8, u8, u8) = BOOT_BG; // Nền đen tuyền
     let text_color: (u8, u8, u8) = WHITE; // Trắng
 
     // Tính toán vị trí giữa màn hình
     let center_x = width / 2;
-    let center_y = height / 2;
-
-    // Kích thước logo: hình tròn nền + hoa + text
-    let circle_radius: usize = 80;
     let circle_x = center_x;
-    let circle_y = center_y.saturating_sub(30);
 
     // 1. Fill nền toàn màn hình màu BOOT_BG bằng row buffer tĩnh (không vét từng pixel,
     //    tránh vệt quét từ trên xuống dưới khi màn hình lớn).
@@ -129,34 +182,128 @@ pub fn draw_boot_logo(fb: &mut bootloader_api::info::FrameBuffer) -> bool {
     crate::display::flush_rect(0, 0, width, height);
 
     // 2. (Bỏ qua) Vòng tròn gradient + hoa mai được pre-render vào LOGO_CACHE một lần
-    //    qua build_logo_cache() bên dưới và hiện lên màn hình dần qua fade-in (không
-    //    vẽ trực tiếp ở đây để tránh vẽ hai lần khi fade-in chạy).
+    //    qua build_logo_cache() / build_flower_cache() bên dưới và hiện lên màn hình
+    //    dần qua fade-in (không vẽ trực tiếp ở đây để tránh vẽ hai lần khi fade-in chạy).
 
-    // 4. Vẽ text "Easy OS" dưới hình tròn
+    // 4. Vẽ text "Easy OS" dưới hình tròn bằng font TTF (anti-aliased, sắc nét mọi độ phân giải).
+    //    Fallback sang draw_text_on_buffer (nearest-neighbor block) nếu TTF không raster được.
     let text = "Easy OS";
-    let text_y = circle_y + circle_radius + 30;
-    let text_width = text.len() * FONT_WIDTH;
-    let text_x = center_x.saturating_sub(text_width / 2);
+    let text_y = layout.text_y;
+    let text_drawn = crate::text::rasterize_ttf_text(text, (FONT_HEIGHT * layout.text_scale) as f32)
+        .map(|(text_w, glyphs)| {
+            let text_x = center_x.saturating_sub(text_w / 2);
+            (text_x, text_w, glyphs)
+        });
 
-    draw_text_on_buffer(
-        buffer,
-        width,
-        height,
-        stride,
-        bpp,
-        byte_len,
-        pixel_format,
-        text_x,
-        text_y,
-        text,
-        text_color,
-        BOOT_BG,
-    );
+    if let Some((text_x, text_w, glyphs)) = text_drawn {
+        let text_row_bytes = text_w * bpp;
+        if text_row_bytes <= TEXT_ROW_BUF_SIZE {
+            // Tính chiều cao vùng chữ: mọi offset_y đã chuẩn hóa >= 0 từ đỉnh dòng.
+            let text_h = glyphs
+                .iter()
+                .map(|g| (g.offset_y.max(0) as usize).saturating_add(g.height))
+                .max()
+                .unwrap_or(0);
+            unsafe {
+                let text_row_buf = &mut TEXT_ROW_BUF[..text_row_bytes];
+                for dy in 0..text_h {
+                    let py = text_y.saturating_add(dy);
+                    if py >= height {
+                        break;
+                    }
+                    // Điền row buffer bằng BOOT_BG.
+                    let mut d = 0;
+                    for _ in 0..text_w {
+                        if is_rgb {
+                            text_row_buf[d] = BOOT_BG.0;
+                            text_row_buf[d + 1] = BOOT_BG.1;
+                            text_row_buf[d + 2] = BOOT_BG.2;
+                            if bpp == 4 {
+                                text_row_buf[d + 3] = 255;
+                            }
+                        } else {
+                            text_row_buf[d] = BOOT_BG.2;
+                            text_row_buf[d + 1] = BOOT_BG.1;
+                            text_row_buf[d + 2] = BOOT_BG.0;
+                            if bpp == 4 {
+                                text_row_buf[d + 3] = 255;
+                            }
+                        }
+                        d += bpp;
+                    }
+                    // Vẽ các glyph vào row buffer (trộn alpha với BOOT_BG).
+                    let mut cursor = 0i32;
+                    for g in &glyphs {
+                        let gx = cursor + g.offset_x;
+                        let gy = g.offset_y;
+                        let g_top = gy.max(0) as usize;
+                        if dy >= g_top && dy < g_top.saturating_add(g.height) {
+                            let dyr = dy - g_top;
+                            let row_start = dyr * g.width;
+                            let dx_end = g.width.min(text_w.saturating_sub(gx.max(0) as usize));
+                            let gx_start = gx.max(0) as usize;
+                            for dx in 0..dx_end {
+                                let alpha = g.bitmap[row_start + dx];
+                                if alpha > 0 {
+                                    let px_ = gx_start + dx;
+                                    let off = px_ * bpp;
+                                    let inv = 255u32 - alpha as u32;
+                                    let (cr, cg, cb) = text_color;
+                                    let (br, bg, bb) = BOOT_BG;
+                                    let r = ((cr as u32 * alpha as u32 + br as u32 * inv) / 255) as u8;
+                                    let g_ = ((cg as u32 * alpha as u32 + bg as u32 * inv) / 255) as u8;
+                                    let b = ((cb as u32 * alpha as u32 + bb as u32 * inv) / 255) as u8;
+                                    if is_rgb {
+                                        text_row_buf[off] = r;
+                                        text_row_buf[off + 1] = g_;
+                                        text_row_buf[off + 2] = b;
+                                        if bpp == 4 {
+                                            text_row_buf[off + 3] = 255;
+                                        }
+                                    } else {
+                                        text_row_buf[off] = b;
+                                        text_row_buf[off + 1] = g_;
+                                        text_row_buf[off + 2] = r;
+                                        if bpp == 4 {
+                                            text_row_buf[off + 3] = 255;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        cursor += g.advance;
+                    }
+                    // Copy hàng đã trộn ra VRAM.
+                    let dst_start = (py * stride + text_x) * bpp;
+                    let dst_end = dst_start + text_row_bytes;
+                    if dst_end > byte_len {
+                        break;
+                    }
+                    buffer[dst_start..dst_end].copy_from_slice(&text_row_buf[..text_row_bytes]);
+                }
+                crate::display::flush_rect(text_x, text_y, text_w, text_h);
+            }
+        } else {
+            // Vùng chữ quá rộng cho TEXT_ROW_BUF: fallback nearest-neighbor block.
+            draw_text_on_buffer(
+                buffer, width, height, stride, bpp, byte_len, pixel_format,
+                text_x, text_y, text, text_color, BOOT_BG, layout.text_scale,
+            );
+        }
+    } else {
+        // TTF không available: fallback nearest-neighbor block.
+        let text_w = text.len() * FONT_WIDTH * layout.text_scale;
+        let text_x = center_x.saturating_sub(text_w / 2);
+        draw_text_on_buffer(
+            buffer, width, height, stride, bpp, byte_len, pixel_format,
+            text_x, text_y, text, text_color, BOOT_BG, layout.text_scale,
+        );
+    }
 
     // 5. Vẽ loading indicator (3 chấm tròn lớn hơn + hiệu ứng chuyển động)
     BOOT_LOADING_STEP.store(0, Ordering::Release);
     BOOT_LOADING_TICKS.store(0, Ordering::Release);
-    let dots_y = text_y + FONT_HEIGHT + 24;
+    let dots_y = layout.dots_y(FONT_HEIGHT);
     draw_loading_dots(
         buffer,
         width,
@@ -168,24 +315,32 @@ pub fn draw_boot_logo(fb: &mut bootloader_api::info::FrameBuffer) -> bool {
         center_x,
         dots_y,
         0,
+        layout.flower_scale,
     );
+    let scale_f = layout.flower_scale as f32 / 4.0;
+    let max_radius = (6.0 * scale_f) as usize;
+    let bounce_offset = (4.0 * scale_f) as usize;
+    let flush_w = (layout.dot_spacing as usize + max_radius + 4) * 2 + 8;
+    let flush_h = (max_radius + bounce_offset + 4) * 2 + 8;
     flush_rect(
-        center_x.saturating_sub(36),
-        dots_y.saturating_sub(14),
-        72,
-        28,
+        center_x.saturating_sub(flush_w / 2),
+        dots_y.saturating_sub(flush_h / 2),
+        flush_w,
+        flush_h,
     );
 
     // Pre-render hai lớp riêng: vòng sáng vào HALO_CACHE, hoa mai vào FLOWER_CACHE.
-    build_logo_cache(circle_x, circle_y);
-    build_flower_cache();
+    build_logo_cache(circle_x, layout.circle_y, layout);
+    build_flower_cache(layout);
 
-    BOOT_LOGO_PHASE.store(0, Ordering::Relaxed);
-    BOOT_LOGO_ALPHA.store(0, Ordering::Relaxed);
+    // Khởi tạo thở phập phồng ở mức đỉnh (phase = 32, alpha = 255) để quầng hồng hiện
+    // rõ liền mạch với UEFI, rồi bắt đầu nhịp thở (không bị chớp tắt đen khi chuyển cảnh).
+    BOOT_LOGO_PHASE.store(32, Ordering::Relaxed);
+    BOOT_LOGO_ALPHA.store(255, Ordering::Relaxed);
     LOGO_ANIM_ACTIVE.store(true, Ordering::Relaxed);
 
-    // Gán BOOT_SPLASH_FB rồi blit ngay khung đầu tiên (halo_alpha = 0: bông mai rõ,
-    // vòng sáng mờ — sẽ dần sáng qua hiệu ứng hô hấp của IRQ).
+    // Gán BOOT_SPLASH_FB rồi blit ngay khung đầu tiên với halo_alpha = 255 (quầng hồng
+    // sáng rõ, khớp với quầng đã vẽ ở UEFI).
     {
         let mut guard = BOOT_SPLASH_FB.lock();
         *guard = Some(BootSplashFb {
@@ -194,7 +349,7 @@ pub fn draw_boot_logo(fb: &mut bootloader_api::info::FrameBuffer) -> bool {
             info,
         });
         if let Some(splash) = guard.as_ref() {
-            blit_boot_logo_inner(splash, 0, true);
+            blit_boot_logo_inner(splash, 255, true);
         }
     }
 
@@ -253,13 +408,14 @@ fn wait_ticks(ticks: u64) {
 /// ghi vào framebuffer theo hàng. Bông mai luôn hiện rõ 100% (alpha hoa không bị
 /// ảnh hưởng bởi `halo_alpha`), chỉ vòng sáng bên ngoài mới fade in/out.
 /// Không khóa `BOOT_SPLASH_FB` — caller đã tự khóa nếu cần.
-/// Nếu `do_flush` thì gọi `flush_rect` vùng logo 162 × 162 sau khi ghi xong.
+/// Nếu `do_flush` thì gọi `flush_rect` vùng logo `cur_size × cur_size` sau khi ghi xong.
 fn blit_boot_logo_inner(splash: &BootSplashFb, halo_alpha: u8, do_flush: bool) {
     let buffer = unsafe { core::slice::from_raw_parts_mut(splash.ptr as *mut u8, splash.byte_len) };
     let (x0, y0) = unsafe { (LOGO_X0, LOGO_Y0) };
+    let cur_size = unsafe { LOGO_CUR_SIZE };
     let info = splash.info;
-    let w = LOGO_SIZE.min(info.width.saturating_sub(x0));
-    let h = LOGO_SIZE.min(info.height.saturating_sub(y0));
+    let w = cur_size.min(info.width.saturating_sub(x0));
+    let h = cur_size.min(info.height.saturating_sub(y0));
     if w == 0 || h == 0 {
         return;
     }
@@ -269,8 +425,8 @@ fn blit_boot_logo_inner(splash: &BootSplashFb, halo_alpha: u8, do_flush: bool) {
     let bg = BOOT_BG;
     let ha = halo_alpha as u32;
     let hav = 255u32 - ha;
-    // Row buffer 1 dòng (tối đa 162 px × 4 bpp = 648 byte), nằm trên stack RAM.
-    let mut row_buf = [0u8; LOGO_SIZE * 4];
+    // Row buffer 1 dòng (tối đa MAX_LOGO_SIZE px × 4 bpp ≈ 1,9 KiB), nằm trong .bss.
+    let row_buf = unsafe { &mut LOGO_ROW_BUF[..w * bpp] };
     unsafe {
         for ly in 0..h {
             let gy = y0 + ly;
@@ -280,7 +436,7 @@ fn blit_boot_logo_inner(splash: &BootSplashFb, halo_alpha: u8, do_flush: bool) {
                 break;
             }
             for lx in 0..w {
-                let off = (ly * LOGO_SIZE + lx) * 3;
+                let off = (ly * cur_size + lx) * 3;
                 // Màu vòng sáng: blend(BOOT_BG, HALO_CACHE) theo halo_alpha.
                 // Dùng chia 255 có làm tròn để (bg*255+bg*0+127)/255 = bg chính xác,
                 // tránh hụt -1 ở 4 góc ngoài vòng tròn (sr == bg vẫn ra bg-1 với >> 8).
@@ -292,7 +448,7 @@ fn blit_boot_logo_inner(splash: &BootSplashFb, halo_alpha: u8, do_flush: bool) {
                 let sb = ((bg.2 as u32 * hav + hb as u32 * ha + 127) / 255) as u8;
 
                 // Màu hoa: FLOWER_CACHE là RGBA thô, không blend với nền.
-                let foff = (ly * LOGO_SIZE + lx) * 4;
+                let foff = (ly * cur_size + lx) * 4;
                 let fr = FLOWER_CACHE[foff];
                 let fg = FLOWER_CACHE[foff + 1];
                 let fb_ = FLOWER_CACHE[foff + 2];
@@ -349,38 +505,44 @@ pub fn blit_boot_logo_alpha(halo_alpha: u8) {
     }
 }
 
-/// Pre-render nền `BOOT_BG` + vòng tròn gradient bán kính 80 vào `HALO_CACHE` (RGB).
+/// Pre-render nền `BOOT_BG` + vòng tròn gradient vào `HALO_CACHE` (RGB).
 /// Không vẽ hoa mai — hoa được pre-render riêng vào `FLOWER_CACHE`.
-fn build_logo_cache(circle_x: usize, circle_y: usize) {
-    let x0 = circle_x.saturating_sub(LOGO_CENTER);
-    let y0 = circle_y.saturating_sub(LOGO_CENTER);
+/// Chỉ xử lý đúng vùng `cur_size × cur_size` (stride = `cur_size`).
+fn build_logo_cache(circle_x: usize, circle_y: usize, layout: BootLayout) {
+    let cur_size = layout.logo_size;
+    let center = layout.logo_center;
+    let radius = layout.circle_radius;
+    let x0 = circle_x.saturating_sub(center);
+    let y0 = circle_y.saturating_sub(center);
     unsafe {
         LOGO_X0 = x0;
         LOGO_Y0 = y0;
-        // 1. Đặt toàn bộ khung màu BOOT_BG vào HALO_CACHE.
-        for i in (0..LOGO_SIZE * LOGO_SIZE * 3).step_by(3) {
+        LOGO_CUR_SIZE = cur_size;
+        // 1. Đặt toàn bộ khung màu BOOT_BG vào HALO_CACHE (vùng cur_size × cur_size).
+        for i in (0..cur_size * cur_size * 3).step_by(3) {
             HALO_CACHE[i] = BOOT_BG.0;
             HALO_CACHE[i + 1] = BOOT_BG.1;
             HALO_CACHE[i + 2] = BOOT_BG.2;
         }
-        // 2. Vẽ vòng tròn gradient lên HALO_CACHE (tọa độ local, tâm (81,81)).
-        let radius_isize = LOGO_RADIUS as isize;
+        // 2. Vẽ vòng tròn gradient lên HALO_CACHE (tọa độ local, tâm (center, center)).
+        let radius_isize = radius as isize;
         let radius_sq = (radius_isize * radius_isize) as f32;
         for dy in -radius_isize..=radius_isize {
             for dx in -radius_isize..=radius_isize {
                 let dist_sq = (dx * dx + dy * dy) as f32;
                 if dist_sq <= radius_sq {
-                    let lx = (LOGO_CENTER as isize + dx) as usize;
-                    let ly = (LOGO_CENTER as isize + dy) as usize;
+                    let lx = (center as isize + dx) as usize;
+                    let ly = (center as isize + dy) as usize;
                     let t = dist_sq / radius_sq;
-                    let base_r = (0xE8u32 as f32 * (1.0 - t) + 0x0Bu32 as f32 * t) as u8;
-                    let base_g = (0x6Cu32 as f32 * (1.0 - t) + 0x1Eu32 as f32 * t) as u8;
-                    let base_b = (0x9Au32 as f32 * (1.0 - t) + 0x3Fu32 as f32 * t) as u8;
+                    // Quầng sáng hồng-tím: tâm hồng sáng (0xFF, 0x5C, 0xA8), rìa tím hồng (0x78, 0x1E, 0x62).
+                    let base_r = (0xFFu32 as f32 * (1.0 - t) + 0x78u32 as f32 * t) as u8;
+                    let base_g = (0x5Cu32 as f32 * (1.0 - t) + 0x1Eu32 as f32 * t) as u8;
+                    let base_b = (0xA8u32 as f32 * (1.0 - t) + 0x62u32 as f32 * t) as u8;
                     // Alpha giảm dần về 0 ở rìa (t=1.0) để quầng sáng tan mượt vào nền,
                     // không lộ mép tròn xung quanh logo.
-                    let edge_alpha = ((1.0 - t) * (1.0 - t) * 96.0) as u8;
+                    let edge_alpha = ((1.0 - t) * (1.0 - t) * 220.0) as u8;
                     let blended = blend(BOOT_BG, (base_r, base_g, base_b), edge_alpha);
-                    let off = (ly * LOGO_SIZE + lx) * 3;
+                    let off = (ly * cur_size + lx) * 3;
                     HALO_CACHE[off] = blended.0;
                     HALO_CACHE[off + 1] = blended.1;
                     HALO_CACHE[off + 2] = blended.2;
@@ -391,31 +553,36 @@ fn build_logo_cache(circle_x: usize, circle_y: usize) {
 }
 
 /// Pre-render hoa mai thô (RGBA) vào `FLOWER_CACHE` từ 4×4 supersampling của
-/// `draw_flower`. Không blend với nền — chỉ ghi (out_r, out_g, out_b, out_a).
-fn build_flower_cache() {
+/// `draw_flower_rgba`. Không blend với nền — chỉ ghi (out_r, out_g, out_b, out_a).
+/// Chỉ xử lý đúng vùng `cur_size × cur_size` (stride = `cur_size`).
+fn build_flower_cache(layout: BootLayout) {
+    let cur_size = layout.logo_size;
+    let center = layout.logo_center;
+    let scale = layout.flower_scale as i32;
     unsafe {
-        // 1. Đặt toàn bộ FLOWER_CACHE trong suốt (alpha = 0).
-        for i in (0..LOGO_SIZE * LOGO_SIZE * 4).step_by(4) {
+        // 1. Đặt toàn bộ FLOWER_CACHE trong suốt (alpha = 0), vùng cur_size × cur_size.
+        for i in (0..cur_size * cur_size * 4).step_by(4) {
             FLOWER_CACHE[i] = 0;
             FLOWER_CACHE[i + 1] = 0;
             FLOWER_CACHE[i + 2] = 0;
             FLOWER_CACHE[i + 3] = 0;
         }
-        // 2. Vẽ hoa mai (tâm local (81,81)) thẳng vào FLOWER_CACHE (RGBA).
+        // 2. Vẽ hoa mai (tâm local (center, center)) thẳng vào FLOWER_CACHE (RGBA).
         draw_flower_rgba(
             &mut FLOWER_CACHE[..],
-            LOGO_SIZE,
-            LOGO_SIZE,
-            LOGO_SIZE,
-            LOGO_SIZE * LOGO_SIZE * 4,
-            LOGO_CENTER,
-            LOGO_CENTER,
+            cur_size,
+            cur_size,
+            cur_size,
+            cur_size * cur_size * 4,
+            center,
+            center,
+            scale,
         );
         LOGO_READY = true;
     }
 }
 
-/// Vẽ hoa mai (apricot blossom) kiểu Gemini tại vị trí (cx, cy) với tỷ lệ scale.
+/// Vẽ hoa mai (apricot blossom) kiểu Gemini tại vị trí (cx, cy) với tỷ lệ `scale`.
 /// Ghi thô (out_r, out_g, out_b, out_a) từ 4×4 supersampling vào buffer RGBA,
 /// không blend với nền. Tọa độ local, tâm (cx, cy).
 fn draw_flower_rgba(
@@ -426,12 +593,11 @@ fn draw_flower_rgba(
     byte_len: usize,
     cx: usize,
     cy: usize,
+    scale: i32,
 ) {
-    // Kích thước hoa: scale 4x từ bản gốc 19x19 -> 76x76
-    const SCALE: i32 = 4;
     const BASE_RADIUS: i32 = 9; // -9..=9 = 19 pixels
-    let radius = BASE_RADIUS * SCALE; // -36..=36 = 73 pixels
-    let draw_radius = radius + 4 * SCALE; // thêm 16px
+    let radius = BASE_RADIUS * scale; // -36..=36 (scale=4) pixels
+    let draw_radius = radius + 4 * scale; // thêm 16px (scale=4)
 
     for py in -draw_radius..=draw_radius {
         for px in -draw_radius..=draw_radius {
@@ -449,41 +615,41 @@ fn draw_flower_rgba(
                     let ax = x.unsigned_abs() as i32;
                     let r2 = ax * ax + ay * ay;
 
-                    let (cr, cg, cb, ca) = if r2 <= (14 * SCALE) * (14 * SCALE) {
+                    let (cr, cg, cb, ca) = if r2 <= (14 * scale) * (14 * scale) {
                         // Vòng tròn nhụy vàng tươi ở tâm
-                        if r2 <= (8 * SCALE) * (8 * SCALE) {
+                        if r2 <= (8 * scale) * (8 * scale) {
                             (0xFFu32, 0xECu32, 0x70u32, 255u32) // Vàng nhạt giữa nhụy
                         } else {
                             (0xFFu32, 0xDFu32, 0x45u32, 255u32) // Vàng đậm vòng nhụy
                         }
-                    } else if r2 <= (18 * SCALE) * (18 * SCALE) {
+                    } else if r2 <= (18 * scale) * (18 * scale) {
                         // Viền tách trong suốt giữa nhụy và cánh để lộ nền gradient
                         (0u32, 0u32, 0u32, 0u32)
                     } else {
                         // 4 cánh hoa - hình dạng đáy tim (cardioid-like)
                         let u_i = ax + ay;
                         let v_i = ax.abs_diff(ay) as i32;
-                        let du = u_i - 57 * SCALE;
-                        let in_petal = du * du + v_i * v_i <= (40 * SCALE) * (40 * SCALE)
-                            || (u_i <= 57 * SCALE && v_i * 57 * SCALE <= u_i * 19 * SCALE);
+                        let du = u_i - 57 * scale;
+                        let in_petal = du * du + v_i * v_i <= (40 * scale) * (40 * scale)
+                            || (u_i <= 57 * scale && v_i * 57 * scale <= u_i * 19 * scale);
                         if in_petal {
                             // Dải chuyển sắc Gemini: Xanh dương -> Tím -> Hồng cam
-                            let num = (x * 65 - y * 75 + 7200 * SCALE).clamp(0, 14400 * SCALE) as u32;
-                            if num <= (7200 * SCALE) as u32 {
-                                let inv = (7200 * SCALE) as u32 - num;
+                            let num = (x * 65 - y * 75 + 7200 * scale).clamp(0, 14400 * scale) as u32;
+                            if num <= (7200 * scale) as u32 {
+                                let inv = (7200 * scale) as u32 - num;
                                 (
-                                    (0x38 * inv + 0x9B * num) / ((7200 * SCALE) as u32),
-                                    (0x8E * inv + 0x72 * num) / ((7200 * SCALE) as u32),
-                                    (0xFA * inv + 0xCB * num) / ((7200 * SCALE) as u32),
+                                    (0x38 * inv + 0x9B * num) / ((7200 * scale) as u32),
+                                    (0x8E * inv + 0x72 * num) / ((7200 * scale) as u32),
+                                    (0xFA * inv + 0xCB * num) / ((7200 * scale) as u32),
                                     255u32,
                                 )
                             } else {
-                                let u2 = num - (7200 * SCALE) as u32;
-                                let inv = (7200 * SCALE) as u32 - u2;
+                                let u2 = num - (7200 * scale) as u32;
+                                let inv = (7200 * scale) as u32 - u2;
                                 (
-                                    (0x9B * inv + 0xEC * u2) / ((7200 * SCALE) as u32),
-                                    (0x72 * inv + 0x58 * u2) / ((7200 * SCALE) as u32),
-                                    (0xCB * inv + 0x78 * u2) / ((7200 * SCALE) as u32),
+                                    (0x9B * inv + 0xEC * u2) / ((7200 * scale) as u32),
+                                    (0x72 * inv + 0x58 * u2) / ((7200 * scale) as u32),
+                                    (0xCB * inv + 0x78 * u2) / ((7200 * scale) as u32),
                                     255u32,
                                 )
                             }
@@ -536,19 +702,22 @@ fn draw_flower_rgba(
 pub fn tick_boot_loading_from_irq() {
     let ticks = BOOT_LOADING_TICKS.fetch_add(1, Ordering::Relaxed);
 
-    // Hiệu ứng hô hấp logo: mỗi ~40 ms (ticks % 4 == 0)
+    // Hiệu ứng hô hấp logo: mỗi ~40 ms (ticks % 4 == 0), chu kỳ 64 bước (~2,56 s/chu kỳ)
+    // (32 bước lên, 32 bước xuống) để thấy rõ nhịp phập phồng ngay khi boot nhanh.
     if ticks % 4 == 0 && LOGO_ANIM_ACTIVE.load(Ordering::Relaxed) {
         if let Some(guard) = BOOT_SPLASH_FB.try_lock() {
             if let Some(splash) = guard.as_ref() {
-                let phase = BOOT_LOGO_PHASE.fetch_add(1, Ordering::Relaxed) % 96;
-                // t: 0..48 tăng 0→255, 48..96 giảm 255→0
-                let t = if phase < 48 {
-                    (phase as u32 * 255) / 48
+                let phase = BOOT_LOGO_PHASE.fetch_add(1, Ordering::Relaxed) % 64;
+                // t: 0..32 tăng 0→255, 32..64 giảm 255→0
+                let t = if phase < 32 {
+                    (phase as u32 * 255) / 32
                 } else {
-                    ((96 - phase) as u32 * 255) / 48
+                    ((64 - phase) as u32 * 255) / 32
                 };
                 // Smoothstep số nguyên: t*t*(765-2*t) / 65025 (t in 0..255)
-                let alpha = ((t as u32 * t as u32 * (765u32 - 2 * t as u32)) / 65025u32) as u8;
+                let raw = ((t as u32 * t as u32 * (765u32 - 2 * t as u32)) / 65025u32) as u8;
+                // Giới hạn alpha dao động trong 45..=255 để quầng hồng luôn hiện nhẹ ở đáy nhịp.
+                let alpha = 45u8 + ((raw as u32 * 210u32) / 255u32) as u8;
                 BOOT_LOGO_ALPHA.store(alpha, Ordering::Relaxed);
                 blit_boot_logo_inner(splash, alpha, true);
             }
@@ -568,11 +737,9 @@ pub fn tick_boot_loading_from_irq() {
     let step = BOOT_LOADING_STEP.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
     let buffer = unsafe { core::slice::from_raw_parts_mut(splash.ptr as *mut u8, splash.byte_len) };
     let info = splash.info;
+    let layout = BootLayout::for_height(info.height);
     let center_x = info.width / 2;
-    let center_y = info.height / 2;
-    let circle_y = center_y.saturating_sub(30);
-    let text_y = circle_y + 80 + 30;
-    let dots_y = text_y + FONT_HEIGHT + 24;
+    let dots_y = layout.dots_y(FONT_HEIGHT);
 
     draw_loading_dots(
         buffer,
@@ -585,6 +752,7 @@ pub fn tick_boot_loading_from_irq() {
         center_x,
         dots_y,
         step,
+        layout.flower_scale,
     );
 }
 
@@ -599,11 +767,9 @@ pub fn advance_boot_loading_step() {
     let step = BOOT_LOADING_STEP.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
     let buffer = unsafe { core::slice::from_raw_parts_mut(splash.ptr as *mut u8, splash.byte_len) };
     let info = splash.info;
+    let layout = BootLayout::for_height(info.height);
     let center_x = info.width / 2;
-    let center_y = info.height / 2;
-    let circle_y = center_y.saturating_sub(30);
-    let text_y = circle_y + 80 + 30;
-    let dots_y = text_y + FONT_HEIGHT + 24;
+    let dots_y = layout.dots_y(FONT_HEIGHT);
 
     draw_loading_dots(
         buffer,
@@ -616,16 +782,23 @@ pub fn advance_boot_loading_step() {
         center_x,
         dots_y,
         step,
+        layout.flower_scale,
     );
+    let scale_f = layout.flower_scale as f32 / 4.0;
+    let max_radius = (6.0 * scale_f) as usize;
+    let bounce_offset = (4.0 * scale_f) as usize;
+    let flush_w = (layout.dot_spacing as usize + max_radius + 4) * 2 + 8;
+    let flush_h = (max_radius + bounce_offset + 4) * 2 + 8;
     flush_rect(
-        center_x.saturating_sub(36),
-        dots_y.saturating_sub(14),
-        72,
-        28,
+        center_x.saturating_sub(flush_w / 2),
+        dots_y.saturating_sub(flush_h / 2),
+        flush_w,
+        flush_h,
     );
 }
 
-/// Vẽ 3 chấm tròn loading kích thước lớn (bán kính 5.5px) có hiệu ứng sáng & nảy theo `step`.
+/// Vẽ 3 chấm tròn loading có hiệu ứng sáng & nảy theo `step`, scale theo `flower_scale`.
+/// Màu tông vàng tươi giống nhụy cánh hoa mai.
 fn draw_loading_dots(
     buffer: &mut [u8],
     width: usize,
@@ -637,19 +810,27 @@ fn draw_loading_dots(
     center_x: usize,
     center_y: usize,
     step: usize,
+    flower_scale: usize,
 ) {
     let bg_color: (u8, u8, u8) = BOOT_BG;
-    let active_dot: (u8, u8, u8) = WHITE;
-    let mid_dot: (u8, u8, u8) = ACCENT_LIGHT;
-    let idle_dot: (u8, u8, u8) = ACCENT;
+    let active_dot: (u8, u8, u8) = (0xFF, 0xEC, 0x70); // Vàng sáng rực (tâm nhụy)
+    let mid_dot: (u8, u8, u8) = (0xFF, 0xDF, 0x45);    // Vàng tươi đậm (vòng nhụy)
+    let idle_dot: (u8, u8, u8) = (0xB8, 0x92, 0x28);   // Vàng trầm ấm (khi nghỉ)
 
-    let dot_spacing: isize = 24;
-    let max_radius: isize = 6;
-    let bounce_offset: isize = 4;
+    let scale_f = flower_scale as f32 / 4.0;
+    let dot_spacing: isize = (24.0 * scale_f) as isize;
+    let max_radius: isize = (6.0 * scale_f) as isize;
+    let bounce_offset: isize = (4.0 * scale_f) as isize;
+    let active_radius: f32 = 5.5 * scale_f;
+    let mid_radius: f32 = 4.5 * scale_f;
+    let idle_radius: f32 = 4.0 * scale_f;
+    let active_dy: isize = (-3.0 * scale_f) as isize;
+    let mid_dy: isize = (-1.0 * scale_f) as isize;
+    let idle_dy: isize = 0;
 
     // Xóa sạch vùng chữ nhật chứa 3 chấm trước khi vẽ frame mới
-    let clear_half_w = (dot_spacing + max_radius + 4) as usize;
-    let clear_half_h = (max_radius + bounce_offset + 4) as usize;
+    let clear_half_w = dot_spacing as usize + max_radius as usize + 4;
+    let clear_half_h = max_radius as usize + bounce_offset as usize + 4;
     let x0 = center_x.saturating_sub(clear_half_w);
     let x1 = (center_x + clear_half_w).min(width);
     let y0 = center_y.saturating_sub(clear_half_h);
@@ -666,11 +847,11 @@ fn draw_loading_dots(
     for i in 0..3isize {
         let idx = i as usize;
         let (dot_color, radius, dy_shift, alpha) = if phase == idx {
-            (active_dot, 5.5f32, -3isize, 255u8)
+            (active_dot, active_radius, active_dy, 255u8)
         } else if (phase + 3) % 4 == idx {
-            (mid_dot, 4.5f32, -1isize, 200u8)
+            (mid_dot, mid_radius, mid_dy, 200u8)
         } else {
-            (idle_dot, 4.0f32, 0isize, 120u8)
+            (idle_dot, idle_radius, idle_dy, 120u8)
         };
 
         let cx = center_x as isize + (i - 1) * dot_spacing;
@@ -898,7 +1079,8 @@ fn get_pixel_direct(
 
 /// Vẽ text trực tiếp lên framebuffer buffer.
 /// `base_color` là màu nền dùng để trộn thay vì đọc ngược từ VRAM (tránh `get_pixel_direct`).
-/// Ghi từng dòng ra VRAM bằng `copy_from_slice` từ row buffer trong RAM.
+/// Mỗi điểm ảnh glyph vẽ thành khối `scale × scale` có trộn alpha theo `intensity`
+/// (tương tự cách `emergency_screen` vẽ). Ghi từng dòng ra VRAM bằng `copy_from_slice`.
 fn draw_text_on_buffer(
     buffer: &mut [u8],
     width: usize,
@@ -912,12 +1094,13 @@ fn draw_text_on_buffer(
     text: &str,
     color: (u8, u8, u8),
     base_color: (u8, u8, u8),
+    scale: usize,
 ) {
     let char_w = FONT_WIDTH;
     let char_h = FONT_HEIGHT;
     let is_rgb = matches!(pixel_format, PixelFormat::Rgb);
     let text_len = text.len();
-    let text_w = text_len * char_w;
+    let text_w = text_len * char_w * scale;
     let text_row_bytes = text_w * bpp;
 
     if text_w == 0 || text_row_bytes > TEXT_ROW_BUF_SIZE {
@@ -927,8 +1110,8 @@ fn draw_text_on_buffer(
     let text_row_buf = unsafe { &mut TEXT_ROW_BUF[..text_row_bytes] };
 
     for row_y in 0..char_h {
-        let py = y + row_y;
-        if py >= height {
+        let base_py = y + row_y * scale;
+        if base_py >= height {
             break;
         }
 
@@ -953,52 +1136,64 @@ fn draw_text_on_buffer(
             d += bpp;
         }
 
-        // Vẽ từng ký tự vào row buffer.
+        // Vẽ từng ký tự vào row buffer (mỗi điểm glyph = khối scale × scale).
         let mut cur_x = x;
         for c in cells(text) {
             let glyph = font_glyph(c).unwrap_or_else(|| font_glyph('?').expect("Font must contain '?'"));
-            if cur_x + char_w > width {
+            if cur_x + char_w * scale > width {
                 break;
             }
             let row = &glyph[row_y * char_w..(row_y + 1) * char_w];
             let lx = cur_x.saturating_sub(x); // offset trong text_w
             for (col_x, &intensity) in row.iter().enumerate() {
-                if intensity > 0 && lx + col_x < text_w {
+                if intensity > 0 {
                     let alpha = intensity as u16;
                     let inv = 255 - alpha;
-                    let off = (lx + col_x) * bpp;
                     let (cr, cg, cb) = color;
                     let (br, bg, bb) = base_color;
                     let r = ((cr as u16 * alpha + br as u16 * inv) / 255) as u8;
                     let g = ((cg as u16 * alpha + bg as u16 * inv) / 255) as u8;
                     let b = ((cb as u16 * alpha + bb as u16 * inv) / 255) as u8;
-                    if is_rgb {
-                        text_row_buf[off] = r;
-                        text_row_buf[off + 1] = g;
-                        text_row_buf[off + 2] = b;
-                        if bpp == 4 {
-                            text_row_buf[off + 3] = 255;
-                        }
-                    } else {
-                        text_row_buf[off] = b;
-                        text_row_buf[off + 1] = g;
-                        text_row_buf[off + 2] = r;
-                        if bpp == 4 {
-                            text_row_buf[off + 3] = 255;
+                    // Tô khối scale × scale cùng màu đã trộn alpha.
+                    for sx in 0..scale {
+                        let px = lx + col_x * scale + sx;
+                        if px < text_w {
+                            let off = px * bpp;
+                            if is_rgb {
+                                text_row_buf[off] = r;
+                                text_row_buf[off + 1] = g;
+                                text_row_buf[off + 2] = b;
+                                if bpp == 4 {
+                                    text_row_buf[off + 3] = 255;
+                                }
+                            } else {
+                                text_row_buf[off] = b;
+                                text_row_buf[off + 1] = g;
+                                text_row_buf[off + 2] = r;
+                                if bpp == 4 {
+                                    text_row_buf[off + 3] = 255;
+                                }
+                            }
                         }
                     }
                 }
             }
-            cur_x += char_w;
+            cur_x += char_w * scale;
         }
 
-        // Copy hàng đã trộn ra VRAM.
-        let dst_start = (py * stride + x) * bpp;
-        let dst_end = dst_start + text_row_bytes;
-        if dst_end > byte_len {
-            break;
+        // Copy hàng đã trộn ra VRAM (lặp `scale` lần theo chiều dọc).
+        for sy in 0..scale {
+            let py = base_py + sy;
+            if py >= height {
+                break;
+            }
+            let dst_start = (py * stride + x) * bpp;
+            let dst_end = dst_start + text_row_bytes;
+            if dst_end > byte_len {
+                break;
+            }
+            buffer[dst_start..dst_end].copy_from_slice(&text_row_buf[..text_row_bytes]);
         }
-        buffer[dst_start..dst_end].copy_from_slice(&text_row_buf[..text_row_bytes]);
     }
 }
 

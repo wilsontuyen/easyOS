@@ -209,6 +209,72 @@ pub fn glyph_or_fallback(c: char) -> &'static [u8; 112] {
 pub struct Cells<'a> {
     remaining: &'a str,
 }
+
+/// Glyph raster TTF cho boot splash (không chạm FONT_CACHE / PX_SIZE_X10 /
+/// configure_scaled_font của GUI, không làm sai lệch trạng thái font của Desktop).
+pub struct TtfGlyph {
+    /// Bitmap alpha 8-bit, row stride = width, bắt đầu từ góc trên-trái.
+    pub bitmap: Vec<u8>,
+    pub width: usize,
+    pub height: usize,
+    /// Dịch ngang so với góc trên-trái của ô ký tự (có thể âm).
+    pub offset_x: i32,
+    /// Dịch dọc từ top của dòng đến top của bitmap (âm = trên top dòng).
+    pub offset_y: i32,
+    /// Advance width theo px (dùng để dịch con trœur x giữa các glyph).
+    pub advance: i32,
+}
+
+/// Rasterize `text` bằng font TTF nhúng (`JetBrainsMono-Regular.ttf`) tại
+/// cỡ `px_size` (pixel). Nạp `FONT` một lần nếu chưa có, rasterize trực tiếp
+/// mà không ghi vào `FONT_CACHE` và không đọc/ghi `PX_SIZE_X10` hay các trạng
+/// thái `configure_scaled_font` — an toàn gọi trước khi GUI khởi tạo font động.
+pub fn rasterize_ttf_text(text: &str, px_size: f32) -> Option<(usize, Vec<TtfGlyph>)> {
+    let mut font_guard = FONT.lock();
+    // Nạp font một lần nếu chưa có (không đụng FONT_CACHE / PX_SIZE_X10 / cấu hình GUI).
+    if font_guard.is_none() {
+        *font_guard = Font::from_bytes(FONT_TTF, fontdue::FontSettings::default()).ok();
+    }
+    let font = font_guard.as_ref()?;
+    let mut metrics_list = Vec::new();
+    let mut bitmaps = Vec::new();
+    let mut cursor_x = 0i32;
+    for c in text.chars() {
+        let idx = font.lookup_glyph_index(c);
+        let actual_c = if idx == 0 { '?' } else { c };
+        let (metrics, bitmap) = font.rasterize(actual_c, px_size);
+        metrics_list.push(metrics);
+        bitmaps.push(bitmap);
+        cursor_x += metrics.advance_width as i32;
+    }
+    drop(font_guard);
+
+    // Chuẩn hóa offset_y >= 0 tính từ đỉnh dòng chữ, căn baseline cho mọi ký tự.
+    // top_above_baseline = khoảng cách lớn nhất từ baseline đến đỉnh bitmap (ymin là âm).
+    let top_above_baseline = metrics_list
+        .iter()
+        .filter(|m| m.height > 0)
+        .map(|m| m.ymin + m.height as i32)
+        .max()
+        .unwrap_or(0);
+
+    let mut glyphs = Vec::new();
+    for (metrics, bitmap) in metrics_list.into_iter().zip(bitmaps.into_iter()) {
+        let offset_y = (top_above_baseline - (metrics.ymin + metrics.height as i32)).max(0);
+        glyphs.push(TtfGlyph {
+            bitmap,
+            width: metrics.width,
+            height: metrics.height,
+            offset_x: metrics.xmin,
+            offset_y,
+            advance: metrics.advance_width as i32,
+        });
+    }
+
+    let total_w = cursor_x.max(0) as usize;
+    Some((total_w, glyphs))
+}
+
 pub fn cells(text: &str) -> Cells<'_> {
     Cells {
         remaining: without_bom(text),
