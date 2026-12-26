@@ -6,7 +6,7 @@ use crate::canvas::GuiCanvas;
 use crate::install_disk::{crc32, FatLayout};
 use crate::partitions::Partition;
 use crate::text::{cells, font_glyph, FONT_HEIGHT, FONT_WIDTH};
-use crate::theme::{blend, ACCENT, ACCENT_LIGHT, NEUTRAL_100, NEUTRAL_900, WHITE};
+use crate::theme::{blend, ACCENT, ACCENT_LIGHT, NEUTRAL_100, WHITE};
 use bootloader_api::info::{FrameBufferInfo, PixelFormat};
 use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{fence, AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicUsize, Ordering};
@@ -32,7 +32,10 @@ const LOGO_SIZE: usize = 162;
 const LOGO_CENTER: usize = 81;
 const LOGO_RADIUS: usize = 80;
 
-/// Lớp 1: nền NEUTRAL_900 + vòng tròn gradient bán kính 80 (RGB).
+/// Màu nền màn hình khởi động (boot logo): đen tuyền.
+const BOOT_BG: (u8, u8, u8) = (0, 0, 0);
+
+/// Lớp 1: nền BOOT_BG + vòng tròn gradient bán kính 80 (RGB).
 static mut HALO_CACHE: [u8; LOGO_SIZE * LOGO_SIZE * 3] = [0; LOGO_SIZE * LOGO_SIZE * 3];
 /// Lớp 2: hoa mai pre-render thô (RGBA), không blend với nền.
 static mut FLOWER_CACHE: [u8; LOGO_SIZE * LOGO_SIZE * 4] = [0; LOGO_SIZE * LOGO_SIZE * 4];
@@ -72,7 +75,7 @@ pub fn draw_boot_logo(fb: &mut bootloader_api::info::FrameBuffer) -> bool {
     let byte_len = buffer.len();
 
     // Màu sắc cho logo
-    let bg_color: (u8, u8, u8) = NEUTRAL_900; // Nền xanh đen đậm
+    let bg_color: (u8, u8, u8) = BOOT_BG; // Nền đen tuyền
     let text_color: (u8, u8, u8) = WHITE; // Trắng
 
     // Tính toán vị trí giữa màn hình
@@ -84,22 +87,22 @@ pub fn draw_boot_logo(fb: &mut bootloader_api::info::FrameBuffer) -> bool {
     let circle_x = center_x;
     let circle_y = center_y.saturating_sub(30);
 
-    // 1. Fill nền toàn màn hình màu NEUTRAL_900 bằng row buffer tĩnh (không vét từng pixel,
+    // 1. Fill nền toàn màn hình màu BOOT_BG bằng row buffer tĩnh (không vét từng pixel,
     //    tránh vệt quét từ trên xuống dưới khi màn hình lớn).
     let row_bytes = width * bpp;
     let is_rgb = matches!(pixel_format, PixelFormat::Rgb);
     if row_bytes <= SPLASH_BG_ROW_SIZE {
         unsafe {
-            // Điền row buffer một lần với màu NEUTRAL_900, đảo kênh B/R nếu chế độ BGR.
+            // Điền row buffer một lần với màu BOOT_BG, đảo kênh B/R nếu chế độ BGR.
             for i in (0..row_bytes).step_by(bpp) {
                 if is_rgb {
-                    SPLASH_BG_ROW[i] = NEUTRAL_900.0;
-                    SPLASH_BG_ROW[i + 1] = NEUTRAL_900.1;
-                    SPLASH_BG_ROW[i + 2] = NEUTRAL_900.2;
+                    SPLASH_BG_ROW[i] = BOOT_BG.0;
+                    SPLASH_BG_ROW[i + 1] = BOOT_BG.1;
+                    SPLASH_BG_ROW[i + 2] = BOOT_BG.2;
                 } else {
-                    SPLASH_BG_ROW[i] = NEUTRAL_900.2;
-                    SPLASH_BG_ROW[i + 1] = NEUTRAL_900.1;
-                    SPLASH_BG_ROW[i + 2] = NEUTRAL_900.0;
+                    SPLASH_BG_ROW[i] = BOOT_BG.2;
+                    SPLASH_BG_ROW[i + 1] = BOOT_BG.1;
+                    SPLASH_BG_ROW[i + 2] = BOOT_BG.0;
                 }
                 if bpp == 4 {
                     SPLASH_BG_ROW[i + 3] = 255;
@@ -147,7 +150,7 @@ pub fn draw_boot_logo(fb: &mut bootloader_api::info::FrameBuffer) -> bool {
         text_y,
         text,
         text_color,
-        NEUTRAL_900,
+        BOOT_BG,
     );
 
     // 5. Vẽ loading indicator (3 chấm tròn lớn hơn + hiệu ứng chuyển động)
@@ -263,7 +266,7 @@ fn blit_boot_logo_inner(splash: &BootSplashFb, halo_alpha: u8, do_flush: bool) {
     let bpp = info.bytes_per_pixel;
     let stride = info.stride;
     let is_rgb = matches!(info.pixel_format, PixelFormat::Rgb);
-    let bg = NEUTRAL_900;
+    let bg = BOOT_BG;
     let ha = halo_alpha as u32;
     let hav = 255u32 - ha;
     // Row buffer 1 dòng (tối đa 162 px × 4 bpp = 648 byte), nằm trên stack RAM.
@@ -278,7 +281,7 @@ fn blit_boot_logo_inner(splash: &BootSplashFb, halo_alpha: u8, do_flush: bool) {
             }
             for lx in 0..w {
                 let off = (ly * LOGO_SIZE + lx) * 3;
-                // Màu vòng sáng: blend(NEUTRAL_900, HALO_CACHE) theo halo_alpha.
+                // Màu vòng sáng: blend(BOOT_BG, HALO_CACHE) theo halo_alpha.
                 // Dùng chia 255 có làm tròn để (bg*255+bg*0+127)/255 = bg chính xác,
                 // tránh hụt -1 ở 4 góc ngoài vòng tròn (sr == bg vẫn ra bg-1 với >> 8).
                 let hr = HALO_CACHE[off];
@@ -346,7 +349,7 @@ pub fn blit_boot_logo_alpha(halo_alpha: u8) {
     }
 }
 
-/// Pre-render nền `NEUTRAL_900` + vòng tròn gradient bán kính 80 vào `HALO_CACHE` (RGB).
+/// Pre-render nền `BOOT_BG` + vòng tròn gradient bán kính 80 vào `HALO_CACHE` (RGB).
 /// Không vẽ hoa mai — hoa được pre-render riêng vào `FLOWER_CACHE`.
 fn build_logo_cache(circle_x: usize, circle_y: usize) {
     let x0 = circle_x.saturating_sub(LOGO_CENTER);
@@ -354,11 +357,11 @@ fn build_logo_cache(circle_x: usize, circle_y: usize) {
     unsafe {
         LOGO_X0 = x0;
         LOGO_Y0 = y0;
-        // 1. Đặt toàn bộ khung màu NEUTRAL_900 vào HALO_CACHE.
+        // 1. Đặt toàn bộ khung màu BOOT_BG vào HALO_CACHE.
         for i in (0..LOGO_SIZE * LOGO_SIZE * 3).step_by(3) {
-            HALO_CACHE[i] = NEUTRAL_900.0;
-            HALO_CACHE[i + 1] = NEUTRAL_900.1;
-            HALO_CACHE[i + 2] = NEUTRAL_900.2;
+            HALO_CACHE[i] = BOOT_BG.0;
+            HALO_CACHE[i + 1] = BOOT_BG.1;
+            HALO_CACHE[i + 2] = BOOT_BG.2;
         }
         // 2. Vẽ vòng tròn gradient lên HALO_CACHE (tọa độ local, tâm (81,81)).
         let radius_isize = LOGO_RADIUS as isize;
@@ -376,7 +379,7 @@ fn build_logo_cache(circle_x: usize, circle_y: usize) {
                     // Alpha giảm dần về 0 ở rìa (t=1.0) để quầng sáng tan mượt vào nền,
                     // không lộ mép tròn xung quanh logo.
                     let edge_alpha = ((1.0 - t) * (1.0 - t) * 96.0) as u8;
-                    let blended = blend(NEUTRAL_900, (base_r, base_g, base_b), edge_alpha);
+                    let blended = blend(BOOT_BG, (base_r, base_g, base_b), edge_alpha);
                     let off = (ly * LOGO_SIZE + lx) * 3;
                     HALO_CACHE[off] = blended.0;
                     HALO_CACHE[off + 1] = blended.1;
@@ -635,7 +638,7 @@ fn draw_loading_dots(
     center_y: usize,
     step: usize,
 ) {
-    let bg_color: (u8, u8, u8) = NEUTRAL_900;
+    let bg_color: (u8, u8, u8) = BOOT_BG;
     let active_dot: (u8, u8, u8) = WHITE;
     let mid_dot: (u8, u8, u8) = ACCENT_LIGHT;
     let idle_dot: (u8, u8, u8) = ACCENT;
