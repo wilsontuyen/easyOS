@@ -1606,7 +1606,7 @@ pub fn init(
                 let _ = crate::memory::set_framebuffer_write_combining(
                     offset,
                     VirtAddr::from_ptr(fb.buffer()),
-                    fb.buffer().len(),
+                    mapped_len(fb.buffer().len()),
                 );
             }
         }
