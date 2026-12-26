@@ -767,11 +767,18 @@ fn handle_display_request(
             canvas.info.stride,
             canvas.info.bytes_per_pixel,
         );
+        // HiDPI 2×: back_buf chứa dữ liệu ở độ phân giải vật lý, remote viewer cần
+        // kích thước vật lý để diễn giải chính xác framebuffer.
+        let (fb_w, fb_h, fb_stride) = if canvas.ui_scale >= 2 {
+            (canvas.phys_w, canvas.phys_h, canvas.phys_stride)
+        } else {
+            (canvas.info.width, canvas.info.height, canvas.info.stride)
+        };
         remote::session::set_framebuffer_info(
             back_buf_ptr,
-            canvas.info.width,
-            canvas.info.height,
-            canvas.info.stride,
+            fb_w,
+            fb_h,
+            fb_stride,
             canvas.info.bytes_per_pixel,
             fb_is_bgr,
         );

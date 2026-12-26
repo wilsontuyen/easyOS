@@ -67,6 +67,11 @@ pub const CURSOR_BITMAP: [[u8; CURSOR_W]; CURSOR_H] = [
 const SCALE_ROW_SIZE: usize = 4096 * 4; // 16 KiB: mot dong vat ly toi da 4096 px @ 32 bpp
 static mut SCALE_ROW: [u8; SCALE_ROW_SIZE] = [0; SCALE_ROW_SIZE];
 
+/// Buffer tĩnh lưu nền dưới con trỏ khi HiDPI 2× (vùng 24×38 pixel vật lý).
+/// Đặt static (BSS) để không chiếm stack GUI 16 KiB.
+static mut SAVED_UNDER_2X: [[Rgb; CURSOR_W * 2]; CURSOR_H * 2] =
+    [[(0, 0, 0); CURSOR_W * 2]; CURSOR_H * 2];
+
 /// Nội suy 8-bit: `lerp8(a, b, t) = (a*(255-t) + b*t + 127) / 255`, làm tròn nearest.
 #[inline(always)]
 fn lerp8(a: u8, b: u8, t: u32) -> u8 {
@@ -269,7 +274,8 @@ impl GuiCanvas {
             let sy = y * 2;
             let byte_offset = (sy * self.phys_stride + sx) * self.info.bytes_per_pixel;
             let bpp = self.info.bytes_per_pixel;
-            if byte_offset + 3 > self.active_len {
+            let row2 = byte_offset + self.phys_stride * bpp;
+            if row2 + bpp + 3 > self.active_len {
                 return;
             }
             match self.info.pixel_format {
@@ -280,7 +286,6 @@ impl GuiCanvas {
                     self.back_buf[byte_offset + bpp] = r;
                     self.back_buf[byte_offset + bpp + 1] = g;
                     self.back_buf[byte_offset + bpp + 2] = b;
-                    let row2 = byte_offset + self.phys_stride * bpp;
                     self.back_buf[row2] = r;
                     self.back_buf[row2 + 1] = g;
                     self.back_buf[row2 + 2] = b;
@@ -295,7 +300,6 @@ impl GuiCanvas {
                     self.back_buf[byte_offset + bpp] = b;
                     self.back_buf[byte_offset + bpp + 1] = g;
                     self.back_buf[byte_offset + bpp + 2] = r;
-                    let row2 = byte_offset + self.phys_stride * bpp;
                     self.back_buf[row2] = b;
                     self.back_buf[row2 + 1] = g;
                     self.back_buf[row2 + 2] = r;
@@ -347,7 +351,45 @@ impl GuiCanvas {
     }
 
     pub fn restore_cursor_bg(&mut self) -> Option<(usize, usize)> {
-        if let Some((old_x, old_y)) = self.saved_pos.take() {
+        if self.ui_scale >= 2 {
+            // HiDPI 2×: khôi phục nguyên vẹn từng pixel vật lý (old_x*2+c, old_y*2+r)
+            // trong vùng 24×38 từ SAVED_UNDER_2X (static, không stack 16 KiB).
+            if let Some((old_x, old_y)) = self.saved_pos.take() {
+                let bpp = self.info.bytes_per_pixel;
+                let stride = self.phys_stride;
+                unsafe {
+                    for r in 0..CURSOR_H * 2 {
+                        for c in 0..CURSOR_W * 2 {
+                            let px = old_x * 2 + c;
+                            let py = old_y * 2 + r;
+                            let byte_offset = (py * stride + px) * bpp;
+                            if byte_offset + 3 > self.active_len {
+                                continue;
+                            }
+                            let (cr, cg, cb) = SAVED_UNDER_2X[r][c];
+                            match self.info.pixel_format {
+                                PixelFormat::Rgb => {
+                                    self.back_buf[byte_offset] = cr;
+                                    self.back_buf[byte_offset + 1] = cg;
+                                    self.back_buf[byte_offset + 2] = cb;
+                                }
+                                _ => {
+                                    self.back_buf[byte_offset] = cb;
+                                    self.back_buf[byte_offset + 1] = cg;
+                                    self.back_buf[byte_offset + 2] = cr;
+                                }
+                            }
+                            if bpp == 4 {
+                                self.back_buf[byte_offset + 3] = 0xFF;
+                            }
+                        }
+                    }
+                }
+                Some((old_x, old_y))
+            } else {
+                None
+            }
+        } else if let Some((old_x, old_y)) = self.saved_pos.take() {
             for r in 0..CURSOR_H {
                 for c in 0..CURSOR_W {
                     self.put_pixel(old_x + c, old_y + r, self.saved_under[r][c]);
@@ -360,6 +402,59 @@ impl GuiCanvas {
     }
 
     pub fn draw_cursor(&mut self, mx: usize, my: usize) {
+        if self.ui_scale >= 2 {
+            // HiDPI 2×: con trỏ chiếm vùng vật lý (mx*2..mx*2+24, my*2..my*2+38).
+            // Lưu từng pixel vật lý vào SAVED_UNDER_2X rồi vẽ nét đen/trắng theo
+            // CURSOR_BITMAP (mỗi ô bitmap = khung 2×2 pixel vật lý). Không dùng
+            // put_pixel/get_pixel vì chúng sẽ scale thêm 2× (bị nhòe 4×).
+            let bpp = self.info.bytes_per_pixel;
+            let stride = self.phys_stride;
+            unsafe {
+                for r in 0..CURSOR_H * 2 {
+                    for c in 0..CURSOR_W * 2 {
+                        let px = mx * 2 + c;
+                        let py = my * 2 + r;
+                        let byte_offset = (py * stride + px) * bpp;
+                        if byte_offset + 3 > self.active_len {
+                            continue;
+                        }
+                        // Lưu nền gốc trước khi ghi đè.
+                        let (r0, g0, b0) = match self.info.pixel_format {
+                            PixelFormat::Rgb => (
+                                self.back_buf[byte_offset],
+                                self.back_buf[byte_offset + 1],
+                                self.back_buf[byte_offset + 2],
+                            ),
+                            _ => (
+                                self.back_buf[byte_offset + 2],
+                                self.back_buf[byte_offset + 1],
+                                self.back_buf[byte_offset],
+                            ),
+                        };
+                        SAVED_UNDER_2X[r][c] = (r0, g0, b0);
+                        // Vẽ con trỏ: 1 = đen, 2 = trắng, 0 = trong suốt (giữ nguyên nền).
+                        match CURSOR_BITMAP[r / 2][c / 2] {
+                            1 => {
+                                self.back_buf[byte_offset] = 0x00;
+                                self.back_buf[byte_offset + 1] = 0x00;
+                                self.back_buf[byte_offset + 2] = 0x00;
+                            }
+                            2 => {
+                                self.back_buf[byte_offset] = 0xFF;
+                                self.back_buf[byte_offset + 1] = 0xFF;
+                                self.back_buf[byte_offset + 2] = 0xFF;
+                            }
+                            _ => {}
+                        }
+                        if bpp == 4 {
+                            self.back_buf[byte_offset + 3] = 0xFF;
+                        }
+                    }
+                }
+            }
+            self.saved_pos = Some((mx, my));
+            return;
+        }
         for r in 0..CURSOR_H {
             for c in 0..CURSOR_W {
                 self.saved_under[r][c] = self.get_pixel(mx + c, my + r);
@@ -904,6 +999,65 @@ impl GuiCanvas {
 
     /// Transparent text with a soft dark shadow (desktop icon labels).
     pub fn draw_text_shadowed(&mut self, x: usize, y: usize, text: &str, fg: Rgb) {
+        if self.ui_scale >= 2 {
+            // HiDPI 2×: vẽ bóng bằng glyph 14×32 (FONT_WIDTH_2X × FONT_HEIGHT_2X),
+            // dịch (2, 2) pixel vật lý, blend trực tiếp vào back_buf theo phys_stride.
+            // Không dùng glyph 1× (bị nhòe) và không dùng blend_pixel (lỗi kiểm tra biên).
+            let char_w = crate::text::FONT_WIDTH_2X;
+            let logic_char_w = char_w / 2;
+            let bpp = self.info.bytes_per_pixel;
+            let stride = self.phys_stride;
+            let is_rgb = matches!(self.info.pixel_format, PixelFormat::Rgb);
+            let mut cur_x = x;
+            for c in crate::text::cells(text) {
+                let glyph = crate::text::glyph_2x_or_fallback(c);
+                if cur_x + logic_char_w > self.info.width {
+                    break;
+                }
+                let phys_base_x = cur_x * 2;
+                let phys_base_y = y * 2;
+                for (row_y, row) in glyph.chunks_exact(char_w).enumerate() {
+                    let py = y + row_y / 2;
+                    if py >= self.info.height {
+                        break;
+                    }
+                    let phys_row = phys_base_y + row_y;
+                    for (col_x, &intensity) in row.iter().enumerate() {
+                        if intensity > 0 {
+                            let a = (intensity as u16 * 150 / 255) as u8;
+                            let shadow_px = phys_base_x + col_x + 2;
+                            let shadow_py = phys_row + 2;
+                            let byte_offset = (shadow_py * stride + shadow_px) * bpp;
+                            if byte_offset + 2 < self.active_len {
+                                let b0 = self.back_buf[byte_offset];
+                                let b1 = self.back_buf[byte_offset + 1];
+                                let b2 = self.back_buf[byte_offset + 2];
+                                let (br, bg, bb) = if is_rgb {
+                                    (b0, b1, b2)
+                                } else {
+                                    (b2, b1, b0)
+                                };
+                                let base_u32 =
+                                    ((br as u32) << 16) | ((bg as u32) << 8) | (bb as u32);
+                                let out = blend_rgb(base_u32, 0x000000, a);
+                                if is_rgb {
+                                    self.back_buf[byte_offset] = (out >> 16) as u8;
+                                    self.back_buf[byte_offset + 1] = ((out >> 8) & 0xFF) as u8;
+                                    self.back_buf[byte_offset + 2] = (out & 0xFF) as u8;
+                                } else {
+                                    self.back_buf[byte_offset] = (out & 0xFF) as u8;
+                                    self.back_buf[byte_offset + 1] = ((out >> 8) & 0xFF) as u8;
+                                    self.back_buf[byte_offset + 2] = (out >> 16) as u8;
+                                }
+                            }
+                        }
+                    }
+                }
+                cur_x += logic_char_w;
+            }
+            self.draw_text_blend(x, y, text, fg);
+            return;
+        }
         let char_w = crate::text::FONT_WIDTH;
         let mut cur_x = x;
         for c in crate::text::cells(text) {

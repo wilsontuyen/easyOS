@@ -21,45 +21,25 @@ pub const FONT_WIDTH: usize = data::WIDTH;
 pub const FONT_HEIGHT: usize = data::HEIGHT;
 pub const FONT_BASELINE: usize = data::BASELINE;
 
-/// Kích thước font HiDPI 2× (2× của FONT_WIDTH/FONT_HEIGHT thực tế).
-pub const FONT_WIDTH_2X: usize = data::WIDTH * 2;   // 14
-pub const FONT_HEIGHT_2X: usize = data::HEIGHT * 2; // 32
-pub const FONT_BASELINE_2X: usize = data::BASELINE * 2; // 24
+#[path = "vietnamese_font_data_2x.rs"]
+mod data_2x;
 
-/// Thu phóng một glyph 1× (`[u8; WIDTH*HEIGHT]`) thành glyph 2× (`[u8; WIDTH_2X*HEIGHT_2X]`)
-/// bằng cách thay mỗi pixel bằng khối 2×2 (nét sắc, không mờ).
-#[inline(always)]
-const fn scale_glyph_2x(glyph: &[u8; 112]) -> [u8; 448] {
-    let mut result = [0u8; 448];
-    let mut gy = 0;
-    while gy < data::HEIGHT {
-        let mut gx = 0;
-        while gx < data::WIDTH {
-            let val = glyph[gy * data::WIDTH + gx];
-            let base = (gy * 2) * FONT_WIDTH_2X + gx * 2;
-            result[base] = val;
-            result[base + 1] = val;
-            result[base + FONT_WIDTH_2X] = val;
-            result[base + FONT_WIDTH_2X + 1] = val;
-            gx += 1;
-        }
-        gy += 1;
-    }
-    result
-}
+/// Kích thước font HiDPI 2× (raster gốc 14×32 từ JetBrains Mono, gấp đôi 7×16 thực tế).
+pub const FONT_WIDTH_2X: usize = data_2x::WIDTH;   // 14
+pub const FONT_HEIGHT_2X: usize = data_2x::HEIGHT; // 32
+pub const FONT_BASELINE_2X: usize = data_2x::BASELINE; // 24
 
-/// Bảng glyph HiDPI 2× (14×32 = 448 byte mỗi ký tự) được sinh từ bảng 1× bằng
-/// `scale_glyph_2x` khi cần (không thể tạo const vì Rust chưa hỗ trợ mutate array
-/// trong const eval).
-pub fn glyph_2x_or_fallback(c: char) -> [u8; 448] {
-    let idx = data::GLYPHS
+/// Bảng glyph HiDPI 2× (14×32 = 448 byte mỗi ký tự) raster trực tiếp từ file font
+/// gốc ở kích thước gấp đôi, không nhân khối 2×2 lúc chạy.
+pub fn glyph_2x_or_fallback(c: char) -> &'static [u8; 448] {
+    let idx = data_2x::GLYPHS
         .binary_search_by_key(&c, |&(ch, _)| ch)
         .unwrap_or_else(|_| {
-            data::GLYPHS
+            data_2x::GLYPHS
                 .binary_search_by_key(&'?', |&(ch, _)| ch)
                 .expect("UI font must contain '?'")
         });
-    scale_glyph_2x(&data::GLYPHS[idx].1)
+    &data_2x::GLYPHS[idx].1
 }
 
 /// One screen cell per base letter, including Vietnamese decomposed accent sequences.
