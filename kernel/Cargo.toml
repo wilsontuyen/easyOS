@@ -16,3 +16,6 @@ uart_16550 = "0.3.0"
 spin = "0.9.8"
 x86_64 = "0.15.1"
 ui_core = { path = "../ui_core" }
+
+# Raster font TTF thuần Rust, no_std + alloc (dùng vẽ chữ trực tiếp ở độ phân giải vật lý).
+fontdue = { version = "0.7", default-features = false }

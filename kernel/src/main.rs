@@ -769,7 +769,7 @@ fn handle_display_request(
         );
         // HiDPI 2×: back_buf chứa dữ liệu ở độ phân giải vật lý, remote viewer cần
         // kích thước vật lý để diễn giải chính xác framebuffer.
-        let (fb_w, fb_h, fb_stride) = if canvas.ui_scale >= 2 {
+        let (fb_w, fb_h, fb_stride) = if canvas.direct_phys {
             (canvas.phys_w, canvas.phys_h, canvas.phys_stride)
         } else {
             (canvas.info.width, canvas.info.height, canvas.info.stride)
@@ -828,7 +828,7 @@ pub fn run_gui(boot_info: &'static mut BootInfo) -> ! {
     let back_buf = allocate_back_buffer(phys_offset);
     gui_ticks = boot_perf_ms("run_gui::allocate_back_buffer", gui_t_alloc_start);
     let back_buf_ptr = back_buf.as_ptr();
-    let mut canvas = GuiCanvas::new(vram, back_buf, info, 1);
+    let mut canvas = GuiCanvas::new(vram, back_buf, info, false);
     display::arm_emergency_screen(vram_ptr, info);
 
     let fs = vfs();
@@ -874,7 +874,7 @@ pub fn run_gui(boot_info: &'static mut BootInfo) -> ! {
     );
     // HiDPI 2×: back_buf chứa dữ liệu ở độ phân giải vật lý, remote viewer cần
     // kích thước vật lý để diễn giải chính xác framebuffer.
-    let (fb_w, fb_h, fb_stride) = if canvas.ui_scale >= 2 {
+    let (fb_w, fb_h, fb_stride) = if canvas.direct_phys {
         (canvas.phys_w, canvas.phys_h, canvas.phys_stride)
     } else {
         (canvas.info.width, canvas.info.height, canvas.info.stride)

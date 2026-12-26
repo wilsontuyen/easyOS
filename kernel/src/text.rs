@@ -1,4 +1,10 @@
 //! UTF-8 buffers contain no encoding signature. Never cut a Unicode scalar in half.
+use alloc::collections::BTreeMap;
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicUsize, Ordering};
+use fontdue::Font;
+use spin::Mutex;
+
 pub fn prefix_len(text: &str, limit: usize) -> usize {
     let mut end = limit.min(text.len());
     while !text.is_char_boundary(end) {
@@ -21,25 +27,166 @@ pub const FONT_WIDTH: usize = data::WIDTH;
 pub const FONT_HEIGHT: usize = data::HEIGHT;
 pub const FONT_BASELINE: usize = data::BASELINE;
 
-#[path = "vietnamese_font_data_2x.rs"]
-mod data_2x;
+/// File font gốc JetBrains Mono Regular (SIL OFL 1.1), dùng raster động cho mọi tỷ lệ.
+const FONT_TTF: &[u8] = include_bytes!("../../tools/fonts/JetBrainsMono-Regular.ttf");
 
-/// Kích thước font HiDPI 2× (raster gốc 14×32 từ JetBrains Mono, gấp đôi 7×16 thực tế).
-pub const FONT_WIDTH_2X: usize = data_2x::WIDTH;   // 14
-pub const FONT_HEIGHT_2X: usize = data_2x::HEIGHT; // 32
-pub const FONT_BASELINE_2X: usize = data_2x::BASELINE; // 24
+/// Font đối tượng (nạp một lần, không giải phóng).
+static FONT: Mutex<Option<Font>> = Mutex::new(None);
 
-/// Bảng glyph HiDPI 2× (14×32 = 448 byte mỗi ký tự) raster trực tiếp từ file font
-/// gốc ở kích thước gấp đôi, không nhân khối 2×2 lúc chạy.
-pub fn glyph_2x_or_fallback(c: char) -> &'static [u8; 448] {
-    let idx = data_2x::GLYPHS
+/// Cache glyph động: mỗi ký tự raster 1 lần rồi tái dùng. Đặt trên heap để không chiếm stack.
+static FONT_CACHE: Mutex<BTreeMap<char, CachedGlyph>> = Mutex::new(BTreeMap::new());
+
+/// Kích thước viewport logic / vật lý hiện tại (dùng để Detect thay đổi và xóa cache).
+static LOGIC_W: AtomicUsize = AtomicUsize::new(0);
+static LOGIC_H: AtomicUsize = AtomicUsize::new(0);
+static PHYS_W: AtomicUsize = AtomicUsize::new(0);
+static PHYS_H: AtomicUsize = AtomicUsize::new(0);
+static PX_SIZE: AtomicUsize = AtomicUsize::new(0);
+
+/// Glyph raster động đã lưu trong cache.
+pub struct CachedGlyph {
+    /// Chiều rộng bitmap (pixel vật lý).
+    pub width: usize,
+    /// Chiều cao bitmap (pixel vật lý).
+    pub height: usize,
+    /// Dịch ngang so với góc trên-trái của ô ký tự (có thể âm: bearing trái).
+    pub offset_x: i32,
+    /// Dịch dọc so với baseline của ô ký tự (âm = trên baseline).
+    pub offset_y: i32,
+    /// Bitmap alpha 8-bit, row stride = width, bắt đầu từ góc trên-trái.
+    pub bitmap: Vec<u8>,
+}
+
+/// Cấu hình font động cho tỷ lệ logic → vật lý.
+/// - Nếu logic == phys: tắt font động (dùng bảng 7×16 tĩnh, 1:1).
+/// - Ngược lại: tính `cell_h_phys = (FONT_HEIGHT * phys_h) / logic_h`, chọn `px_size`
+///   tương ứng, xóa cache cũ nếu thông số thay đổi.
+pub fn configure_scaled_font(logic_w: usize, logic_h: usize, phys_w: usize, phys_h: usize) {
+    let changed = LOGIC_W.load(Ordering::Relaxed) != logic_w
+        || LOGIC_H.load(Ordering::Relaxed) != logic_h
+        || PHYS_W.load(Ordering::Relaxed) != phys_w
+        || PHYS_H.load(Ordering::Relaxed) != phys_h;
+    LOGIC_W.store(logic_w, Ordering::Relaxed);
+    LOGIC_H.store(logic_h, Ordering::Relaxed);
+    PHYS_W.store(phys_w, Ordering::Relaxed);
+    PHYS_H.store(phys_h, Ordering::Relaxed);
+
+    if logic_w == phys_w && logic_h == phys_h {
+        // Chế độ 1:1: tắt font động, giải phóng cache.
+        FONT.lock().take();
+        FONT_CACHE.lock().clear();
+        PX_SIZE.store(0, Ordering::Relaxed);
+        return;
+    }
+
+    // Nạp font một lần.
+    {
+        let mut font_guard = FONT.lock();
+        if font_guard.is_none() {
+            *font_guard = Some(
+                Font::from_bytes(FONT_TTF, fontdue::FontSettings::default())
+                    .expect("Không thể nạp font JetBrains Mono"),
+            );
+        }
+    }
+
+    // Kích thước ô ký tự vật lý mục tiêu; chọn px_size sao chữ cao gần cell_h_phys.
+    let cell_h_phys = (FONT_HEIGHT * phys_h) / logic_h;
+    let cell_w_phys = (FONT_WIDTH * phys_w) / logic_w;
+    let px = cell_h_phys.max(cell_w_phys).max(8);
+    PX_SIZE.store(px, Ordering::Relaxed);
+
+    if changed {
+        FONT_CACHE.lock().clear();
+    }
+}
+
+/// Trả true nếu font động đang bật (logic < phys).
+pub fn scaled_font_active() -> bool {
+    PX_SIZE.load(Ordering::Relaxed) > 0
+}
+
+/// Chiều cao ô ký tự vật lý hiện tại (0 nếu font động tắt).
+pub fn scaled_cell_h() -> usize {
+    let lw = LOGIC_W.load(Ordering::Relaxed);
+    let lh = LOGIC_H.load(Ordering::Relaxed);
+    let pw = PHYS_W.load(Ordering::Relaxed);
+    let ph = PHYS_H.load(Ordering::Relaxed);
+    if lw == pw && lh == ph {
+        0
+    } else {
+        (FONT_HEIGHT * ph) / lh
+    }
+}
+
+/// Chiều rộng ô ký tự vật lý hiện tại (0 nếu font động tắt).
+pub fn scaled_cell_w() -> usize {
+    let lw = LOGIC_W.load(Ordering::Relaxed);
+    let lw_phys = PHYS_W.load(Ordering::Relaxed);
+    let lh = LOGIC_H.load(Ordering::Relaxed);
+    let ph = PHYS_H.load(Ordering::Relaxed);
+    if lw == lw_phys && lh == ph {
+        0
+    } else {
+        (FONT_WIDTH * lw_phys) / lw
+    }
+}
+
+/// Baseline của ô ký tự tính từ đỉnh ô (pixel vật lý), 0 nếu font động tắt.
+pub fn scaled_baseline() -> usize {
+    let lh = LOGIC_H.load(Ordering::Relaxed);
+    let ph = PHYS_H.load(Ordering::Relaxed);
+    if lh == ph {
+        0
+    } else {
+        (FONT_BASELINE * ph) / lh
+    }
+}
+
+/// Lấy glyph động theo ký tự, tạo raster 1 lần nếu chưa có rồi gọi `f`.
+/// Tránh clone `Vec<u8>` mỗi lần vẽ.
+pub fn with_scaled_glyph<R>(c: char, f: impl FnOnce(&CachedGlyph) -> R) -> Option<R> {
+    if !scaled_font_active() {
+        return None;
+    }
+    let px = PX_SIZE.load(Ordering::Relaxed) as f32;
+    let font_guard = FONT.lock();
+    let font = font_guard.as_ref()?;
+    let (metrics, bitmap) = font.rasterize(c, px);
+    let line_metrics = font.horizontal_line_metrics(px);
+    let ascent = line_metrics.map(|m| m.ascent as i32).unwrap_or(0);
+    drop(font_guard);
+
+    let mut cache = FONT_CACHE.lock();
+    let entry = cache.entry(c).or_insert_with(|| CachedGlyph {
+        width: metrics.width,
+        height: metrics.height,
+        offset_x: metrics.xmin,
+        offset_y: -ascent,
+        bitmap: Vec::new(),
+    });
+    // Cập nhật lại bitmap nếu px_size thay đổi giữa các lần gọi (an toàn).
+    if entry.width != metrics.width || entry.height != metrics.height {
+        entry.width = metrics.width;
+        entry.height = metrics.height;
+        entry.offset_x = metrics.xmin;
+        entry.offset_y = -ascent;
+        entry.bitmap = bitmap;
+    } else if entry.bitmap.is_empty() {
+        entry.bitmap = bitmap;
+    }
+    Some(f(entry))
+}
+
+/// Thông tin glyph tĩnh 7×16 (fast-path chế độ 1:1, dùng trước khi GUI sẵn sàng).
+pub fn font_glyph(c: char) -> Option<&'static [u8; 112]> {
+    data::GLYPHS
         .binary_search_by_key(&c, |&(ch, _)| ch)
-        .unwrap_or_else(|_| {
-            data_2x::GLYPHS
-                .binary_search_by_key(&'?', |&(ch, _)| ch)
-                .expect("UI font must contain '?'")
-        });
-    &data_2x::GLYPHS[idx].1
+        .ok()
+        .map(|i| &data::GLYPHS[i].1)
+}
+pub fn glyph_or_fallback(c: char) -> &'static [u8; 112] {
+    font_glyph(c).unwrap_or_else(|| font_glyph('?').expect("UI font must contain '?'"))
 }
 
 /// One screen cell per base letter, including Vietnamese decomposed accent sequences.
@@ -61,7 +208,7 @@ pub fn cell_indices(text: &str) -> impl Iterator<Item = (usize, char)> + '_ {
         Some((start, c))
     })
 }
-impl Iterator for Cells<'_> {
+impl<'a> Iterator for Cells<'a> {
     type Item = char;
     fn next(&mut self) -> Option<char> {
         let mut base = self.remaining.chars().next()?;
@@ -81,15 +228,6 @@ impl Iterator for Cells<'_> {
         }
         Some(base)
     }
-}
-pub fn font_glyph(c: char) -> Option<&'static [u8; 112]> {
-    data::GLYPHS
-        .binary_search_by_key(&c, |&(ch, _)| ch)
-        .ok()
-        .map(|i| &data::GLYPHS[i].1)
-}
-pub fn glyph_or_fallback(c: char) -> &'static [u8; 112] {
-    font_glyph(c).unwrap_or_else(|| font_glyph('?').expect("UI font must contain '?'"))
 }
 pub fn previous(bytes: &[u8], index: usize) -> usize {
     let text = core::str::from_utf8(bytes).unwrap_or("");
@@ -138,12 +276,9 @@ mod tests {
     #[test]
     fn cell_end_clips_to_requested_cells() {
         let text = "Sao chép";
-        // 7 cells → cắt trước ký tự cuối ('p'), byte offset < text.len(),
-        // và phải dừng ranh giới ký tự (không cắt giữa byte UTF-8 của 'é').
         let end7 = cell_end(text, 7);
         assert!(end7 < text.len());
         assert!(text.is_char_boundary(end7));
-        // 8 cells → toàn bộ.
         assert_eq!(cell_end(text, 8), text.len());
     }
 
@@ -155,9 +290,6 @@ mod tests {
 
     #[test]
     fn button_avail_fits_vietnamese_label() {
-        // Mô phỏng logic Button::render: với nút rộng 78 px và nhãn "Sao chép"
-        // (8 cells × FONT_WIDTH), khi vừa khung thì avail phải bằng tw (không
-        // trừ thêm 4px) để draw_text_clipped không cắt ký tự cuối.
         let font_w = FONT_WIDTH;
         let label = "Sao chép";
         let tw = cells(label).count() * font_w;

@@ -1824,20 +1824,24 @@ pub fn set_mode(canvas: &mut GuiCanvas, width: usize, height: usize) -> Result<(
         // stride/width/height (và có thể cả base) đã đổi: cập nhật đường khẩn
         // để màn hình lỗi không tính địa chỉ dòng theo thông số cũ.
         sync_emergency_screen(canvas);
-        // HiDPI 2×: nếu vật lý đúng gấp đôi logic (ví dụ 3840×2160 phys vs 1920×1080 logic),
-        // bật ui_scale = 2 để vẽ sắc nét 4K, chép 1:1 back_buf→vram không scale ảnh.
-        let is_hidpi = canvas.phys_w == canvas.info.width.saturating_mul(2)
-            && canvas.phys_h == canvas.info.height.saturating_mul(2);
-        canvas.ui_scale = if is_hidpi { 2 } else { 1 };
-        if is_hidpi {
+        // Direct Physical Rendering: nếu khung vật lý lớn hơn viewport logic (máy thật chạy
+        // dưới native, ví dụ 4K→1440/1080), vẽ trực tiếp ở độ phân giải vật lý rồi chép 1:1.
+        let is_direct = canvas.phys_w > canvas.info.width
+            || canvas.phys_h > canvas.info.height;
+        canvas.direct_phys = is_direct;
+        crate::text::configure_scaled_font(
+            canvas.info.width,
+            canvas.info.height,
+            canvas.phys_w,
+            canvas.phys_h,
+        );
+        if is_direct {
             crate::log_info!(
-                "[DISPLAY] HiDPI 2× bật: logic {}x{} -> vật lý {}x{}, vẽ glyph {}x{} sắc nét",
+                "[DISPLAY] Direct physical render: logic {}x{} -> vật lý {}x{}, font TTF động",
                 canvas.info.width,
                 canvas.info.height,
                 canvas.phys_w,
-                canvas.phys_h,
-                crate::text::FONT_WIDTH_2X,
-                crate::text::FONT_HEIGHT_2X
+                canvas.phys_h
             );
         }
     }

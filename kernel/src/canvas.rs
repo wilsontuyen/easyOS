@@ -1,3 +1,4 @@
+use alloc::vec::Vec;
 use bootloader_api::info::{FrameBufferInfo, PixelFormat};
 
 /// Kích thước tối đa cho back buffer (2160p @ 32 bpp). Chỉ dùng làm giới hạn
@@ -66,11 +67,6 @@ pub const CURSOR_BITMAP: [[u8; CURSOR_W]; CURSOR_H] = [
 /// tu dong se tran stack. Chi duoc truy cap tu chuoi GUI don luong.
 const SCALE_ROW_SIZE: usize = 4096 * 4; // 16 KiB: mot dong vat ly toi da 4096 px @ 32 bpp
 static mut SCALE_ROW: [u8; SCALE_ROW_SIZE] = [0; SCALE_ROW_SIZE];
-
-/// Buffer tĩnh lưu nền dưới con trỏ khi HiDPI 2× (vùng 24×38 pixel vật lý).
-/// Đặt static (BSS) để không chiếm stack GUI 16 KiB.
-static mut SAVED_UNDER_2X: [[Rgb; CURSOR_W * 2]; CURSOR_H * 2] =
-    [[(0, 0, 0); CURSOR_W * 2]; CURSOR_H * 2];
 
 /// Nội suy 8-bit: `lerp8(a, b, t) = (a*(255-t) + b*t + 127) / 255`, làm tròn nearest.
 #[inline(always)]
@@ -203,11 +199,17 @@ pub struct GuiCanvas {
     pub phys_h: usize,
     /// Stride tính bằng pixel của khung vật lý (có thể lớn hơn `info.width` do đệm phần cứng).
     pub phys_stride: usize,
-    /// Tỷ lệ scale HiDPI: 1 = vẽ 1 pixel logic -> 1 pixel vật lý; 2 = vẽ 1 pixel logic -> khung
-    /// 2×2 pixel vật lý (dùng cho màn hình 4K, logic 1920×1080). Khi `ui_scale == 2`, `back_buf`
-    /// chứa hình ảnh ở độ phân giải vật lý (`phys_w × phys_h`, stride `phys_stride`) và các hàm
-    /// vẽ tự scale tọa độ logic bằng 2.
-    pub ui_scale: usize,
+    /// Direct Physical Rendering: vẽ trực tiếp hình học, bóng, chữ ở độ phân giải vật lý
+    /// (`phys_w × phys_h`, `phys_stride`) rồi chép 1:1 sang `vram`. Bật khi `phys_w > info.width
+    /// || phys_h > info.height` (màn hình thật chạy dưới native, ví dụ 4K→1440/1080). Khi
+    /// `direct_phys == false`, `back_buf` và `vram` cùng độ phân giải → chép 1:1 thông thường.
+    pub direct_phys: bool,
+    /// Nền dưới con trỏ khi Direct Physical Rendering (kích thước vật lý thực). Đặt trên heap
+    /// (Vec) để không chiếm stack GUI 16 KiB, tái dùng buffer giữa các lần vẽ.
+    pub saved_under_phys: Vec<Rgb>,
+    pub saved_phys_pos: Option<(usize, usize)>,
+    pub saved_phys_size: Option<(usize, usize)>,
+    /// Giữ nền dưới con trỏ chế độ 1:1 (stack-an toàn, kích thước cố định).
     pub saved_under: [[(u8, u8, u8); CURSOR_W]; CURSOR_H],
     pub saved_pos: Option<(usize, usize)>,
 }
@@ -229,15 +231,13 @@ impl GuiCanvas {
         vram: &'static mut [u8],
         back_buf: &'static mut [u8],
         mut info: FrameBufferInfo,
-        ui_scale: usize,
+        direct_phys: bool,
     ) -> Self {
         // Thông số màn hình vật lý (bootloader / native output) — không đổi sau khi tạo,
-        // ngay cả khi `info` sau này được gộp xuống thành một viewport logic nhỏ hơn (HiDPI 2×).
+        // ngay cả khi `info` sau này được gộp xuống thành một viewport logic nhỏ hơn.
         let phys_w = info.width;
         let phys_h = info.height;
         let phys_stride = info.stride;
-        // Khi HiDPI 2×, `back_buf` nằm ở độ phân giải vật lý (phys_w × phys_h, stride phys_stride),
-        // nên `active_len` phải dùng kích thước vật lý chứ không phải `info.byte_len` (logic).
         let phys_byte_len = phys_h.saturating_mul(phys_stride).saturating_mul(info.bytes_per_pixel);
         let active_len = vram.len().min(back_buf.len()).min(phys_byte_len);
         let row_bytes = info.stride.saturating_mul(info.bytes_per_pixel);
@@ -255,10 +255,43 @@ impl GuiCanvas {
             phys_w,
             phys_h,
             phys_stride,
-            ui_scale,
+            direct_phys,
+            saved_under_phys: Vec::new(),
+            saved_phys_pos: None,
+            saved_phys_size: None,
             saved_under: [[(0, 0, 0); CURSOR_W]; CURSOR_H],
             saved_pos: None,
         }
+    }
+
+    /// Ánh xạ tọa độ logic X sang vật lý.
+    #[inline(always)]
+    pub fn map_x(&self, x: usize) -> usize {
+        (x * self.phys_w) / self.info.width
+    }
+
+    /// Ánh xạ tọa độ logic Y sang vật lý.
+    #[inline(always)]
+    pub fn map_y(&self, y: usize) -> usize {
+        (y * self.phys_h) / self.info.height
+    }
+
+    /// Ánh xạ hình chữ nhật logic `(x, y, w, h)` sang vùng vật lý `[sx..ex) × [sy..ey)`.
+    /// Quy tắc 2 đầu mút: các ô/đường liền kề luôn khép kín, không hở khe 1 px ở tỷ lệ lẻ
+    /// (ví dụ 2560×1440 → 3840×2160 là 1.5×).
+    #[inline(always)]
+    pub fn map_rect(&self, x: usize, y: usize, w: usize, h: usize) -> Option<(usize, usize, usize, usize)> {
+        if w == 0 || h == 0 {
+            return None;
+        }
+        let sx = self.map_x(x);
+        let ex = self.map_x(x + w).max(sx + 1).min(self.phys_w);
+        let sy = self.map_y(y);
+        let ey = self.map_y(y + h).max(sy + 1).min(self.phys_h);
+        if sx >= ex || sy >= ey {
+            return None;
+        }
+        Some((sx, ex, sy, ey))
     }
 
     #[inline(always)]
@@ -267,61 +300,50 @@ impl GuiCanvas {
             return;
         }
         let (r, g, b) = color;
-        if self.ui_scale >= 2 {
-            // HiDPI 2×: vẽ khối 2×2 pixel vật lý tại (x*2, y*2) trong back_buf,
-            // dùng phys_stride (bộ nhớ vật lý). Giới hạn bằng active_len (kích thước vật lý).
-            let sx = x * 2;
-            let sy = y * 2;
-            let byte_offset = (sy * self.phys_stride + sx) * self.info.bytes_per_pixel;
+        if self.direct_phys {
+            // Direct Physical Rendering: tô toàn bộ vùng vật lý mà pixel logic (x,y) ánh xạ
+            // sang (có thể >1 px vật lý khi escala >1), kiểm tra chặt biên vật lý.
             let bpp = self.info.bytes_per_pixel;
-            let row2 = byte_offset + self.phys_stride * bpp;
-            if row2 + bpp + 3 > self.active_len {
-                return;
+            let is_rgb = matches!(self.info.pixel_format, PixelFormat::Rgb);
+            let (c0, c1, c2) = if is_rgb { (r, g, b) } else { (b, g, r) };
+            let sx = self.map_x(x);
+            let ex = self.map_x(x + 1).max(sx + 1).min(self.phys_w);
+            let sy = self.map_y(y);
+            let ey = self.map_y(y + 1).max(sy + 1).min(self.phys_h);
+            for py in sy..ey {
+                if py >= self.phys_h {
+                    continue;
+                }
+                for px in sx..ex {
+                    if px >= self.phys_w {
+                        continue;
+                    }
+                    let byte_offset = (py * self.phys_stride + px) * bpp;
+                    if byte_offset + bpp > self.active_len {
+                        continue;
+                    }
+                    self.back_buf[byte_offset] = c0;
+                    self.back_buf[byte_offset + 1] = c1;
+                    self.back_buf[byte_offset + 2] = c2;
+                    if bpp == 4 {
+                        self.back_buf[byte_offset + 3] = 0xFF;
+                    }
+                }
             }
+            return;
+        }
+        let byte_offset = (y * self.info.stride + x) * self.info.bytes_per_pixel;
+        if byte_offset + 3 <= self.active_len {
             match self.info.pixel_format {
                 PixelFormat::Rgb => {
                     self.back_buf[byte_offset] = r;
                     self.back_buf[byte_offset + 1] = g;
                     self.back_buf[byte_offset + 2] = b;
-                    self.back_buf[byte_offset + bpp] = r;
-                    self.back_buf[byte_offset + bpp + 1] = g;
-                    self.back_buf[byte_offset + bpp + 2] = b;
-                    self.back_buf[row2] = r;
-                    self.back_buf[row2 + 1] = g;
-                    self.back_buf[row2 + 2] = b;
-                    self.back_buf[row2 + bpp] = r;
-                    self.back_buf[row2 + bpp + 1] = g;
-                    self.back_buf[row2 + bpp + 2] = b;
                 }
                 _ => {
                     self.back_buf[byte_offset] = b;
                     self.back_buf[byte_offset + 1] = g;
                     self.back_buf[byte_offset + 2] = r;
-                    self.back_buf[byte_offset + bpp] = b;
-                    self.back_buf[byte_offset + bpp + 1] = g;
-                    self.back_buf[byte_offset + bpp + 2] = r;
-                    self.back_buf[row2] = b;
-                    self.back_buf[row2 + 1] = g;
-                    self.back_buf[row2 + 2] = r;
-                    self.back_buf[row2 + bpp] = b;
-                    self.back_buf[row2 + bpp + 1] = g;
-                    self.back_buf[row2 + bpp + 2] = r;
-                }
-            }
-        } else {
-            let byte_offset = (y * self.info.stride + x) * self.info.bytes_per_pixel;
-            if byte_offset + 3 <= self.active_len {
-                match self.info.pixel_format {
-                    PixelFormat::Rgb => {
-                        self.back_buf[byte_offset] = r;
-                        self.back_buf[byte_offset + 1] = g;
-                        self.back_buf[byte_offset + 2] = b;
-                    }
-                    _ => {
-                        self.back_buf[byte_offset] = b;
-                        self.back_buf[byte_offset + 1] = g;
-                        self.back_buf[byte_offset + 2] = r;
-                    }
                 }
             }
         }
@@ -332,59 +354,80 @@ impl GuiCanvas {
         if x >= self.info.width || y >= self.info.height {
             return (0, 0, 0);
         }
-        let byte_offset = if self.ui_scale >= 2 {
-            (y * 2 * self.phys_stride + x * 2) * self.info.bytes_per_pixel
-        } else {
-            (y * self.info.stride + x) * self.info.bytes_per_pixel
-        };
-        if byte_offset + 3 <= self.active_len {
-            let b0 = self.back_buf[byte_offset];
-            let b1 = self.back_buf[byte_offset + 1];
-            let b2 = self.back_buf[byte_offset + 2];
-            match self.info.pixel_format {
-                PixelFormat::Rgb => (b0, b1, b2),
-                _ => (b2, b1, b0),
+        if self.direct_phys {
+            let px = self.map_x(x);
+            let py = self.map_y(y);
+            if px >= self.phys_w || py >= self.phys_h {
+                return (0, 0, 0);
+            }
+            let byte_offset = (py * self.phys_stride + px) * self.info.bytes_per_pixel;
+            if byte_offset + 3 <= self.active_len {
+                let b0 = self.back_buf[byte_offset];
+                let b1 = self.back_buf[byte_offset + 1];
+                let b2 = self.back_buf[byte_offset + 2];
+                match self.info.pixel_format {
+                    PixelFormat::Rgb => (b0, b1, b2),
+                    _ => (b2, b1, b0),
+                }
+            } else {
+                (0, 0, 0)
             }
         } else {
-            (0, 0, 0)
+            let byte_offset = (y * self.info.stride + x) * self.info.bytes_per_pixel;
+            if byte_offset + 3 <= self.active_len {
+                let b0 = self.back_buf[byte_offset];
+                let b1 = self.back_buf[byte_offset + 1];
+                let b2 = self.back_buf[byte_offset + 2];
+                match self.info.pixel_format {
+                    PixelFormat::Rgb => (b0, b1, b2),
+                    _ => (b2, b1, b0),
+                }
+            } else {
+                (0, 0, 0)
+            }
         }
     }
 
     pub fn restore_cursor_bg(&mut self) -> Option<(usize, usize)> {
-        if self.ui_scale >= 2 {
-            // HiDPI 2×: khôi phục nguyên vẹn từng pixel vật lý (old_x*2+c, old_y*2+r)
-            // trong vùng 24×38 từ SAVED_UNDER_2X (static, không stack 16 KiB).
-            if let Some((old_x, old_y)) = self.saved_pos.take() {
+        if self.direct_phys {
+            if let Some(((old_x, old_y), (cw, ch))) = self.saved_phys_pos.zip(self.saved_phys_size) {
                 let bpp = self.info.bytes_per_pixel;
                 let stride = self.phys_stride;
-                unsafe {
-                    for r in 0..CURSOR_H * 2 {
-                        for c in 0..CURSOR_W * 2 {
-                            let px = old_x * 2 + c;
-                            let py = old_y * 2 + r;
-                            let byte_offset = (py * stride + px) * bpp;
-                            if byte_offset + 3 > self.active_len {
-                                continue;
+                let mut idx = 0usize;
+                for r in 0..ch {
+                    for c in 0..cw {
+                        let px = old_x + c;
+                        let py = old_y + r;
+                        if px >= self.phys_w || py >= self.phys_h {
+                            idx += 1;
+                            continue;
+                        }
+                        let byte_offset = (py * stride + px) * bpp;
+                        if byte_offset + bpp > self.active_len {
+                            idx += 1;
+                            continue;
+                        }
+                        let (cr, cg, cb) = self.saved_under_phys[idx];
+                        idx += 1;
+                        match self.info.pixel_format {
+                            PixelFormat::Rgb => {
+                                self.back_buf[byte_offset] = cr;
+                                self.back_buf[byte_offset + 1] = cg;
+                                self.back_buf[byte_offset + 2] = cb;
                             }
-                            let (cr, cg, cb) = SAVED_UNDER_2X[r][c];
-                            match self.info.pixel_format {
-                                PixelFormat::Rgb => {
-                                    self.back_buf[byte_offset] = cr;
-                                    self.back_buf[byte_offset + 1] = cg;
-                                    self.back_buf[byte_offset + 2] = cb;
-                                }
-                                _ => {
-                                    self.back_buf[byte_offset] = cb;
-                                    self.back_buf[byte_offset + 1] = cg;
-                                    self.back_buf[byte_offset + 2] = cr;
-                                }
+                            _ => {
+                                self.back_buf[byte_offset] = cb;
+                                self.back_buf[byte_offset + 1] = cg;
+                                self.back_buf[byte_offset + 2] = cr;
                             }
-                            if bpp == 4 {
-                                self.back_buf[byte_offset + 3] = 0xFF;
-                            }
+                        }
+                        if bpp == 4 {
+                            self.back_buf[byte_offset + 3] = 0xFF;
                         }
                     }
                 }
+                self.saved_phys_pos = None;
+                self.saved_phys_size = None;
                 Some((old_x, old_y))
             } else {
                 None
@@ -402,24 +445,34 @@ impl GuiCanvas {
     }
 
     pub fn draw_cursor(&mut self, mx: usize, my: usize) {
-        if self.ui_scale >= 2 {
-            // HiDPI 2×: con trỏ chiếm vùng vật lý (mx*2..mx*2+24, my*2..my*2+38).
-            // Lưu từng pixel vật lý vào SAVED_UNDER_2X rồi vẽ nét đen/trắng theo
-            // CURSOR_BITMAP (mỗi ô bitmap = khung 2×2 pixel vật lý). Không dùng
-            // put_pixel/get_pixel vì chúng sẽ scale thêm 2× (bị nhòe 4×).
+        if self.direct_phys {
+            // Direct Physical Rendering: con trỏ chiếm vùng vật lý
+            // [map_x(mx)..map_x(mx+CURSOR_W)) × [map_y(my)..map_y(my+CURSOR_H)).
+            // Lưu nền nguyên vẹn vào saved_under_phys (heap, tái dùng) rồi vẽ nét đen/trắng
+            // theo CURSOR_BITMAP. Không dùng put_pixel/get_pixel (tránh scale nhòe).
             let bpp = self.info.bytes_per_pixel;
             let stride = self.phys_stride;
-            unsafe {
-                for r in 0..CURSOR_H * 2 {
-                    for c in 0..CURSOR_W * 2 {
-                        let px = mx * 2 + c;
-                        let py = my * 2 + r;
-                        let byte_offset = (py * stride + px) * bpp;
-                        if byte_offset + 3 > self.active_len {
-                            continue;
-                        }
-                        // Lưu nền gốc trước khi ghi đè.
-                        let (r0, g0, b0) = match self.info.pixel_format {
+            let sx = self.map_x(mx);
+            let ex = self.map_x(mx + CURSOR_W).max(sx + 1).min(self.phys_w);
+            let sy = self.map_y(my);
+            let ey = self.map_y(my + CURSOR_H).max(sy + 1).min(self.phys_h);
+            let cw = ex - sx;
+            let ch = ey - sy;
+            if cw == 0 || ch == 0 {
+                self.saved_phys_pos = None;
+                self.saved_phys_size = None;
+                return;
+            }
+            self.saved_under_phys.resize(cw * ch, (0, 0, 0));
+            let mut idx = 0usize;
+            for r in 0..ch {
+                for c in 0..cw {
+                    let px = sx + c;
+                    let py = sy + r;
+                    let byte_offset = (py * stride + px) * bpp;
+                    let in_bounds = px < self.phys_w && py < self.phys_h && byte_offset + bpp <= self.active_len;
+                    let (r0, g0, b0) = if in_bounds {
+                        match self.info.pixel_format {
                             PixelFormat::Rgb => (
                                 self.back_buf[byte_offset],
                                 self.back_buf[byte_offset + 1],
@@ -430,29 +483,41 @@ impl GuiCanvas {
                                 self.back_buf[byte_offset + 1],
                                 self.back_buf[byte_offset],
                             ),
-                        };
-                        SAVED_UNDER_2X[r][c] = (r0, g0, b0);
-                        // Vẽ con trỏ: 1 = đen, 2 = trắng, 0 = trong suốt (giữ nguyên nền).
-                        match CURSOR_BITMAP[r / 2][c / 2] {
-                            1 => {
-                                self.back_buf[byte_offset] = 0x00;
-                                self.back_buf[byte_offset + 1] = 0x00;
-                                self.back_buf[byte_offset + 2] = 0x00;
-                            }
-                            2 => {
-                                self.back_buf[byte_offset] = 0xFF;
-                                self.back_buf[byte_offset + 1] = 0xFF;
-                                self.back_buf[byte_offset + 2] = 0xFF;
-                            }
-                            _ => {}
                         }
-                        if bpp == 4 {
-                            self.back_buf[byte_offset + 3] = 0xFF;
+                    } else {
+                        (0, 0, 0)
+                    };
+                    self.saved_under_phys[idx] = (r0, g0, b0);
+                    idx += 1;
+                    if !in_bounds {
+                        continue;
+                    }
+                    // Ánh xạ pixel vật lý (r, c) về ô bitmap CURSOR_BITMAP.
+                    let br = r * CURSOR_H / ch;
+                    let bc = c * CURSOR_W / cw;
+                    match CURSOR_BITMAP[br][bc] {
+                        1 => {
+                            self.back_buf[byte_offset] = 0x00;
+                            self.back_buf[byte_offset + 1] = 0x00;
+                            self.back_buf[byte_offset + 2] = 0x00;
+                            if bpp == 4 {
+                                self.back_buf[byte_offset + 3] = 0xFF;
+                            }
                         }
+                        2 => {
+                            self.back_buf[byte_offset] = 0xFF;
+                            self.back_buf[byte_offset + 1] = 0xFF;
+                            self.back_buf[byte_offset + 2] = 0xFF;
+                            if bpp == 4 {
+                                self.back_buf[byte_offset + 3] = 0xFF;
+                            }
+                        }
+                        _ => {}
                     }
                 }
             }
-            self.saved_pos = Some((mx, my));
+            self.saved_phys_pos = Some((mx, my));
+            self.saved_phys_size = Some((cw, ch));
             return;
         }
         for r in 0..CURSOR_H {
@@ -467,7 +532,6 @@ impl GuiCanvas {
         }
         self.saved_pos = Some((mx, my));
     }
-
     pub fn fill_rect(&mut self, x: usize, y: usize, w: usize, h: usize, color: (u8, u8, u8)) {
         let max_x = (x + w).min(self.info.width);
         let max_y = (y + h).min(self.info.height);
@@ -480,26 +544,24 @@ impl GuiCanvas {
             _ => (color.2, color.1, color.0),
         };
 
-        if self.ui_scale >= 2 {
-            // HiDPI 2×: vẽ trực tiếp ở độ phân giải vật lý, scale tọa độ logic bằng 2.
-            // Mỗi pixel logic thành khung 2×2 pixel vật lý cùng màu → sắc nét, không mờ.
-            let sx = x * 2;
-            let sy = y * 2;
-            let max_px = (sx + w * 2).min(self.phys_w);
-            let max_py = (sy + h * 2).min(self.phys_h);
-            if sx >= max_px || sy >= max_py {
-                return;
-            }
-            let stride = self.phys_stride;
-            for py in sy..max_py {
-                let row_start = (py * stride + sx) * bpp;
-                let row_end = (py * stride + max_px) * bpp;
-                if row_end <= self.active_len {
+        if self.direct_phys {
+            // Direct Physical Rendering: vẽ trực tiếp vùng vật lý [sx..ex) × [sy..ey).
+            if let Some((sx, ex, sy, ey)) = self.map_rect(x, y, w, h) {
+                let stride = self.phys_stride;
+                for py in sy..ey {
+                    let row_start = (py * stride + sx) * bpp;
+                    let row_end = (py * stride + ex) * bpp;
+                    if row_end > self.active_len {
+                        break;
+                    }
                     let mut off = row_start;
                     while off + 2 < row_end {
                         self.back_buf[off] = c0;
                         self.back_buf[off + 1] = c1;
                         self.back_buf[off + 2] = c2;
+                        if bpp == 4 {
+                            self.back_buf[off + 3] = 0xFF;
+                        }
                         off += bpp;
                     }
                 }
@@ -522,7 +584,7 @@ impl GuiCanvas {
         }
     }
 
-    /// 1px hairline border (Fluent style). Use `draw_border_thick` for 2px.
+    /// 1px hairline border (Fluent style). Use  for 2px.
     pub fn draw_border(&mut self, x: usize, y: usize, w: usize, h: usize, color: (u8, u8, u8)) {
         self.fill_rect(x, y, w, 1, color);
         self.fill_rect(x, y + h.saturating_sub(1), w, 1, color);
@@ -563,8 +625,8 @@ impl GuiCanvas {
         );
     }
 
-    /// Blend a solid translucent rectangle directly onto `back_buf`, one row at a
-    /// time, instead of calling `blend_pixel()` → `get_pixel()` + `put_pixel()`
+    /// Blend a solid translucent rectangle directly onto , one row at a
+    /// time, instead of calling  →  + 
     /// per pixel (which re-checks bounds and pixel format 2 million times for a
     /// full-screen wallpaper tint).
     pub fn fill_rect_alpha(&mut self, x: usize, y: usize, w: usize, h: usize, color: Rgb, alpha: u8) {
@@ -583,45 +645,40 @@ impl GuiCanvas {
         let bpp = self.info.bytes_per_pixel;
         let fg_u32 = ((color.0 as u32) << 16) | ((color.1 as u32) << 8) | (color.2 as u32);
 
-        if self.ui_scale >= 2 {
-            // HiDPI 2×: scale tọa độ logic bằng 2, dùng phys_stride.
-            let sx = x * 2;
-            let sy = y * 2;
-            let max_px = (sx + w * 2).min(self.phys_w);
-            let max_py = (sy + h * 2).min(self.phys_h);
-            if sx >= max_px || sy >= max_py {
-                return;
-            }
-            let stride = self.phys_stride;
-            let is_rgb = matches!(self.info.pixel_format, PixelFormat::Rgb);
-            for py in sy..max_py {
-                let row_start = (py * stride + sx) * bpp;
-                let row_end = (py * stride + max_px) * bpp;
-                if row_end > self.active_len {
-                    break;
-                }
-                let mut off = row_start;
-                while off + 2 < row_end {
-                    let base_u32 = if is_rgb {
-                        ((self.back_buf[off] as u32) << 16)
-                            | ((self.back_buf[off + 1] as u32) << 8)
-                            | (self.back_buf[off + 2] as u32)
-                    } else {
-                        ((self.back_buf[off + 2] as u32) << 16)
-                            | ((self.back_buf[off + 1] as u32) << 8)
-                            | (self.back_buf[off] as u32)
-                    };
-                    let out = blend_rgb(base_u32, fg_u32, alpha);
-                    if is_rgb {
-                        self.back_buf[off] = (out >> 16) as u8;
-                        self.back_buf[off + 1] = ((out >> 8) & 0xFF) as u8;
-                        self.back_buf[off + 2] = (out & 0xFF) as u8;
-                    } else {
-                        self.back_buf[off + 2] = (out >> 16) as u8;
-                        self.back_buf[off + 1] = ((out >> 8) & 0xFF) as u8;
-                        self.back_buf[off] = (out & 0xFF) as u8;
+        if self.direct_phys {
+            // Direct Physical Rendering: scale tọa độ logic sang vật lý, dùng phys_stride.
+            if let Some((sx, ex, sy, ey)) = self.map_rect(x, y, w, h) {
+                let stride = self.phys_stride;
+                let is_rgb = matches!(self.info.pixel_format, PixelFormat::Rgb);
+                for py in sy..ey {
+                    let row_start = (py * stride + sx) * bpp;
+                    let row_end = (py * stride + ex) * bpp;
+                    if row_end > self.active_len {
+                        break;
                     }
-                    off += bpp;
+                    let mut off = row_start;
+                    while off + 2 < row_end {
+                        let base_u32 = if is_rgb {
+                            ((self.back_buf[off] as u32) << 16)
+                                | ((self.back_buf[off + 1] as u32) << 8)
+                                | (self.back_buf[off + 2] as u32)
+                        } else {
+                            ((self.back_buf[off + 2] as u32) << 16)
+                                | ((self.back_buf[off + 1] as u32) << 8)
+                                | (self.back_buf[off] as u32)
+                        };
+                        let out = blend_rgb(base_u32, fg_u32, alpha);
+                        if is_rgb {
+                            self.back_buf[off] = (out >> 16) as u8;
+                            self.back_buf[off + 1] = ((out >> 8) & 0xFF) as u8;
+                            self.back_buf[off + 2] = (out & 0xFF) as u8;
+                        } else {
+                            self.back_buf[off + 2] = (out >> 16) as u8;
+                            self.back_buf[off + 1] = ((out >> 8) & 0xFF) as u8;
+                            self.back_buf[off] = (out & 0xFF) as u8;
+                        }
+                        off += bpp;
+                    }
                 }
             }
         } else {
@@ -670,46 +727,31 @@ impl GuiCanvas {
         let bpp = self.info.bytes_per_pixel;
         let is_rgb = matches!(self.info.pixel_format, PixelFormat::Rgb);
 
-        if self.ui_scale >= 2 {
-            // HiDPI 2×: vẽ trực tiếp ở độ phân giải vật lý, mỗi pixel logic thành khung 2×2.
-            let stride = self.phys_stride;
-            for py_logic in y..max_y {
-                let py = py_logic * 2;
-                for px_logic in x..max_x {
-                    let px = px_logic * 2;
-                    let byte_offset = (py * stride + px) * bpp;
-                    if byte_offset + stride * bpp + bpp + 2 > self.active_len {
-                        continue;
+        if self.direct_phys {
+            // Direct Physical Rendering: vẽ trực tiếp vùng vật lý [sx..ex) × [sy..ey).
+            if let Some((sx, ex, sy, ey)) = self.map_rect(x, y, w, h) {
+                let stride = self.phys_stride;
+                for py in sy..ey {
+                    let row_start = (py * stride + sx) * bpp;
+                    let row_end = (py * stride + ex) * bpp;
+                    if row_end > self.active_len {
+                        break;
                     }
-                    let (r, g, b) = f(px_logic, py_logic);
-                    if is_rgb {
-                        self.back_buf[byte_offset] = r;
-                        self.back_buf[byte_offset + 1] = g;
-                        self.back_buf[byte_offset + 2] = b;
-                        self.back_buf[byte_offset + bpp] = r;
-                        self.back_buf[byte_offset + bpp + 1] = g;
-                        self.back_buf[byte_offset + bpp + 2] = b;
-                        let row2 = byte_offset + stride * bpp;
-                        self.back_buf[row2] = r;
-                        self.back_buf[row2 + 1] = g;
-                        self.back_buf[row2 + 2] = b;
-                        self.back_buf[row2 + bpp] = r;
-                        self.back_buf[row2 + bpp + 1] = g;
-                        self.back_buf[row2 + bpp + 2] = b;
-                    } else {
-                        self.back_buf[byte_offset] = b;
-                        self.back_buf[byte_offset + 1] = g;
-                        self.back_buf[byte_offset + 2] = r;
-                        self.back_buf[byte_offset + bpp] = b;
-                        self.back_buf[byte_offset + bpp + 1] = g;
-                        self.back_buf[byte_offset + bpp + 2] = r;
-                        let row2 = byte_offset + stride * bpp;
-                        self.back_buf[row2] = b;
-                        self.back_buf[row2 + 1] = g;
-                        self.back_buf[row2 + 2] = r;
-                        self.back_buf[row2 + bpp] = b;
-                        self.back_buf[row2 + bpp + 1] = g;
-                        self.back_buf[row2 + bpp + 2] = r;
+                    let mut off = row_start;
+                    let mut px = sx;
+                    while off + 2 < row_end {
+                        let (r, g, b) = f(px, py - sy + y);
+                        if is_rgb {
+                            self.back_buf[off] = r;
+                            self.back_buf[off + 1] = g;
+                            self.back_buf[off + 2] = b;
+                        } else {
+                            self.back_buf[off] = b;
+                            self.back_buf[off + 1] = g;
+                            self.back_buf[off + 2] = r;
+                        }
+                        off += bpp;
+                        px += 1;
                     }
                 }
             }
@@ -917,66 +959,69 @@ impl GuiCanvas {
 
     /// Text with a transparent background (blends with what is already there).
     pub fn draw_text_blend(&mut self, x: usize, y: usize, text: &str, fg: Rgb) {
-        if self.ui_scale >= 2 {
-            // HiDPI 2×: dùng glyph 14×32 (FONT_WIDTH_2X × FONT_HEIGHT_2X), ghi trực tiếp vào
-            // physical buffer tại (cur_x*2 + col_x, y*2 + row_y). Mỗi pixel glyph = 1 pixel
-            // vật lý → chữ sắc nét 4K, không mờ như bilinear.
-            let char_w = crate::text::FONT_WIDTH_2X;
-            let logic_char_w = char_w / 2;
-            let mut cur_x = x;
+        if self.direct_phys {
+            // Direct Physical Rendering: vẽ glyph động theo ô cố định map_x(x + i*FONT_WIDTH),
+            // căn baseline vật lý, không làm tròn dồn cho từng ký tự.
             let bpp = self.info.bytes_per_pixel;
             let stride = self.phys_stride;
             let is_rgb = matches!(self.info.pixel_format, PixelFormat::Rgb);
+            let mut cur_x = x;
             for c in crate::text::cells(text) {
-                let glyph = crate::text::glyph_2x_or_fallback(c);
-                if cur_x + logic_char_w > self.info.width {
+                if cur_x >= self.info.width {
                     break;
                 }
-                let phys_base_x = cur_x * 2;
-                let phys_base_y = y * 2;
-                for (row_y, row) in glyph.chunks_exact(char_w).enumerate() {
-                    let py = y + row_y / 2;
-                    if py >= self.info.height {
-                        break;
-                    }
-                    let phys_row = phys_base_y + row_y;
-                    for (col_x, &intensity) in row.iter().enumerate() {
-                        if intensity > 0 {
+                let cell_left = self.map_x(cur_x);
+                let cell_top = self.map_y(y);
+                crate::text::with_scaled_glyph(c, |g| {
+                    let mut gx = cell_left as i32 + g.offset_x;
+                    if gx < 0 { gx = 0; }
+                    let mut gy = cell_top as i32 + g.offset_y;
+                    if gy < 0 { gy = 0; }
+                    for row in 0..g.height {
+                        let py = gy + row as i32;
+                        if py as usize >= self.phys_h { continue; }
+                        let base_off = (py as usize * stride) * bpp;
+                        for col in 0..g.width {
+                            let px = gx + col as i32;
+                            if px as usize >= self.phys_w { continue; }
+                            let intensity = g.bitmap[row * g.width + col];
+                            if intensity == 0 { continue; }
+                            let byte_offset = base_off + (px as usize) * bpp;
+                            if byte_offset + bpp > self.active_len { continue; }
                             let alpha = intensity as u16;
                             let inv = 255 - alpha;
-                            let byte_offset =
-                                (phys_row * stride + phys_base_x + col_x) * bpp;
-                            if byte_offset + 2 < self.active_len {
-                                let b0 = self.back_buf[byte_offset];
-                                let b1 = self.back_buf[byte_offset + 1];
-                                let b2 = self.back_buf[byte_offset + 2];
-                                let (r, g, b) = match self.info.pixel_format {
-                                    PixelFormat::Rgb => (
-                                        ((fg.0 as u16 * alpha + b0 as u16 * inv) / 255) as u8,
-                                        ((fg.1 as u16 * alpha + b1 as u16 * inv) / 255) as u8,
-                                        ((fg.2 as u16 * alpha + b2 as u16 * inv) / 255) as u8,
-                                    ),
-                                    _ => (
-                                        ((fg.0 as u16 * alpha + b2 as u16 * inv) / 255) as u8,
-                                        ((fg.1 as u16 * alpha + b1 as u16 * inv) / 255) as u8,
-                                        ((fg.2 as u16 * alpha + b0 as u16 * inv) / 255) as u8,
-                                    ),
-                                };
-                                if is_rgb {
-                                    self.back_buf[byte_offset] = r;
-                                    self.back_buf[byte_offset + 1] = g;
-                                    self.back_buf[byte_offset + 2] = b;
-                                } else {
-                                    self.back_buf[byte_offset] = b;
-                                    self.back_buf[byte_offset + 1] = g;
-                                    self.back_buf[byte_offset + 2] = r;
-                                }
+                            let b0 = self.back_buf[byte_offset];
+                            let b1 = self.back_buf[byte_offset + 1];
+                            let b2 = self.back_buf[byte_offset + 2];
+                            let (r, g2, b) = if is_rgb {
+                                (
+                                    ((fg.0 as u16 * alpha + b0 as u16 * inv) / 255) as u8,
+                                    ((fg.1 as u16 * alpha + b1 as u16 * inv) / 255) as u8,
+                                    ((fg.2 as u16 * alpha + b2 as u16 * inv) / 255) as u8,
+                                )
+                            } else {
+                                (
+                                    ((fg.0 as u16 * alpha + b2 as u16 * inv) / 255) as u8,
+                                    ((fg.1 as u16 * alpha + b1 as u16 * inv) / 255) as u8,
+                                    ((fg.2 as u16 * alpha + b0 as u16 * inv) / 255) as u8,
+                                )
+                            };
+                            if is_rgb {
+                                self.back_buf[byte_offset] = r;
+                                self.back_buf[byte_offset + 1] = g2;
+                                self.back_buf[byte_offset + 2] = b;
+                            } else {
+                                self.back_buf[byte_offset] = b;
+                                self.back_buf[byte_offset + 1] = g2;
+                                self.back_buf[byte_offset + 2] = r;
                             }
                         }
                     }
-                }
-                cur_x += logic_char_w;
+                });
+                cur_x += crate::text::FONT_WIDTH;
             }
+            return;
+
         } else {
             let mut cur_x = x;
             let char_w = crate::text::FONT_WIDTH;
@@ -999,62 +1044,59 @@ impl GuiCanvas {
 
     /// Transparent text with a soft dark shadow (desktop icon labels).
     pub fn draw_text_shadowed(&mut self, x: usize, y: usize, text: &str, fg: Rgb) {
-        if self.ui_scale >= 2 {
-            // HiDPI 2×: vẽ bóng bằng glyph 14×32 (FONT_WIDTH_2X × FONT_HEIGHT_2X),
-            // dịch (2, 2) pixel vật lý, blend trực tiếp vào back_buf theo phys_stride.
-            // Không dùng glyph 1× (bị nhòe) và không dùng blend_pixel (lỗi kiểm tra biên).
-            let char_w = crate::text::FONT_WIDTH_2X;
-            let logic_char_w = char_w / 2;
+        if self.direct_phys {
+            // Direct Physical Rendering: vẽ bóng bằng glyph động dịch ra bên phải/dưới,
+            // rồi vẽ chữ chính qua draw_text_blend.
             let bpp = self.info.bytes_per_pixel;
             let stride = self.phys_stride;
             let is_rgb = matches!(self.info.pixel_format, PixelFormat::Rgb);
+            let shadow_dx = (self.phys_w / self.info.width).max(1);
+            let shadow_dy = (self.phys_h / self.info.height).max(1);
             let mut cur_x = x;
             for c in crate::text::cells(text) {
-                let glyph = crate::text::glyph_2x_or_fallback(c);
-                if cur_x + logic_char_w > self.info.width {
-                    break;
-                }
-                let phys_base_x = cur_x * 2;
-                let phys_base_y = y * 2;
-                for (row_y, row) in glyph.chunks_exact(char_w).enumerate() {
-                    let py = y + row_y / 2;
-                    if py >= self.info.height {
-                        break;
-                    }
-                    let phys_row = phys_base_y + row_y;
-                    for (col_x, &intensity) in row.iter().enumerate() {
-                        if intensity > 0 {
+                if cur_x >= self.info.width { break; }
+                let cell_left = self.map_x(cur_x);
+                let cell_top = self.map_y(y);
+                crate::text::with_scaled_glyph(c, |g| {
+                    let mut gx = cell_left as i32 + g.offset_x + shadow_dx as i32;
+                    if gx < 0 { gx = 0; }
+                    let mut gy = cell_top as i32 + g.offset_y + shadow_dy as i32;
+                    if gy < 0 { gy = 0; }
+                    for row in 0..g.height {
+                        let py = gy + row as i32;
+                        if py as usize >= self.phys_h { continue; }
+                        let base_off = (py as usize * stride) * bpp;
+                        for col in 0..g.width {
+                            let px = gx + col as i32;
+                            if px as usize >= self.phys_w { continue; }
+                            let intensity = g.bitmap[row * g.width + col];
+                            if intensity == 0 { continue; }
+                            let byte_offset = base_off + (px as usize) * bpp;
+                            if byte_offset + bpp > self.active_len { continue; }
                             let a = (intensity as u16 * 150 / 255) as u8;
-                            let shadow_px = phys_base_x + col_x + 2;
-                            let shadow_py = phys_row + 2;
-                            let byte_offset = (shadow_py * stride + shadow_px) * bpp;
-                            if byte_offset + 2 < self.active_len {
-                                let b0 = self.back_buf[byte_offset];
-                                let b1 = self.back_buf[byte_offset + 1];
-                                let b2 = self.back_buf[byte_offset + 2];
-                                let (br, bg, bb) = if is_rgb {
-                                    (b0, b1, b2)
-                                } else {
-                                    (b2, b1, b0)
-                                };
-                                let base_u32 =
-                                    ((br as u32) << 16) | ((bg as u32) << 8) | (bb as u32);
-                                let out = blend_rgb(base_u32, 0x000000, a);
-                                if is_rgb {
-                                    self.back_buf[byte_offset] = (out >> 16) as u8;
-                                    self.back_buf[byte_offset + 1] = ((out >> 8) & 0xFF) as u8;
-                                    self.back_buf[byte_offset + 2] = (out & 0xFF) as u8;
-                                } else {
-                                    self.back_buf[byte_offset] = (out & 0xFF) as u8;
-                                    self.back_buf[byte_offset + 1] = ((out >> 8) & 0xFF) as u8;
-                                    self.back_buf[byte_offset + 2] = (out >> 16) as u8;
-                                }
+                            let b0 = self.back_buf[byte_offset];
+                            let b1 = self.back_buf[byte_offset + 1];
+                            let b2 = self.back_buf[byte_offset + 2];
+                            let (br, bg, bb) = if is_rgb { (b0,b1,b2) } else { (b2,b1,b0) };
+                            let base_u32 = ((br as u32)<<16) | ((bg as u32)<<8) | (bb as u32);
+                            let out = blend_rgb(base_u32, 0x000000, a);
+                            if is_rgb {
+                                self.back_buf[byte_offset] = (out>>16) as u8;
+                                self.back_buf[byte_offset+1] = ((out>>8)&0xFF) as u8;
+                                self.back_buf[byte_offset+2] = (out&0xFF) as u8;
+                            } else {
+                                self.back_buf[byte_offset] = (out&0xFF) as u8;
+                                self.back_buf[byte_offset+1] = ((out>>8)&0xFF) as u8;
+                                self.back_buf[byte_offset+2] = (out>>16) as u8;
                             }
                         }
                     }
-                }
-                cur_x += logic_char_w;
+                });
+                cur_x += crate::text::FONT_WIDTH;
             }
+            self.draw_text_blend(x, y, text, fg);
+            return;
+
             self.draw_text_blend(x, y, text, fg);
             return;
         }
@@ -1271,56 +1313,80 @@ impl GuiCanvas {
     }
 
     pub fn draw_text(&mut self, x: usize, y: usize, text: &str, fg: (u8, u8, u8), bg: (u8, u8, u8)) {
-        if self.ui_scale >= 2 {
-            // HiDPI 2×: dùng glyph 14×32, ghi trực tiếp vào physical buffer.
-            let char_w = crate::text::FONT_WIDTH_2X;
-            let logic_char_w = char_w / 2;
+        if self.direct_phys {
+            // Direct Physical Rendering: tô nền theo cell cố định rồi blend glyph động.
             let bpp = self.info.bytes_per_pixel;
             let stride = self.phys_stride;
             let is_rgb = matches!(self.info.pixel_format, PixelFormat::Rgb);
+            let cell_count = crate::text::cells(text).count();
+            let text_w_logic = cell_count * crate::text::FONT_WIDTH;
+            if text_w_logic > 0 {
+                // Tô nền bg theo vùng vật lý [map_x(x)..map_x(x+text_w_logic)) × [map_y(y)..map_y(y+FONT_HEIGHT)).
+                if let Some((sx, ex, sy, ey)) = self.map_rect(x, y, text_w_logic, crate::text::FONT_HEIGHT) {
+                    let (c0, c1, c2) = if is_rgb { (bg.0, bg.1, bg.2) } else { (bg.2, bg.1, bg.0) };
+                    for py in sy..ey {
+                        let row_start = (py * stride + sx) * bpp;
+                        let row_end = (py * stride + ex) * bpp;
+                        if row_end > self.active_len { break; }
+                        let mut off = row_start;
+                        while off + 2 < row_end {
+                            self.back_buf[off] = c0;
+                            self.back_buf[off + 1] = c1;
+                            self.back_buf[off + 2] = c2;
+                            if bpp == 4 { self.back_buf[off + 3] = 0xFF; }
+                            off += bpp;
+                        }
+                    }
+                }
+            }
+            // Vẽ từng ký tự theo ô cố định map_x(x + i*FONT_WIDTH).
             let mut cur_x = x;
             for c in crate::text::cells(text) {
-                let glyph = crate::text::glyph_2x_or_fallback(c);
-                if cur_x + logic_char_w > self.info.width {
-                    break;
-                }
-                let phys_base_x = cur_x * 2;
-                let phys_base_y = y * 2;
-                for (row_y, row) in glyph.chunks_exact(char_w).enumerate() {
-                    let py = y + row_y / 2;
-                    if py >= self.info.height {
-                        break;
-                    }
-                    let phys_row = phys_base_y + row_y;
-                    for (col_x, &intensity) in row.iter().enumerate() {
-                        let byte_offset =
-                            (phys_row * stride + phys_base_x + col_x) * bpp;
-                        if byte_offset + 2 < self.active_len {
-                            let (r, g, b) = if intensity > 0 {
-                                let alpha = intensity as u16;
-                                let inv = 255 - alpha;
-                                (
-                                    ((fg.0 as u16 * alpha + bg.0 as u16 * inv) / 255) as u8,
-                                    ((fg.1 as u16 * alpha + bg.1 as u16 * inv) / 255) as u8,
-                                    ((fg.2 as u16 * alpha + bg.2 as u16 * inv) / 255) as u8,
-                                )
-                            } else {
-                                bg
-                            };
+                if cur_x >= self.info.width { break; }
+                let cell_left = self.map_x(cur_x);
+                let cell_top = self.map_y(y);
+                crate::text::with_scaled_glyph(c, |g| {
+                    let mut gx = cell_left as i32 + g.offset_x;
+                    if gx < 0 { gx = 0; }
+                    let mut gy = cell_top as i32 + g.offset_y;
+                    if gy < 0 { gy = 0; }
+                    for row in 0..g.height {
+                        let py = gy + row as i32;
+                        if py as usize >= self.phys_h { continue; }
+                        let base_off = (py as usize * stride) * bpp;
+                        for col in 0..g.width {
+                            let px = gx + col as i32;
+                            if px as usize >= self.phys_w { continue; }
+                            let intensity = g.bitmap[row * g.width + col];
+                            if intensity == 0 { continue; }
+                            let byte_offset = base_off + (px as usize) * bpp;
+                            if byte_offset + bpp > self.active_len { continue; }
+                            let alpha = intensity as u16;
+                            let inv = 255 - alpha;
+                            let b0 = self.back_buf[byte_offset];
+                            let b1 = self.back_buf[byte_offset + 1];
+                            let b2 = self.back_buf[byte_offset + 2];
+                            let (r, g2, b) = (
+                                ((fg.0 as u16 * alpha + bg.0 as u16 * inv) / 255) as u8,
+                                ((fg.1 as u16 * alpha + bg.1 as u16 * inv) / 255) as u8,
+                                ((fg.2 as u16 * alpha + bg.2 as u16 * inv) / 255) as u8,
+                            );
                             if is_rgb {
                                 self.back_buf[byte_offset] = r;
-                                self.back_buf[byte_offset + 1] = g;
+                                self.back_buf[byte_offset + 1] = g2;
                                 self.back_buf[byte_offset + 2] = b;
                             } else {
                                 self.back_buf[byte_offset] = b;
-                                self.back_buf[byte_offset + 1] = g;
+                                self.back_buf[byte_offset + 1] = g2;
                                 self.back_buf[byte_offset + 2] = r;
                             }
                         }
                     }
-                }
-                cur_x += logic_char_w;
+                });
+                cur_x += crate::text::FONT_WIDTH;
             }
+            return;
+
         } else {
             let bpp = self.info.bytes_per_pixel;
             let stride = self.info.stride;
@@ -1384,7 +1450,7 @@ impl GuiCanvas {
         let (lw, lh) = (self.info.width, self.info.height);
         let (pw, ph) = (self.phys_w, self.phys_h);
         // HiDPI 2×: back_buf và vram đều ở độ phân giải vật lý → copy 1:1, không scale ảnh.
-        if self.ui_scale >= 2 {
+        if self.direct_phys {
             self.vram[..self.active_len].copy_from_slice(&self.back_buf[..self.active_len]);
             crate::display::flush_rect(0, 0, pw, ph);
             return;
@@ -1480,34 +1546,29 @@ impl GuiCanvas {
         if x >= max_x || y >= max_y {
             return;
         }
-        // HiDPI 2×: back_buf và vram đều ở độ phân giải vật lý → copy 1:1 theo vùng
-        // dirty logic scale 2× (mỗi pixel logic thành khung 2×2 vật lý).
-        if self.ui_scale >= 2 {
-            let sx = x * 2;
-            let ex = ((x + w) * 2).min(pw);
-            let sy = y * 2;
-            let ey = ((y + h) * 2).min(ph);
-            if sx >= ex || sy >= ey {
-                return;
-            }
+        // Direct Physical Rendering: back_buf và vram đều ở độ phân giải vật lý → copy 1:1.
+        // Mở rộng 2 px mỗi phía (clamp) để không sót mép glyph/bóng quanh dirty-rect.
+        if self.direct_phys {
             let bpp = self.info.bytes_per_pixel;
-            for py in sy..ey {
-                let src_start = (py * self.phys_stride + sx) * bpp;
-                let src_end = (py * self.phys_stride + ex) * bpp;
-                if src_end > self.back_buf.len() {
-                    break;
+            let sx0 = x.saturating_sub(2);
+            let sy0 = y.saturating_sub(2);
+            let ex0 = (x + w).min(self.info.width);
+            let ey0 = (y + h).min(self.info.height);
+            if let Some((sx, ex, sy, ey)) = self.map_rect(sx0, sy0, ex0 - sx0, ey0 - sy0) {
+                for py in sy..ey {
+                    let src_start = (py * self.phys_stride + sx) * bpp;
+                    let src_end = (py * self.phys_stride + ex) * bpp;
+                    if src_end > self.back_buf.len() { break; }
+                    let dst_start = src_start;
+                    let dst_end = dst_start + (src_end - src_start);
+                    if dst_end > self.vram.len() { break; }
+                    self.vram[dst_start..dst_end]
+                        .copy_from_slice(&self.back_buf[src_start..src_end]);
                 }
-                let dst_start = src_start;
-                let dst_end = dst_start + (src_end - src_start);
-                if dst_end > self.vram.len() {
-                    break;
-                }
-                self.vram[dst_start..dst_end]
-                    .copy_from_slice(&self.back_buf[src_start..src_end]);
+                crate::display::flush_rect(sx, sy, ex - sx, ey - sy);
             }
-            crate::display::flush_rect(sx, sy, ex - sx, ey - sy);
             return;
-        }
+}
         if lw == pw && lh == ph {
             // 1:1: tọa độ logic == tọa độ vật lý, copy nguyên khối.
             let bpp = self.info.bytes_per_pixel;
