@@ -52,9 +52,6 @@ static mut USB_NET_POST_DHCP_UDP_LOGGED: u8 = 0;
 static mut USB_NET_LAST_LINK_TICK: u64 = 0;
 /// Dem so lan da log goi tu may chu DNS (192.168.10.1, 1.1.1.1, 8.8.8.8), gioi han 10 lan.
 static mut USB_NET_DNS_RX_LOGGED: u8 = 0;
-/// Dem so lan da log goi DHCP-RAW (server 67 -> client 68), gioi han 5 lan de khong spam.
-static mut DHCP_RAW_LOGGED: u8 = 0;
-
 /// Hook nhận frame TCP đến địa chỉ của chúng ta, dùng bởi module signaling
 /// (Giai đoạn 3) và module phiên relay (Giai đoạn 4). Đăng ký qua
 /// `register_tcp_hook`. Mỗi hook phải không chặn và không gọi lại
@@ -1980,14 +1977,6 @@ fn poll_network(
                     "RX #1 len={} type=0x{:04x} from {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
                     n, ethertype, rx[6], rx[7], rx[8], rx[9], rx[10], rx[11]
                 );
-                // Chẩn đoán: nếu ethertype == 0 (header toàn 0), in 8 byte đầu
-                // (dst MAC + 2 byte đầu src MAC) để biết gói toàn 0 hay chỉ lệch offset.
-                if ethertype == 0 {
-                    crate::log_info!(
-                        "RX #1 header8={:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X} ethertype=0",
-                        rx[0], rx[1], rx[2], rx[3], rx[4], rx[5], rx[6], rx[7]
-                    );
-                }
             }
         }
 
@@ -2166,40 +2155,6 @@ fn poll_network(
                 }
                 if smb_changed {
                     changed = true;
-                }
-            }
-        }
-
-        // Chẩn đoán: log gói DHCP-RAW (server UDP 67 -> client 68) tối đa 5 lần,
-        // để xác nhận máy có thực sự nhận được gói DHCP OFFER từ router hay không.
-        let dhcp_ethertype = u16::from_be_bytes([rx[12], rx[13]]);
-        if dhcp_ethertype == 0x0800
-            && n >= 42
-            && rx[23] == 17
-            && unsafe { DHCP_RAW_LOGGED } < 5
-        {
-            let ihl = ((rx[14] & 0x0f) as usize) * 4;
-            if ihl >= 20 && 14 + ihl + 8 <= n {
-                let udp_off = 14 + ihl;
-                let src_port = u16::from_be_bytes([rx[udp_off], rx[udp_off + 1]]);
-                let dst_port = u16::from_be_bytes([rx[udp_off + 2], rx[udp_off + 3]]);
-                if src_port == 67 && dst_port == 68 {
-                    unsafe { DHCP_RAW_LOGGED += 1; }
-                    let op = rx.get(udp_off + 8).copied().unwrap_or(0);
-                    let yiaddr = if 14 + ihl + 28 <= n {
-                        [rx[udp_off + 24], rx[udp_off + 25], rx[udp_off + 26], rx[udp_off + 27]]
-                    } else {
-                        [0; 4]
-                    };
-                    crate::log_info!(
-                        "[NET] DHCP-RAW len={} op={} yiaddr={}.{}.{}.{}",
-                        n,
-                        op,
-                        yiaddr[0],
-                        yiaddr[1],
-                        yiaddr[2],
-                        yiaddr[3],
-                    );
                 }
             }
         }

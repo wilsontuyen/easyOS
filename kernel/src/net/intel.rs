@@ -54,7 +54,6 @@ const QUEUE_ENABLE: u32 = 1 << 25;
 const REG_TCTL_EXT: usize = 0x0404;
 const REG_RXCSUM: usize = 0x5000;
 const CTRL_RST: u32 = 1 << 26;
-const RCTL_UPE: u32 = 1 << 3;
 const CTRL_EXT_NS_DIS: u32 = 1 << 16;
 const REG_TARC0: usize = 0x3840;
 const TARC0_ENABLE: u32 = 1 << 10;
@@ -531,11 +530,11 @@ impl IntelCard {
         match family {
             IntelFamily::PchE1000e => {
                 card.w32(REG_RXDCTL, (1 << 24) | (1 << 16)); // GRAN | WTHRESH=1
-                // Bật RCTL_UPE (Unicast Promiscuous Enable) để kiểm tra xem gói
-                // DHCP OFFER unicast có bị bộ lọc MAC RAL0/RAH0 chặn hay không.
+                // Sau CTRL_RST, bộ lọc MAC RAL0/RAH0 đã hoạt động đúng; dùng
+                // cùng cờ RX với các họ Intel khác (không bật RCTL_UPE).
                 card.w32(
                     REG_RCTL,
-                    RCTL_EN | RCTL_UPE | RCTL_MPE | RCTL_BAM | RCTL_SECRC,
+                    RCTL_EN | RCTL_MPE | RCTL_BAM | RCTL_SECRC,
                 );
                 card.w32(REG_RDT, (RING_LEN - 1) as u32);
             }

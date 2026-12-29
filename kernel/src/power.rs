@@ -26,18 +26,36 @@ impl Tables<'_> {
         // BIOS RSDP ROM is sometimes omitted from E820 (VirtualBox does this).
         // The bootloader's physical map still covers this standard ROM window.
         let bios_rom = address >= 0xe0000 && end <= 0x100000;
-        if address == 0
-            || (!bios_rom
-                && !self
-                    .boot
-                    .memory_regions
-                    .iter()
-                    .any(|r| address >= r.start && end <= r.end))
-        {
+        if address == 0 || (!bios_rom && !self.region_chain_covers(address, end)) {
             return None;
         }
         let virtual_address = self.offset.checked_add(address)?;
         Some(unsafe { core::slice::from_raw_parts(virtual_address as *const u8, len) })
+    }
+
+    /// `[address, end)` duoc bao boi mot chuoi cac vung E820 lien ke: duyet lien tiep
+    /// con tro `cursor` tu `address` den `end` (toi da so luong vung), tai moi buoc
+    /// phai co vung chua `cursor` va nhan `cursor = r.end`. Neu moi buoc deu co vung
+    /// va `cursor >= end` thi hop le.
+    /// Tro giu doc bang ACPI (FACP/DSDT...) nam vatch qua nhieu vung E820 lien ke
+    /// tren may tram dual-CPU khong bi tu choi.
+    fn region_chain_covers(&self, address: u64, end: u64) -> bool {
+        let mut cursor = address;
+        for _ in 0..self.boot.memory_regions.len() {
+            if cursor >= end {
+                return true;
+            }
+            let Some(r) = self
+                .boot
+                .memory_regions
+                .iter()
+                .find(|r| cursor >= r.start && cursor < r.end)
+            else {
+                return false;
+            };
+            cursor = r.end;
+        }
+        cursor >= end
     }
     fn table(&self, address: u64, signature: &[u8; 4]) -> Option<&'static [u8]> {
         let header = self.bytes(address, 36)?;
@@ -45,7 +63,7 @@ impl Tables<'_> {
             return None;
         }
         let len = acpi_power::u32_at(header, 4)? as usize;
-        if !(36..=1024 * 1024).contains(&len) {
+        if !(36..=4 * 1024 * 1024).contains(&len) {
             return None;
         }
         let table = self.bytes(address, len)?;
@@ -103,6 +121,20 @@ impl Tables<'_> {
                 continue;
             };
             let (mut controls, dsdt_address) = acpi_power::fadt(table)?;
+
+            // Dem so bang SSDT co the doc de chuan doan neu _S5_ bi bo qua.
+            let mut ssdt_scanned = 0usize;
+            for entry in root[36..].chunks_exact(stride) {
+                let address = if stride == 8 {
+                    acpi_power::u64_at(entry, 0).unwrap_or(0)
+                } else {
+                    acpi_power::u32_at(entry, 0).unwrap_or(0) as u64
+                };
+                if self.table(address, b"SSDT").is_some() {
+                    ssdt_scanned += 1;
+                }
+            }
+
             let sleep = self
                 .table(dsdt_address, b"DSDT")
                 .and_then(acpi_power::sleep_types)
@@ -122,8 +154,25 @@ impl Tables<'_> {
                 controls.sleep_a = a;
                 controls.sleep_b = b;
             } else {
+                // FACP co nhung khong tim duoc _S5_ (pm1a bi xoa ve 0): ghi chuan
+                // doan de khoanh vung ngay neu BIOS (vi Dell 7920) luu ACPI o
+                // dinh dang khac voi DSDT thuong.
+                let pm1a_before = controls.pm1a;
+                let dsdt = self.table(dsdt_address, b"DSDT");
+                let (dsdt_read, dsdt_len) = match dsdt {
+                    Some(t) => (1u64, acpi_power::u32_at(t, 4).unwrap_or(0) as u64),
+                    None => (0, 0),
+                };
                 controls.pm1a = 0;
                 controls.pm1b = 0;
+                crate::log_warn!(
+                    "[POWER] FACP co nhung khong tim duoc _S5_: fadt_pm1a={} dsdt_addr={} dsdt_read={} dsdt_len={} ssdt_scanned={}",
+                    pm1a_before,
+                    dsdt_address,
+                    dsdt_read,
+                    dsdt_len,
+                    ssdt_scanned,
+                );
             }
             return Some(controls);
         }
@@ -139,6 +188,14 @@ pub fn init(boot: &BootInfo) {
     if let Some(c) = config {
         crate::serial_println!(
             "[POWER] ACPI pm1a={:#x} pm1b={:#x} S5=({:#x},{:#x}) reset={:#x}",
+            c.pm1a,
+            c.pm1b,
+            c.sleep_a,
+            c.sleep_b,
+            c.reset_port
+        );
+        crate::log_info!(
+            "[POWER] ACPI pm1a={} pm1b={} s5a={} s5b={} reset={}",
             c.pm1a,
             c.pm1b,
             c.sleep_a,
