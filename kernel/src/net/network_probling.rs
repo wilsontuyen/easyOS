@@ -656,6 +656,38 @@ pub fn probe_lan_controllers() {
                             "  MMIO: CTRL=0x{:08X} STATUS=0x{:08X} link={} mac={}\n",
                             ctrl, status, link, mac_str
                         ));
+                        // Bổ sung chẩn đoán cho Intel PCH e1000e (I219-LM): con troyer hàng đợi,
+                        // cấu hình DMA và bộ đếm MIB (clear-on-read, đọc 1 lần để chẩn đoán).
+                        let rctl = mmio_read32(bar0_phys, 0x0100).unwrap_or(0);
+                        let tctl = mmio_read32(bar0_phys, 0x0400).unwrap_or(0);
+                        let rdh = mmio_read32(bar0_phys, 0x2810).unwrap_or(0);
+                        let rdt = mmio_read32(bar0_phys, 0x2818).unwrap_or(0);
+                        let tdh = mmio_read32(bar0_phys, 0x3810).unwrap_or(0);
+                        let tdt = mmio_read32(bar0_phys, 0x3818).unwrap_or(0);
+                        probe_log_fmt(format_args!(
+                            "  MMIO-Q: RCTL=0x{:08X} TCTL=0x{:08X} RDH={} RDT={} TDH={} TDT={}\n",
+                            rctl, tctl, rdh, rdt, tdh, tdt
+                        ));
+                        let ctrl_ext = mmio_read32(bar0_phys, 0x0018).unwrap_or(0);
+                        let rx_csum = mmio_read32(bar0_phys, 0x5000).unwrap_or(0);
+                        let rfctl = mmio_read32(bar0_phys, 0x5008).unwrap_or(0);
+                        let tarc0 = mmio_read32(bar0_phys, 0x3840).unwrap_or(0);
+                        let gcr = mmio_read32(bar0_phys, 0x5B00).unwrap_or(0);
+                        let fwsm = mmio_read32(bar0_phys, 0x5B50).unwrap_or(0);
+                        probe_log_fmt(format_args!(
+                            "  MMIO-CFG: CTRL_EXT=0x{:08X} RXCSUM=0x{:08X} RFCTL=0x{:08X} TARC0=0x{:08X} GCR=0x{:08X} FWSM=0x{:08X}\n",
+                            ctrl_ext, rx_csum, rfctl, tarc0, gcr, fwsm
+                        ));
+                        let gptc = mmio_read32(bar0_phys, 0x4080).unwrap_or(0);
+                        let tpt = mmio_read32(bar0_phys, 0x40D4).unwrap_or(0);
+                        let gprc = mmio_read32(bar0_phys, 0x4074).unwrap_or(0);
+                        let tpr = mmio_read32(bar0_phys, 0x40D0).unwrap_or(0);
+                        let mpc = mmio_read32(bar0_phys, 0x4010).unwrap_or(0);
+                        let crcerrs = mmio_read32(bar0_phys, 0x4000).unwrap_or(0);
+                        probe_log_fmt(format_args!(
+                            "  MMIO-MIB: GPTC={} TPT={} GPRC={} TPR={} MPC={} CRCERRS={}\n",
+                            gptc, tpt, gprc, tpr, mpc, crcerrs
+                        ));
                     }
                 }
                 0x10EC => {

@@ -52,6 +52,8 @@ static mut USB_NET_POST_DHCP_UDP_LOGGED: u8 = 0;
 static mut USB_NET_LAST_LINK_TICK: u64 = 0;
 /// Dem so lan da log goi tu may chu DNS (192.168.10.1, 1.1.1.1, 8.8.8.8), gioi han 10 lan.
 static mut USB_NET_DNS_RX_LOGGED: u8 = 0;
+/// Dem so lan da log goi DHCP-RAW (server 67 -> client 68), gioi han 5 lan de khong spam.
+static mut DHCP_RAW_LOGGED: u8 = 0;
 
 /// Hook nhận frame TCP đến địa chỉ của chúng ta, dùng bởi module signaling
 /// (Giai đoạn 3) và module phiên relay (Giai đoạn 4). Đăng ký qua
@@ -535,14 +537,29 @@ fn activate_backend(item: &PciNetInfo, mut backend: NicBackend, link_up: bool, i
         m[0], m[1], m[2], m[3], m[4], m[5],
         if link_up { "UP" } else { "DOWN" }
     );
+    // Format MAC thành 1 chuỗi gọn `XX:XX:XX:XX:XX:XX` (1 tham số) thay vì 6 byte riêng lẻ:
+    // `log_template` giới hạn 8 tham số, truyền 6 byte MAC riêng lẻ làm bị cụt 3 byte cuối
+    // MAC (ví dụ `84:191:100:::`).
+    let mut mac_buf = [0u8; 18];
+    let mut pos = 0usize;
+    for (i, &byte) in m.iter().enumerate() {
+        if i > 0 {
+            mac_buf[pos] = b':';
+            pos += 1;
+        }
+        mac_buf[pos] = b"0123456789ABCDEF"[(byte as usize) >> 4];
+        mac_buf[pos + 1] = b"0123456789ABCDEF"[(byte as usize) & 0x0F];
+        pos += 2;
+    }
+    let mac_str = core::str::from_utf8(&mac_buf[..pos]).unwrap_or("");
     info!(
-        "{} {:02x}:{:02x}.{} {} {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} link={}",
+        "{} {:02x}:{:02x}.{} {} {} link={}",
         tag,
         item.dev.bus,
         item.dev.slot,
         item.dev.function,
         drv,
-        m[0], m[1], m[2], m[3], m[4], m[5],
+        mac_str,
         if link_up { "UP" } else { "DOWN" }
     );
 }
@@ -686,10 +703,12 @@ pub fn init(mapper: &mut OffsetPageTable<'_>) {
     }
 
     let mut fallback_idx: Option<usize> = None;
+    let mut chosen_idx: Option<usize> = None;
     let mut eth_macs: [[u8; 6]; MAX_PCI_NET_DEVICES] = [[0; 6]; MAX_PCI_NET_DEVICES];
     let mut eth_mac_count = 0usize;
-    // Card Ethernet đầu tiên có link-up sẽ được kích hoạt sau khi đã dò hết (đã thu MAC mọi card).
-    let mut chosen: Option<(PciNetInfo, NicBackend)> = None;
+    // Chỉ lưu chỉ số card: card Ethernet đầu tiên có link-up (chosen_idx) và
+    // card hợp lệ đầu tiên chưa cắm dây làm dự phòng (fallback_idx).
+    // Tất cả card đã dừng DMA/Bus Master trước khi dò card tiếp theo.
 
     for i in 0..count {
         let item = &found[i];
@@ -760,19 +779,20 @@ pub fn init(mapper: &mut OffsetPageTable<'_>) {
                 }
 
                 if link_up {
-                    if chosen.is_none() {
-                        chosen = Some((*item, backend));
-                    } else {
-                        // Đã có card đang active: dừng card này để tránh hai card tác động cùng lúc.
-                        backend.as_dev_mut().stop(item.dev);
+                    // Chỉ ghi chỉ số card đầu tiên có link-up; backend sẽ được nạp lại (probe)
+                    // sau khi dò hết, tránh 2 cổng LAN chạy DMA cùng lúc trên 1 cặp rings tĩnh.
+                    if chosen_idx.is_none() {
+                        chosen_idx = Some(i);
                     }
                 } else {
-                    // Card chưa cắm dây (link=DOWN): tắt ngay RE/TE & Bus Master để tiếp tục dò card PCI kế tiếp!
-                    backend.as_dev_mut().stop(item.dev);
                     if fallback_idx.is_none() {
                         fallback_idx = Some(i);
                     }
                 }
+                // Dừng hoàn toàn DMA & Bus Master trước khi dò card PCI kế tiếp:
+                // tránh 2 cổng LAN (ví dụ 0:31.6 I219-LM và 2:0.0 I210) ghi đè vòng DMA tĩnh
+                // INTEL_RX_RING/INTEL_TX_RING của nhau.
+                backend.as_dev_mut().stop(item.dev);
             }
             Ok(None) => {
                 warn!(
@@ -790,13 +810,14 @@ pub fn init(mapper: &mut OffsetPageTable<'_>) {
 
     // Kích hoạt card Ethernet đầu tiên có link-up; nếu không có card nào link-up,
     // bật lại card hợp lệ đầu tiên làm dự phòng (chờ cắm cáp sau).
-    if let Some((item, backend)) = chosen {
-        activate_backend(&item, backend, true, false);
-    } else if let Some(fb) = fallback_idx {
-        let item = &found[fb];
+    // Mọi card đã được dừng DMA/Bus Master trong vòng lặp trên, nên chỉ nạp lại (probe) 1 lần
+    // card được chọn rồi mới activate_backend.
+    let target_idx = chosen_idx.or(fallback_idx);
+    if let Some(target) = target_idx {
+        let item = &found[target];
         if let Ok(Some(backend)) = probe_candidate(item, mapper) {
-            let link_up = backend.as_dev().is_link_up();
-            activate_backend(item, backend, link_up, true);
+            let link_up = wait_link_up_ms(backend.as_dev(), 220);
+            activate_backend(item, backend, link_up, chosen_idx.is_none());
         }
     }
 
@@ -1899,7 +1920,7 @@ fn poll_network(
                             NetError::InvalidFrame => "InvalidFrame",
                             NetError::Hardware(s) => s,
                         };
-                        crate::log_warn!("[USB-NET] RX err: {}", err_str);
+                        crate::log_warn!("[NET] RX err: {}", err_str);
                     }
                 }
                 continue;
@@ -1914,7 +1935,7 @@ fn poll_network(
             if USB_NET_RX_LOGGED < 5 {
                 USB_NET_RX_LOGGED += 1;
                 let ethertype = u16::from_be_bytes([rx[12], rx[13]]);
-                crate::log_info!("[USB-NET] RX len={} type=0x{:04x}", n, ethertype);
+                crate::log_info!("[NET] RX len={} type=0x{:04x}", n, ethertype);
             }
         }
 
@@ -1932,7 +1953,7 @@ fn poll_network(
                 let src_ip = if ethertype == 0x0800 && n >= 34 { [rx[26], rx[27], rx[28], rx[29]] } else { [0; 4] };
                 let dst_ip = if ethertype == 0x0800 && n >= 34 { [rx[30], rx[31], rx[32], rx[33]] } else { [0; 4] };
                 crate::log_info!(
-                    "[USB-NET] post-dhcp RX len={} ethertype=0x{:04x} proto={} src_ip={}.{}.{}.{} dst_ip={}.{}.{}.{}",
+                    "[NET] post-dhcp RX len={} ethertype=0x{:04x} proto={} src_ip={}.{}.{}.{} dst_ip={}.{}.{}.{}",
                     n,
                     ethertype,
                     proto,
@@ -1959,6 +1980,14 @@ fn poll_network(
                     "RX #1 len={} type=0x{:04x} from {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
                     n, ethertype, rx[6], rx[7], rx[8], rx[9], rx[10], rx[11]
                 );
+                // Chẩn đoán: nếu ethertype == 0 (header toàn 0), in 8 byte đầu
+                // (dst MAC + 2 byte đầu src MAC) để biết gói toàn 0 hay chỉ lệch offset.
+                if ethertype == 0 {
+                    crate::log_info!(
+                        "RX #1 header8={:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X} ethertype=0",
+                        rx[0], rx[1], rx[2], rx[3], rx[4], rx[5], rx[6], rx[7]
+                    );
+                }
             }
         }
 
@@ -2082,7 +2111,7 @@ fn poll_network(
                                     USB_NET_DNS_RX_LOGGED += 1;
                                     let proto = rx.get(23).copied().unwrap_or(0);
                                     crate::log_info!(
-                                        "[USB-NET] IPv4 RX proto={} len={} src_ip={}.{}.{}.{} dst_ip={}.{}.{}.{}",
+                                        "[NET] IPv4 RX proto={} len={} src_ip={}.{}.{}.{} dst_ip={}.{}.{}.{}",
                                         proto,
                                         n,
                                         src_ip[0], src_ip[1], src_ip[2], src_ip[3],
@@ -2106,7 +2135,7 @@ fn poll_network(
                                 drop(hook_guard);
                                 let my_ip = bound.unwrap_or([0; 4]);
                                 crate::log_info!(
-                                    "[USB-NET] DNS RX len={} src_ip={}.{}.{}.{} dst_ip={}.{}.{}.{} dst_port={} my_ip={}.{}.{}.{} hook={} udp_len={}",
+                                    "[NET] DNS RX len={} src_ip={}.{}.{}.{} dst_ip={}.{}.{}.{} dst_port={} my_ip={}.{}.{}.{} hook={} udp_len={}",
                                     udp_len,
                                     src_ip[0], src_ip[1], src_ip[2], src_ip[3],
                                     ip[0], ip[1], ip[2], ip[3],
@@ -2141,11 +2170,45 @@ fn poll_network(
             }
         }
 
+        // Chẩn đoán: log gói DHCP-RAW (server UDP 67 -> client 68) tối đa 5 lần,
+        // để xác nhận máy có thực sự nhận được gói DHCP OFFER từ router hay không.
+        let dhcp_ethertype = u16::from_be_bytes([rx[12], rx[13]]);
+        if dhcp_ethertype == 0x0800
+            && n >= 42
+            && rx[23] == 17
+            && unsafe { DHCP_RAW_LOGGED } < 5
+        {
+            let ihl = ((rx[14] & 0x0f) as usize) * 4;
+            if ihl >= 20 && 14 + ihl + 8 <= n {
+                let udp_off = 14 + ihl;
+                let src_port = u16::from_be_bytes([rx[udp_off], rx[udp_off + 1]]);
+                let dst_port = u16::from_be_bytes([rx[udp_off + 2], rx[udp_off + 3]]);
+                if src_port == 67 && dst_port == 68 {
+                    unsafe { DHCP_RAW_LOGGED += 1; }
+                    let op = rx.get(udp_off + 8).copied().unwrap_or(0);
+                    let yiaddr = if 14 + ihl + 28 <= n {
+                        [rx[udp_off + 24], rx[udp_off + 25], rx[udp_off + 26], rx[udp_off + 27]]
+                    } else {
+                        [0; 4]
+                    };
+                    crate::log_info!(
+                        "[NET] DHCP-RAW len={} op={} yiaddr={}.{}.{}.{}",
+                        n,
+                        op,
+                        yiaddr[0],
+                        yiaddr[1],
+                        yiaddr[2],
+                        yiaddr[3],
+                    );
+                }
+            }
+        }
+
         if let Some(reply) = netwire::dhcp_reply(&rx[..n], card_mac, *xid) {
             if reply.kind == 2 && bound.is_none() && offered.is_none() {
                 *offered = Some((reply.ip, reply.server));
                 *ticks = 4;
-                crate::log_info!("[USB-NET] DHCP OFFER");
+                crate::log_info!("[NET] DHCP OFFER");
             } else if reply.kind == 5
                 && *offered == Some((reply.ip, reply.server))
                 && bound.is_none()
@@ -2164,7 +2227,7 @@ fn poll_network(
                     "Network DHCP bound {}.{}.{}.{}",
                     reply.ip[0], reply.ip[1], reply.ip[2], reply.ip[3]
                 );
-                crate::log_info!("[USB-NET] DHCP ACK");
+                crate::log_info!("[NET] DHCP ACK");
             } else if reply.kind == 6 && offered.is_some_and(|(_, server)| server == reply.server) {
                 if bound.is_some() {
                     changed = true;
@@ -2306,7 +2369,7 @@ fn poll_network(
         if dev.transmit(&tx[..len]).is_ok() {
             *ticks = 0;
             crate::log_info!(
-                "[USB-NET] DHCP {} tx_ok=true tx_cnt={}",
+                "[NET] DHCP {} tx_ok=true tx_cnt={}",
                 if offered.is_some() {
                     "REQUEST"
                 } else {
@@ -2317,7 +2380,7 @@ fn poll_network(
         } else {
             // Back off bo timer DHCP tranh spam het nhat ky khi xHCI endpoint loi.
             *ticks = 0;
-            crate::log_warn!("[USB-NET] DHCP tx err");
+            crate::log_warn!("[NET] DHCP tx err");
         }
     }
 
