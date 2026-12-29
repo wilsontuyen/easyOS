@@ -248,7 +248,77 @@ pub static BOOTLOADER_CONFIG: BootloaderConfig = {
 
 entry_point!(kernel_main, config = &BOOTLOADER_CONFIG);
 
+/// Co dieu khien ve vach mau chuan doan boot. Dat `true` de bat lai cac vach
+/// mau khi can debug may moi; dat `false` de man hinh khoi dong sach sẽ.
+const ENABLE_BOOT_DEBUG_BARS: bool = false;
+
+/// Ve 1 vach mau `400 x 30` pixel len `boot_info.framebuffer` de chuan doan
+/// buoc khoi dong kernel bi treo/crash. Chi cham den slice framebuffer, khong
+/// phu thuoc `memory` hay `serial`. 4 vach duoc dat o hang 0 (do), 30 (vang),
+/// 60 (xanh la), 90 (xanh duong) trong `kernel_main`; neu boot thanh cong
+/// `draw_boot_logo(fb)` to lai man hinh den (BOOT_BG) va cac vach nay mat ngay,
+/// con neu may van dung truoc logo thi vach mau cuoi cung hien thi chinh xac
+/// buoc bi treo.
+fn debug_bar(boot_info: &mut BootInfo, row_start: usize, b: u8, g: u8, r: u8) {
+    if !ENABLE_BOOT_DEBUG_BARS {
+        return;
+    }
+    let Some(fb) = boot_info.framebuffer.as_mut() else { return };
+    let info = fb.info();
+    let stride = info.stride;
+    let height = info.height;
+    let width = info.width;
+    let bpp = info.bytes_per_pixel;
+    if bpp < 3 {
+        return;
+    }
+    let buffer = fb.buffer_mut();
+
+    // Chia mang mau theo kieu pixel cua bootloader: Bgr = byte 0 la Blue,
+    // con lai (Rgb va cac kieu khac) = byte 0 la Red.
+    let (r_idx, g_idx, b_idx) = if matches!(
+        info.pixel_format,
+        bootloader_api::info::PixelFormat::Bgr
+    ) {
+        (2, 1, 0)
+    } else {
+        (0, 1, 2)
+    };
+
+    let first_row = row_start.min(height);
+    let last_row = (row_start + 30).min(height);
+    for y in first_row..last_row {
+        let row_base = y * stride * bpp;
+        let max_x = 400usize.min(width);
+        for x in 0..max_x {
+            let base = row_base + x * bpp;
+            let Some(end) = base.checked_add(3) else { continue };
+            if end <= buffer.len() {
+                buffer[base + r_idx] = r;
+                buffer[base + g_idx] = g;
+                buffer[base + b_idx] = b;
+                if bpp == 4 {
+                    buffer[base + 3] = 0;
+                }
+            }
+        }
+    }
+}
+
 fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
+    // Tat tat ca ngat ngay dau tien de tranh ngat sot tu UEFI ban ra trong
+    // luc khoi tao GDT/PIC/IDT.
+    x86_64::instructions::interrupts::disable();
+
+    // Moc 1 (Do): bootloader da nhay vao kernel, chua khoi tao serial.
+    debug_bar(boot_info, 0, 0, 0, 255);
+
+    // Kich hoat ngay man hinh khach cap cuu de tat ca #GP, #PF, #DF hoac panic!
+    // truoc draw_boot_logo() deu in chu len man hinh thay vi dung im lang.
+    if let Some(fb) = boot_info.framebuffer.as_ref() {
+        display::arm_emergency_screen(fb.buffer().as_ptr(), fb.info());
+    }
+
     // Su dung stack cua bootloader (RSP da duoc bootloader thiet lap hop luc nhay den kernel_main).
     // Vung nay da duoc bootloader anh xa, nen su dung duoc toan bo thoi gian chay kernel.
     // Khong chuyen RSP sau memory::init() vi do lam sai cac con tro den bien o stack cu
@@ -257,17 +327,25 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
 
     serial::init();
     serial_println!("[OK] Khởi động Kernel x86_64 MyRustOS...");
-    crate::log_info!("Kernel x86_64 MyRustOS bắt đầu khởi động");
+    // Moc 2 (Cam): serial da khoi tao xong.
+    debug_bar(boot_info, 30, 0, 128, 255);
+    crate::log_info!("Kernel x86_64 MyRustOS bat dau khoi dong");
+    // Moc 3 (Tim): log_info dau tien da chay.
+    debug_bar(boot_info, 60, 255, 0, 255);
 
     // 1. Khởi tạo GDT & TSS (Ring 0 & Ring 3 segments, Double Fault IST)
     gdt::init();
     serial_println!("[DEBUG] GDT init xong");
     crate::log_info!("GDT & TSS đã khởi tạo");
+    // Moc 4 (Trang): GDT da khoi tao xong.
+    debug_bar(boot_info, 90, 255, 255, 255);
 
     // 1b. Khởi tạo PIC + PIT timer (trước khi load IDT)
     timer::init();
     serial_println!("[DEBUG] Timer init xong");
     crate::log_info!("PIC + PIT timer đã khởi tạo (100 Hz)");
+    // Moc 5 (Luc lam): timer da khoi tao xong.
+    debug_bar(boot_info, 120, 255, 255, 0);
 
     // 2. Khởi tạo IDT và đăng ký Exception Handlers (#BP, #DF, #GP, #PF) + int 0x80
     interrupts::init();
@@ -279,17 +357,25 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     // truoc khi IDT duoc load bo CPU, nen khong can goi them set_handler() o day.
     serial_println!("[DEBUG] IDT init xong (bộ ngoại lệ + int 0x80 + timer IRQ 0x20)");
     crate::log_info!("IDT đã khởi tạo (exception + int 0x80 + timer IRQ 0x20)");
+    // Moc 6 (Vang): IDT da khoi tao xong.
+    debug_bar(boot_info, 150, 0, 255, 255);
 
     // 3. Thiết lập MSR cho cơ chế System Call (IA32_LSTAR, STAR, FMASK, EFER)
     syscall::init();
     serial_println!("[DEBUG] Syscall init xong");
     crate::log_info!("MSR System Call (IA32_EFER/STAR/LSTAR/FMASK) đã thiết lập");
+    // Moc 7 (Xanh la): syscall da khoi tao xong.
+    debug_bar(boot_info, 180, 0, 255, 0);
 
     // 4. memory::init + display::init + draw_boot_logo (pre-STI, đo bằng rdtsc cycles)
     let boot_t_mem_display_start = rdtsc();
     let phys_mem_offset = boot_info.physical_memory_offset.into_option();
     let mut mapper = memory::init(&boot_info.memory_regions, phys_mem_offset);
+    // Moc 8 (Xanh duong): bo nho khoi tao xong.
+    debug_bar(boot_info, 210, 255, 0, 0);
     display::init(boot_info, &mut mapper, phys_mem_offset);
+    // Moc 9 (Xam sang): display da khoi tao xong, ngay truoc ve logo.
+    debug_bar(boot_info, 240, 180, 180, 180);
     serial_println!("[DEBUG] Memory init xong");
     crate::log_info!("Hệ thống bộ nhớ ảo + Frame Allocator đã khởi tạo");
 

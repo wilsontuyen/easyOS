@@ -24,7 +24,7 @@ pub fn init() {
         if state.target.is_some() {
             return;
         }
-        for mut disk in ahci::scan_disks().into_iter().flatten() {
+        for mut disk in ahci::scan_disks() {
             let result = partitions::visit(&mut disk, |d: &mut DiskSource, p| {
                 if state.target.is_none() {
                     if let Some(journal) = Journal::probe(d, p, &mut state.buffer)? {

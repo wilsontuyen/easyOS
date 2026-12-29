@@ -1,18 +1,21 @@
 //! NVMe NVM Express (chỉ-đọc). Tuân thủ NVMe 1.0+.
 //! Không alloc: hàng đợi và bộ đệm được cấp từ FRAME_ALLOCATOR và truy cập
 //! qua `phys_offset_virt` (RAM ánh xạ 1:1); thanh ghi BAR0 được ánh xạ qua
-//! `mapper` ở vùng MMIO riêng. Ghi hiện tại bị chặn ("NVMe hiện chỉ hỗ trợ đọc.").
+//! `mapper` ở vùng MMIO riêng. Ghi hiện tại bị chặn ("NVMe hiện chỉ hỗ trợ đọc.")
+//! MỖI controller sở hữu riêng 6 trang DMA (Admin SQ/CQ, IO SQ/CQ, Identify,
+//! đọc sector) để tránh ghi đè hàng đợi và sai phase bit CQ giữa các controller.
 
 use crate::block::{BlockDevice, Sector};
 use crate::memory;
 use crate::pci;
+use alloc::vec::Vec;
 use x86_64::structures::paging::{FrameAllocator, Mapper, OffsetPageTable, Page, PageTableFlags, PhysFrame, Size4KiB};
 use x86_64::{PhysAddr, VirtAddr};
 
-const MAX_CTRLS: usize = 2;
-const MAX_DISKS: usize = 2;
+const MAX_CTRLS: usize = 8;
+const MAX_DISKS: usize = 16;
 
-// Thanh ghi NVMe (tính từ BAR0).
+// Thanh registre NVMe (tính từ BAR0).
 const CAP: u64 = 0x00;
 const CC: u64 = 0x14;
 const CSTS: u64 = 0x1C;
@@ -39,12 +42,18 @@ const SQE_SIZE: usize = 64;
 const CQE_SIZE: usize = 16;
 const QSIZE: u16 = 4; // 4 entry mỗi hàng đợi (AQA = QSIZE-1 = 3)
 
-/// Vùng MMIO riêng cho NVMe (không trùng AHCI `..._0000` và xHCI `..._0100_0000`).
-const NVME_MMIO_BASE: u64 = 0xffff_c000_0200_0000;
+/// Vùng MMIO riêng cho NVMe (không trùng AHCI `..._0000_0000`, xHCI
+/// `..._0100_0000`, Realtek `..._0200_0000`, VMware SVGA `..._0300_0000`,
+/// i2c_hid/virtio_gpu `..._0400_0000`).
+const NVME_MMIO_BASE: u64 = 0xffff_c000_0500_0000;
 // Doorbell bắt đầu ở trang sau vùng thanh ghi (thông thường).
 const DOORBELL_BASE: u64 = 0x1000;
 
+/// Số namespace tối đa quét trên mỗi controller (clamp từ trường Identify `NN`).
+const MAX_NS_PER_CTRL: u32 = 16;
+
 /// Trạng thái điều khiển mỗi NVMe controller (mutable, tĩnh, Polling không ngắt).
+/// Mỗi controller sở hữu riêng 6 trang DMA để tránh va chạm giữa các controller.
 struct NvmeCtrl {
     bar_virt: u64,
     doorbell_stride: u32, // byte, thường 4096
@@ -55,21 +64,29 @@ struct NvmeCtrl {
     iosq_tail: u16,
     iocq_head: u16,
     iocq_phase: bool,
+    // Địa chỉ vật lý các trang DMA riêng của controller này.
+    admin_sq_phys: u64,
+    admin_cq_phys: u64,
+    io_sq_phys: u64,
+    io_cq_phys: u64,
+    ident_phys: u64,
+    read_phys: u64,
 }
 
 /// Một ổ NVMe (namespace). Copy để nhúng vào `DiskSource`.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct NvmeDisk {
-    pub index: u8,          // 8 + slot, không trùng ATA (0..3), AHCI (4..7), USB (0x80..)
-    pub sector_count: u64,
-    pub sector_size: u32,
+    pub index: u8,          // 0x40 + slot (64..127), không trùng ATA (0..3),
+                            // AHCI (4 + port = 4..35) và USB (0x80..)
+    pub sector_count: u64,  // tổng sector nguyên gốc của namespace (đơn vị sector_size)
+    pub sector_size: u32,   // 512 hoặc 4096
     pub model: [u8; 40],
     pub serial: [u8; 20],
     pub ctrl: u8,           // chỉ số controller trong CTRLS
     pub nsid: u32,          // ID namespace (thường 1)
     pub bar_virt: u64,      // BAR0 virtual
     pub doorbell_stride: u32,
-    pub read_phys: u64,     // địa chỉ vật lý bộ đệm đọc 1 sector (DMA)
+    pub read_phys: u64,     // địa chỉ vật lý bộ đệm đọc (DMA) của controller sở hữu
 }
 
 impl NvmeDisk {
@@ -88,14 +105,6 @@ static mut CTRLS: [Option<NvmeCtrl>; MAX_CTRLS] = [const { None }; MAX_CTRLS];
 static mut CTRL_COUNT: usize = 0;
 static mut DISKS: [Option<NvmeDisk>; MAX_DISKS] = [const { None }; MAX_DISKS];
 static mut DISK_COUNT: usize = 0;
-
-// Địa chỉ vật lý các trang hàng đợi/bộ đệm (biết chính xác để lập trình DMA).
-static mut ADMIN_SQ_PHYS: u64 = 0;
-static mut ADMIN_CQ_PHYS: u64 = 0;
-static mut IO_SQ_PHYS: u64 = 0;
-static mut IO_CQ_PHYS: u64 = 0;
-static mut IDENT_PHYS: u64 = 0;
-static mut READ_PHYS: u64 = 0;
 
 fn read32(addr: u64) -> u32 {
     unsafe { core::ptr::read_volatile(addr as *const u32) }
@@ -131,9 +140,9 @@ fn virt_from_phys(phys_offset: u64, phys: u64) -> *mut u8 {
 /// Ghi một SQE (64 byte) vào hàng đợi SQ và ghi doorbell SQ để controller lấy lệnh.
 unsafe fn ring_sq(ctrl: &mut NvmeCtrl, is_admin: bool, sqe: &[u8; SQE_SIZE]) -> Result<(), &'static str> {
     let (tail, base_phys) = if is_admin {
-        (ctrl.asq_tail, ADMIN_SQ_PHYS)
+        (ctrl.asq_tail, ctrl.admin_sq_phys)
     } else {
-        (ctrl.iosq_tail, IO_SQ_PHYS)
+        (ctrl.iosq_tail, ctrl.io_sq_phys)
     };
     let dst = virt_from_phys(ctrl.phys_offset, base_phys).add(tail as usize * SQE_SIZE);
     core::ptr::copy_nonoverlapping(sqe.as_ptr(), dst, SQE_SIZE);
@@ -154,9 +163,9 @@ unsafe fn ring_sq(ctrl: &mut NvmeCtrl, is_admin: bool, sqe: &[u8; SQE_SIZE]) -> 
 /// Đợi một CQE (16 byte) hoàn tất trên CQ, trả về nội dung CQE. Kiểm tra phase bit.
 unsafe fn poll_cq(ctrl: &mut NvmeCtrl, is_admin: bool) -> Result<[u8; CQE_SIZE], &'static str> {
     let (mut head, mut phase, base_phys) = if is_admin {
-        (ctrl.acq_head, ctrl.acq_phase, ADMIN_CQ_PHYS)
+        (ctrl.acq_head, ctrl.acq_phase, ctrl.admin_cq_phys)
     } else {
-        (ctrl.iocq_head, ctrl.iocq_phase, IO_CQ_PHYS)
+        (ctrl.iocq_head, ctrl.iocq_phase, ctrl.io_cq_phys)
     };
     let phys_offset = ctrl.phys_offset;
     let expected: u8 = if phase { 1 } else { 0 };
@@ -230,8 +239,8 @@ fn init_controller(ctrl: &mut NvmeCtrl) -> Result<(), &'static str> {
     // AQA: 4 entry Admin SQ/CQ (entries-1 = 3).
     write32(ctrl.bar_virt + AQA, (3u32 << 16) | 3u32);
     unsafe {
-        write64(ctrl.bar_virt + ASQ_LO, ADMIN_SQ_PHYS);
-        write64(ctrl.bar_virt + ACQ_LO, ADMIN_CQ_PHYS);
+        write64(ctrl.bar_virt + ASQ_LO, ctrl.admin_sq_phys);
+        write64(ctrl.bar_virt + ACQ_LO, ctrl.admin_cq_phys);
     }
     // Bật controller: CC.EN = 1, MPS=0 (4 KiB), IOSQES=6 (64B), IOCQES=4 (16B).
     let cc: u32 = CC_EN | (6u32 << CC_IOSQES_SHIFT) | (4u32 << CC_IOCQES_SHIFT);
@@ -240,10 +249,10 @@ fn init_controller(ctrl: &mut NvmeCtrl) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// Đọc Identify Namespace: tổng sector (NSZE) và kích thước sector (LBADS).
-unsafe fn identify_ns(ctrl: &mut NvmeCtrl, phys_offset: u64) -> Result<(u64, u32), &'static str> {
-    let _cqe = admin_command(ctrl, ADMIN_IDENTIFY, 1, CNS_NAMESPACE, IDENT_PHYS)?;
-    let ident_ptr = virt_from_phys(phys_offset, IDENT_PHYS);
+/// Đọc Identify Namespace tại `nsid`: tổng sector (NSZE) và kích thước sector (LBADS).
+unsafe fn identify_ns(ctrl: &mut NvmeCtrl, phys_offset: u64, nsid: u32) -> Result<(u64, u32), &'static str> {
+    let _cqe = admin_command(ctrl, ADMIN_IDENTIFY, nsid, CNS_NAMESPACE, ctrl.ident_phys)?;
+    let ident_ptr = virt_from_phys(phys_offset, ctrl.ident_phys);
     let nsze = core::ptr::read_volatile(ident_ptr.add(0) as *const u64);
     if nsze == 0 {
         return Err("NVMe: namespace rỗng (NSZE=0).");
@@ -269,7 +278,7 @@ unsafe fn create_io_cq(ctrl: &mut NvmeCtrl) -> Result<(), &'static str> {
     // PRP1(24..32): địa chỉ physical CQ.
     sqe[40..44].copy_from_slice(&(1u32 | (qsize_0based << 16)).to_le_bytes());
     sqe[44..48].copy_from_slice(&1u32.to_le_bytes());
-    sqe[24..32].copy_from_slice(&IO_CQ_PHYS.to_le_bytes());
+    sqe[24..32].copy_from_slice(&ctrl.io_cq_phys.to_le_bytes());
     ring_sq(ctrl, true, &sqe)?;
     poll_cq(ctrl, true)?;
     Ok(())
@@ -285,42 +294,57 @@ unsafe fn create_io_sq(ctrl: &mut NvmeCtrl) -> Result<(), &'static str> {
     // PRP1(24..32): địa chỉ physical SQ.
     sqe[40..44].copy_from_slice(&(1u32 | (qsize_0based << 16)).to_le_bytes());
     sqe[44..48].copy_from_slice(&(1u32 | (1u32 << 16)).to_le_bytes());
-    sqe[24..32].copy_from_slice(&IO_SQ_PHYS.to_le_bytes());
+    sqe[24..32].copy_from_slice(&ctrl.io_sq_phys.to_le_bytes());
     ring_sq(ctrl, true, &sqe)?;
     poll_cq(ctrl, true)?;
     Ok(())
 }
 
 /// Đọc 1 sector (512 byte) tại LBA 64-bit qua lệnh NVM Read (opcode 0x02).
-unsafe fn nvme_read(ctrl: &mut NvmeCtrl, disk: &NvmeDisk, lba: u64, buf: &mut Sector) -> Result<(), &'static str> {
+/// `lba` là LBA đơn vị 512 byte (là `hw_lba * ratio + sub`); `sub_offset` là
+/// offset byte (512B-aligned) bên trong trang DMA 4KiB của controller (dùng cho 4Kn).
+unsafe fn nvme_read(
+    ctrl: &mut NvmeCtrl,
+    disk: &NvmeDisk,
+    lba: u64,
+    sub_offset: usize,
+    buf: &mut Sector,
+) -> Result<(), &'static str> {
     let mut sqe = [0u8; SQE_SIZE];
     sqe[0] = NVM_READ;
     // NVMe 1.0+ SQE: DW1(4..8)=NSID, DW10..11(40..48)=SLBA 64-bit,
     // DW12(48..51)=NLB (0 = 1 sector, đã 0), DW6..7(24..32)=PRP1.
     sqe[4..8].copy_from_slice(&disk.nsid.to_le_bytes());
-    sqe[40..48].copy_from_slice(&lba.to_le_bytes()); // SLBA (64-bit)
+    sqe[40..48].copy_from_slice(&lba.to_le_bytes()); // SLBA (64-bit) = hardware LBA
     sqe[24..32].copy_from_slice(&disk.read_phys.to_le_bytes()); // PRP1
     ring_sq(ctrl, false, &sqe)?;
     poll_cq(ctrl, false)?;
-    // Sao chép 512 byte từ bộ đệm đọc DMA vào buf của gọi χρήng.
-    let src = virt_from_phys(ctrl.phys_offset, disk.read_phys);
+    // Sao chép 512 byte từ bộ đệm đọc DMA (có thể chứa 1 sector 4Kn) vào buf của gọi lệnh.
+    let src = virt_from_phys(ctrl.phys_offset, disk.read_phys).add(sub_offset);
     core::ptr::copy_nonoverlapping(src, buf.as_mut_ptr(), 512);
     Ok(())
 }
 
 impl BlockDevice for NvmeDisk {
+    /// Tổng số sector đơn vị 512 byte (quy đổi từ sector_count × sector_size/512),
+    /// hỗ trợ đúng ổ NVMe 4Kn (sector_size == 4096).
     fn sectors(&self) -> u64 {
-        self.sector_count
+        self.sector_count.saturating_mul((self.sector_size / 512).max(1) as u64)
     }
     fn read(&mut self, lba: u64, b: &mut Sector) -> Result<(), &'static str> {
-        if lba >= self.sector_count {
+        let ratio = (self.sector_size / 512).max(1) as u64;
+        if lba >= self.sectors() {
             return Err("NVMe: LBA vượt giới hạn ổ đĩa.");
         }
+        // Quy đổi LBA đơn vị 512B sang hardware LBA (đơn vị sector_size) và offset
+        // sub-sector bên trong trang DMA 4KiB.
+        let hw_lba = lba / ratio;
+        let sub_offset = ((lba % ratio) as usize) * 512;
         unsafe {
             let ctrl = CTRLS[self.ctrl as usize]
                 .as_mut()
                 .ok_or("NVMe: controller không khởi tạo.")?;
-            nvme_read(ctrl, self, lba, b)
+            nvme_read(ctrl, self, hw_lba, sub_offset, b)
         }
     }
     fn write(&mut self, _lba: u64, _b: &Sector) -> Result<(), &'static str> {
@@ -332,44 +356,21 @@ impl BlockDevice for NvmeDisk {
 }
 
 /// Trả về danh sách ổ NVMe đã khởi tạo (dùng cho `ahci::scan_disks`).
-pub fn nvme_disks() -> [Option<NvmeDisk>; MAX_DISKS] {
-    unsafe { DISKS }
+pub fn nvme_disks() -> Vec<NvmeDisk> {
+    unsafe { DISKS.iter().flatten().copied().collect() }
 }
 pub fn nvme_disk_count() -> usize {
     unsafe { DISK_COUNT }
 }
 
-/// Quét PCI, khởi tạo controller NVMe đầu tiên và đăng ký namespace 1 làm ổ đĩa.
+/// Quét PCI, khởi tạo các controller NVMe và đăng ký từng namespace hợp lệ
+/// làm một ổ NVMe riêng. Mỗi controller được cấp 6 trang DMA riêng.
 pub unsafe fn init(mapper: &mut OffsetPageTable<'static>, phys_offset_virt: VirtAddr) -> Result<(), &'static str> {
     let phys_offset = phys_offset_virt.as_u64();
-    // Cấp 6 trang (Admin SQ/CQ, IO SQ/CQ, Identify, đọc sector) — biết đúng địa chỉ vật lý để lập trình DMA.
-    let mut frames = memory::FRAME_ALLOCATOR.lock();
-    let admin_sq = frames.allocate_frame().ok_or("NVMe: hết frame Admin SQ")?;
-    let admin_cq = frames.allocate_frame().ok_or("NVMe: hết frame Admin CQ")?;
-    let io_sq = frames.allocate_frame().ok_or("NVMe: hết frame IO SQ")?;
-    let io_cq = frames.allocate_frame().ok_or("NVMe: hết frame IO CQ")?;
-    let ident = frames.allocate_frame().ok_or("NVMe: hết frame Identify")?;
-    let read = frames.allocate_frame().ok_or("NVMe: hết frame đọc sector")?;
-    drop(frames);
-    unsafe {
-        ADMIN_SQ_PHYS = admin_sq.start_address().as_u64();
-        ADMIN_CQ_PHYS = admin_cq.start_address().as_u64();
-        IO_SQ_PHYS = io_sq.start_address().as_u64();
-        IO_CQ_PHYS = io_cq.start_address().as_u64();
-        IDENT_PHYS = ident.start_address().as_u64();
-        READ_PHYS = read.start_address().as_u64();
-        // Xóa trắng 6 trang DMA để tránh rác RAM làm sai phase bit của CQ.
-        for phys in [
-            ADMIN_SQ_PHYS,
-            ADMIN_CQ_PHYS,
-            IO_SQ_PHYS,
-            IO_CQ_PHYS,
-            IDENT_PHYS,
-            READ_PHYS,
-        ] {
-            core::ptr::write_bytes(virt_from_phys(phys_offset, phys), 0, 4096);
-        }
-    }
+    let flags = PageTableFlags::PRESENT
+        | PageTableFlags::WRITABLE
+        | PageTableFlags::NO_CACHE
+        | PageTableFlags::NO_EXECUTE;
 
     let mut devs = [pci::Device {
         bus: 0,
@@ -396,6 +397,9 @@ pub unsafe fn init(mapper: &mut OffsetPageTable<'static>, phys_offset_virt: Virt
         }
         let bar_hi = dev.read_bar(0x14);
         let bar_phys = ((bar_hi as u64) << 32) | ((raw_lo & !0xF) as u64);
+        if bar_phys == 0 {
+            continue; // BAR chưa chỉ định, bỏ qua controller này
+        }
 
         // Ánh xạ BAR0 (trang 0) để đọc CAP, sau đó ánh xạ đủ vùng MMIO bao gồm cả
         // thanh ghi Doorbell của Admin Queue (qid=0) và I/O Queue (qid=1):
@@ -405,10 +409,6 @@ pub unsafe fn init(mapper: &mut OffsetPageTable<'static>, phys_offset_virt: Virt
         // (giống AHCI: abar = MMIO + phys - start) để truy cập đúng physical address.
         let ctrl_bar_virt =
             NVME_MMIO_BASE + i as u64 * 0x100000 + (bar_phys & 4095);
-        let flags = PageTableFlags::PRESENT
-            | PageTableFlags::WRITABLE
-            | PageTableFlags::NO_CACHE
-            | PageTableFlags::NO_EXECUTE;
         // Ánh xạ trang 0 (chứa các thanh ghi NVMe: CAP, CC, CSTS, AQA, ASQ, ACQ).
         {
             let mut frames = memory::FRAME_ALLOCATOR.lock();
@@ -448,52 +448,78 @@ pub unsafe fn init(mapper: &mut OffsetPageTable<'static>, phys_offset_virt: Virt
             }
         }
 
-        if CTRL_COUNT >= MAX_CTRLS {
-            break;
+        // Cấp 6 trang DMA riêng cho controller này VÀ xóa trắng bên trong vòng lặp
+        // cho từng controller (tránh controller sau ghi đè hàng đợi/controller trước).
+        let mut frames = memory::FRAME_ALLOCATOR.lock();
+        let admin_sq = frames.allocate_frame().ok_or("NVMe: hết frame Admin SQ")?;
+        let admin_cq = frames.allocate_frame().ok_or("NVMe: hết frame Admin CQ")?;
+        let io_sq = frames.allocate_frame().ok_or("NVMe: hết frame IO SQ")?;
+        let io_cq = frames.allocate_frame().ok_or("NVMe: hết frame IO CQ")?;
+        let ident = frames.allocate_frame().ok_or("NVMe: hết frame Identify")?;
+        let read = frames.allocate_frame().ok_or("NVMe: hết frame đọc sector")?;
+        drop(frames);
+        let (admin_sq_phys, admin_cq_phys, io_sq_phys, io_cq_phys, ident_phys, read_phys) = (
+            admin_sq.start_address().as_u64(),
+            admin_cq.start_address().as_u64(),
+            io_sq.start_address().as_u64(),
+            io_cq.start_address().as_u64(),
+            ident.start_address().as_u64(),
+            read.start_address().as_u64(),
+        );
+        for phys in [
+            admin_sq_phys,
+            admin_cq_phys,
+            io_sq_phys,
+            io_cq_phys,
+            ident_phys,
+            read_phys,
+        ] {
+            core::ptr::write_bytes(virt_from_phys(phys_offset, phys), 0, 4096);
         }
-        let ctrl = CTRL_COUNT as u8;
-        unsafe {
-            CTRLS[ctrl as usize] = Some(NvmeCtrl {
-                bar_virt: ctrl_bar_virt,
-                doorbell_stride,
-                phys_offset,
-                asq_tail: 0,
-                acq_head: 0,
-                acq_phase: true,
-                iosq_tail: 0,
-                iocq_head: 0,
-                iocq_phase: true,
-            });
-            CTRL_COUNT += 1;
-        }
-        let mut ctrl_ref = unsafe { CTRLS[ctrl as usize].as_mut().unwrap() };
 
-        if let Err(e) = init_controller(&mut ctrl_ref) {
-            crate::log_warn!("[NVMe] controller {} khởi tạo thất bại: {}", ctrl, e);
+        let mut ctrl = NvmeCtrl {
+            bar_virt: ctrl_bar_virt,
+            doorbell_stride,
+            phys_offset,
+            asq_tail: 0,
+            acq_head: 0,
+            acq_phase: true,
+            iosq_tail: 0,
+            iocq_head: 0,
+            iocq_phase: true,
+            admin_sq_phys,
+            admin_cq_phys,
+            io_sq_phys,
+            io_cq_phys,
+            ident_phys,
+            read_phys,
+        };
+
+        if let Err(e) = init_controller(&mut ctrl) {
+            crate::log_warn!("[NVMe] controller {} khởi tạo thất bại: {}", i, e);
             continue;
         }
         crate::log_info!(
             "[NVMe] controller {} BDF={:02x}:{:02x}.{} đã sẵn sàng",
-            ctrl,
+            i,
             dev.bus,
             dev.slot,
             dev.function
         );
 
-        // Identify Controller để lấy tên model.
-        if let Err(e) = unsafe {
-            admin_command(
-                &mut ctrl_ref,
-                ADMIN_IDENTIFY,
-                0,
-                CNS_CONTROLLER,
-                IDENT_PHYS,
-            )
-        } {
+        // Identify Controller để lấy tên model + số namespace (NN).
+        let ident_phys_local = ctrl.ident_phys;
+        if let Err(e) = admin_command(
+            &mut ctrl,
+            ADMIN_IDENTIFY,
+            0,
+            CNS_CONTROLLER,
+            ident_phys_local,
+        ) {
             crate::log_warn!("[NVMe] identify controller thất bại: {}", e);
             continue;
         }
-        let ident_ptr = virt_from_phys(phys_offset, IDENT_PHYS);
+        let ident_ptr = virt_from_phys(phys_offset, ctrl.ident_phys);
         let mut model = [0u8; 40];
         let mut serial = [0u8; 20];
         unsafe {
@@ -502,60 +528,87 @@ pub unsafe fn init(mapper: &mut OffsetPageTable<'static>, phys_offset_virt: Virt
             core::ptr::copy_nonoverlapping(ident_ptr.add(4), serial.as_mut_ptr(), 20);
             core::ptr::copy_nonoverlapping(ident_ptr.add(24), model.as_mut_ptr(), 40);
         }
-
-        // Identify Namespace 1: tổng sector và kích thước sector.
-        let (nsze, sector_size) = match unsafe { identify_ns(&mut ctrl_ref, phys_offset) } {
-            Ok(r) => r,
-            Err(e) => {
-                crate::log_warn!("[NVMe] identify namespace thất bại: {}", e);
-                continue;
-            }
-        };
+        // Đọc trường NN (Number of Namespaces) tại offset 516 (0x204), clamp tối đa 16.
+        let nn_raw = core::ptr::read_volatile(ident_ptr.add(516) as *const u32);
+        let mut nn = nn_raw.min(MAX_NS_PER_CTRL);
+        if nn == 0 {
+            // Bảo vệ: controller hợp lệ phải có ít nhất 1 namespace; nếu đọc sai
+            // trường NN thì vẫn thử nsid = 1 và để identify_ns loại bỏ NSZE == 0.
+            nn = 1;
+        }
 
         // Tạo IO Completion Queue + IO Submission Queue (qid=1).
-        if let Err(e) = unsafe { create_io_cq(&mut ctrl_ref) } {
+        if let Err(e) = create_io_cq(&mut ctrl) {
             crate::log_warn!("[NVMe] tạo IO CQ thất bại: {}", e);
             continue;
         }
-        if let Err(e) = unsafe { create_io_sq(&mut ctrl_ref) } {
+        if let Err(e) = create_io_sq(&mut ctrl) {
             crate::log_warn!("[NVMe] tạo IO SQ thất bại: {}", e);
             continue;
         }
 
-        // Đăng ký ổ NVMe (chỉ-đọc trước).
-        if DISK_COUNT >= MAX_DISKS {
-            continue;
-        }
-        let disk_index = 8u8.saturating_add(DISK_COUNT as u8);
-        unsafe {
-            DISKS[DISK_COUNT] = Some(NvmeDisk {
-                index: disk_index,
-                sector_count: nsze,
+        // Đăng ký từng namespace hợp lệ làm một NvmeDisk riêng.
+        for nsid in 1..=nn {
+            if DISK_COUNT >= MAX_DISKS {
+                break;
+            }
+            // Xóa trắng trang Identify trước mỗi lần đọc để tránh đọc sót nsze
+            // của namespace trước đó khi identify_ns trả về dữ liệu cũ/bị hỏng.
+            core::ptr::write_bytes(
+                virt_from_phys(phys_offset, ctrl.ident_phys),
+                0,
+                4096,
+            );
+            let (nsze, sector_size) = match identify_ns(&mut ctrl, phys_offset, nsid) {
+                Ok(r) => r,
+                Err(e) => {
+                    crate::log_warn!("[NVMe] identify namespace {} thất bại: {}", nsid, e);
+                    continue;
+                }
+            };
+            let disk_index = 0x40u8.saturating_add(DISK_COUNT as u8);
+            unsafe {
+                DISKS[DISK_COUNT] = Some(NvmeDisk {
+                    index: disk_index,
+                    sector_count: nsze,
+                    sector_size,
+                    model,
+                    serial,
+                    ctrl: i as u8,
+                    nsid,
+                    bar_virt: ctrl_bar_virt,
+                    doorbell_stride,
+                    read_phys: ctrl.read_phys,
+                });
+                DISK_COUNT += 1;
+            }
+            crate::log_info!(
+                "[NVMe] ổ {} model={} nsid={} sectors={} sector_size={} BDF={:02x}:{:02x}.{}",
+                disk_index,
+                core::str::from_utf8(&model)
+                    .unwrap_or("NVMe")
+                    .trim_matches(|c: char| c == '\0' || c.is_ascii_whitespace()),
+                nsid,
+                nsze,
                 sector_size,
-                model,
-                serial,
-                ctrl,
-                nsid: 1,
-                bar_virt: ctrl_bar_virt,
-                doorbell_stride,
-                read_phys: READ_PHYS,
-            });
-            DISK_COUNT += 1;
+                dev.bus,
+                dev.slot,
+                dev.function
+            );
         }
-        crate::log_info!(
-            "[NVMe] ổ {} model={} sectors={} sector_size={} BDF={:02x}:{:02x}.{}",
-            disk_index,
-            core::str::from_utf8(&model)
-                .unwrap_or("NVMe")
-                .trim_matches(|c: char| c == '\0' || c.is_ascii_whitespace()),
-            nsze,
-            sector_size,
-            dev.bus,
-            dev.slot,
-            dev.function
-        );
+
+        // Chỉ ghi vào CTRLS và tăng CTRL_COUNT sau khi init_controller, Identify
+        // Controller, create_io_cq, create_io_sq đều thành công.
+        unsafe {
+            CTRLS[i as usize] = Some(ctrl);
+            CTRL_COUNT += 1;
+        }
     }
 
-    crate::log_info!("[NVMe] {} ổ NVMe đã khởi tạo.", DISK_COUNT);
+    crate::log_info!(
+        "[NVMe] {} controller, {} ổ NVMe đã khởi tạo.",
+        CTRL_COUNT,
+        DISK_COUNT
+    );
     Ok(())
 }

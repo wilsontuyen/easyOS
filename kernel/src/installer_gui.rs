@@ -103,7 +103,11 @@ pub fn open_singleton() {
         if !crate::drive_manager::scan_started() {
             crate::drive_manager::ensure_scan();
         }
-        setup.disks = crate::drive_manager::scan_devices_snapshot();
+        let mut disks_arr = [None; MAX_SETUP_DISKS];
+        for (i, d) in crate::drive_manager::scan_devices_vec().into_iter().enumerate().take(MAX_SETUP_DISKS) {
+            disks_arr[i] = Some(d);
+        }
+        setup.disks = disks_arr;
         // GIỮ cache bảng phân vùng đã dựng từ các lần mở trước: mở lại cửa
         // sổ phải hiện NGAY từ cache, không đọc lại đĩa (dựng lại bảng đĩa
         // Synology md/LVM/Btrfs rất nặng — đây chính là chỗ khựng). Cache chỉ
@@ -112,7 +116,7 @@ pub fn open_singleton() {
         setup.scan_gen = crate::drive_manager::scan_generation();
         let gen = setup.scan_gen;
         if setup.plans_gen != gen {
-            setup.plans = [const { None }; 4];
+            setup.plans = [const { None }; MAX_SETUP_DISKS];
             setup.plans_built = 0;
             setup.plans_gen = gen;
         }
@@ -378,8 +382,12 @@ pub enum SetupOutcome {
     Power(Action),
 }
 
+/// Số lượng đĩa tối đa Installer quản lý cùng lúc (mảng cố định vì
+/// SETUP_SINGLETON là static mut, không thể dùng Vec).
+const MAX_SETUP_DISKS: usize = 16;
+
 pub struct DiskSetup {
-    disks: [Option<DiskSource>; 4],
+    disks: [Option<DiskSource>; MAX_SETUP_DISKS],
     selected_disk: usize,
     plan: PartitionPlan,
     plan_error: Option<&'static str>,
@@ -400,7 +408,7 @@ pub struct DiskSetup {
     menu_hover: Option<usize>,
     /// Bảng phân vùng đã dựng cho từng đĩa (từ kết quả quét nền dùng chung
     /// với Explorer — mỗi khung hình dựng một đĩa sau khi lõi quét xong nó).
-    plans: [Option<PartitionPlan>; 4],
+    plans: [Option<PartitionPlan>; MAX_SETUP_DISKS],
     /// Đang quét nền (lõi dùng chung đang chạy, lớp phủ tiến độ đang hiện).
     scanning: bool,
     /// Số slot đĩa của lõi quét dùng chung đã dựng xong bảng phân vùng.
@@ -421,7 +429,7 @@ pub struct DiskSetup {
 impl DiskSetup {
     pub const fn empty() -> Self {
         Self {
-            disks: [None; 4],
+            disks: [None; MAX_SETUP_DISKS],
             selected_disk: 0,
             plan: PartitionPlan::empty(),
             plan_error: None,
@@ -436,7 +444,7 @@ impl DiskSetup {
             lang_sel: true,
             menu: None,
             menu_hover: None,
-            plans: [const { None }; 4],
+            plans: [const { None }; MAX_SETUP_DISKS],
             scanning: false,
             plans_built: 0,
             plans_gen: 0,
@@ -480,13 +488,17 @@ impl DiskSetup {
     /// vùng từng đĩa — hiện lớp phủ tiến độ thay vì đứng hình.
     fn rescan_disks(&mut self) {
         crate::drive_manager::begin_rescan();
-        self.disks = crate::drive_manager::scan_devices_snapshot();
+        let mut disks_arr = [None; MAX_SETUP_DISKS];
+        for (i, d) in crate::drive_manager::scan_devices_vec().into_iter().enumerate().take(MAX_SETUP_DISKS) {
+            disks_arr[i] = Some(d);
+        }
+        self.disks = disks_arr;
         if self.disks[self.selected_disk].is_none() {
             if let Some(first) = self.disks.iter().position(Option::is_some) {
                 self.selected_disk = first;
             }
         }
-        self.plans = [const { None }; 4];
+        self.plans = [const { None }; MAX_SETUP_DISKS];
         self.plans_built = 0;
         self.plans_gen = crate::drive_manager::scan_generation();
         self.scan_gen = crate::drive_manager::scan_generation();
@@ -564,8 +576,12 @@ impl DiskSetup {
                     crate::log_info!("[SETUP] scan done disks={} parts={}", disks, partitions);
                 }
                 _ => {
-                    self.disks = crate::drive_manager::scan_devices_snapshot();
-                    self.plans = [const { None }; 4];
+                    let mut disks_arr = [None; MAX_SETUP_DISKS];
+                    for (i, d) in crate::drive_manager::scan_devices_vec().into_iter().enumerate().take(MAX_SETUP_DISKS) {
+                        disks_arr[i] = Some(d);
+                    }
+                    self.disks = disks_arr;
+                    self.plans = [const { None }; MAX_SETUP_DISKS];
                     self.plans_built = 0;
                     self.plans_gen = gen;
                     self.scanning = true;
@@ -681,11 +697,11 @@ impl DiskSetup {
         if self.is_busy() || self.scanning {
             return;
         }
-        for step in 1..=4 {
+        for step in 1..=MAX_SETUP_DISKS {
             let idx = if forward {
-                (self.selected_disk + step) % 4
+                (self.selected_disk + step) % MAX_SETUP_DISKS
             } else {
-                (self.selected_disk + 4 - step) % 4
+                (self.selected_disk + MAX_SETUP_DISKS - step) % MAX_SETUP_DISKS
             };
             if self.disks[idx].is_some() {
                 if idx != self.selected_disk {
@@ -1763,9 +1779,12 @@ impl DiskSetup {
                 1 => "IDE0 Slave",
                 2 => "IDE1 Master",
                 3 => "IDE1 Slave",
-                _ => "SATA/AHCI",
+                idx if idx < 0x40 => "SATA / AHCI LBA48",
+                idx if idx < 0x80 => "NVMe PCIe",
+                _ => "USB Mass Storage",
             };
-            let ahci_tag = match disk {
+            let channel_tag = match disk {
+                DiskSource::Nvme(_) => " [NVMe]",
                 DiskSource::Ahci(_) => " [SATA]",
                 _ => "",
             };
@@ -1774,7 +1793,7 @@ impl DiskSetup {
                 "Ổ đĩa #{} ({}){} | {} | SN: {} | {} MiB",
                 disk.index(),
                 channel,
-                ahci_tag,
+                channel_tag,
                 disk.model_text(),
                 disk.serial_text(),
                 mib

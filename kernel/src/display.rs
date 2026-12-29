@@ -1202,7 +1202,8 @@ static PENDING_MODE: AtomicU32 = AtomicU32::new(0);
 static BOOT_FB: Mutex<Option<FrameBufferInfo>> = Mutex::new(None);
 
 // Dedicated higher-half MMIO window for VMware SVGA II BAR2 command FIFO
-// (ahci=0xffff_c000_0000_0000, xhci=+0x0100_0000, realtek=+0x0200_0000, vmware_svga=+0x0300_0000).
+// (ahci=0xffff_c000_0000_0000, xhci=+0x0100_0000, realtek=+0x0200_0000,
+// vmware_svga=+0x0300_0000, i2c_hid/virtio_gpu=+0x0400_0000, nvme=+0x0500_0000).
 const VMWARE_FIFO_MMIO: u64 = 0xffff_c000_0300_0000;
 const VMWARE_FIFO_MAP_LIMIT: usize = 64 * 1024;
 
@@ -1311,7 +1312,7 @@ fn eligible_easyos_volume(d: &mut impl BlockDevice, p: Partition, buf: &mut Sect
 pub fn load_saved_mode() -> Option<(usize, usize)> {
     let mut best: Option<(u64, usize, usize)> = None;
     let mut buf = [0u8; 512];
-    for mut disk in crate::ahci::scan_disks().into_iter().flatten() {
+    for mut disk in crate::ahci::scan_disks() {
         let _ = crate::partitions::visit(&mut disk, |d, p| {
             if eligible_easyos_volume(d, p, &mut buf) {
                 for slot in 0..2u64 {
@@ -1355,7 +1356,7 @@ fn write_mode_to_disk(width: u16, height: u16) -> bool {
     let mut max_seq = 0u64;
     let mut target: Option<(crate::ahci::DiskSource, Partition, u64)> = None;
 
-    for mut disk in crate::ahci::scan_disks().into_iter().flatten() {
+    for mut disk in crate::ahci::scan_disks() {
         let _ = crate::partitions::visit(&mut disk, |d, p| {
             if eligible_easyos_volume(d, p, &mut buf) {
                 let mut slot_seqs = [None, None];

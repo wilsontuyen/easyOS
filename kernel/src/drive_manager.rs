@@ -399,19 +399,17 @@ static SCAN: Mutex<ScanCore> = Mutex::new(ScanCore {
 
 fn start_locked(scan: &mut ScanCore, epoch: u64) {
     let mut devices = crate::ahci::scan_disks();
-    for dev in devices.iter_mut().flatten() {
+    for dev in devices.iter_mut() {
         let _ = partitions::recover_tail(dev);
     }
 
     // Pre-count total partitions across ALL disks for smooth overall progress %
     let mut total_parts = 0usize;
     for dev in &mut devices {
-        if let Some(d) = dev {
-            let _ = partitions::visit(d, |_, _| {
-                total_parts = total_parts.saturating_add(1);
-                Ok(())
-            });
-        }
+        let _ = partitions::visit(dev, |_, _| {
+            total_parts = total_parts.saturating_add(1);
+            Ok(())
+        });
     }
 
     scan.started = true;
@@ -420,7 +418,7 @@ fn start_locked(scan: &mut ScanCore, epoch: u64) {
     scan.yield_one_frame = true;
     // Tái sử dụng buffer cũ thay vì cấp phát mới trên BumpAllocator mỗi lần quét lại.
     scan.devices.clear();
-    scan.devices.extend(devices.into_iter().flatten());
+    scan.devices.extend(devices.into_iter());
     scan.drives.clear();
     scan.partitions_total = 0;
     scan.pending.clear();

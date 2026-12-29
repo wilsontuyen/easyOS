@@ -9,6 +9,7 @@ use crate::serial_println;
 use crate::ui::app::AppContext;
 use crate::vfs::{NodeId, Vfs};
 use core::fmt::Write;
+use alloc::vec::Vec;
 use super::{draw_button, DriveVolumeProperties, EasyExplorer, ExplorerView, format_drive_capacity, format_ts, PropertiesLine};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -384,9 +385,11 @@ pub fn render_disk_partitions(
     let prefix = crate::i18n::tr("Ổ đĩa #").as_bytes();
     title_buf[cur..cur + prefix.len()].copy_from_slice(prefix);
     cur += prefix.len();
-    if disk.index >= 10 { title_buf[cur] = b'0' + disk.index / 10; cur += 1; }
-    title_buf[cur] = b'0' + disk.index % 10;
-    cur += 1;
+    let mut idx_buf = [0u8; 4];
+    let mut idx_pos = 0;
+    write_usize_ascii(disk.index as usize, &mut idx_buf, &mut idx_pos);
+    title_buf[cur..cur + idx_pos].copy_from_slice(&idx_buf[..idx_pos]);
+    cur += idx_pos;
     title_buf[cur..cur + 3].copy_from_slice(b" - ");
     cur += 3;
     let model = disk.model_text();
@@ -594,81 +597,73 @@ impl EasyExplorer {
     }
 
     fn fill_disk_infos(&mut self) {
-        let devices = crate::drive_manager::scan_devices_snapshot();
-        let mut disk_count = 0;
-        self.disks = [None; 4];
-        for d in devices.iter().flatten() {
-            if disk_count < 4 {
-                let (model_str, serial_str) = match d {
-                    DiskSource::Ata(a) => (
-                        core::str::from_utf8(&a.model).unwrap_or("ATA"),
-                        core::str::from_utf8(&a.serial).unwrap_or(""),
-                    ),
-                    DiskSource::Ahci(a) => (a.model_text(), a.serial_text()),
-                    DiskSource::Usb(_) => ("USB Mass Storage", ""),
-                    DiskSource::Nvme(d) => (d.model_text(), d.serial_text()),
-                };
-                let mut model = [0u8; 40];
-                let mb = model_str.as_bytes();
-                model[..mb.len().min(40)].copy_from_slice(&mb[..mb.len().min(40)]);
-                let mut serial = [0u8; 20];
-                let sb = serial_str.as_bytes();
-                serial[..sb.len().min(20)].copy_from_slice(&sb[..sb.len().min(20)]);
-                self.disks[disk_count] = Some(DiskInfo {
-                    index: d.index(),
-                    present: true,
-                    sectors: d.sectors(),
-                    size_mib: d.sectors() / SECTORS_PER_MIB as u64,
-                    model,
-                    serial,
-                });
-                disk_count += 1;
-            }
+        let devices = crate::drive_manager::scan_devices_vec();
+        let mut disks: Vec<DiskInfo> = Vec::new();
+        for d in devices.iter() {
+            let (model_str, serial_str) = match d {
+                DiskSource::Ata(a) => (
+                    core::str::from_utf8(&a.model).unwrap_or("ATA"),
+                    core::str::from_utf8(&a.serial).unwrap_or(""),
+                ),
+                DiskSource::Ahci(a) => (a.model_text(), a.serial_text()),
+                DiskSource::Usb(_) => ("USB Mass Storage", ""),
+                DiskSource::Nvme(d) => (d.model_text(), d.serial_text()),
+            };
+            let mut model = [0u8; 40];
+            let mb = model_str.as_bytes();
+            model[..mb.len().min(40)].copy_from_slice(&mb[..mb.len().min(40)]);
+            let mut serial = [0u8; 20];
+            let sb = serial_str.as_bytes();
+            serial[..sb.len().min(20)].copy_from_slice(&sb[..sb.len().min(20)]);
+            disks.push(DiskInfo {
+                index: d.index(),
+                present: true,
+                sectors: d.sectors(),
+                size_mib: d.sectors() / SECTORS_PER_MIB as u64,
+                model,
+                serial,
+            });
         }
-        self.disk_count = disk_count;
-        if self.selected_disk >= disk_count && disk_count > 0 {
-            self.selected_disk = disk_count - 1;
+        self.disks = disks;
+        if self.selected_disk >= self.disks.len() && !self.disks.is_empty() {
+            self.selected_disk = self.disks.len() - 1;
         }
     }
 
     pub fn rescan_disks(&mut self, ctx: &mut AppContext) {
         self.last_disk_click = None;
-        let mut disk_count = 0;
-        self.disks = [None; 4];
+        let mut disks: Vec<DiskInfo> = Vec::new();
         let all_devices = crate::ahci::scan_disks();
-        for d in all_devices.iter().flatten() {
-            if disk_count < 4 {
-                let (model_str, serial_str) = match d {
-                    DiskSource::Ata(a) => (
-                        core::str::from_utf8(&a.model).unwrap_or("ATA"),
-                        core::str::from_utf8(&a.serial).unwrap_or(""),
-                    ),
-                    DiskSource::Ahci(a) => (a.model_text(), a.serial_text()),
-                    DiskSource::Usb(_) => ("USB Mass Storage", ""),
-                    DiskSource::Nvme(d) => (d.model_text(), d.serial_text()),
-                };
-                let mut model = [0u8; 40];
-                let mb = model_str.as_bytes();
-                model[..mb.len().min(40)].copy_from_slice(&mb[..mb.len().min(40)]);
-                let mut serial = [0u8; 20];
-                let sb = serial_str.as_bytes();
-                serial[..sb.len().min(20)].copy_from_slice(&sb[..sb.len().min(20)]);
-                self.disks[disk_count] = Some(DiskInfo {
-                    index: d.index(),
-                    present: true,
-                    sectors: d.sectors(),
-                    size_mib: d.sectors() / SECTORS_PER_MIB as u64,
-                    model,
-                    serial,
-                });
-                disk_count += 1;
-            }
+        for d in all_devices.iter() {
+            let (model_str, serial_str) = match d {
+                DiskSource::Ata(a) => (
+                    core::str::from_utf8(&a.model).unwrap_or("ATA"),
+                    core::str::from_utf8(&a.serial).unwrap_or(""),
+                ),
+                DiskSource::Ahci(a) => (a.model_text(), a.serial_text()),
+                DiskSource::Usb(_) => ("USB Mass Storage", ""),
+                DiskSource::Nvme(d) => (d.model_text(), d.serial_text()),
+            };
+            let mut model = [0u8; 40];
+            let mb = model_str.as_bytes();
+            model[..mb.len().min(40)].copy_from_slice(&mb[..mb.len().min(40)]);
+            let mut serial = [0u8; 20];
+            let sb = serial_str.as_bytes();
+            serial[..sb.len().min(20)].copy_from_slice(&sb[..sb.len().min(20)]);
+            disks.push(DiskInfo {
+                index: d.index(),
+                present: true,
+                sectors: d.sectors(),
+                size_mib: d.sectors() / SECTORS_PER_MIB as u64,
+                model,
+                serial,
+            });
         }
-        self.disk_count = disk_count;
-        if self.selected_disk >= disk_count && disk_count > 0 {
-            self.selected_disk = disk_count - 1;
+        self.disks = disks;
+        if self.selected_disk >= self.disks.len() && !self.disks.is_empty() {
+            self.selected_disk = self.disks.len() - 1;
         }
-        if disk_count == 0 {
+        if self.disks.is_empty() {
             self.status_msg = "Không phát hiện ổ cứng IDE/SATA nào.";
         } else {
             self.status_msg = "Đã quét lại các ổ đĩa.";
@@ -679,14 +674,14 @@ impl EasyExplorer {
     fn load_partitions_for_disk(&mut self, disk_idx: usize) {
         self.selected_partition = 0;
         crate::log_info!("Explorer: đang mở thuộc tính ổ đĩa");
-        if let Some(disk_info) = self.disks[disk_idx] {
+        if let Some(disk_info) = self.disks.get(disk_idx) {
             serial_println!("[EXPLORER] properties disk {}", disk_info.index);
         }
         self.load_partition_page_at(disk_idx, 0);
     }
 
     pub(super) fn load_partition_page_at(&mut self, disk_idx: usize, page_start: usize) {
-        let Some(disk_info) = self.disks[disk_idx] else {
+        let Some(disk_info) = self.disks.get(disk_idx) else {
             self.current_part_page = None;
             return;
         };
@@ -886,7 +881,7 @@ impl EasyExplorer {
             return;
         }
         let part = page.items[offset];
-        let Some(disk_info) = self.disks[disk_idx] else {
+        let Some(disk_info) = self.disks.get(disk_idx) else {
             return;
         };
         let Some(disk) = self.drives.disk_by_index(disk_info.index) else {
@@ -933,7 +928,7 @@ impl EasyExplorer {
                 }
             }
             ExplorerView::DiskPartitions { disk_idx } => {
-                if let Some(disk) = self.disks[disk_idx] {
+                if let Some(disk) = self.disks.get(disk_idx) {
                     if let Some(page) = self.current_part_page.as_ref() {
                         render_disk_partitions(
                             canvas,
@@ -985,7 +980,7 @@ impl EasyExplorer {
                 Action::Close=>self.is_visible=false,
                 Action::Ram=>{self.network_view=false;self.view_type=ExplorerView::Files;self.enter_directory(NodeId::ROOT,fs);},
                 Action::Properties(index)=>{
-                    if let Some(slot)=self.disks.iter().position(|d|d.is_some_and(|d|d.index==index)) {
+                    if let Some(slot)=self.disks.iter().position(|d|d.index==index) {
                         self.selected_disk=slot;self.load_partitions_for_disk(slot);
                         if self.current_part_page.is_some(){self.view_type=ExplorerView::DiskPartitions{disk_idx:slot};self.disk_details_open=true;}
                     }
@@ -1265,7 +1260,7 @@ impl EasyExplorer {
                 if let Some(slot) = self
                     .disks
                     .iter()
-                    .position(|d| d.is_some_and(|d| d.index == drive.disk.index()))
+                    .position(|d| d.index == drive.disk.index())
                 {
                     self.network_view = false;
                     self.tree.set_active_network(false);
@@ -1361,16 +1356,18 @@ impl EasyExplorer {
         let mut top2 = PropertiesLine::new();
         let model = dp.drive.disk.model_text();
         if model.is_empty() {
+            let bus = bus_prefix(dp.drive.disk.index());
             let _ = crate::tr_write!(
                 top2,
-                "Thiết bị: IDE {}  |  LBA bắt đầu: {}",
-                dp.drive.disk.index(), dp.drive.partition.start
+                "Thiết bị: {} {}  |  LBA bắt đầu: {}",
+                bus, dp.drive.disk.index(), dp.drive.partition.start
             );
         } else {
+            let bus = bus_prefix(dp.drive.disk.index());
             let _ = write!(
                 top2,
-                "IDE {} ({})  |  LBA: {}",
-                dp.drive.disk.index(), model, dp.drive.partition.start
+                "{} {} ({})  |  LBA: {}",
+                bus, dp.drive.disk.index(), model, dp.drive.partition.start
             );
         }
         canvas.draw_text_clipped(x + 52, y + 63, top2.as_str(), sub, bg, w.saturating_sub(70));
@@ -1503,7 +1500,7 @@ impl EasyExplorer {
     }
 
     pub(super) fn render_disk_details(&self, canvas: &mut GuiCanvas) {
-        let Some(disk) = self.disks[self.selected_disk] else {return;};
+        let Some(disk) = self.disks.get(self.selected_disk) else {return;};
         let (x,y,w,h) = self.properties_rect();
         let bg = crate::theme::NEUTRAL_50;
         let ink = crate::theme::NEUTRAL_900;
@@ -1520,7 +1517,7 @@ impl EasyExplorer {
             true,
         );
         let mut line = PropertiesLine::new();
-        let bus = if disk.index < 4 { "IDE / ATA LBA28" } else { "SATA / AHCI LBA48" };
+        let bus = bus_prefix(disk.index);
         let _ = crate::tr_write!(line,"Thiết bị: Ổ đĩa {}  |  {}  |  512 byte/sector",disk.index,bus);
         canvas.draw_text_clipped(x+18,y+48,line.as_str(),ink,bg,w-36);
         line.len = 0; let _ = crate::tr_write!(line,"Mẫu thiết bị: {}",disk.model_text());
@@ -1543,3 +1540,17 @@ impl EasyExplorer {
 
 }
 
+
+/// Tiền tố hiển thị bus theo `DiskSource::index()`: ATA 0..4, AHCI 4..0x40,
+/// NVMe 0x40..0x80, USB 0x80.. .
+fn bus_prefix(index: u8) -> &'static str {
+    if index < 4 {
+        "IDE / ATA LBA28"
+    } else if index < 0x40 {
+        "SATA / AHCI LBA48"
+    } else if index < 0x80 {
+        "NVMe PCIe"
+    } else {
+        "USB Mass Storage"
+    }
+}

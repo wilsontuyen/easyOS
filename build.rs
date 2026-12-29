@@ -49,11 +49,13 @@ fn main() {
         out_dir.join("always-export-iso").display()
     );
 
-    // Cùng BootConfig cho cả BIOS và UEFI (frame_buffer_logging: false).
-    // Yêu cầu bootloader chủ động chọn độ phân giải 4K (3840x2160) trên máy
-    // thật có màn hình 4K (UEFI GOP). Nếu máy không hỗ trợ 4K, bootloader sẽ
-    // fallback về độ phân giải nhỏ hơn.
+    // Cùng BootConfig cho cả BIOS và UEFI.
+    // frame_buffer_logging = false: man hinh khoi dong sach, khong co chu log
+    // trang cua bootloader che mat logo Easy OS.
+    // serial_logging = false: tranh treo cong COM1 tren dong may Dell Precision 7920.
+    // frame_buffer 4K: yeu cau UEFI GOP chon do phan giai 3840x2160 neu may ho tro.
     let mut boot_config = bootloader::BootConfig::default();
+    boot_config.serial_logging = false;
     boot_config.frame_buffer_logging = false;
     boot_config.frame_buffer.minimum_framebuffer_width = Some(3840);
     boot_config.frame_buffer.minimum_framebuffer_height = Some(2160);

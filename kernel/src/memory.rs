@@ -55,17 +55,23 @@ impl BitmapFrameAllocator {
 
     /// Đọc Memory Map từ Bootloader và giải phóng (mark 0) các khung trang thuộc vùng `Usable`
     pub fn init_from_memory_regions(&mut self, regions: &MemoryRegions) {
-        // Đặt toàn bộ bitmap là đã dùng/không khả dụng
-        self.bitmap = [u64::MAX; BITMAP_WORDS];
+        // Đặt toàn bộ bitmap là đã dùng/không khả dụng.
+        // Dung `fill` thay khoi tao bang `[u64::MAX; BITMAP_WORDS]` (256 KiB)
+        // de khong nguy co tran stack 256 KiB cua kernel khi khoi tao bitmap.
+        self.bitmap.fill(u64::MAX);
         self.total_usable_frames = 0;
         self.allocated_frames = 0;
         self.next_frame_index = 0;
 
+        let mut truncated = false;
         for region in regions.iter() {
             if region.kind == MemoryRegionKind::Usable {
                 let start_frame = (region.start / 4096) as usize;
                 let end_frame = (region.end / 4096) as usize;
 
+                if end_frame > MAX_FRAMES {
+                    truncated = true;
+                }
                 let limit_end = end_frame.min(MAX_FRAMES);
                 for frame_idx in start_frame..limit_end {
                     // Frame 0 (0x0..0x1000) luôn được giữ lại (reserved) để tránh con trỏ null
@@ -76,6 +82,22 @@ impl BitmapFrameAllocator {
                     self.total_usable_frames += 1;
                 }
             }
+        }
+
+        let (usable, _allocated, free) = self.stats();
+        serial_println!(
+            "[MEM] Bitmap khoi tao: usable_frames={} (MAX_FRAMES={} = {} MiB), free={}",
+            usable,
+            MAX_FRAMES,
+            MAX_FRAMES * 4096 / (1024 * 1024),
+            free,
+        );
+        if truncated {
+            serial_println!(
+                "[MEM CANH BAO] Bang bo nho UEFI co vung Usable vuot qua 8 GiB (vd: may 128 GB RAM);\
+                 chi quan ly toi da {} frames (~8 GiB), vung con lai bo qua.",
+                MAX_FRAMES
+            );
         }
     }
 

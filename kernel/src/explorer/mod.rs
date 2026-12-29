@@ -440,8 +440,7 @@ pub struct EasyExplorer {
     disk_details_open: bool,
     // --- Easy Explorer: Quan ly o dia ---
     pub view_type: ExplorerView,
-    pub disks: [Option<DiskInfo>; 4],
-    pub disk_count: usize,
+    pub disks: Vec<DiskInfo>,
     pub selected_disk: usize,
     pub selected_partition: usize,
     pub current_part_page: Option<DiskPartitionPage>,
@@ -570,43 +569,39 @@ impl EasyExplorer {
         let win_x = (screen_w - win_w) / 2;
         let win_y = (screen_h - win_h) / 2;
 
-        let mut disks = [None; 4];
-        let mut disk_count = 0;
+        let mut disks: Vec<DiskInfo> = Vec::new();
         // Mở cửa sổ NGAY: không liệt kê/quét đĩa ở đây. Danh sách DiskInfo được
         // nạp từ lõi quét dùng chung qua begin_drive_scan/poll_drive_scan.
-        let devices = crate::drive_manager::scan_devices_snapshot();
-        for d in devices.iter().flatten() {
-            if disk_count < 4 {
-                let (model_str, serial_str) = match d {
-                    DiskSource::Ata(a) => (
-                        core::str::from_utf8(&a.model).unwrap_or("ATA"),
-                        core::str::from_utf8(&a.serial).unwrap_or(""),
-                    ),
-                    DiskSource::Ahci(a) => (a.model_text(), a.serial_text()),
-                    DiskSource::Usb(_) => ("USB Mass Storage", ""),
-                    DiskSource::Nvme(d) => (d.model_text(), d.serial_text()),
-                };
-                let mut model = [0u8; 40];
-                let mb = model_str.as_bytes();
-                model[..mb.len().min(40)].copy_from_slice(&mb[..mb.len().min(40)]);
-                let mut serial = [0u8; 20];
-                let sb = serial_str.as_bytes();
-                serial[..sb.len().min(20)].copy_from_slice(&sb[..sb.len().min(20)]);
-                disks[disk_count] = Some(DiskInfo {
-                    index: d.index(),
-                    present: true,
-                    sectors: d.sectors(),
-                    size_mib: d.sectors() / SECTORS_PER_MIB as u64,
-                    model,
-                    serial,
-                });
-                disk_count += 1;
-            }
+        let devices = crate::drive_manager::scan_devices_vec();
+        for d in devices.iter() {
+            let (model_str, serial_str) = match d {
+                DiskSource::Ata(a) => (
+                    core::str::from_utf8(&a.model).unwrap_or("ATA"),
+                    core::str::from_utf8(&a.serial).unwrap_or(""),
+                ),
+                DiskSource::Ahci(a) => (a.model_text(), a.serial_text()),
+                DiskSource::Usb(_) => ("USB Mass Storage", ""),
+                DiskSource::Nvme(d) => (d.model_text(), d.serial_text()),
+            };
+            let mut model = [0u8; 40];
+            let mb = model_str.as_bytes();
+            model[..mb.len().min(40)].copy_from_slice(&mb[..mb.len().min(40)]);
+            let mut serial = [0u8; 20];
+            let sb = serial_str.as_bytes();
+            serial[..sb.len().min(20)].copy_from_slice(&sb[..sb.len().min(20)]);
+            disks.push(DiskInfo {
+                index: d.index(),
+                present: true,
+                sectors: d.sectors(),
+                size_mib: d.sectors() / SECTORS_PER_MIB as u64,
+                model,
+                serial,
+            });
         }
 
         Self {
             address: crate::address_bar::AddressBar::new(),
-            drives: crate::drive_manager::DriveManager::new(devices.into_iter().flatten().collect(), win_h),
+            drives: crate::drive_manager::DriveManager::new(devices, win_h),
             tree: crate::directory_tree::DirectoryTree::new(),
             current_dir: NodeId::ROOT,
             selected_idx: 0,
@@ -670,7 +665,6 @@ impl EasyExplorer {
             disk_details_open: false,
             view_type: ExplorerView::Disks,
             disks,
-            disk_count,
             selected_disk: 0,
             selected_partition: 0,
             current_part_page: None,

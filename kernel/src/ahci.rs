@@ -4,6 +4,7 @@ use crate::{
     block::{BlockDevice, Sector},
     nvme, pci, usb_msd,
 };
+use alloc::vec::Vec;
 use core::{
     ptr,
     sync::atomic::{fence, AtomicU32, Ordering},
@@ -259,7 +260,7 @@ impl DiskSource {
             Self::Ata(d) => d.index,
             Self::Ahci(d) => d.index(),
             Self::Usb(d) => 0x80u8.saturating_add(d.hw_slot()), // USB disks: index rieng, khong trung ATA/AHCI
-            Self::Nvme(d) => d.index(), // NVMe: 8.. (khong trung ATA/AHCI/USB)
+            Self::Nvme(d) => d.index(), // NVMe: 0x40..0x7F (khong trung ATA 0..3, AHCI 4..35, USB 0x80..)
         }
     }
     pub fn model_text(&self) -> &str {
@@ -339,20 +340,16 @@ fn wait(mut ready: impl FnMut() -> bool, timeout_ticks: u64) -> Result<(), &'sta
 pub fn ahci_disks() -> [Option<AhciDisk>; 4] {
     unsafe { DISKS }
 }
-pub fn scan_disks() -> [Option<DiskSource>; 4] {
-    let mut all = [None; 4];
-    for (i, disk) in ata::scan()
+/// Trả về toàn bộ ổ vật lý (ATA + AHCI + NVMe) không giới hạn 4 đĩa:
+/// gom `ata::scan()`, `ahci_disks()` và `nvme::nvme_disks()` vào một `Vec`.
+pub fn scan_disks() -> Vec<DiskSource> {
+    ata::scan()
         .into_iter()
         .flatten()
         .map(DiskSource::Ata)
         .chain(ahci_disks().into_iter().flatten().map(DiskSource::Ahci))
-        .chain(nvme::nvme_disks().into_iter().flatten().map(DiskSource::Nvme))
-        .take(4)
-        .enumerate()
-    {
-        all[i] = Some(disk);
-    }
-    all
+        .chain(nvme::nvme_disks().into_iter().map(DiskSource::Nvme))
+        .collect()
 }
 pub fn init(mapper: &mut OffsetPageTable<'static>) {
     if let Err(e) = init_controller(mapper) {

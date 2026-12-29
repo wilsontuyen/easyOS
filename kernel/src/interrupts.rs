@@ -139,6 +139,17 @@ fn configure_idt() {
         idt[0x2Cu8].set_handler_fn(mouse_irq_handler);
     }
 
+    // 8. Ngat PIC chua su dung (spurious IRQ7 tren master, IRQ15 tren slave,
+    // va cac IRQ PIC khong dang ky) — handler trong suot, tra ve an toan tranh #GP.
+    for unused in [
+        0x22u8, 0x23, 0x24, 0x25, 0x26, 0x27, // Master PIC IRQ2-IRQ7 (tru IRQ1 ban phim)
+        0x28, 0x29, 0x2A, 0x2B, 0x2D, 0x2E, 0x2F, // Slave PIC IRQ8-IRQ15 (tru IRQ12 chuot)
+    ] {
+        unsafe {
+            idt[unused].set_handler_fn(spurious_or_unused_irq_handler);
+        }
+    }
+
     unsafe { IDT = idt; }
 }
 
@@ -585,6 +596,13 @@ extern "x86-interrupt" fn mouse_irq_handler(_stack_frame: InterruptStackFrame) {
         let mut master_cmd = Port::<u8>::new(0x20);
         master_cmd.write(0x20);
     }
+}
+
+/// Xu ly ngat PIC chua su dung / spurious (IRQ7 tren master, IRQ15 tren slave,
+/// hoac cac IRQ PIC khong dang ky). Tra ve an toan, khong lam gi, tranh #GP neu
+/// ngat den mot entry IDT chua co handler.
+extern "x86-interrupt" fn spurious_or_unused_irq_handler(_stack_frame: InterruptStackFrame) {
+    // Bo qua an toan — khong lam gi, chi tra ve de CPU tiep tuc.
 }
 
 /// Both devices share port 0x60. Check that data is ready and use the status
