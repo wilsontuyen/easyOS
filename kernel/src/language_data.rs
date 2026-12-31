@@ -527,11 +527,11 @@ pub static ENGLISH: &[(&str, &str)] = &[
     ("Thao tác: Tạo thư mục [N], Tạo tệp [F], Xóa [D]", "Actions: New folder [N], New file [F], Delete [D]"),
     ("Theo dõi [F]: Bật", "Follow [F]: ON"),
     ("Theo dõi [F]: Tắt", "Follow [F]: OFF"),
-    ("Thám sát Mạng", "Network Prober"),
     ("Thiết bị PCI:", "PCI device:"),
     ("Thiết bị chia sẻ", "Shared device"),
     ("Thiết bị chia sẻ trên mạng (Thiết bị chia sẻ) - Trạng thái: Trực tuyến.", "Network device - Status: Online."),
     ("Thiết bị: IDE {}  |  LBA bắt đầu: {}", "Device: IDE {}  |  Starting LBA: {}"),
+    ("Thiết bị: {} {}  |  LBA bắt đầu: {}", "Device: {} {}  |  Starting LBA: {}"),
     ("Thiết bị: Ổ đĩa {}  |  {}  |  512 byte/sector", "Device: Disk {}  |  {}  |  512 bytes/sector"),
     ("Thiếu khoảng EBR 1 MiB cho phân vùng mở rộng.", "An extended partition needs a 1 MiB EBR gap."),
     ("Thuộc tính", "Properties"),
@@ -546,6 +546,7 @@ pub static ENGLISH: &[(&str, &str)] = &[
     ("Thuộc tính...", "Properties..."),
     ("Thuộc tính: {}", "Properties: {}"),
     ("Thành phần đường dẫn không phải thư mục.", "A path component is not a folder."),
+    ("Thám sát Mạng", "Network Prober"),
     ("Thông báo", "Information"),
     ("Thư mục", "Folder"),
     ("Thư mục FAT32 quá lớn.", "The FAT32 folder is too large."),
@@ -659,6 +660,7 @@ pub static ENGLISH: &[(&str, &str)] = &[
     ("Xung đột", "Conflict"),
     ("Xuất [X]", "Export [X]"),
     ("Xuất nhật ký", "Export log"),
+    ("Xuất nhật ký mạng", "Export network log"),
     ("XÁC NHẬN GHI VÀ ĐỊNH DẠNG FAT32", "CONFIRM WRITE AND FAT32 FORMAT"),
     ("XÓA MBR / BỘ NẬP BIOS", "WIPE MBR / BOOTLOADER"),
     ("XÓA MBR: xóa sector 0 (bảng phân vùng + bộ nạp BIOS). Dữ liệu phân vùng còn lại nhưng ổ không khởi động. Gõ XOA MBR để xác nhận.", "WIPE MBR: wipes sector 0 (partition table + bootloader). Partition data remains but disk won't boot. Type WIPE to confirm."),
@@ -1087,6 +1089,12 @@ macro_rules! tr_write {
         match $crate::i18n::language() {
             $crate::i18n::Language::Vietnamese => core::write!($out, "Thiết bị: IDE {}  |  LBA bắt đầu: {}" $(, $args)*),
             $crate::i18n::Language::English => core::write!($out, "Device: IDE {}  |  Starting LBA: {}" $(, $args)*),
+        }
+    };
+    ($out:expr, "Thiết bị: {} {}  |  LBA bắt đầu: {}" $(, $args:expr)* $(,)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::Vietnamese => core::write!($out, "Thiết bị: {} {}  |  LBA bắt đầu: {}" $(, $args)*),
+            $crate::i18n::Language::English => core::write!($out, "Device: {} {}  |  Starting LBA: {}" $(, $args)*),
         }
     };
     ($out:expr, "Thiết bị: Ổ đĩa {}  |  {}  |  512 byte/sector" $(, $args:expr)* $(,)?) => {
