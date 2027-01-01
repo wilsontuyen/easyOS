@@ -1,5 +1,5 @@
 //! `bie-studio` — phân tích, đóng gói và xác thực tệp `.BIE`
-//! (Binary Interface Executable) cho Easy OS — Charges 10B.
+//! (Binary Interface Executable) cho Easy OS — Chặng 10B.
 //!
 //! Chế độ GUI (mặc định, chạy không tham số):
 //!   bie-studio
@@ -15,6 +15,7 @@
 )]
 
 mod elf;
+mod macho;
 mod generated_icon_data;
 mod gui;
 mod icon;
@@ -156,12 +157,6 @@ fn run(args: &[String]) -> Result<(), String> {
                 p.reloc_count,
                 p.header.cap_mask
             );
-            if p.import_count > 0 {
-                println!(
-                    "Lưu ý: có {} nhập chưa ánh xạ service_id (Native ABI mapping bổ sung sau).",
-                    p.import_count
-                );
-            }
             // Thông tin icon nếu có
             if let Some((w, h, _)) = bie_format::extract_icon_rgba(&bie) {
                 println!("Icon: {w}x{h} RGBA (đã nhúng vào tệp .BIE)");
@@ -186,7 +181,7 @@ fn run(args: &[String]) -> Result<(), String> {
 
 fn usage() {
     println!(
-        "bie-studio CLI (Easy OS .BIE toolchain) — Charges 10B
+        "bie-studio CLI (Easy OS .BIE toolchain) — Chặng 10B
 Usage:
   bie-studio inspect <input>
   bie-studio pack <input> -o <output.bie> [--caps vfs,ui,net]
@@ -358,7 +353,7 @@ mod tests {
         f[0x30c..0x310].copy_from_slice(&0x1200u32.to_le_bytes()); // Name
         f[0x310..0x314].copy_from_slice(&0x1400u32.to_le_bytes()); // FirstThunk
         // Tên DLL "KERNEL32" tại RVA 0x1200 -> file 0x400
-        f[0x400..0x409].copy_from_slice(b"KERNEL32\0");
+        f[0x400..0x40D].copy_from_slice(b"KERNEL32.DLL\0");
         // ILT tại RVA 0x1300 -> file 0x500: 1 hàm theo tên (RVA 0x1500), rồi kết thúc
         f[0x500..0x508].copy_from_slice(&0x1500u64.to_le_bytes());
         // Hint/Name tại RVA 0x1500 -> file 0x700
@@ -436,11 +431,32 @@ mod tests {
         assert_eq!(bie[52..56], 1u32.to_le_bytes()); // reloc_count = 1
         let parsed = bie_format::parse_bie(&bie).unwrap();
         let imp = parsed.import_at(&bie, 0).unwrap();
-        assert_eq!(imp.service_id, 0);
+        // kernel32.dll!ExitProcess -> easy.sys (service_id=1), sys::EXIT (fn_id=1) theo kernel/src/bie_abi.rs
+        assert_eq!(imp.service_id, 1);
+        assert_eq!(imp.fn_id, 1);
         assert_eq!(imp.patch_vaddr, 0x140001400);
         let rel = parsed.reloc_at(&bie, 0).unwrap();
         assert_eq!(rel.offset, 0x2100);
         assert_eq!(rel.ty, reloc::ABS64);
+    }
+
+    #[test]
+    fn pack_reject_unmapped_import() {
+        let mut pe = make_pe32_with_import();
+        // Đổi tên hàm nhập thành hàm không có ánh xạ trong resolve_abi().
+        pe[0x702..0x702 + 9].copy_from_slice(b"NopeFunc\0");
+        pe[0x70B..0x70E].fill(0);
+        let exe = model::parse_exe(&pe).expect("pe32+ parse");
+        assert_eq!(exe.imports.len(), 1);
+        let err = pack::build_bie(&exe, 0).unwrap_err();
+        assert!(
+            err.contains("chưa có ánh xạ"),
+            "lỗi phải liệt kê hàm chưa ánh xạ, nhận: {err}"
+        );
+        assert!(
+            err.contains("KERNEL32.DLL!NopeFunc"),
+            "lỗi phải ghi tên hàm chưa ánh xạ, nhận: {err}"
+        );
     }
 
     #[test]

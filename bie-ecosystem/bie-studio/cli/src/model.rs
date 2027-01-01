@@ -1,16 +1,10 @@
 //! Mô hình chung giữa frontend PE/ELF và bộ đóng gói `.BIE` (Chặng 10B).
 
-use bie_format::{self, perms, BieArch, call_conv};
-use crate::{elf, pe};
+use bie_format::{self, perms, BieArch, call_conv, service};
+use crate::{elf, macho, pe};
 
 const ELF_MAGIC: [u8; 4] = *b"\x7fELF";
 const PE_SIG: [u8; 4] = *b"PE\0\0";
-const MACHO_MH_MAGIC: [u8; 4] = *b"\xFE\xED\xFA\xCE";
-const MACHO_MH_CIGAM: [u8; 4] = *b"\xCE\xFA\xED\xFE";
-const MACHO_MH_MAGIC_64: [u8; 4] = *b"\xFE\xED\xFA\xCF";
-const MACHO_MH_CIGAM_64: [u8; 4] = *b"\xCF\xFA\xED\xFE";
-const MACHO_FAT_MAGIC: [u8; 4] = *b"\xCA\xFE\xBA\xBE";
-const MACHO_FAT_CIGAM: [u8; 4] = *b"\xBE\xBA\xFE\xCA";
 
 /// Quyền truy cập của section (bit READ/WRITE/EXEC của `bie_format::perms`).
 pub fn perms_of(read: bool, write: bool, exec: bool) -> u64 {
@@ -49,9 +43,9 @@ pub struct ExeSection {
 
 /// Một mục nhập import. `service_id` là mã dịch vụ Native ABI Easy OS
 /// (`bie_format::service`: EASY_SYS=1, EASY_MEM=2, EASY_VFS=3, EASY_UI=4,
-/// EASY_NET=5), ánh xạ từ tên DLL khi đóng gói `.BIE` (xem `bie-studio/cli/src/pack.rs`).
-/// `fn_id` là mã hàm deterministik (CRC32 của `"dll!name"`); sổ đăng ký fn_id chính
-/// thức dành cho giai đoạn sau.
+/// EASY_NET=5) và `fn_id` là mã hàm theo bảng ánh xạ chính thức
+/// (`resolve_abi()`), khớp với `kernel/src/bie_abi.rs`; hàm chưa có ánh xạ
+/// bị từ chối khi đóng gói `.BIE` (`pack`).
 #[derive(Debug, Clone)]
 pub struct ExeImport {
     pub dll: String,
@@ -89,6 +83,8 @@ pub enum ExeFormat {
     Pe32,
     Pe32Plus,
     Elf64,
+    /// Mach-O x86_64 (macOS) — Chặng 10D-1.
+    MachO64,
 }
 
 impl ExeFormat {
@@ -97,6 +93,7 @@ impl ExeFormat {
             ExeFormat::Pe32 => "PE32",
             ExeFormat::Pe32Plus => "PE32+",
             ExeFormat::Elf64 => "ELF64",
+            ExeFormat::MachO64 => "Mach-O x86_64",
         }
     }
 }
@@ -120,9 +117,107 @@ impl ExeFile {
     }
 }
 
+/// Bản ánh xạ chính thức từ một import của hệ điều hành nguồn sang cặp
+/// `(service_id, fn_id)` của Easy OS Native ABI.
+///
+/// Giá trị `fn_id` phải khớp hằng số trong `kernel/src/bie_abi.rs` (các module
+/// `sys`/`mem`/`vfs`/`ui`/`net` của crate `bie_abi`), ví dụ:
+///   - `easy.sys`: `EXIT=1`, `YIELD=2`, `TICKS=3`, `GETPID=4`
+///   - `easy.mem`: `ALLOC_PAGES=1`, `FREE_PAGES=2`, `PROTECT_PAGES=3`
+///   - `easy.vfs`: `OPEN=1`, `READ=2`, `WRITE=3`, `SEEK=4`, `CLOSE=5`
+///   - `easy.ui`: `MSG_BOX=1`
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AbiMapping {
+    pub service_id: u16,
+    pub fn_id: u16,
+    pub service_name: &'static str,
+}
+
+/// Ánh xá `(dll, tên_hàm)` sang `(service_id, fn_id)` của Easy OS Native ABI.
+/// Trả về `None` nếu hàm chưa có bản ánh xạ chính thức (giai đoạn sau có thể
+/// bổ sung; `.BIE` sẽ không được pack cho hàm này).
+pub fn resolve_abi(dll: &str, name: &str) -> Option<AbiMapping> {
+    let dll = dll.to_ascii_lowercase();
+    match dll.as_str() {
+        "kernel32.dll" => match name {
+            "ExitProcess" | "_exit" => Some(AbiMapping {
+                service_id: service::EASY_SYS,
+                fn_id: 1,
+                service_name: "easy.sys",
+            }),
+            "Sleep" | "SwitchToThread" => Some(AbiMapping {
+                service_id: service::EASY_SYS,
+                fn_id: 2,
+                service_name: "easy.sys",
+            }),
+            "GetTickCount" => Some(AbiMapping {
+                service_id: service::EASY_SYS,
+                fn_id: 3,
+                service_name: "easy.sys",
+            }),
+            "GetCurrentProcessId" => Some(AbiMapping {
+                service_id: service::EASY_SYS,
+                fn_id: 4,
+                service_name: "easy.sys",
+            }),
+            "VirtualAlloc" => Some(AbiMapping {
+                service_id: service::EASY_MEM,
+                fn_id: 1,
+                service_name: "easy.mem",
+            }),
+            "VirtualFree" => Some(AbiMapping {
+                service_id: service::EASY_MEM,
+                fn_id: 2,
+                service_name: "easy.mem",
+            }),
+            "VirtualProtect" => Some(AbiMapping {
+                service_id: service::EASY_MEM,
+                fn_id: 3,
+                service_name: "easy.mem",
+            }),
+            "CreateFileA" => Some(AbiMapping {
+                service_id: service::EASY_VFS,
+                fn_id: 1,
+                service_name: "easy.vfs",
+            }),
+            "ReadFile" => Some(AbiMapping {
+                service_id: service::EASY_VFS,
+                fn_id: 2,
+                service_name: "easy.vfs",
+            }),
+            "WriteFile" => Some(AbiMapping {
+                service_id: service::EASY_VFS,
+                fn_id: 3,
+                service_name: "easy.vfs",
+            }),
+            "SetFilePointer" => Some(AbiMapping {
+                service_id: service::EASY_VFS,
+                fn_id: 4,
+                service_name: "easy.vfs",
+            }),
+            "CloseHandle" => Some(AbiMapping {
+                service_id: service::EASY_VFS,
+                fn_id: 5,
+                service_name: "easy.vfs",
+            }),
+            _ => None,
+        },
+        "user32.dll" => match name {
+            "MessageBoxA" => Some(AbiMapping {
+                service_id: service::EASY_UI,
+                fn_id: 1,
+                service_name: "easy.ui",
+            }),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// Kiểm tra và mô tả chi tiết định dạng tệp trước khi phân tích.
-/// Trả về `Ok(())` nếu là PE32/PE32+ hoặc ELF64LE được hỗ trợ,
-/// ngược lại trả về lỗi mô tả chi tiết định dạng thực tế.
+/// Trả về `Ok(())` nếu là PE32/PE32+, ELF64LE hoặc Mach-O x86_64 (bao gồm
+/// Fat Binary chứa slice x86_64) được hỗ trợ, ngược lại trả về lỗi mô tả
+/// chi tiết định dạng thực tế.
 pub fn detect_format(bytes: &[u8]) -> Result<(), String> {
     if bytes.is_empty() {
         return Err("Tệp rỗng (0 byte)".into());
@@ -174,16 +269,11 @@ pub fn detect_format(bytes: &[u8]) -> Result<(), String> {
             }
         }
     }
-    // Mach-O
-    if &bytes[0..4] == MACHO_MH_MAGIC
-        || &bytes[0..4] == MACHO_MH_CIGAM
-        || &bytes[0..4] == MACHO_MH_MAGIC_64
-        || &bytes[0..4] == MACHO_MH_CIGAM_64
-        || &bytes[0..4] == MACHO_FAT_MAGIC
-        || &bytes[0..4] == MACHO_FAT_CIGAM
-    {
-        return Err("Tệp Mach-O (macOS) — chưa hỗ trợ ở Chặng 10B".into());
+    // Mach-O / Fat Binary (macOS x86_64) — phân tích tiếp trong crate `macho`.
+    if macho::probe(bytes) {
+        return Ok(());
     }
+
     // Tệp khác: in 4 byte đầu dạng hex
     let header_hex: String = bytes[0..4]
         .iter()
@@ -193,14 +283,73 @@ pub fn detect_format(bytes: &[u8]) -> Result<(), String> {
     Err(format!("Không nhận diện định dạng (4 byte đầu: {header_hex})"))
 }
 
-/// Phân tích `bytes` làm PE32/PE32+ hoặc ELF64.
+/// Phân tích `bytes` làm PE32/PE32+, ELF64 hoặc Mach-O x86_64 (bao gồm
+/// Fat Binary chứa slice x86_64).
 pub fn parse_exe(bytes: &[u8]) -> Result<ExeFile, String> {
     detect_format(bytes)?;
     if pe::probe(bytes) {
         pe::parse(bytes)
     } else if elf::probe(bytes) {
         elf::parse(bytes)
+    } else if macho::probe(bytes) {
+        macho::parse(bytes)
     } else {
         Err("không nhận diện định dạng".into())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bie_format::service;
+
+    #[test]
+    fn resolve_abi_khop_bie_abi_rs() {
+        // Các giá trị fn_id phải khớp kernel/src/bie_abi.rs:
+        // service::EASY_SYS=1: sys::{EXIT=1, YIELD=2, TICKS=3, GETPID=4}
+        // service::EASY_MEM=2: mem::{ALLOC_PAGES=1, FREE_PAGES=2, PROTECT_PAGES=3}
+        // service::EASY_VFS=3: vfs::{OPEN=1, READ=2, WRITE=3, SEEK=4, CLOSE=5}
+        // service::EASY_UI=4: ui::MSG_BOX=1
+        let check = |dll: &str, name: &str, sid: u16, fid: u16, sname: &'static str| {
+            assert_eq!(
+                resolve_abi(dll, name),
+                Some(AbiMapping {
+                    service_id: sid,
+                    fn_id: fid,
+                    service_name: sname,
+                }),
+                "{dll}!{name}"
+            );
+        };
+        check("kernel32.dll", "ExitProcess", service::EASY_SYS, 1, "easy.sys");
+        check("kernel32.dll", "_exit", service::EASY_SYS, 1, "easy.sys");
+        check("kernel32.dll", "Sleep", service::EASY_SYS, 2, "easy.sys");
+        check("kernel32.dll", "SwitchToThread", service::EASY_SYS, 2, "easy.sys");
+        check("kernel32.dll", "GetTickCount", service::EASY_SYS, 3, "easy.sys");
+        check("kernel32.dll", "GetCurrentProcessId", service::EASY_SYS, 4, "easy.sys");
+        check("kernel32.dll", "VirtualAlloc", service::EASY_MEM, 1, "easy.mem");
+        check("kernel32.dll", "VirtualFree", service::EASY_MEM, 2, "easy.mem");
+        check("kernel32.dll", "VirtualProtect", service::EASY_MEM, 3, "easy.mem");
+        check("kernel32.dll", "CreateFileA", service::EASY_VFS, 1, "easy.vfs");
+        check("kernel32.dll", "ReadFile", service::EASY_VFS, 2, "easy.vfs");
+        check("kernel32.dll", "WriteFile", service::EASY_VFS, 3, "easy.vfs");
+        check("kernel32.dll", "SetFilePointer", service::EASY_VFS, 4, "easy.vfs");
+        check("kernel32.dll", "CloseHandle", service::EASY_VFS, 5, "easy.vfs");
+        check("user32.dll", "MessageBoxA", service::EASY_UI, 1, "easy.ui");
+
+        // DLL không phân biệt hoa thường.
+        assert_eq!(
+            resolve_abi("KERNEL32.DLL", "ExitProcess"),
+            Some(AbiMapping {
+                service_id: service::EASY_SYS,
+                fn_id: 1,
+                service_name: "easy.sys",
+            })
+        );
+        // Hàm/DLL chưa có ánh xạ -> None.
+        assert_eq!(resolve_abi("kernel32.dll", "NopeFunc"), None);
+        assert_eq!(resolve_abi("ntdll.dll", "NtCreateFile"), None);
+        assert_eq!(resolve_abi("", ""), None);
+    }
+}
+

@@ -3,8 +3,8 @@
 //! `BieReloc.offset` là RVA tính từ `preferred_base`,
 //! `payload_sha256` băm nối payload các section theo thứ tự bảng section.
 
-use crate::model::{align_up, ExeFile};
-use bie_format::{self, cap_mask, perms, service, ParsedBie, MAX_IMPORTS, MAX_RELOCS, BIE_ICON_MAGIC};
+use crate::model::{align_up, ExeFile, resolve_abi};
+use bie_format::{self, cap_mask, perms, ParsedBie, MAX_IMPORTS, MAX_RELOCS, BIE_ICON_MAGIC};
 
 const BIE_HEADER_SIZE: usize = 160;
 
@@ -112,31 +112,34 @@ pub fn build_bie(exe: &ExeFile, caps: u32) -> Result<Vec<u8>, String> {
         out[b + 32..b + 40].copy_from_slice(&sec.perms.to_le_bytes());
     }
 
-    // Bảng import: ánh xạ DLL Windows sang dịch vụ Native ABI Easy OS.
-    // fn_id = CRC32("dll!name") khuat 16 bit (deterministik; sổ đăng ký fn_id chính thức
-    // dành cho giai đoạn sau). DLL chưa có ánh xạ -> từ chối đóng gói thay vì sinh
-    // .BIE mà nhân kernel không thể nạp (service_id không xác định).
+    // Bảng import: ánh xạ từng hàm sang (service_id, fn_id) của Easy OS Native ABI
+    // (kernel/src/bie_abi.rs, xem crate::model::resolve_abi). Hàm chưa có ánh xạ
+    // -> từ chối đóng gói và liệt kê toàn bộ, thay vì sinh .BIE mà nhân kernel
+    // không thể nạp (service_id không khớp Native ABI).
     let import_base = BIE_HEADER_SIZE + exe.sections.len() * 40;
+    let mut mappings: Vec<(u16, u16)> = Vec::with_capacity(exe.imports.len());
+    let mut unmapped: Vec<String> = Vec::new();
+    for imp in &exe.imports {
+        match resolve_abi(&imp.dll, &imp.name) {
+            Some(m) => mappings.push((m.service_id, m.fn_id)),
+            None => unmapped.push(format!("{}!{}", imp.dll, imp.name)),
+        }
+    }
+    if !unmapped.is_empty() {
+        return Err(format!(
+            "Các hàm nhập chưa có ánh xạ Native ABI Easy OS (xem kernel/src/bie_abi.rs): {}\n\
+             Bổ sung bản ánh xạ trong resolve_abi() (bie-studio/cli/src/model.rs) trước khi pack.",
+            unmapped.join(", ")
+        ));
+    }
     for (i, imp) in exe.imports.iter().enumerate() {
-        let service_id = match imp.dll.to_ascii_lowercase().as_str() {
-            "kernel32.dll" => service::EASY_SYS,
-            "user32.dll" => service::EASY_UI,
-            "ws2_32.dll" => service::EASY_NET,
-            _ => {
-                return Err(format!(
-                    "DLL '{}' chưa có ánh xạ sang dịch vụ Native ABI Easy OS (hỗ trợ: kernel32.dll/easy.sys, user32.dll/easy.ui, ws2_32.dll/easy.net)",
-                    imp.dll
-                ));
-            }
-        };
-        let fn_id = bie_format::crc32(format!("{}!{}", imp.dll, imp.name).as_bytes()) as u16;
+        let (service_id, fn_id) = mappings[i];
         let b = import_base + i * 16;
         out[b..b + 2].copy_from_slice(&service_id.to_le_bytes());
         out[b + 2..b + 4].copy_from_slice(&fn_id.to_le_bytes());
         out[b + 4..b + 12].copy_from_slice(&imp.patch_vaddr.to_le_bytes());
         out[b + 12] = imp.call_conv;
     }
-
     // Bảng relocation.
     let reloc_base = import_base + exe.imports.len() * 16;
     for (i, rel) in exe.relocs.iter().enumerate() {
@@ -308,16 +311,16 @@ pub fn inspect_report(exe: &ExeFile) -> String {
     }
     s.push_str(&format!("  Nhập/import ({}):\n", exe.imports.len()));
     for (i, imp) in exe.imports.iter().enumerate() {
-        let (service_id, service_name) = match imp.dll.to_ascii_lowercase().as_str() {
-            "kernel32.dll" => (service::EASY_SYS, "easy.sys"),
-            "user32.dll" => (service::EASY_UI, "easy.ui"),
-            "ws2_32.dll" => (service::EASY_NET, "easy.net"),
-            _ => (0, "???"),
-        };
-        s.push_str(&format!(
-            "  [{i}] {}!{}  patch_vaddr=0x{:016X}  service_id=0x{:04X} ({})\n",
-            imp.dll, imp.name, imp.patch_vaddr, service_id, service_name
-        ));
+        match resolve_abi(&imp.dll, &imp.name) {
+            Some(m) => s.push_str(&format!(
+                "  [{i}] {}!{}  patch_vaddr=0x{:016X}  -> ĐÃ ÁNH XÁ service_id=0x{:04X} ({}) fn_id=0x{:04X}\n",
+                imp.dll, imp.name, imp.patch_vaddr, m.service_id, m.service_name, m.fn_id
+            )),
+            None => s.push_str(&format!(
+                "  [{i}] {}!{}  patch_vaddr=0x{:016X}  -> CHƯA HỖ TRỢ (chưa có ánh xạ Native ABI; pack sẽ từ chối)\n",
+                imp.dll, imp.name, imp.patch_vaddr
+            )),
+        }
     }
     if exe.imports.is_empty() {
         s.push_str("  (không)\n");
