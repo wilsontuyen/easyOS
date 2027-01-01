@@ -86,6 +86,7 @@ pub mod pe_loader;
 pub mod win32;
 pub mod app_staging;
 pub mod bie_loader;
+pub mod bie_abi;
 
 use core::panic::PanicInfo;
 use bootloader_api::{entry_point, BootInfo, BootloaderConfig};
@@ -204,7 +205,7 @@ static mut DESKTOP: WindowManager = WindowManager::empty();
 // VFS and backend storage remain static: the GUI uses a 16 KiB syscall stack.
 static mut VFS: Vfs = Vfs::empty();
 
-fn vfs() -> &'static mut Vfs {
+pub fn vfs() -> &'static mut Vfs {
     unsafe { &mut *core::ptr::addr_of_mut!(VFS) }
 }
 

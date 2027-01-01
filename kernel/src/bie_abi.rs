@@ -1,0 +1,954 @@
+//! Tầng điều phối Easy OS Native ABI (Chặng 10C).
+//!
+//! Cung cấp:
+//! - Mã lỗi ABI rõ ràng (`E_CAP_DENIED`, `E_BAD_ADDR`, `E_WX_VIOLATION`, …).
+//! - Bảng 5 nhóm dịch vụ (`easy.sys`, `easy.mem`, `easy.vfs`, `easy.ui`, `easy.net`)
+//!   và điểm vào duy nhất `abi_dispatch()` gọi từ thunk tổng hợp trong không gian
+//!   User qua `syscall` (mã cổng `ABI_GATEWAY_ID`).
+//! - Thi hành `cap_mask` Zero-Trust tại thời điểm gọi cho các dịch vụ VFS/UI/NET
+//!   khi ứng dụng gọi thô qua cổng (ngoài việc loader đã từ chối quá quyền khi vá import).
+//! Không ghi log ra Serial (dùng `log_info!`/`log_warn!` → System Log).
+
+use alloc::string::String;
+use core::sync::atomic::{AtomicPtr, Ordering};
+
+use crate::dialog::{DialogButtons, DialogIcon};
+use crate::{log_info, log_warn};
+use crate::memory::{
+    ensure_user_page_in_pml4, phys_memory_offset, validate_user_range, FRAME_ALLOCATOR,
+    USER_OWNED_FRAME,
+};
+use crate::network;
+use crate::process::ProcessExitReason;
+use crate::scheduler;
+use crate::scheduler::SCHEDULER;
+use crate::syscall;
+use crate::i18n::tr;
+use crate::timer;
+use crate::ui::{app::{AppContext, MessageBoxRequest}, FixedStr};
+use crate::vfs::{File, NodeId};
+use bie_format::{self, cap_mask, service};
+use spin::Mutex;
+use x86_64::instructions::tlb;
+use x86_64::structures::paging::{Page, PageTable, PageTableFlags, PhysFrame, Size4KiB};
+use x86_64::{PhysAddr, VirtAddr};
+
+/// Mã cổng syscall dành riêng cho Native ABI (đặt trong RAX khi ứng dụng gọi `syscall`
+/// từ thunk tổng hợp mà loader vá vào bảng Import).
+pub const ABI_GATEWAY_ID: u64 = 0xFFFF;
+
+/// Mã lỗi ABI (trả về trong RAX; `0 = E_OK`). Các mã nhỏ (1..=8) do đó các giá trị
+/// thành công lớn hơn 8 (vaddr, handle, ticks…) không bao giờ trùng mã lỗi.
+pub const E_OK: u64 = 0;
+pub const E_CAP_DENIED: u64 = 1;
+pub const E_BAD_ADDR: u64 = 2;
+pub const E_BAD_HANDLE: u64 = 3;
+pub const E_WX_VIOLATION: u64 = 4;
+pub const E_UNSUPPORTED: u64 = 5;
+pub const E_NOMEM: u64 = 6;
+pub const E_IO: u64 = 7;
+
+/// Cờ quyền của `easy.mem` (bit 0 = WRITE, bit 1 = EXEC). `WRITE | EXEC` luôn bị từ chối (W^X).
+pub const MEM_WRITE: u64 = 1;
+pub const MEM_EXEC: u64 = 2;
+
+pub mod sys {
+    //! Mã hàm số của nhóm `easy.sys` (0x0001).
+    pub const EXIT: u64 = 1;
+    pub const YIELD: u64 = 2;
+    pub const TICKS: u64 = 3;
+    pub const GETPID: u64 = 4;
+    pub const ABI_VERSION: u64 = 5;
+}
+pub mod mem {
+    //! Mã hàm số của nhóm `easy.mem` (0x0002).
+    pub const ALLOC_PAGES: u64 = 1;
+    pub const FREE_PAGES: u64 = 2;
+    pub const PROTECT_PAGES: u64 = 3;
+}
+pub mod vfs {
+    //! Mã hàm số của nhóm `easy.vfs` (0x0003).
+    pub const OPEN: u64 = 1;
+    pub const READ: u64 = 2;
+    pub const WRITE: u64 = 3;
+    pub const SEEK: u64 = 4;
+    pub const CLOSE: u64 = 5;
+    pub const LIST: u64 = 6;
+}
+pub mod ui {
+    //! Mã hàm số của nhóm `easy.ui` (0x0004).
+    pub const MSG_BOX: u64 = 1;
+}
+pub mod net {
+    //! Mã hàm số của nhóm `easy.net` (0x0005).
+    pub const STATUS: u64 = 1;
+    pub const DNS_IP: u64 = 2;
+}
+
+/// Địa chỉ VA base của trang thunk tổng hợp (đặt trong loader, R + X, không W).
+pub const ABI_THUNK_VA: u64 = 0x0000_0000_7000_0000;
+/// Kích thước tối đa reserved cho mỗi stub trong trang thunk (byte).
+pub const THUNK_STUB_SIZE: usize = 32;
+
+/// Vùng VA dành cho heap động của `easy.mem` (mỗi tiến trình có `PML4[0]` riêng nên cùng VA
+/// không va chạm nhau; vùng nằm trên vùng stack 0x5000_0000 và trang thunk 0x7000_0000).
+const HEAP_BASE: u64 = 0x0000_0000_8000_0000;
+const HEAP_END: u64 = 0x0000_0001_0000_0000;
+/// Số tiến trình tối đa được theo dõi trạng thái heap.
+pub const MAX_PROCESS_MEM_STATES: usize = 16;
+/// Số slot cấp phát tối đa cho mỗi tiến trình.
+pub const MAX_PROC_ALLOC_SLOTS: usize = 16;
+
+/// Trạng thái heap của một tiến trình, khóa theo CR3 (địa chỉ vật lý PML4[0]).
+#[derive(Clone, Copy)]
+struct ProcessMemState {
+    /// Địa chỉ vật lý của PML4[0] của tiến trình (CR3).
+    cr3: u64,
+    /// Con trỏ bump heap tiếp theo (căn 4 KiB).
+    next_heap_va: u64,
+    /// Các vùng đã cấp phát: (vaddr, số trang). `None` = slot trống.
+    allocs: [Option<(u64, u64)>; MAX_PROC_ALLOC_SLOTS],
+}
+
+/// Bảng trạng thái heap của các tiến trình (không SMP nên khóa đơn giản).
+static PROCESS_MEM_STATES: Mutex<[Option<ProcessMemState>; MAX_PROCESS_MEM_STATES]> =
+    Mutex::new([None; MAX_PROCESS_MEM_STATES]);
+
+/// Tìm hoặc tạo trạng thái heap của tiến trình đang gọi (theo CR3 hiện tại).
+/// Trả về `None` nếu bảng đã đầy.
+fn current_mem_state_locked(
+    reg: &mut MutexGuard<'_, [Option<ProcessMemState>; MAX_PROCESS_MEM_STATES]>,
+) -> Option<usize> {
+    let cr3 = scheduler::current_cr3();
+    // Tìm slot đã tồn tại.
+    for (i, entry) in reg.iter().enumerate() {
+        if let Some(s) = entry {
+            if s.cr3 == cr3 {
+                return Some(i);
+            }
+        }
+    }
+    // Tạo slot mới.
+    for (i, entry) in reg.iter_mut().enumerate() {
+        if entry.is_none() {
+            *entry = Some(ProcessMemState {
+                cr3,
+                next_heap_va: HEAP_BASE,
+                allocs: [None; MAX_PROC_ALLOC_SLOTS],
+            });
+            return Some(i);
+        }
+    }
+    None
+}
+
+/// Xóa trạng thái heap của tiến trình theo CR3 (gọi khi PML4 bị thu hồi).
+pub fn cleanup_process_mem(cr3: u64) {
+    let mut reg = PROCESS_MEM_STATES.lock();
+    for entry in reg.iter_mut() {
+        if let Some(s) = entry {
+            if s.cr3 == cr3 {
+                *entry = None;
+            }
+        }
+    }
+}
+
+/// Một handle VFS đang mở (index 0 trong bảng = không dùng).
+#[derive(Clone, Copy)]
+struct VfsHandle {
+    node: NodeId,
+    position: u64,
+    readable: bool,
+    writable: bool,
+}
+
+/// Ngữ cảnh GUI (`WindowManager::app_ctx`) đã đăng ký để `easy.ui` mở hộp thoại thông báo.
+static GUI_CTX: AtomicPtr<AppContext> = AtomicPtr::new(core::ptr::null_mut());
+
+/// Tag gắn hộp thoại thông báo từ Native ABI.
+pub const TAG_BIE_ABI_MSGBOX: u32 = 0x4249_4501;
+
+/// Bảng handle VFS toàn hệ thống (16 slot, không SMP nên khóa đơn giản).
+/// `spin::Once` khởi tạo lần đầu khi cần (không yêu cầu `VfsHandle: Copy`).
+static VFS_HANDLES: spin::Once<Mutex<[Option<VfsHandle>; 16]>> = spin::Once::new();
+
+/// Lấy bảng handle VFS (khởi tạo lazy khi lần đầu dùng).
+fn vfs_handles() -> &'static Mutex<[Option<VfsHandle>; 16]> {
+    VFS_HANDLES.call_once(|| Mutex::new(core::array::from_fn(|_| None)))
+}
+
+/// Đăng ký ngữ cảnh GUI cho `easy.ui` (gọi từ `WindowManager::init`).
+pub fn register_gui_ctx(ctx: *mut AppContext) {
+    GUI_CTX.store(ctx, Ordering::Release);
+}
+
+/// Trả về (PML4, physical offset) của tiến trình đang gọi (CR3 hiện tại).
+fn current_pml4() -> (PhysFrame<Size4KiB>, VirtAddr) {
+    let cr3 = scheduler::current_cr3();
+    (
+        PhysFrame::containing_address(PhysAddr::new(cr3)),
+        phys_memory_offset(),
+    )
+}
+
+/// Trả về `cap_mask` của tiến trình đang gọi (0 nếu không xác định).
+fn current_cap_mask() -> u32 {
+    let id = match scheduler::current_id() {
+        Some(id) => id,
+        None => return 0,
+    };
+    let sched = SCHEDULER.lock();
+    sched
+        .thread_by_id(id)
+        .map(|thread| thread.cap_mask)
+        .unwrap_or(0)
+}
+
+/// Con trỏ bảng PML4 cấp 4 (vì virtual memory offset ánh xạ toàn bộ RAM vật lý).
+fn pml4_table(phys_off: VirtAddr, pml4_frame: PhysFrame<Size4KiB>) -> &'static mut PageTable {
+    unsafe { &mut *((phys_off + pml4_frame.start_address().as_u64()).as_mut_ptr::<PageTable>()) }
+}
+
+/// Dịch địa chỉ ảo User sang địa chỉ vật lý trong `PML4[0]` của tiến trình hiện tại.
+/// Trả về `None` nếu trang chưa được ánh xạ.
+fn translate_user(
+    pml4_frame: PhysFrame<Size4KiB>,
+    phys_off: VirtAddr,
+    vaddr: u64,
+) -> Option<u64> {
+    let page = Page::containing_address(VirtAddr::new(vaddr));
+    let pml4 = pml4_table(phys_off, pml4_frame);
+    let p4e = &pml4[usize::from(page.p4_index())];
+    if !p4e.flags().contains(PageTableFlags::PRESENT) {
+        return None;
+    }
+    let pdpt = unsafe {
+        &mut *((phys_off + p4e.addr().as_u64()).as_mut_ptr::<PageTable>())
+    };
+    let p3e = &pdpt[usize::from(page.p3_index())];
+    if !p3e.flags().contains(PageTableFlags::PRESENT) {
+        return None;
+    }
+    let pd = unsafe {
+        &mut *((phys_off + p3e.addr().as_u64()).as_mut_ptr::<PageTable>())
+    };
+    let p2e = &pd[usize::from(page.p2_index())];
+    if !p2e.flags().contains(PageTableFlags::PRESENT) {
+        return None;
+    }
+    let pt = unsafe {
+        &mut *((phys_off + p2e.addr().as_u64()).as_mut_ptr::<PageTable>())
+    };
+    let p1e = &pt[usize::from(page.p1_index())];
+    if !p1e.flags().contains(PageTableFlags::PRESENT) {
+        return None;
+    }
+    Some(p1e.addr().as_u64() + (vaddr & 0xFFFu64))
+}
+
+/// Đọc `[vaddr, vaddr + dst.len())` từ không gian User vào `dst`.
+fn read_user(
+    pml4_frame: PhysFrame<Size4KiB>,
+    phys_off: VirtAddr,
+    mut vaddr: u64,
+    dst: &mut [u8],
+) -> Result<(), &'static str> {
+    if dst.is_empty() {
+        return Ok(());
+    }
+    validate_user_range(vaddr, dst.len() as u64, false)?;
+    let mut off = 0usize;
+    while off < dst.len() {
+        let paddr = translate_user(pml4_frame, phys_off, vaddr)
+            .ok_or("Địa chỉ user không được ánh xạ trong PML4[0] của tiến trình!")?;
+        let page_end = (vaddr & !0xFFFu64) + 4096;
+        let chunk = (page_end - vaddr).min((dst.len() - off) as u64) as usize;
+        let src =
+            unsafe { core::slice::from_raw_parts((phys_off.as_u64() + paddr) as *const u8, chunk) };
+        dst[off..off + chunk].copy_from_slice(src);
+        off += chunk;
+        vaddr += chunk as u64;
+    }
+    Ok(())
+}
+
+/// Ghi `src` vào `[vaddr, vaddr + src.len())` của không gian User.
+fn write_user(
+    pml4_frame: PhysFrame<Size4KiB>,
+    phys_off: VirtAddr,
+    mut vaddr: u64,
+    src: &[u8],
+) -> Result<(), &'static str> {
+    if src.is_empty() {
+        return Ok(());
+    }
+    validate_user_range(vaddr, src.len() as u64, false)?;
+    let mut off = 0usize;
+    while off < src.len() {
+        let paddr = translate_user(pml4_frame, phys_off, vaddr)
+            .ok_or("Địa chỉ user không được ánh xạ trong PML4[0] của tiến trình!")?;
+        let page_end = (vaddr & !0xFFFu64) + 4096;
+        let chunk = (page_end - vaddr).min((src.len() - off) as u64) as usize;
+        let dst =
+            unsafe { core::slice::from_raw_parts_mut((phys_off.as_u64() + paddr) as *mut u8, chunk) };
+        dst.copy_from_slice(&src[off..off + chunk]);
+        off += chunk;
+        vaddr += chunk as u64;
+    }
+    Ok(())
+}
+
+/// Đọc một giá trị POD (`Copy`, chỉ chứa `u64`) từ không gian User.
+fn read_pod<T: Copy>(
+    pml4_frame: PhysFrame<Size4KiB>,
+    phys_off: VirtAddr,
+    vaddr: u64,
+) -> Result<T, &'static str> {
+    let mut tmp: T = unsafe { core::mem::zeroed() };
+    let bytes = unsafe {
+        core::slice::from_raw_parts_mut(&mut tmp as *mut T as *mut u8, core::mem::size_of::<T>())
+    };
+    read_user(pml4_frame, phys_off, vaddr, bytes)?;
+    Ok(tmp)
+}
+
+/// Đi vào bảng trang và trả về (cờ entry lá, khung trang) hoặc `None` nếu chưa ánh xạ.
+pub(crate) fn walk_leaf(
+    pml4_frame: PhysFrame<Size4KiB>,
+    phys_off: VirtAddr,
+    vaddr: u64,
+) -> Option<(PageTableFlags, PhysFrame<Size4KiB>)> {
+    let page = Page::containing_address(VirtAddr::new(vaddr));
+    let pml4 = pml4_table(phys_off, pml4_frame);
+    let p4e = &mut pml4[usize::from(page.p4_index())];
+    if !p4e.flags().contains(PageTableFlags::PRESENT) {
+        return None;
+    }
+    let pdpt = unsafe {
+        &mut *((phys_off + p4e.addr().as_u64()).as_mut_ptr::<PageTable>())
+    };
+    let p3e = &mut pdpt[usize::from(page.p3_index())];
+    if !p3e.flags().contains(PageTableFlags::PRESENT) {
+        return None;
+    }
+    let pd = unsafe {
+        &mut *((phys_off + p3e.addr().as_u64()).as_mut_ptr::<PageTable>())
+    };
+    let p2e = &mut pd[usize::from(page.p2_index())];
+    if !p2e.flags().contains(PageTableFlags::PRESENT) {
+        return None;
+    }
+    let pt = unsafe {
+        &mut *((phys_off + p2e.addr().as_u64()).as_mut_ptr::<PageTable>())
+    };
+    let p1e = &mut pt[usize::from(page.p1_index())];
+    if !p1e.flags().contains(PageTableFlags::PRESENT) {
+        return None;
+    }
+    Some((p1e.flags(), PhysFrame::containing_address(p1e.addr())))
+}
+
+/// Xóa entry lá (PTE) của `vaddr` trong `PML4[0]` (trả về `false` nếu trang chưa ánh xạ).
+pub(crate) fn clear_user_pte(
+    pml4_frame: PhysFrame<Size4KiB>,
+    phys_off: VirtAddr,
+    vaddr: u64,
+) -> bool {
+    let page = Page::containing_address(VirtAddr::new(vaddr));
+    let pml4 = pml4_table(phys_off, pml4_frame);
+    let p4e = &mut pml4[usize::from(page.p4_index())];
+    if !p4e.flags().contains(PageTableFlags::PRESENT) {
+        return false;
+    }
+    let pdpt = unsafe {
+        &mut *((phys_off + p4e.addr().as_u64()).as_mut_ptr::<PageTable>())
+    };
+    let p3e = &mut pdpt[usize::from(page.p3_index())];
+    if !p3e.flags().contains(PageTableFlags::PRESENT) {
+        return false;
+    }
+    let pd = unsafe {
+        &mut *((phys_off + p3e.addr().as_u64()).as_mut_ptr::<PageTable>())
+    };
+    let p2e = &mut pd[usize::from(page.p2_index())];
+    if !p2e.flags().contains(PageTableFlags::PRESENT) {
+        return false;
+    }
+    let pt = unsafe {
+        &mut *((phys_off + p2e.addr().as_u64()).as_mut_ptr::<PageTable>())
+    };
+    let p1e = &mut pt[usize::from(page.p1_index())];
+    if !p1e.flags().contains(PageTableFlags::PRESENT) {
+        return false;
+    }
+    p1e.set_unused();
+    true
+}
+
+/// Điểm vào duy nhất của Native ABI, gọi từ thunk tổng hợp qua `syscall` (id = `ABI_GATEWAY_ID`).
+/// Quy ước gọi: RAX = ABI_GATEWAY_ID, RDI = service_id, RSI = fn_id, RDX = user_arg1
+/// (hoặc con trỏ khối đối số). Trả về SyscallRet: RAX = status, RDX = out.
+/// `status = 0` (E_OK) nghĩa là thành công.
+pub fn abi_dispatch(service_id: u64, fn_id: u64, arg1: u64) -> (u64, u64) {
+    let (pml4_frame, phys_off) = current_pml4();
+    let caps = current_cap_mask();
+    // service_id/fn_id trong tệp `.BIE` là u16; so sánh dưới dạng u16 để khớp hằng số
+    // `bie_format::service::EASY_*` / `bie_format::cap_mask::*`.
+    let service_id = service_id as u16;
+
+    let ret = match service_id {
+        service::EASY_SYS => sys_dispatch(fn_id, arg1),
+        service::EASY_MEM => mem_dispatch(pml4_frame, phys_off, fn_id, arg1),
+        service::EASY_VFS => {
+            if (caps & cap_mask::VFS) == 0 {
+                log_warn!("{}", tr("Truy cập dịch vụ Native ABI bị từ chối (không đủ quyền cap_mask)!"));
+                (E_CAP_DENIED, 0)
+            } else {
+                vfs_dispatch(pml4_frame, phys_off, fn_id, arg1)
+            }
+        }
+        service::EASY_UI => {
+            if (caps & cap_mask::UI) == 0 {
+                log_warn!("{}", tr("Truy cập dịch vụ Native ABI bị từ chối (không đủ quyền cap_mask)!"));
+                (E_CAP_DENIED, 0)
+            } else {
+                ui_dispatch(pml4_frame, phys_off, fn_id, arg1)
+            }
+        }
+        service::EASY_NET => {
+            if (caps & cap_mask::NET) == 0 {
+                log_warn!("{}", tr("Truy cập dịch vụ Native ABI bị từ chối (không đủ quyền cap_mask)!"));
+                (E_CAP_DENIED, 0)
+            } else {
+                net_dispatch(fn_id, arg1)
+            }
+        }
+        _ => (E_UNSUPPORTED, 0),
+    };
+    log_info!(
+        ".BIE ABI: dịch vụ 0x{:04X} hàm 0x{:04X} -> status {}",
+        service_id,
+        fn_id,
+        ret.0
+    );
+    ret
+}
+
+/// Xử lý nhóm `easy.sys`.
+fn sys_dispatch(fn_id: u64, arg1: u64) -> (u64, u64) {
+    match fn_id {
+        sys::EXIT => {
+            crate::process::terminate_current_process(ProcessExitReason::Normal(arg1));
+        }
+        sys::YIELD => {
+            let _ = syscall::syscall_dispatcher(syscall::SYS_YIELD, 0, 0, 0);
+            return (E_OK, 0);
+        }
+        sys::TICKS => return (E_OK, timer::ticks()),
+        sys::GETPID => return (E_OK, scheduler::current_id().unwrap_or(0) as u64),
+        sys::ABI_VERSION => return (E_OK, 0x0001_0000),
+        _ => return (E_UNSUPPORTED, 0),
+    }
+}
+
+/// Xử lý nhóm `easy.mem` (cấp/giải phóng/protect trang, ép W^X).
+fn mem_dispatch(
+    pml4_frame: PhysFrame<Size4KiB>,
+    phys_off: VirtAddr,
+    fn_id: u64,
+    arg1: u64,
+) -> (u64, u64) {
+    match fn_id {
+        mem::ALLOC_PAGES => {
+            let count = arg1;
+            let size = match count.checked_mul(4096) {
+                Some(s) => s,
+                None => return (E_NOMEM, 0),
+            };
+            if size == 0 {
+                return (E_BAD_ADDR, 0);
+            }
+            // Tìm/lấy trạng thái heap của tiến trình hiện tại (theo CR3).
+            let mut reg = PROCESS_MEM_STATES.lock();
+            let idx = match current_mem_state_locked(&mut reg) {
+                Some(i) => i,
+                None => {
+                    drop(reg);
+                    return (E_NOMEM, 0);
+                }
+            };
+            let st = reg[idx].as_mut().unwrap();
+            let vaddr = st.next_heap_va;
+            let aligned = vaddr.checked_add(4095).map(|v| v & !4095u64).unwrap_or(0);
+            let end = aligned.checked_add(size).unwrap_or(0);
+            if end == 0 || end > HEAP_END || aligned < HEAP_BASE {
+                drop(reg);
+                return (E_NOMEM, 0);
+            }
+            // Tìm slot trống trong allocs.
+            let mut slot_idx = None;
+            for (i, entry) in st.allocs.iter_mut().enumerate() {
+                if entry.is_none() {
+                    slot_idx = Some(i);
+                    break;
+                }
+            }
+            let Some(slot) = slot_idx else {
+                drop(reg);
+                return (E_NOMEM, 0);
+            };
+            let mut p = aligned;
+            let mut status = E_OK;
+            {
+                let mut allocator = FRAME_ALLOCATOR.lock();
+                while p < end {
+                    let page = Page::containing_address(VirtAddr::new(p));
+                    if unsafe {
+                        ensure_user_page_in_pml4(
+                            pml4_frame,
+                            phys_off,
+                            page,
+                            true, // writable
+                            false, // executable (W^X: không bao giờ WRITE | EXEC)
+                            &mut *allocator,
+                        )
+                    }
+                    .is_err()
+                    {
+                        status = E_NOMEM;
+                        break;
+                    }
+                    p += 4096;
+                }
+                drop(allocator);
+            }
+            if status == E_OK {
+                // Chỉ cập nhật next_heap_va và ghi slot khi ánh xạ thành công toàn bộ.
+                st.next_heap_va = end;
+                st.allocs[slot] = Some((aligned, count));
+            }
+            drop(reg);
+            tlb::flush_all();
+            (status, aligned)
+        }
+        mem::FREE_PAGES => {
+            let (start, count) = match read_pod::<(u64, u64)>(pml4_frame, phys_off, arg1) {
+                Ok(b) => b,
+                Err(_) => return (E_BAD_ADDR, 0),
+            };
+            if count == 0 {
+                return (E_BAD_ADDR, 0);
+            }
+            let mut freed = 0usize;
+            let mut slot_to_clear: Option<usize> = None;
+            {
+                let mut reg = PROCESS_MEM_STATES.lock();
+                let cr3 = scheduler::current_cr3();
+                let mut state_idx: Option<usize> = None;
+                for (i, entry) in reg.iter().enumerate() {
+                    if let Some(s) = entry {
+                        if s.cr3 == cr3 {
+                            state_idx = Some(i);
+                            break;
+                        }
+                    }
+                }
+                let Some(si) = state_idx else {
+                    // Tiến trình không có trạng thái heap -> không có gì để giải phóng.
+                    return (E_BAD_HANDLE, 0);
+                };
+                let st = reg[si].as_mut().unwrap();
+                // Tìm slot allocs khớp (start, count) thuộc về đúng cr3.
+                for (i, entry) in st.allocs.iter_mut().enumerate() {
+                    if let Some((v, c)) = entry {
+                        if *v == start && *c == count {
+                            slot_to_clear = Some(i);
+                            break;
+                        }
+                    }
+                }
+                let Some(slot) = slot_to_clear else {
+                    return (E_BAD_HANDLE, 0);
+                };
+                // Giải phóng các trang có cờ USER_OWNED_FRAME và xóa PTE.
+                {
+                    drop(reg);
+                    let mut allocator = FRAME_ALLOCATOR.lock();
+                    for i in 0..count {
+                        let vaddr = start.checked_add(i * 4096).unwrap_or(0);
+                        if let Some((flags, frame)) = walk_leaf(pml4_frame, phys_off, vaddr) {
+                            if flags.contains(USER_OWNED_FRAME) {
+                                allocator.free(frame);
+                                freed += 1;
+                            }
+                            clear_user_pte(pml4_frame, phys_off, vaddr);
+                        }
+                    }
+                    drop(allocator);
+                }
+                // Gỡ slot sau khi đã khóa lại reg.
+                let mut reg = PROCESS_MEM_STATES.lock();
+                if let Some(s) = reg[si].as_mut() {
+                    s.allocs[slot] = None;
+                }
+                drop(reg);
+            }
+            tlb::flush_all();
+            (E_OK, freed as u64)
+        }
+        mem::PROTECT_PAGES => {
+            let (vaddr, count, flags) = match read_pod::<(u64, u64, u64)>(
+                pml4_frame,
+                phys_off,
+                arg1,
+            ) {
+                Ok(b) => b,
+                Err(_) => return (E_BAD_ADDR, 0),
+            };
+            let writable = flags & MEM_WRITE != 0;
+            let executable = flags & MEM_EXEC != 0;
+            if writable && executable {
+                log_warn!("{}", tr("Vùng nhớ User vi phạm W^X (WRITE | EXEC)!"));
+                return (E_WX_VIOLATION, 0);
+            }
+            let size = count.checked_mul(4096).unwrap_or(0);
+            if validate_user_range(vaddr, size, false).is_err() {
+                return (E_BAD_ADDR, 0);
+            }
+            let mut p = vaddr;
+            {
+                let mut allocator = FRAME_ALLOCATOR.lock();
+                for _ in 0..count {
+                    let page = Page::containing_address(VirtAddr::new(p));
+                    if unsafe {
+                        ensure_user_page_in_pml4(
+                            pml4_frame,
+                            phys_off,
+                            page,
+                            writable,
+                            executable,
+                            &mut *allocator,
+                        )
+                    }
+                    .is_err()
+                    {
+                        return (E_NOMEM, 0);
+                    }
+                    p += 4096;
+                }
+                drop(allocator);
+            }
+            tlb::flush_all();
+            (E_OK, 0)
+        }
+        _ => (E_UNSUPPORTED, 0),
+    }
+}
+
+/// Xử lý nhóm `easy.vfs` (yêu cầu `cap_mask::VFS`).
+fn vfs_dispatch(
+    pml4_frame: PhysFrame<Size4KiB>,
+    phys_off: VirtAddr,
+    fn_id: u64,
+    arg1: u64,
+) -> (u64, u64) {
+    let fs = crate::vfs();
+    match fn_id {
+        vfs::OPEN => {
+            let (path_ptr, path_len, flags) = match read_pod::<(u64, u64, u64)>(
+                pml4_frame,
+                phys_off,
+                arg1,
+            ) {
+                Ok(b) => b,
+                Err(_) => return (E_BAD_ADDR, 0),
+            };
+            let len = path_len.min(256) as usize;
+            let mut path_bytes = [0u8; 256];
+            if read_user(pml4_frame, phys_off, path_ptr, &mut path_bytes[..len]).is_err() {
+                return (E_BAD_ADDR, 0);
+            }
+            let path = core::str::from_utf8(&path_bytes[..len]).unwrap_or("");
+            let want_read = flags & 1 != 0;
+            let want_write = flags & 2 != 0;
+            let _create = flags & 4 != 0;
+            let node = match fs.lookup_path(NodeId::ROOT, path) {
+                Ok(n) => n,
+                Err(_) => return (E_IO, 0),
+            };
+            let mut table = vfs_handles().lock();
+            let handle = match alloc_vfs_handle(&mut table, node, want_read, want_write) {
+                Ok(h) => h,
+                Err(_) => return (E_NOMEM, 0),
+            };
+            drop(table);
+            (E_OK, handle)
+        }
+        vfs::READ | vfs::WRITE => {
+            let (handle, buf_ptr, buf_len) = match read_pod::<(u64, u64, u64)>(
+                pml4_frame,
+                phys_off,
+                arg1,
+            ) {
+                Ok(b) => b,
+                Err(_) => return (E_BAD_ADDR, 0),
+            };
+            let h = match handle.checked_sub(1) {
+                Some(h) if (h as usize) < 16 => h as usize,
+                _ => return (E_BAD_HANDLE, 0),
+            };
+            let (node, position, readable, writable) = {
+                let mut table = vfs_handles().lock();
+                let slot = match table.get_mut(h).and_then(|s| s.as_mut()) {
+                    Some(s) => s,
+                    None => return (E_BAD_HANDLE, 0),
+                };
+                if (fn_id == vfs::READ && !slot.readable)
+                    || (fn_id == vfs::WRITE && !slot.writable)
+                {
+                    return (E_IO, 0);
+                }
+                (
+                    slot.node,
+                    slot.position,
+                    slot.readable,
+                    slot.writable,
+                )
+            };
+            let mut file = match fs.open(node) {
+                Ok(f) => f,
+                Err(_) => return (E_IO, 0),
+            };
+            if file.seek(position).is_err() {
+                return (E_IO, 0);
+            }
+            let mut buf = [0u8; 1024];
+            let mut total = 0u64;
+            let want = buf_len.min(16384);
+            while total < want {
+                let chunk = (want - total).min(buf.len() as u64) as usize;
+                let src_ptr = buf_ptr.checked_add(total).unwrap_or(u64::MAX);
+                let n = if fn_id == vfs::READ {
+                    match file.read(&mut buf[..chunk]) {
+                        Ok(n) => n,
+                        Err(_) => break,
+                    }
+                } else {
+                    if read_user(pml4_frame, phys_off, src_ptr, &mut buf[..chunk]).is_err() {
+                        break;
+                    }
+                    match file.write(&buf[..chunk]) {
+                        Ok(n) => n,
+                        Err(_) => break,
+                    }
+                };
+                if n == 0 {
+                    break;
+                }
+                if fn_id == vfs::READ {
+                    if write_user(pml4_frame, phys_off, src_ptr, &buf[..n]).is_err() {
+                        break;
+                    }
+                }
+                total += n as u64;
+            }
+            let mut table = vfs_handles().lock();
+            if let Some(slot) = table.get_mut(h).and_then(|s| s.as_mut()) {
+                slot.position = position + total;
+            }
+            drop(table);
+            (E_OK, total)
+        }
+        vfs::SEEK => {
+            let (handle, offset) = match read_pod::<(u64, u64)>(pml4_frame, phys_off, arg1) {
+                Ok(b) => b,
+                Err(_) => return (E_BAD_ADDR, 0),
+            };
+            let h = match handle.checked_sub(1) {
+                Some(h) if (h as usize) < 16 => h as usize,
+                _ => return (E_BAD_HANDLE, 0),
+            };
+            let mut table = vfs_handles().lock();
+            if let Some(slot) = table.get_mut(h).and_then(|s| s.as_mut()) {
+                slot.position = offset;
+                drop(table);
+                (E_OK, offset)
+            } else {
+                drop(table);
+                (E_BAD_HANDLE, 0)
+            }
+        }
+        vfs::CLOSE => {
+            let handle = match read_pod::<u64>(pml4_frame, phys_off, arg1) {
+                Ok(h) => h,
+                Err(_) => return (E_BAD_ADDR, 0),
+            };
+            let h = match handle.checked_sub(1) {
+                Some(h) if (h as usize) < 16 => h as usize,
+                _ => return (E_BAD_HANDLE, 0),
+            };
+            let mut table = vfs_handles().lock();
+            if table.get_mut(h).and_then(|s| s.take()).is_some() {
+                drop(table);
+                (E_OK, 0)
+            } else {
+                drop(table);
+                (E_BAD_HANDLE, 0)
+            }
+        }
+        vfs::LIST => {
+            let (path_ptr, path_len, buf_ptr, buf_len) = match read_pod::<(u64, u64, u64, u64)>(
+                pml4_frame,
+                phys_off,
+                arg1,
+            ) {
+                Ok(b) => b,
+                Err(_) => return (E_BAD_ADDR, 0),
+            };
+            let len = path_len.min(256) as usize;
+            let mut path_bytes = [0u8; 256];
+            if read_user(pml4_frame, phys_off, path_ptr, &mut path_bytes[..len]).is_err() {
+                return (E_BAD_ADDR, 0);
+            }
+            let path = core::str::from_utf8(&path_bytes[..len]).unwrap_or("");
+            let node = match fs.lookup_path(NodeId::ROOT, path) {
+                Ok(n) => n,
+                Err(_) => return (E_IO, 0),
+            };
+            let meta = match fs.stat(node) {
+                Ok(m) => m,
+                Err(_) => return (E_IO, 0),
+            };
+            if !meta.is_dir {
+                return (E_IO, 0);
+            }
+            let mut out = String::new();
+            let _ = fs.visit_dir(node, &mut |entry| {
+                let name = entry.metadata.name.text();
+                out.push_str(name);
+                out.push('\n');
+                Ok(())
+            });
+            let bytes = out.as_bytes();
+            let n = bytes.len().min(buf_len as usize);
+            if n > 0 {
+                let _ = write_user(pml4_frame, phys_off, buf_ptr, &bytes[..n]);
+            }
+            (E_OK, n as u64)
+        }
+        _ => (E_UNSUPPORTED, 0),
+    }
+}
+
+/// Xử lý nhóm `easy.ui` (yêu cầu `cap_mask::UI`; hiện chỉ hỗ trợ hộp thoại thông báo tối giản).
+fn ui_dispatch(
+    pml4_frame: PhysFrame<Size4KiB>,
+    phys_off: VirtAddr,
+    fn_id: u64,
+    arg1: u64,
+) -> (u64, u64) {
+    match fn_id {
+        ui::MSG_BOX => {
+            let (title_ptr, title_len, msg_ptr, msg_len, icon, buttons) =
+                match read_pod::<(u64, u64, u64, u64, u64, u64)>(
+                    pml4_frame,
+                    phys_off,
+                    arg1,
+                ) {
+                    Ok(b) => b,
+                    Err(_) => return (E_BAD_ADDR, 0),
+                };
+            let tlen = title_len.min(96) as usize;
+            let mlen = msg_len.min(1024) as usize;
+            let mut title_bytes = [0u8; 96];
+            let mut msg_bytes = [0u8; 1024];
+            if read_user(pml4_frame, phys_off, title_ptr, &mut title_bytes[..tlen]).is_err()
+                || read_user(pml4_frame, phys_off, msg_ptr, &mut msg_bytes[..mlen]).is_err()
+            {
+                return (E_BAD_ADDR, 0);
+            }
+            let title = core::str::from_utf8(&title_bytes[..tlen]).unwrap_or("");
+            let msg = core::str::from_utf8(&msg_bytes[..mlen]).unwrap_or("");
+            let ctx = GUI_CTX.load(Ordering::Acquire);
+            if !ctx.is_null() {
+                unsafe {
+                    let mut title_fs = FixedStr::<96>::new();
+                    title_fs.set(title);
+                    let mut msg_fs = FixedStr::<1024>::new();
+                    msg_fs.set(msg);
+                    (*ctx).message_box = Some(MessageBoxRequest {
+                        tag: TAG_BIE_ABI_MSGBOX,
+                        title: title_fs,
+                        message: msg_fs,
+                        icon: match icon {
+                            1 => DialogIcon::Info,
+                            2 => DialogIcon::Warning,
+                            3 => DialogIcon::Error,
+                            4 => DialogIcon::Question,
+                            _ => DialogIcon::None,
+                        },
+                        buttons: match buttons {
+                            1 => DialogButtons::OkCancel,
+                            2 => DialogButtons::YesNo,
+                            3 => DialogButtons::YesNoCancel,
+                            _ => DialogButtons::Ok,
+                        },
+                        default_button: 0,
+                        danger_button: None,
+                    });
+                }
+                (E_OK, 0)
+            } else {
+                log_warn!("ABI EASY_UI: ngữ cảnh GUI chưa đăng ký, không hiển thị hộp thoại!");
+                (E_UNSUPPORTED, 0)
+            }
+        }
+        _ => (E_UNSUPPORTED, 0),
+    }
+}
+
+/// Xử lý nhóm `easy.net` (yêu cầu `cap_mask::NET`).
+fn net_dispatch(fn_id: u64, _arg1: u64) -> (u64, u64) {
+    match fn_id {
+        net::STATUS => match network::active_ip() {
+            Some(ip) => {
+                let packed = u32::from_le_bytes([ip[0], ip[1], ip[2], ip[3]]) as u64;
+                (E_OK, packed)
+            }
+            None => (E_IO, 0),
+        },
+        net::DNS_IP => match network::dns_ip() {
+            Some(ip) => {
+                let packed = u32::from_le_bytes([ip[0], ip[1], ip[2], ip[3]]) as u64;
+                (E_OK, packed)
+            }
+            None => (E_IO, 0),
+        },
+        _ => (E_UNSUPPORTED, 0),
+    }
+}
+
+/// Cấp một slot handle VFS (gọi với bảng đã khóa).
+fn alloc_vfs_handle(
+    table: &mut MutexGuard<'_, [Option<VfsHandle>; 16]>,
+    node: NodeId,
+    readable: bool,
+    writable: bool,
+) -> Result<u64, &'static str> {
+    for (i, slot) in table.iter_mut().enumerate() {
+        if slot.is_none() {
+            *slot = Some(VfsHandle {
+                node,
+                position: 0,
+                readable,
+                writable,
+            });
+            return Ok((i + 1) as u64);
+        }
+    }
+    Err("Bảng handle VFS đã đầy")
+}
+
+/// Kiểu `MutexGuard` của `spin` (tránh gõ dài).
+type MutexGuard<'a, T> = spin::MutexGuard<'a, T>;

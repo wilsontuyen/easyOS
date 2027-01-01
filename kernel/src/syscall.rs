@@ -1,4 +1,5 @@
 use core::arch::global_asm;
+use crate::bie_abi::ABI_GATEWAY_ID;
 use crate::context::{CpuContext, SAVED_USER_RIP, SAVED_USER_RFLAGS, YIELD_REQUESTED, YIELD_TARGET_CTX, write_cr3};
 use crate::gdt::GDT;
 use crate::serial_println;
@@ -231,9 +232,18 @@ global_asm!(
     "sysretq"
 );
 
+/// Kết quả trả về của system call theo System V ABI: `status` trong RAX, `out` trong RDX.
+#[repr(C)]
+pub struct SyscallRet {
+    pub status: u64,
+    pub out: u64,
+}
+
 /// Bộ điều phối System Call của Kernel
 #[no_mangle]
-pub extern "C" fn syscall_dispatcher(id: u64, arg1: u64, arg2: u64, arg3: u64) -> u64 {
+/// Trả về `SyscallRet`: `status` về Ring 3 qua RAX, `out` qua RDX (System V ABI).
+/// `syscall_entry` không chạm RAX/RDX giữa `call syscall_dispatcher` và `sysretq`.
+pub extern "C" fn syscall_dispatcher(id: u64, arg1: u64, arg2: u64, arg3: u64) -> SyscallRet {
     // Ghi trace: syscall bắt đầu
     trace::trace_syscall_enter(id, arg1, arg2, arg3);
 
@@ -256,7 +266,7 @@ pub extern "C" fn syscall_dispatcher(id: u64, arg1: u64, arg2: u64, arg3: u64) -
                     serial_println!("[SYSCALL SYS_PRINT] (Dữ liệu không phải chuỗi UTF-8 hợp lệ)");
                 }
             }
-            0
+            SyscallRet { status: 0, out: 0 }
         }
         SYS_YIELD => {
             serial_println!("[SYSCALL SYS_YIELD] Thread yêu cầu nhượng CPU.");
@@ -308,7 +318,7 @@ pub extern "C" fn syscall_dispatcher(id: u64, arg1: u64, arg2: u64, arg3: u64) -
             } else {
                 crate::process::reap_pending_isolated_pml4s();
             }
-            0
+            SyscallRet { status: 0, out: 0 }
         }
         SYS_EXIT => {
             #[cfg(feature = "context-self-test")]
@@ -319,7 +329,7 @@ pub extern "C" fn syscall_dispatcher(id: u64, arg1: u64, arg2: u64, arg3: u64) -
             crate::process::terminate_current_process(crate::process::ProcessExitReason::Normal(arg1));
         }
         SYS_GETPID => {
-            1
+            SyscallRet { status: 1, out: 0 }
         }
         SYS_THREAD_CREATE => {
             // arg1 = entry_point, arg2 = user_stack_top
@@ -329,23 +339,39 @@ pub extern "C" fn syscall_dispatcher(id: u64, arg1: u64, arg2: u64, arg3: u64) -
             let tid = add_thread(thread);
             serial_println!("[SYSCALL SYS_THREAD_CREATE] Tao thread #{}", tid);
             crate::log_info!("GỌI HỆ THỐNG: SYS_THREAD_CREATE");
-            tid as u64
+            SyscallRet {
+                status: tid as u64,
+                out: 0,
+            }
         }
         SYS_THREAD_EXIT => {
             serial_println!("[SYSCALL SYS_THREAD_EXIT] Thread hiện tại kết thúc.");
             crate::log_info!("GỌI HỆ THỐNG: SYS_THREAD_EXIT");
             crate::process::terminate_current_process(crate::process::ProcessExitReason::Normal(0));
         }
+        ABI_GATEWAY_ID => {
+            // arg1 = service_id, arg2 = fn_id, arg3 = user_arg1
+            // (quy ước của bie_abi::abi_dispatch; xem kernel/src/bie_abi.rs).
+            let ret = crate::bie_abi::abi_dispatch(arg1, arg2, arg3);
+            // out được truyền về Ring 3 qua RDX (System V ABI, không bị ghi đè giữa `call` và `sysretq`).
+            SyscallRet {
+                status: ret.0,
+                out: ret.1,
+            }
+        }
         _ => {
             serial_println!("[SYSCALL] Yeu cau System Call khong xac dinh: ID={}", id);
             crate::log_error!("SYSCALL: yêu cầu không xác định");
-            u64::MAX
+            SyscallRet {
+                status: u64::MAX,
+                out: 0,
+            }
         }
     };
 
     // Ghi trace: syscall ket qua tra ve (tru SYS_EXIT/SYS_THREAD_EXIT/SYS_YIELD da switch context)
     if id != SYS_EXIT && id != SYS_THREAD_EXIT && id != SYS_YIELD {
-        trace::trace_syscall_exit(ret);
+        trace::trace_syscall_exit(ret.status);
     }
 
     ret

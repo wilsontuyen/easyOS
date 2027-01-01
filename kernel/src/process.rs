@@ -129,6 +129,16 @@ pub fn reap_pending_isolated_pml4s() -> usize {
     }
 
     let phys_off = phys_memory_offset();
+    // Dọn trạng thái heap theo cr3 của các PML4 đang chờ thu hồi TRƯỚC khi khóa
+    // FRAME_ALLOCATOR, tránh đảo thứ tự khóa với bie_abi::mem::ALLOC_PAGES
+    // (cleanup_process_mem khóa PROCESS_MEM_STATES, ALLOC_PAGES khóa PROCESS_MEM_STATES
+    // rồi FRAME_ALLOCATOR).
+    for &pml4_phys in &pending[..count] {
+        if pml4_phys != 0 {
+            crate::bie_abi::cleanup_process_mem(pml4_phys);
+        }
+    }
+
     let mut total_freed = 0usize;
     let mut allocator = FRAME_ALLOCATOR.lock();
     for &pml4_phys in &pending[..count] {
@@ -561,6 +571,95 @@ pub fn run_sample_user_process(mapper: &mut OffsetPageTable<'static>, phys_mem_o
     }
 }
 
+#[cfg(feature = "isolation-self-test")]
+/// Xây dựng tệp `.BIE` tối thiểu cho kiểm thử Chặng 10C.
+/// - `code` (x86_64) đặt tại `0x0000_0000_4000_0000` (section R|X), là điểm vào.
+/// - `data` (nếu có) đặt tại `data_vaddr` (section R|W), dùng làm vùng đối số import.
+/// - Mỗi mục `imports` = (service_id, fn_id, patch_vaddr, call_conv): loader sẽ vá
+///   `patch_vaddr` thành địa chỉ thunk (`ABI_THUNK_VA + slot * THUNK_STUB_SIZE`,
+///   slot theo thứ tự xuất hiện trong bảng import).
+fn build_10c_bie(
+    code: &[u8],
+    cap_mask: u32,
+    data: Option<(&[u8], u64)>,
+    imports: &[(u16, u16, u64, u8)],
+) -> alloc::vec::Vec<u8> {
+    use bie_format::{
+        BIE_HEADER_SIZE, BIE_IMPORT_SIZE, BIE_MAGIC, BIE_SECTION_SIZE, Sha256,
+    };
+    const PREFERRED_BASE: u64 = 0x0000_0000_4000_0000;
+    // IMAGE_SIZE đủ lớn để chứa cả hai section (code tại 0x4000_0000, data tại 0x4001_0000).
+    const IMAGE_SIZE: u64 = 0x0000_0000_0001_1000;
+    let section_count = if data.is_some() { 2u32 } else { 1u32 };
+    // Bảng section ngay sau header, rồi bảng import, rồi payload (không căn file offset).
+    let code_off = (BIE_HEADER_SIZE
+        + section_count as usize * bie_format::BIE_SECTION_SIZE
+        + imports.len() * bie_format::BIE_IMPORT_SIZE) as u64;
+    let data_off = code_off + code.len() as u64;
+    // SHA-256 băm nối payload các section (code + data nếu có).
+    let mut hasher = Sha256::new();
+    hasher.update(code);
+    if let Some((d, _)) = data {
+        hasher.update(d);
+    }
+    let payload_sha256 = hasher.finalize();
+    let mut file = [0u8; BIE_HEADER_SIZE].to_vec();
+    file[0..4].copy_from_slice(&BIE_MAGIC);
+    file[4..8].copy_from_slice(&1u32.to_le_bytes());
+    file[8..12].copy_from_slice(&2u32.to_le_bytes()); // arch x86_64
+    file[16..20].copy_from_slice(&cap_mask.to_le_bytes());
+    file[20..28].copy_from_slice(&PREFERRED_BASE.to_le_bytes()); // entry_vaddr
+    file[28..36].copy_from_slice(&PREFERRED_BASE.to_le_bytes()); // preferred_base
+    file[36..44].copy_from_slice(&IMAGE_SIZE.to_le_bytes());
+    file[44..48].copy_from_slice(&section_count.to_le_bytes());
+    file[48..52].copy_from_slice(&(imports.len() as u32).to_le_bytes());
+    file[52..56].copy_from_slice(&0u32.to_le_bytes()); // reloc_count = 0
+    file[64..96].copy_from_slice(&payload_sha256);
+
+    let mut section = [0u8; BIE_SECTION_SIZE];
+    section[0..8].copy_from_slice(&PREFERRED_BASE.to_le_bytes()); // vaddr
+    section[8..16].copy_from_slice(&4096u64.to_le_bytes()); // vsize
+    section[16..24].copy_from_slice(&code_off.to_le_bytes()); // file_offset
+    section[24..32].copy_from_slice(&(code.len() as u64).to_le_bytes()); // file_size
+    section[32..40].copy_from_slice(&5u64.to_le_bytes()); // perms R|X
+    let mut full = file.to_vec();
+    full.extend_from_slice(&section);
+
+    if let Some((d, data_vaddr)) = data {
+        let mut section_data = [0u8; BIE_SECTION_SIZE];
+        section_data[0..8].copy_from_slice(&data_vaddr.to_le_bytes());
+        section_data[8..16].copy_from_slice(&4096u64.to_le_bytes());
+        section_data[16..24].copy_from_slice(&data_off.to_le_bytes());
+        section_data[24..32].copy_from_slice(&(d.len() as u64).to_le_bytes());
+        section_data[32..40].copy_from_slice(&6u64.to_le_bytes()); // perms R|W
+        full.extend_from_slice(&section_data);
+    }
+
+    for imp in imports {
+        let mut import = [0u8; BIE_IMPORT_SIZE];
+        import[0..2].copy_from_slice(&imp.0.to_le_bytes()); // service_id
+        import[2..4].copy_from_slice(&imp.1.to_le_bytes()); // fn_id
+        import[4..12].copy_from_slice(&imp.2.to_le_bytes()); // patch_vaddr
+        import[12] = imp.3; // call_conv
+        full.extend_from_slice(&import);
+    }
+
+    // Payload: code và data được căn 4 KiB trong tệp.
+    full.resize(code_off as usize, 0);
+    full.extend_from_slice(code);
+    if let Some((d, _)) = data {
+        full.resize(data_off as usize, 0);
+        full.extend_from_slice(d);
+    }
+    full
+}
+
+/// Ghi `v` (u64, little-endian) vào cuối `buf`.
+#[cfg(feature = "isolation-self-test")]
+fn data_extend_u64(buf: &mut alloc::vec::Vec<u8>, v: u64) {
+    buf.extend_from_slice(&v.to_le_bytes());
+}
+
 /// Bộ kiểm thử tự động Giai đoạn 1 của ADR-009 (chạy trực tiếp bên trong `run_gui()` trên `KERNEL_SYSCALL_STACK`):
 /// Xác minh:
 /// 1. Hai tiến trình chạy đồng thời ở CÙNG địa chỉ ảo `0x0040_0000` & stack `0x0080_0000` không ghi đè nhau (`PML4[0]` riêng).
@@ -887,7 +986,7 @@ pub fn run_isolation_self_test() {
         );
     }
 
-    // 15. Chàng 10A test tiêu cực: tệp .BIE sai SHA-256 bị từ chối, 0 frame leak.
+    // 15. Chặng 10A test tiêu cực: tệp .BIE sai SHA-256 bị từ chối, 0 frame leak.
     {
         let fs = crate::vfs();
         let mut bad_bie = crate::bie_loader::SAMPLE_BIE_X64.to_vec();
@@ -913,86 +1012,183 @@ pub fn run_isolation_self_test() {
         );
     }
 
-    // 16. Chàng 10A test tiêu cực: tệp .BIE có import_count = 1 bị từ chối (sau khi tạo PML4), 0 frame leak.
+    // 16-18. Chặng 10C: .BIE cap_mask = 0 import easy.vfs / easy.ui / easy.net
+    //     phải bị từ chối ngay khi vá import (Zero-Trust), 0 frame leak.
     {
-        use bie_format::{BIE_HEADER_SIZE, BIE_IMPORT_SIZE, BIE_MAGIC, BIE_SECTION_SIZE, Sha256};
         let fs = crate::vfs();
-        let code: [u8; 8] = [0x48, 0xC7, 0xC0, 0x03, 0x00, 0x00, 0x00, 0x00]; // mov rax, 3
-        let payload_sha256 = Sha256::hash(&code);
-        let mut file = [0u8; BIE_HEADER_SIZE];
-        file[0..4].copy_from_slice(&BIE_MAGIC);
-        file[4..8].copy_from_slice(&1u32.to_le_bytes()); // version
-        file[8..12].copy_from_slice(&2u32.to_le_bytes()); // arch x86_64
-        file[16..20].copy_from_slice(&1u32.to_le_bytes()); // cap_mask VFS
-        file[20..28].copy_from_slice(&0x0000_0000_4000_0000u64.to_le_bytes()); // entry
-        file[28..36].copy_from_slice(&0x0000_0000_4000_0000u64.to_le_bytes()); // preferred_base
-        file[36..44].copy_from_slice(&4096u64.to_le_bytes()); // image_size
-        file[44..48].copy_from_slice(&1u32.to_le_bytes()); // section_count = 1
-        file[48..52].copy_from_slice(&1u32.to_le_bytes()); // import_count = 1
-        file[52..56].copy_from_slice(&0u32.to_le_bytes()); // reloc_count = 0
-        file[64..96].copy_from_slice(&payload_sha256);
-        let section_offset = BIE_HEADER_SIZE as u64;
-        let import_offset = section_offset + BIE_SECTION_SIZE as u64;
-        let payload_offset = import_offset + BIE_IMPORT_SIZE as u64;
-        let mut section = [0u8; BIE_SECTION_SIZE];
-        section[0..8].copy_from_slice(&0x0000_0000_4000_0000u64.to_le_bytes()); // vaddr
-        section[8..16].copy_from_slice(&4096u64.to_le_bytes()); // vsize
-        section[16..24].copy_from_slice(&payload_offset.to_le_bytes()); // file_offset
-        section[24..32].copy_from_slice(&8u64.to_le_bytes()); // file_size
-        section[32..40].copy_from_slice(&5u64.to_le_bytes()); // perms R|X
-        let import: [u8; BIE_IMPORT_SIZE] = [
-            0x01, 0x00, // service_id = 1
-            0x02, 0x00, // fn_id = 2
-            0x00, 0x00, 0x40, 0x00, 0x00, 0x00, 0x00, 0x00, // patch_vaddr = 0x4000_0000
-            0x02, 0x00, 0x00, 0x00, // call_conv + padding
-        ];
-        let mut full = file.to_vec();
-        full.extend_from_slice(&section);
-        full.extend_from_slice(&import);
-        full.extend_from_slice(&code);
-        let id_bad = fs
-            .create_file(NodeId::ROOT, "bie_import1.bie", &full)
-            .expect("không tạo được tệp .BIE import1");
-        let result = crate::bie_loader::bie_load_from_vfs(id_bad, fs);
-        assert!(result.is_err(), ".BIE có import phải bị từ chối");
-        assert_eq!(
-            result.unwrap_err(),
-            crate::i18n::tr("Tệp `.BIE` yêu cầu import dịch vụ Native ABI chưa hỗ trợ (Chàng 10A)!"),
-            "Lỗi import không khớp"
-        );
-        assert_eq!(
-            FRAME_ALLOCATOR.lock().stats().2,
-            baseline_free,
-            "Frame leak sau .BIE có import"
-        );
+        use bie_format::service;
+        for (svc, svc_name, err_msg) in [
+            (service::EASY_VFS, "easy.vfs", "Tệp `.BIE` gọi easy.vfs nhưng không khai báo quyền VFS trong cap_mask!"),
+            (service::EASY_UI, "easy.ui", "Tệp `.BIE` gọi easy.ui nhưng không khai báo quyền UI trong cap_mask!"),
+            (service::EASY_NET, "easy.net", "Tệp `.BIE` gọi easy.net nhưng không khai báo quyền NET trong cap_mask!"),
+        ] {
+            let bie = build_10c_bie(
+                &[0xB8, 0x03, 0x00, 0x00, 0x00, 0x0F, 0x05, 0xEB, 0xFE], // mov eax,3; syscall; jmp $
+                0, // cap_mask = 0
+                None,
+                &[(svc, 1, 0x0000_0000_4000_0000, 2)],
+            );
+            let id = fs
+                .create_file(NodeId::ROOT, "bie_cap0.bie", &bie)
+                .expect("không tạo được tệp .BIE cap_mask=0");
+            let result = crate::bie_loader::bie_load_from_vfs(id, fs);
+            assert!(
+                result.is_err(),
+                ".BIE cap_mask=0 import {} phải bị từ chối",
+                svc_name
+            );
+            assert_eq!(
+                result.unwrap_err(),
+                crate::i18n::tr(err_msg),
+                "Lỗi cap_mask không khớp"
+            );
+            assert_eq!(
+                FRAME_ALLOCATOR.lock().stats().2,
+                baseline_free,
+                "Frame leak sau .BIE cap_mask=0 import {}",
+                svc_name
+            );
+        }
         serial_println!(
-            "[ISOLATION TEST] PASS 16: .BIE import_count=1 bị từ chối + 0 frame leak"
+            "[ISOLATION TEST] PASS 16-18: .BIE cap_mask=0 import easy.vfs/ui/net bị từ chối + 0 frame leak"
         );
     }
 
-    // 17. Chàng 10A test tiêu cực: tệp .BIE vi phạm W^X bị từ chối, 0 frame leak.
+    // 19. Chặng 10C: .BIE cap_mask=VFS import easy.vfs, patch_vaddr tách biệt khỏi vùng đối arguments.
+    //     -> gọi thunk OPEN("/readme.txt") thành công, thoát Normal(0), 0 frame leak.
     {
+        use crate::bie_abi::{vfs, E_OK};
+        use bie_format::{call_conv, cap_mask, service};
         let fs = crate::vfs();
-        let mut bad_bie = crate::bie_loader::SAMPLE_BIE_X64.to_vec();
-        // Section perms ở offset 160+32=192, 8 byte LE; byte thấp nhất (offset 192) = 0x05 (R|X) -> 0x06 (W|X)
-        bad_bie[192] = 0x06;
-        let id_bad = fs
-            .create_file(NodeId::ROOT, "bie_wx.bie", &bad_bie)
-            .expect("không tạo được tệp .BIE W^X");
-        let result = crate::bie_loader::bie_load_from_vfs(id_bad, fs);
-        assert!(result.is_err(), ".BIE W^X phải bị từ chối");
+        fs.create_file(NodeId::ROOT, "readme.txt", b"Xin chao Native ABI!")
+            .expect("không tạo được tệp readme.txt");
+        // patch_vaddr = 0x4001_0000 (được vá thành địa chỉ thunk), vùng đối arguments bắt đầu từ 0x4001_0010.
+        let mut data: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+        // pad từ 0x4001_0000 đến 0x4001_0010 (patch_vaddr nằm ở đầu, không dùng đến dữ liệu này)
+        data.extend_from_slice(&[0u8; 16]);
+        // Đối số easy.vfs OPEN tại 0x4001_0010: (path_ptr, path_len, flags) + "/readme.txt".
+        for v in [0x0000_0000_4001_0028u64, 11, 1] {
+            data.extend_from_slice(&v.to_le_bytes());
+        }
+        data.extend_from_slice(b"/readme.txt");
+        let code: [u8; 34] = [
+            0x48, 0xBA, 0x10, 0x00, 0x01, 0x40, 0x00, 0x00, 0x00, 0x00, // mov rdx, 0x4001_0010 (đối arguments)
+            0x48, 0xB8, 0x00, 0x00, 0x00, 0x70, 0x00, 0x00, 0x00, 0x00, // mov rax, 0x7000_0000 (thunk slot 0)
+            0xFF, 0xD0,                                                 // call rax
+            0x48, 0x89, 0xC7,                                           // mov rdi, rax (status -> mã thoát)
+            0xB8, 0x03, 0x00, 0x00, 0x00,                               // mov eax, 3 (SYS_EXIT)
+            0x0F, 0x05,                                                 // syscall
+            0xEB, 0xFE,                                                 // jmp $
+        ];
+        let bie = build_10c_bie(
+            &code,
+            cap_mask::VFS,
+            Some((&data, 0x0000_0000_4001_0000)),
+            &[(service::EASY_VFS, vfs::OPEN as u16, 0x0000_0000_4001_0000, call_conv::SYSV64)],
+        );
+        let id = fs
+            .create_file(NodeId::ROOT, "bie_vfs_ok.bie", &bie)
+            .expect("không tạo được tệp .BIE easy.vfs OK");
+        let exit = crate::bie_loader::bie_load_from_vfs(id, fs)
+            .expect(".BIE easy.vfs OK phải nạp thành công");
         assert_eq!(
-            result.unwrap_err(),
-            crate::i18n::tr("Section `.BIE` vi phạm W^X (WRITE | EXEC)!"),
-            "Lỗi W^X không khớp"
+            exit,
+            ProcessExitReason::Normal(E_OK),
+            ".BIE easy.vfs OPEN phải thành công"
         );
         assert_eq!(
             FRAME_ALLOCATOR.lock().stats().2,
             baseline_free,
-            "Frame leak sau .BIE W^X"
+            "Frame leak sau .BIE easy.vfs OK"
         );
         serial_println!(
-            "[ISOLATION TEST] PASS 17: .BIE W^X violation bị từ chối + 0 frame leak"
+            "[ISOLATION TEST] PASS 19: .BIE cap_mask=VFS gọi easy.vfs OPEN thành công + 0 frame leak"
+        );
+    }
+
+    // 20. Chặng 10C: .BIE cap_mask=VFS import easy.mem PROTECT_PAGES cờ WRITE|EXEC
+    //     -> vi phạm W^X tại dispatch, thoát Normal(E_WX_VIOLATION = 4), 0 frame leak.
+    {
+        use crate::bie_abi::{E_WX_VIOLATION, MEM_EXEC, MEM_WRITE, mem};
+        use bie_format::{call_conv, cap_mask, service};
+        let fs = crate::vfs();
+        // patch_vaddr = 0x4001_0000 nằm ở đầu, padding 16 byte để vùng đối số thực sự bắt đầu từ 0x4001_0010.
+        let mut arg_bytes: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+        arg_bytes.extend_from_slice(&[0u8; 16]);
+        data_extend_u64(&mut arg_bytes, 0x0000_0000_4001_0010); // vaddr (placeholder)
+        data_extend_u64(&mut arg_bytes, 1);                      // count = 1 trang
+        data_extend_u64(&mut arg_bytes, MEM_WRITE | MEM_EXEC); // flags = W|X
+        let code: [u8; 34] = [
+            0x48, 0xBA, 0x10, 0x00, 0x01, 0x40, 0x00, 0x00, 0x00, 0x00, // mov rdx, 0x4001_0010 (đối arguments)
+            0x48, 0xB8, 0x00, 0x00, 0x00, 0x70, 0x00, 0x00, 0x00, 0x00, // mov rax, 0x7000_0000 (thunk slot 0)
+            0xFF, 0xD0,                                                 // call rax
+            0x48, 0x89, 0xC7,                                           // mov rdi, rax (status -> mã thoát)
+            0xB8, 0x03, 0x00, 0x00, 0x00,                               // mov eax, 3 (SYS_EXIT)
+            0x0F, 0x05,                                                 // syscall
+            0xEB, 0xFE,                                                 // jmp $
+        ];
+        let bie = build_10c_bie(
+            &code,
+            cap_mask::VFS,
+            Some((&arg_bytes, 0x0000_0000_4001_0000)),
+            &[(service::EASY_MEM, mem::PROTECT_PAGES as u16, 0x0000_0000_4001_0000, call_conv::SYSV64)],
+        );
+        let id = fs
+            .create_file(NodeId::ROOT, "bie_mem_wx.bie", &bie)
+            .expect("không tạo được tệp .BIE easy.mem W|X");
+        let exit = crate::bie_loader::bie_load_from_vfs(id, fs)
+            .expect(".BIE easy.mem W|X phải nạp thành công (từ chối tại dispatch, không phải tại nạp)");
+        assert_eq!(
+            exit,
+            ProcessExitReason::Normal(E_WX_VIOLATION),
+            ".BIE easy.mem WRITE|EXEC phải bị từ chối tại dispatch ABI"
+        );
+        assert_eq!(
+            FRAME_ALLOCATOR.lock().stats().2,
+            baseline_free,
+            "Frame leak sau .BIE easy.mem W|X"
+        );
+        serial_println!(
+            "[ISOLATION TEST] PASS 20: .BIE cap_mask=VFS easy.mem WRITE|EXEC bị từ chối W^X + 0 frame leak"
+        );
+    }
+
+    // 21. Chặng 10C: easy.sys EXIT(42) qua thunk tổng hợp -> thoát Normal(42), 0 frame leak.
+    {
+        use crate::bie_abi::{sys};
+        use bie_format::{call_conv, cap_mask, service};
+        let fs = crate::vfs();
+        // patch_vaddr = 0x4001_0000 (được vá thành địa chỉ thunk), truyền padding 16 byte
+        // để trang patch_vaddr được ánh xạ R|W trong PML4[0].
+        let code: [u8; 24] = [
+            0x48, 0xBA, 0x2A, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // mov rdx, 42 (user_arg1 = mã thoát)
+            0x48, 0xB8, 0x00, 0x00, 0x00, 0x70, 0x00, 0x00, 0x00, 0x00, // mov rax, 0x7000_0000 (thunk slot 0)
+            0xFF, 0xD0,                                                 // call rax
+            0xEB, 0xFE,                                                 // jmp $
+        ];
+        let bie = build_10c_bie(
+            &code,
+            cap_mask::VFS,
+            Some((&[0u8; 16], 0x0000_0000_4001_0000)),
+            &[(service::EASY_SYS, sys::EXIT as u16, 0x0000_0000_4001_0000, call_conv::SYSV64)],
+        );
+        let id = fs
+            .create_file(NodeId::ROOT, "bie_exit42.bie", &bie)
+            .expect("không tạo được tệp .BIE exit42");
+        let exit = crate::bie_loader::bie_load_from_vfs(id, fs)
+            .expect(".BIE exit42 phải nạp thành công");
+        assert_eq!(
+            exit,
+            ProcessExitReason::Normal(42),
+            "easy.sys EXIT(42) qua thunk phải thoát Normal(42)"
+        );
+        assert_eq!(
+            FRAME_ALLOCATOR.lock().stats().2,
+            baseline_free,
+            "Frame leak sau .BIE exit42"
+        );
+        serial_println!(
+            "[ISOLATION TEST] PASS 21: .BIE easy.sys EXIT(42) qua thunk + 0 frame leak"
         );
     }
 

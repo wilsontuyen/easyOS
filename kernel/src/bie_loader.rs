@@ -8,7 +8,8 @@
 //! theo `AI_RULES.md` §8.3).
 
 use crate::app_staging::AppStaging;
-use bie_format::{self, perms, reloc, BieArch, BieError, ParsedBie};
+use crate::bie_abi::{ABI_GATEWAY_ID, ABI_THUNK_VA, THUNK_STUB_SIZE};
+use bie_format::{self, cap_mask, perms, reloc, service, BieArch, BieError, ParsedBie};
 use crate::dialog::{DialogButtons, DialogIcon};
 use crate::gdt::GDT;
 use crate::i18n::tr;
@@ -26,7 +27,7 @@ use crate::vfs::{File, NodeId, Vfs};
 use core::fmt::Write;
 use core::ptr;
 
-use x86_64::structures::paging::{Page, Size4KiB};
+use x86_64::structures::paging::{Page, PageTableFlags, PhysFrame, Size4KiB};
 use x86_64::VirtAddr;
 
 /// Tag nhận diện hộp thoại kết quả `.BIE` gửi qua `AppContext::open_message_box`.
@@ -44,6 +45,9 @@ const APP_STAGING_PML4_INDEX: usize = 259;
 /// Ngân sách PIT ticks cho một lần chạy `.BIE` (500 ticks = 5 giây) để tránh
 /// treo cứng GUI nếu ứng dụng `.BIE` vào vòng lặp vô hạn.
 const BIE_WATCHDOG_TICKS: u32 = 500;
+
+/// Số trang thunk Native ABI tối đa (mỗi import occupies 1 trang 4 KiB tại `ABI_THUNK_VA`).
+const MAX_IMPORT_THUNKS: usize = 64;
 
 /// Kích thước ngăn xếp User dành cho ứng dụng `.BIE` (16 KiB, R/W + NX).
 const BIE_USER_STACK_SIZE: usize = 16 * 1024;
@@ -134,7 +138,7 @@ pub fn bie_load_from_vfs(target: NodeId, fs: &mut Vfs) -> Result<ProcessExitReas
     // Phân tích + xác thực: magic, version, arch, phạm vi bảng, W^X, SHA-256 payload.
     let parsed: ParsedBie =
         bie_format::parse_bie(&slice[..file_len]).map_err(|e| {
-            log_warn!(".BIE: parse lỗi - {}", map_bie_error(e.clone()));
+            log_warn!(".BIE: parse lỗi - {}", map_bie_error(e));
             map_bie_error(e)
         })?;
     let header = parsed.header;
@@ -250,10 +254,84 @@ pub fn bie_load_from_vfs(target: NodeId, fs: &mut Vfs) -> Result<ProcessExitReas
             }
         }
 
-        // 3. Vá bảng Import: Chàng 10A từ chối gói có import.
+        // 3. Vá bảng Import: xác thực `cap_mask` từng dịch vụ (Zero-Trust),
+        //    cấp trang thunk R+X (không W) trong PML4[0] của tiến trình, sinh
+        //    stub máy gọi và vá `patch_vaddr` vào địa chỉ thunk.
+        if parsed.import_count as usize > MAX_IMPORT_THUNKS {
+            return Err(tr("Quá nhiều import `.BIE` (tối đa 64)!"));
+        }
         for i in 0..parsed.import_count {
-            let _ = parsed.import_at(&slice[..file_len], i).map_err(map_bie_error)?;
-            return Err(tr("Tệp `.BIE` yêu cầu import dịch vụ Native ABI chưa hỗ trợ (Chàng 10A)!"));
+            let imp = parsed.import_at(&slice[..file_len], i).map_err(map_bie_error)?;
+
+            // 3a. Zero-Trust: easy.sys/easy.mem luôn được phép trong sandbox;
+            //     easy.vfs/easy.ui/easy.net yêu cầu bit tương ứng trong cap_mask.
+            // Thunk x86_64 (`syscall`) không dùng được ở chế độ 32-bit.
+            if header.arch == BieArch::X86_32 {
+                return Err(tr("Tệp `.BIE` x86_32 không được phép khai báo dịch vụ import Native ABI!"));
+            }
+            match imp.service_id {
+                service::EASY_SYS | service::EASY_MEM => {}
+                service::EASY_VFS => {
+                    if (header.cap_mask & cap_mask::VFS) == 0 {
+                        return Err(tr("Tệp `.BIE` gọi easy.vfs nhưng không khai báo quyền VFS trong cap_mask!"));
+                    }
+                }
+                service::EASY_UI => {
+                    if (header.cap_mask & cap_mask::UI) == 0 {
+                        return Err(tr("Tệp `.BIE` gọi easy.ui nhưng không khai báo quyền UI trong cap_mask!"));
+                    }
+                }
+                service::EASY_NET => {
+                    if (header.cap_mask & cap_mask::NET) == 0 {
+                        return Err(tr("Tệp `.BIE` gọi easy.net nhưng không khai báo quyền NET trong cap_mask!"));
+                    }
+                }
+                _ => {
+                    return Err(tr("Dịch vụ `.BIE` không được nhận dạng!"));
+                }
+            }
+
+            // 3b. Cấp trang thunk R+X (W^X: không có WRITE) tại ABI_THUNK_VA + slot*THUNK_STUB_SIZE.
+            let thunk_va = ABI_THUNK_VA
+                .checked_add((i as u64) * THUNK_STUB_SIZE as u64)
+                .ok_or("Tràn số vùng thunk Native ABI!")?;
+            let thunk_page = Page::<Size4KiB>::containing_address(VirtAddr::new(thunk_va));
+            let thunk_frame = unsafe {
+                ensure_user_page_in_pml4(
+                    pml4_frame,
+                    phys_off,
+                    thunk_page,
+                    false, // writable = false (W^X: thunk chỉ đọc/thực thi)
+                    true,  // executable
+                    &mut *allocator,
+                )?
+            };
+            // Thunk nằm ở đầu trang (thunk_va căn 4 KiB vì ABI_THUNK_VA căn 4 KiB
+            // và THUNK_STUB_SIZE chia hết cho 4096? Không — nên phải cộng offset trong trang.
+            let thunk_paddr =
+                thunk_frame.start_address().as_u64() + (thunk_va & 0xFFFu64);
+            let stub = unsafe {
+                core::slice::from_raw_parts_mut(
+                    (phys_off + thunk_paddr).as_mut_ptr::<u8>(),
+                    THUNK_STUB_SIZE,
+                )
+            };
+            emit_thunk_stub(stub, imp.service_id as u64, imp.fn_id as u64, imp.call_conv)
+                .map_err(|_| tr("Không thể sinh mã stub thunk Native ABI!"))?;
+
+            // 3c. Vá patch_vaddr: chỉ ghi nếu toàn vùng nằm trong trang User có cờ WRITABLE.
+            let patch_addr = imp.patch_vaddr;
+            if !user_vaddr_writable_range(pml4_frame, phys_off, patch_addr, 8) {
+                return Err(tr("Vùng vá import `.BIE` không ghi được hoặc nằm ngoài không gian User!"));
+            }
+            let patch_paddr = paddr_of_user_vaddr(pml4_frame, phys_off, patch_addr)
+                .ok_or("Vùng vá import `.BIE` không được ánh xạ trong PML4[0]!")?;
+            unsafe {
+                core::ptr::write_unaligned(
+                    (phys_off + patch_paddr).as_mut_ptr::<u64>(),
+                    thunk_va,
+                );
+            }
         }
 
         // 4. Cấp ngăn xếp User (R/W + NX).
@@ -302,6 +380,7 @@ pub fn bie_load_from_vfs(target: NodeId, fs: &mut Vfs) -> Result<ProcessExitReas
         user_cs,
         user_ss,
     )
+    .with_cap_mask(header.cap_mask)
     .with_isolated_pml4(pml4_phys)
     .with_runs_left(BIE_WATCHDOG_TICKS);
     scheduler::add_thread(thread);
@@ -444,4 +523,69 @@ pub fn execute_bie_from_vfs(
 /// Kiểm tra tên tệp có phần mở rộng `.bie` (không phân biệt hoa thường) hay không.
 pub fn is_bie_filename(name: &str) -> bool {
     name.len() >= 4 && name[name.len() - 4..].eq_ignore_ascii_case(".bie")
+}
+
+/// Sinh mã máy stub cho một thunk Native ABI vào `buf` (tối thiểu 18 byte).
+/// Quy ước stub (x86_64 syscall):
+///   mov eax, imm32 ABI_GATEWAY_ID   ; mã cổng Native ABI
+///   mov edi, imm32 service_id       ; dịch vụ Native ABI
+///   mov esi, imm32 fn_id            ; hàm số trong dịch vụ
+///   syscall                         ; vào kernel qua cổng ABI_GATEWAY_ID
+///   ret
+/// Đối số của hàm dịch vụ (fd, buffer, …) caller đã thiết lập theo `call_conv`
+/// trước khi gọi thunk; `syscall` bảo toàn RDX nên `user_arg1` vẫn intact khi
+/// `abi_dispatch` đọc arg1 từ RDX. `call_conv` được giữ để tương thích với bảng
+/// import `.BIE` nhưng stub hiện tại chỉ hỗ trợ syscall x86_64.
+fn emit_thunk_stub(buf: &mut [u8], _service_id: u64, _fn_id: u64, _call_conv: u8) -> Result<(), &'static str> {
+    if buf.len() < 18 {
+        return Err("Buffer stub thunk Native ABI quá nhỏ!");
+    }
+    buf[0] = 0xB8; // mov eax, imm32
+    buf[1..5].copy_from_slice(&(ABI_GATEWAY_ID as u32).to_le_bytes());
+    buf[5] = 0xBF; // mov edi, imm32
+    buf[6..10].copy_from_slice(&(_service_id as u32).to_le_bytes());
+    buf[10] = 0xBE; // mov esi, imm32
+    buf[11..15].copy_from_slice(&(_fn_id as u32).to_le_bytes());
+    buf[15] = 0x0F;
+    buf[16] = 0x05; // syscall
+    buf[17] = 0xC3; // ret
+    Ok(())
+}
+
+/// Kiểm tra `[vaddr, vaddr + len)` nằm hoàn toàn trong các trang User có cờ
+/// `PRESENT | WRITABLE | USER_ACCESSIBLE` của `PML4[0]` (có thể ghi an toàn).
+fn user_vaddr_writable_range(
+    pml4_frame: PhysFrame<Size4KiB>,
+    phys_off: VirtAddr,
+    vaddr: u64,
+    len: u64,
+) -> bool {
+    let end = match vaddr.checked_add(len) {
+        Some(e) => e,
+        None => return false,
+    };
+    let mut v = vaddr;
+    while v < end {
+        let page_start = v & !4095u64;
+        let Some(flags) = crate::bie_abi::walk_leaf(pml4_frame, phys_off, page_start).map(|(f, _)| f) else {
+            return false;
+        };
+        if !flags.contains(
+            PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::USER_ACCESSIBLE,
+        ) {
+            return false;
+        }
+        v = page_start + 4096;
+    }
+    true
+}
+
+/// Dịch địa chỉ ảo User sang địa chỉ vật lý trong `PML4[0]` (không kiểm tra quyền).
+fn paddr_of_user_vaddr(
+    pml4_frame: PhysFrame<Size4KiB>,
+    phys_off: VirtAddr,
+    vaddr: u64,
+) -> Option<u64> {
+    let frame = crate::bie_abi::walk_leaf(pml4_frame, phys_off, vaddr).map(|(_, f)| f)?;
+    Some(frame.start_address().as_u64() + (vaddr & 4095))
 }

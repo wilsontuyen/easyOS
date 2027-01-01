@@ -40,6 +40,10 @@ pub struct Thread {
     pub isolated_pml4: u64,
     /// Chỉ số khe (slot `0..MAX_THREADS`) trong Scheduler — xác định Kernel Stack riêng của luồng.
     pub slot: usize,
+    /// Native ABI capability mask của tiến trình chứa luồng này (bit: VFS=1, UI=2, NET=4;
+    /// `easy.sys`/`easy.mem` luôn được phép trong sandbox, không qua bit này).
+    /// Xét lại tại mỗi lần gọi cổng ABI (`bie_abi::abi_dispatch`) — Zero-Trust.
+    pub cap_mask: u32,
     /// Nếu `true`, luồng chạy không giới hạn số tick timer/yield cho tới khi tự thoát hoặc gặp fault.
     pub unlimited_runs: bool,
     /// Budget demo: giảm một lần khi thread Running bị preempt hoặc SYS_YIELD (khi `!unlimited_runs`).
@@ -74,6 +78,7 @@ impl Thread {
             cr3: kernel_cr3,
             isolated_pml4: 0,
             slot: 0,
+            cap_mask: 0,
             unlimited_runs: false,
             runs_left: 3, // mặc định chạy 3 lan roi ket thuc
         }
@@ -98,6 +103,12 @@ impl Thread {
     pub fn with_runs_left(mut self, runs: u32) -> Self {
         self.runs_left = runs;
         self.unlimited_runs = false;
+        self
+    }
+
+    /// Gắn `cap_mask` Native ABI (Zero-Trust) của tiến trình chứa luồng này.
+    pub fn with_cap_mask(mut self, mask: u32) -> Self {
+        self.cap_mask = mask;
         self
     }
 

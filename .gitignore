@@ -1,4 +1,4 @@
-/target
+target/
 *.img
 *.bin
 
@@ -7,4 +7,7 @@ Logs/
 
 # Không commit chat log (du lieu hoi thoai tam thoi, co timestamps)
 conversations/
-/tests/__pycache__/
+
+# Bỏ qua cache Python ở mọi thư mục
+__pycache__/
+*.pyc

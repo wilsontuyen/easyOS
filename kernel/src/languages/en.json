@@ -1250,10 +1250,20 @@
   "cap_mask `.BIE` chứa quyền không xác định!": "cap_mask of `.BIE` contains undefined permissions!",
   "file_size section lớn hơn vsize!": "file_size of section is larger than vsize!",
   "Kích thước image `.BIE` bằng 0!": "The `.BIE` image size is 0!",
+  "Không thể sinh mã stub thunk Native ABI!": "Cannot generate Native ABI thunk stub!",
   "Kiến trúc `.BIE` không được hỗ trợ!": "The `.BIE` architecture is not supported!",
   "Phiên bản `.BIE` không được hỗ trợ!": "The `.BIE` version is not supported!",
+  "Quá nhiều import `.BIE` (tối đa 64)!": "Too many `.BIE` imports (maximum 64)!",
   "Quyền section `.BIE` không xác định!": "Section `.BIE` permissions are undefined!",
+  "Dịch vụ `.BIE` không được nhận dạng!": "The `.BIE` service is not recognized!",
+  "Địa chỉ User không hợp lệ trong Native ABI!": "Invalid User address in Native ABI!",
   "Điểm vào `.BIE` nằm ngoài image!": "The .BIE entry point is outside the image!",
   "Tệp `.BIE` yêu cầu import dịch vụ Native ABI chưa hỗ trợ (Chàng 10A)!": "The `.BIE` file requires Native ABI service imports that are not yet supported (stage 10A)!",
-  "Số lượng import/reloc `.BIE` vượt quá giới hạn!": "The `.BIE` import/reloc count exceeds the limit!"
+  "Số lượng import/reloc `.BIE` vượt quá giới hạn!": "The `.BIE` import/reloc count exceeds the limit!",
+  "Truy cập dịch vụ Native ABI bị từ chối (không đủ quyền cap_mask)!": "Native ABI service access denied (insufficient cap_mask)!",
+  "Tệp `.BIE` gọi easy.net nhưng không khai báo quyền NET trong cap_mask!": "The `.BIE` file calls easy.net but does not declare NET permission in cap_mask!",
+  "Tệp `.BIE` gọi easy.ui nhưng không khai báo quyền UI trong cap_mask!": "The `.BIE` file calls easy.ui but does not declare UI permission in cap_mask!",
+  "Tệp `.BIE` gọi easy.vfs nhưng không khai báo quyền VFS trong cap_mask!": "The `.BIE` file calls easy.vfs but does not declare VFS permission in cap_mask!",
+  "Vùng nhớ User vi phạm W^X (WRITE | EXEC)!": "User memory violates W^X (WRITE | EXEC)!",
+  "Vùng vá import `.BIE` không ghi được hoặc nằm ngoài không gian User!": "The `.BIE` import patch area is not writable or lies outside the User address space!"
 }

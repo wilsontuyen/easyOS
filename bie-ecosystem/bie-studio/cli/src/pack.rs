@@ -4,7 +4,7 @@
 //! `payload_sha256` băm nối payload các section theo thứ tự bảng section.
 
 use crate::model::{align_up, ExeFile};
-use bie_format::{self, perms, cap_mask, ParsedBie, MAX_IMPORTS, MAX_RELOCS, BIE_ICON_MAGIC};
+use bie_format::{self, cap_mask, perms, service, ParsedBie, MAX_IMPORTS, MAX_RELOCS, BIE_ICON_MAGIC};
 
 const BIE_HEADER_SIZE: usize = 160;
 
@@ -112,12 +112,27 @@ pub fn build_bie(exe: &ExeFile, caps: u32) -> Result<Vec<u8>, String> {
         out[b + 32..b + 40].copy_from_slice(&sec.perms.to_le_bytes());
     }
 
-    // Bảng import (service_id = 0: chưa ánh xạ Native ABI, bổ sung sau).
+    // Bảng import: ánh xạ DLL Windows sang dịch vụ Native ABI Easy OS.
+    // fn_id = CRC32("dll!name") khuat 16 bit (deterministik; sổ đăng ký fn_id chính thức
+    // dành cho giai đoạn sau). DLL chưa có ánh xạ -> từ chối đóng gói thay vì sinh
+    // .BIE mà nhân kernel không thể nạp (service_id không xác định).
     let import_base = BIE_HEADER_SIZE + exe.sections.len() * 40;
     for (i, imp) in exe.imports.iter().enumerate() {
+        let service_id = match imp.dll.to_ascii_lowercase().as_str() {
+            "kernel32.dll" => service::EASY_SYS,
+            "user32.dll" => service::EASY_UI,
+            "ws2_32.dll" => service::EASY_NET,
+            _ => {
+                return Err(format!(
+                    "DLL '{}' chưa có ánh xạ sang dịch vụ Native ABI Easy OS (hỗ trợ: kernel32.dll/easy.sys, user32.dll/easy.ui, ws2_32.dll/easy.net)",
+                    imp.dll
+                ));
+            }
+        };
+        let fn_id = bie_format::crc32(format!("{}!{}", imp.dll, imp.name).as_bytes()) as u16;
         let b = import_base + i * 16;
-        out[b..b + 2].copy_from_slice(&0u16.to_le_bytes());
-        out[b + 2..b + 4].copy_from_slice(&(i as u16).to_le_bytes());
+        out[b..b + 2].copy_from_slice(&service_id.to_le_bytes());
+        out[b + 2..b + 4].copy_from_slice(&fn_id.to_le_bytes());
         out[b + 4..b + 12].copy_from_slice(&imp.patch_vaddr.to_le_bytes());
         out[b + 12] = imp.call_conv;
     }
@@ -293,9 +308,15 @@ pub fn inspect_report(exe: &ExeFile) -> String {
     }
     s.push_str(&format!("  Nhập/import ({}):\n", exe.imports.len()));
     for (i, imp) in exe.imports.iter().enumerate() {
+        let (service_id, service_name) = match imp.dll.to_ascii_lowercase().as_str() {
+            "kernel32.dll" => (service::EASY_SYS, "easy.sys"),
+            "user32.dll" => (service::EASY_UI, "easy.ui"),
+            "ws2_32.dll" => (service::EASY_NET, "easy.net"),
+            _ => (0, "???"),
+        };
         s.push_str(&format!(
-            "  [{i}] {}!{}  patch_vaddr=0x{:016X}  service_id=0 (chưa ánh xạ Native ABI)\n",
-            imp.dll, imp.name, imp.patch_vaddr
+            "  [{i}] {}!{}  patch_vaddr=0x{:016X}  service_id=0x{:04X} ({})\n",
+            imp.dll, imp.name, imp.patch_vaddr, service_id, service_name
         ));
     }
     if exe.imports.is_empty() {
@@ -318,8 +339,9 @@ pub fn inspect_report(exe: &ExeFile) -> String {
             && exe.entry_vaddr >= s.vaddr
             && exe.entry_vaddr < s.vaddr.checked_add(s.vsize).unwrap_or(0)
     });
-    let counts_ok =
-        exe.sections.len() <= 256 && exe.imports.len() <= 256 && exe.relocs.len() <= 1024;
+    let counts_ok = exe.sections.len() <= bie_format::MAX_SECTIONS
+        && exe.imports.len() <= bie_format::MAX_IMPORTS
+        && exe.relocs.len() <= bie_format::MAX_RELOCS;
     s.push_str(&format!(
         "    - Toàn bộ section có vaddr căn 4 KiB: {}\n",
         if align_ok { "OK" } else { "KHÔNG (bị pack từ chối)" }

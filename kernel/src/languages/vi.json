@@ -1250,10 +1250,20 @@
   "cap_mask `.BIE` chứa quyền không xác định!": "cap_mask `.BIE` chứa quyền không xác định!",
   "file_size section lớn hơn vsize!": "file_size section lớn hơn vsize!",
   "Kích thước image `.BIE` bằng 0!": "Kích thước image `.BIE` bằng 0!",
+  "Không thể sinh mã stub thunk Native ABI!": "Không thể sinh mã stub thunk Native ABI!",
   "Kiến trúc `.BIE` không được hỗ trợ!": "Kiến trúc `.BIE` không được hỗ trợ!",
   "Phiên bản `.BIE` không được hỗ trợ!": "Phiên bản `.BIE` không được hỗ trợ!",
+  "Quá nhiều import `.BIE` (tối đa 64)!": "Quá nhiều import `.BIE` (tối đa 64)!",
   "Quyền section `.BIE` không xác định!": "Quyền section `.BIE` không xác định!",
+  "Dịch vụ `.BIE` không được nhận dạng!": "Dịch vụ `.BIE` không được nhận dạng!",
+  "Địa chỉ User không hợp lệ trong Native ABI!": "Địa chỉ User không hợp lệ trong Native ABI!",
   "Điểm vào `.BIE` nằm ngoài image!": "Điểm vào `.BIE` nằm ngoài image!",
   "Tệp `.BIE` yêu cầu import dịch vụ Native ABI chưa hỗ trợ (Chàng 10A)!": "Tệp `.BIE` yêu cầu import dịch vụ Native ABI chưa hỗ trợ (Chàng 10A)!",
-  "Số lượng import/reloc `.BIE` vượt quá giới hạn!": "Số lượng import/reloc `.BIE` vượt quá giới hạn!"
+  "Số lượng import/reloc `.BIE` vượt quá giới hạn!": "Số lượng import/reloc `.BIE` vượt quá giới hạn!",
+  "Truy cập dịch vụ Native ABI bị từ chối (không đủ quyền cap_mask)!": "Truy cập dịch vụ Native ABI bị từ chối (không đủ quyền cap_mask)!",
+  "Tệp `.BIE` gọi easy.net nhưng không khai báo quyền NET trong cap_mask!": "Tệp `.BIE` gọi easy.net nhưng không khai báo quyền NET trong cap_mask!",
+  "Tệp `.BIE` gọi easy.ui nhưng không khai báo quyền UI trong cap_mask!": "Tệp `.BIE` gọi easy.ui nhưng không khai báo quyền UI trong cap_mask!",
+  "Tệp `.BIE` gọi easy.vfs nhưng không khai báo quyền VFS trong cap_mask!": "Tệp `.BIE` gọi easy.vfs nhưng không khai báo quyền VFS trong cap_mask!",
+  "Vùng nhớ User vi phạm W^X (WRITE | EXEC)!": "Vùng nhớ User vi phạm W^X (WRITE | EXEC)!",
+  "Vùng vá import `.BIE` không ghi được hoặc nằm ngoài không gian User!": "Vùng vá import `.BIE` không ghi được hoặc nằm ngoài không gian User!"
 }

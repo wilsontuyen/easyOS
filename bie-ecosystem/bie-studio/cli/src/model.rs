@@ -1,4 +1,4 @@
-//! Mô hình chung giữa frontend PE/ELF và bộ đóng gói `.BIE` (Charges 10B).
+//! Mô hình chung giữa frontend PE/ELF và bộ đóng gói `.BIE` (Chặng 10B).
 
 use bie_format::{self, perms, BieArch, call_conv};
 use crate::{elf, pe};
@@ -47,8 +47,11 @@ pub struct ExeSection {
     pub data: Vec<u8>,
 }
 
-/// Một mục nhập import. `service_id = 0` có nghĩa là "chưa ánh xạ" (bản ánh xạ
-/// Native ABI sẽ bổ sung ở giai đoạn sau).
+/// Một mục nhập import. `service_id` là mã dịch vụ Native ABI Easy OS
+/// (`bie_format::service`: EASY_SYS=1, EASY_MEM=2, EASY_VFS=3, EASY_UI=4,
+/// EASY_NET=5), ánh xạ từ tên DLL khi đóng gói `.BIE` (xem `bie-studio/cli/src/pack.rs`).
+/// `fn_id` là mã hàm deterministik (CRC32 của `"dll!name"`); sổ đăng ký fn_id chính
+/// thức dành cho giai đoạn sau.
 #[derive(Debug, Clone)]
 pub struct ExeImport {
     pub dll: String,
@@ -161,7 +164,7 @@ pub fn detect_format(bytes: &[u8]) -> Result<(), String> {
         }
         match bytes[4] {
             1 => {
-                return Err("Tệp ELF 32-bit (EI_CLASS=1) — chưa hỗ trợ ở Charges 10B".into())
+                return Err("Tệp ELF 32-bit (EI_CLASS=1) — chưa hỗ trợ ở Chặng 10B".into())
             }
             2 => return Ok(()),
             other => {
@@ -179,7 +182,7 @@ pub fn detect_format(bytes: &[u8]) -> Result<(), String> {
         || &bytes[0..4] == MACHO_FAT_MAGIC
         || &bytes[0..4] == MACHO_FAT_CIGAM
     {
-        return Err("Tệp Mach-O (macOS) — chưa hỗ trợ ở Charges 10B".into());
+        return Err("Tệp Mach-O (macOS) — chưa hỗ trợ ở Chặng 10B".into());
     }
     // Tệp khác: in 4 byte đầu dạng hex
     let header_hex: String = bytes[0..4]
