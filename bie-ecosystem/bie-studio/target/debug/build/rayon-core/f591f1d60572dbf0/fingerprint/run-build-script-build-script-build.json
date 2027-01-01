@@ -1,0 +1,1 @@
+{"rustc":4217254424880973349,"features":"","declared_features":"","target":0,"profile":0,"path":0,"deps":[[3746573929696391749,"build_script_build",false,5557673383176179435]],"local":[{"RerunIfChanged":{"output":"debug\\build\\rayon-core/f591f1d60572dbf0\\run\\stdout","paths":["build.rs"]}}],"rustflags":[],"config":0,"compile_kind":0}

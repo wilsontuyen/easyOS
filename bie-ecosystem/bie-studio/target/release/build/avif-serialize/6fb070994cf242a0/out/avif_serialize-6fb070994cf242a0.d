@@ -1,0 +1,10 @@
+D:\Data\AI Code\my_rust_os\bie-ecosystem\bie-studio\target\release\build\avif-serialize/6fb070994cf242a0\out\avif_serialize-6fb070994cf242a0.d: C:\Users\Tuyen\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\avif-serialize-0.8.9\src\lib.rs C:\Users\Tuyen\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\avif-serialize-0.8.9\src\boxes.rs C:\Users\Tuyen\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\avif-serialize-0.8.9\src\constants.rs C:\Users\Tuyen\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\avif-serialize-0.8.9\src\writer.rs
+
+D:\Data\AI Code\my_rust_os\bie-ecosystem\bie-studio\target\release\build\avif-serialize/6fb070994cf242a0\out\libavif_serialize-6fb070994cf242a0.rlib: C:\Users\Tuyen\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\avif-serialize-0.8.9\src\lib.rs C:\Users\Tuyen\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\avif-serialize-0.8.9\src\boxes.rs C:\Users\Tuyen\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\avif-serialize-0.8.9\src\constants.rs C:\Users\Tuyen\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\avif-serialize-0.8.9\src\writer.rs
+
+D:\Data\AI Code\my_rust_os\bie-ecosystem\bie-studio\target\release\build\avif-serialize/6fb070994cf242a0\out\libavif_serialize-6fb070994cf242a0.rmeta: C:\Users\Tuyen\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\avif-serialize-0.8.9\src\lib.rs C:\Users\Tuyen\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\avif-serialize-0.8.9\src\boxes.rs C:\Users\Tuyen\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\avif-serialize-0.8.9\src\constants.rs C:\Users\Tuyen\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\avif-serialize-0.8.9\src\writer.rs
+
+C:\Users\Tuyen\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\avif-serialize-0.8.9\src\lib.rs:
+C:\Users\Tuyen\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\avif-serialize-0.8.9\src\boxes.rs:
+C:\Users\Tuyen\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\avif-serialize-0.8.9\src\constants.rs:
+C:\Users\Tuyen\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\avif-serialize-0.8.9\src\writer.rs:

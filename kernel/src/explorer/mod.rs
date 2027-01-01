@@ -871,6 +871,13 @@ impl EasyExplorer {
             };
             return;
         }
+        if !meta.is_dir && crate::bie_loader::is_bie_filename(meta.name.text()) {
+            self.status_msg = match crate::bie_loader::execute_bie_from_vfs(target, fs, ctx) {
+                Ok(msg) => msg,
+                Err(err) => err,
+            };
+            return;
+        }
         match EasyNotepad::open(target, fs, self.win_x, self.win_y, self.win_w, self.win_h) {
             Ok(note) => self.notepad = Some(note),
             Err(err) => self.status_msg = err,

@@ -10,21 +10,24 @@ pub mod api;
 pub mod thunk32;
 
 use core::fmt::Write;
-use x86_64::structures::paging::{Page, PhysFrame, Size4KiB};
+use crate::log_warn;
+use x86_64::instructions::tlb;
+use x86_64::structures::paging::{
+    FrameAllocator, FrameDeallocator, Page, PageTable, PageTableFlags, PhysFrame, Size4KiB,
+};
 use x86_64::{PhysAddr, VirtAddr};
 
 use crate::dialog::{DialogButtons, DialogIcon};
 use crate::gdt::GDT;
 use crate::memory::{
     create_isolated_process_pml4, destroy_isolated_process_pml4, ensure_user_page_in_pml4,
-    phys_memory_offset, FRAME_ALLOCATOR,
+    kernel_cr3, phys_memory_offset, FRAME_ALLOCATOR,
 };
 use crate::pe_loader::{
     load_pe_into_isolated_pml4_with_imports, parse_pe_headers, ImportSymbol, PeArch,
 };
 use crate::process::{run_scheduled_threads_until_idle, ProcessExitReason};
 use crate::scheduler;
-use crate::serial_println;
 use crate::thread::Thread;
 use crate::ui::app::AppContext;
 use crate::ui::fixed_str::FixedStr;
@@ -37,11 +40,244 @@ pub use thunk32::WIN32_INT80_MAGIC;
 /// nhúng sẵn trong `/Root/Games/win32_demo.exe` để kiểm nghiệm trực tiếp từ Easy Explorer.
 pub static SAMPLE_REAL_WIN32_EXE: &[u8] = include_bytes!("win32_demo.exe");
 
-/// Giới hạn kích thước tệp `.exe` đọc từ VFS (tối đa `8 MiB`).
-pub const MAX_WIN32_EXE_BYTES: usize = 8 * 1024 * 1024;
+/// Giới hạn kích thước tệp `.exe` đọc từ VFS (tối đa `64 MiB`).
+pub const MAX_WIN32_EXE_BYTES: usize = 64 * 1024 * 1024;
+
+/// Vùng ảo kernel riêng dùng làm bộ đệm staging nạp tệp `.EXE` từ VFS.
+/// Mỗi trang 4 KiB được ánh xạ rời rạc vào vùng này; không yêu cầu
+/// RAM vật lý liên tục. Vùng nằm ngay sau `WALLPAPER_VA_BASE`
+/// (`0xFFFF_80C0_0000_0000`) trong `main.rs` và tránh hoàn toàn
+/// `BACK_BUFFER_VA_BASE` (`0xFFFF_8040_...`) cùng các vùng `DRAG_*_VA_BASE`.
+pub const WIN32_STAGING_VA_BASE: u64 = 0xFFFF_8100_0000_0000;
 
 /// Tag nhận diện hộp thoại kết quả Win32 gửi qua `AppContext::open_message_box`.
 pub const TAG_WIN32_DIALOG: u32 = 0x5732_0001;
+
+/// Bộ đệm staging nạp tệp `.EXE`: từng trang 4 KiB rời rạc được ánh xạ vào
+/// vùng `WIN32_STAGING_VA_BASE` với cờ `PRESENT | WRITABLE | NO_EXECUTE`.
+/// Không sử dụng `alloc::vec::Vec` (không cấp phát Kernel Heap). Toàn bộ
+/// cây phân trang dưới `PML4[258]` được tự quản lý: `zero()` khi tạo bảng
+/// mới, dọn sạch hoàn toàn khi giải phóng. Không rò rỉ RAM trong bất kỳ
+/// nhánh thành công hay lỗi nào.
+struct Win32Staging {
+    va_base: VirtAddr,
+    phys_off: VirtAddr,
+    released: bool,
+}
+
+impl Win32Staging {
+    /// Ánh xạ `pages_needed` trang 4 KiB liên tiếp từ `WIN32_STAGING_VA_BASE`
+    /// vào các khung vật lý rời rạc. Dùng riêng `PML4[258]` (`0xFFFF_8100_...`),
+    /// hoàn toàn tách biệt với `BACK_BUFFER` / `DRAG` / `WALLPAPER`.
+    /// Cờ: `PRESENT | WRITABLE | NO_EXECUTE`, kernel-only (không `USER_ACCESSIBLE`).
+    /// Mỗi khung bảng trang mới (PDPT/PD/PT) được `zero()` trước khi gắn vào
+    /// entry cha. Nếu bất kỳ `allocate_frame()` nào trả `None` giữa chừng, toàn
+    /// bộ cây dưới `PML4[258]` đã tạo được dọn sạch qua `cleanup_staging_tree()`
+    /// rồi trả `Err(...)` — không rò rỉ frame, không để dở dang, `pml4[258]`
+    /// được đặt `set_unused()`.
+    fn map(pages_needed: usize) -> Result<Self, &'static str> {
+        let phys_off = phys_memory_offset();
+        let va_base = VirtAddr::new(WIN32_STAGING_VA_BASE);
+        let pml4_frame = PhysFrame::<Size4KiB>::containing_address(PhysAddr::new(kernel_cr3()));
+        // Chuyển đổi địa chỉ vật lý → ảo kernel bằng gán trực tiếp vào con trỏ
+        // (bỏ qua kiểm tra canonical của VirtAddr, vì phys_offset + frame_addr của
+        // nhân luôn là một địa chỉ kernel hợp lệ).
+        let kv = |addr: u64| -> *mut PageTable {
+            (phys_off.as_u64() + addr) as *mut PageTable
+        };
+        let pml4 = unsafe { &mut *kv(pml4_frame.start_address().as_u64()) };
+
+        // PML4[258] phải hoàn toàn chưa dùng — vùng staging này được dùng đơn lẻ.
+        let p4e = &mut pml4[258];
+        if p4e.flags().contains(PageTableFlags::PRESENT) {
+            return Err("Vùng staging đã được ánh xạ");
+        }
+
+        let leaf_flags =
+            PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::NO_EXECUTE;
+        let table_flags = PageTableFlags::PRESENT | PageTableFlags::WRITABLE;
+        let mut allocator = FRAME_ALLOCATOR.lock();
+        let err_nomem = "Không đủ RAM trống để nạp tệp .EXE!";
+
+        for i in 0..pages_needed {
+            let vaddr = VirtAddr::new(va_base.as_u64() + (i as u64) * 4096);
+            let page = Page::<Size4KiB>::containing_address(vaddr);
+            let p3_idx = usize::from(page.p3_index());
+            let p2_idx = usize::from(page.p2_index());
+            let p1_idx = usize::from(page.p1_index());
+
+            // Cấp 4 -> Cấp 3 (PDPT): PML4[258] cố định.
+            let pdpt_frame = if p4e.flags().contains(PageTableFlags::PRESENT) {
+                PhysFrame::containing_address(p4e.addr())
+            } else {
+                let f = match allocator.allocate_frame() {
+                    Some(f) => f,
+                    None => {
+                        cleanup_staging_tree(pml4, &kv, &mut *allocator);
+                        drop(allocator);
+                        tlb::flush_all();
+                        return Err(err_nomem);
+                    }
+                };
+                unsafe { &mut *kv(f.start_address().as_u64()) }.zero();
+                p4e.set_frame(f, table_flags);
+                f
+            };
+            let pdpt = unsafe { &mut *kv(pdpt_frame.start_address().as_u64()) };
+
+            // Cấp 3 -> Cấp 2 (PD).
+            let p3e = &mut pdpt[p3_idx];
+            let pd_frame = if p3e.flags().contains(PageTableFlags::PRESENT) {
+                PhysFrame::containing_address(p3e.addr())
+            } else {
+                let f = match allocator.allocate_frame() {
+                    Some(f) => f,
+                    None => {
+                        cleanup_staging_tree(pml4, &kv, &mut *allocator);
+                        drop(allocator);
+                        tlb::flush_all();
+                        return Err(err_nomem);
+                    }
+                };
+                unsafe { &mut *kv(f.start_address().as_u64()) }.zero();
+                p3e.set_frame(f, table_flags);
+                f
+            };
+            let pd = unsafe { &mut *kv(pd_frame.start_address().as_u64()) };
+
+            // Cấp 2 -> Cấp 1 (PT).
+            let p2e = &mut pd[p2_idx];
+            let pt_frame = if p2e.flags().contains(PageTableFlags::PRESENT) {
+                PhysFrame::containing_address(p2e.addr())
+            } else {
+                let f = match allocator.allocate_frame() {
+                    Some(f) => f,
+                    None => {
+                        cleanup_staging_tree(pml4, &kv, &mut *allocator);
+                        drop(allocator);
+                        tlb::flush_all();
+                        return Err(err_nomem);
+                    }
+                };
+                unsafe { &mut *kv(f.start_address().as_u64()) }.zero();
+                p2e.set_frame(f, table_flags);
+                f
+            };
+            let pt = unsafe { &mut *kv(pt_frame.start_address().as_u64()) };
+
+            // Cấp 1 -> khung dữ liệu.
+            let p1e = &mut pt[p1_idx];
+            if p1e.flags().contains(PageTableFlags::PRESENT) {
+                cleanup_staging_tree(pml4, &kv, &mut *allocator);
+                drop(allocator);
+                tlb::flush_all();
+                return Err("Vùng staging đã được ánh xạ");
+            }
+            let data_frame = match allocator.allocate_frame() {
+                Some(f) => f,
+                None => {
+                    cleanup_staging_tree(pml4, &kv, &mut *allocator);
+                    drop(allocator);
+                    tlb::flush_all();
+                    return Err(err_nomem);
+                }
+            };
+            p1e.set_frame(data_frame, leaf_flags);
+        }
+
+        drop(allocator);
+        tlb::flush_all();
+
+        Ok(Self { va_base, phys_off, released: false })
+    }
+
+    /// Trả về slice mutable phủ toàn bộ `file_len` byte đầu của vùng staging.
+    fn slice(&self, file_len: usize) -> &'static mut [u8] {
+        unsafe { core::slice::from_raw_parts_mut(self.va_base.as_mut_ptr(), file_len) }
+    }
+
+    /// Giải phóng toàn bộ tài nguyên staging: duyệt cây phân trang dưới
+    /// `PML4[258]` (tương tự `destroy_isolated_process_pml4`), trả mọi khung
+    /// vật lý (lá + PT + PD + PDPT) về `FRAME_ALLOCATOR`, xóa các entry,
+    /// đặt `pml4[258].set_unused()`, rồi `tlb::flush_all()`.
+    /// Có thể gọi nhiều lần (lần thứ hai trở về là no-op nhờ cờ `released`).
+    pub(crate) fn release(&mut self) {
+        if self.released {
+            return;
+        }
+        let phys_off = self.phys_off;
+        let pml4_frame = PhysFrame::<Size4KiB>::containing_address(PhysAddr::new(kernel_cr3()));
+        let kv = |addr: u64| -> *mut PageTable {
+            (phys_off.as_u64() + addr) as *mut PageTable
+        };
+        let pml4 = unsafe { &mut *kv(pml4_frame.start_address().as_u64()) };
+        let mut allocator = FRAME_ALLOCATOR.lock();
+        cleanup_staging_tree(pml4, &kv, &mut *allocator);
+        self.released = true;
+        drop(allocator);
+        tlb::flush_all();
+    }
+}
+
+impl Drop for Win32Staging {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+/// Dọn sạch toàn bộ cây phân trang dưới `PML4[258]`: trả mọi khung dữ liệu (`p1e`),
+/// toàn bộ bảng `PT` (`p2e`), bảng `PD` (`p3e`), bảng `PDPT` (`p4e`) về
+/// `FRAME_ALLOCATOR`, xóa các entry, đặt `pml4[258].set_unused()`.
+/// Dùng cho cả `map()` khi thất bại giữa chừng và `release()`.
+fn cleanup_staging_tree<A: FrameAllocator<Size4KiB> + FrameDeallocator<Size4KiB>>(
+    pml4: &mut PageTable,
+    kv: &impl Fn(u64) -> *mut PageTable,
+    allocator: &mut A,
+) {
+    let p4e = &mut pml4[258];
+    if !p4e.flags().contains(PageTableFlags::PRESENT) {
+        return;
+    }
+    let pdpt_frame = p4e.addr();
+    let pdpt = unsafe { &mut *kv(pdpt_frame.as_u64()) };
+    for p3_idx in 0..512 {
+        let p3e = &mut pdpt[p3_idx];
+        if !p3e.flags().contains(PageTableFlags::PRESENT) {
+            continue;
+        }
+        let pd_frame = p3e.addr();
+        let pd = unsafe { &mut *kv(pd_frame.as_u64()) };
+        for p2_idx in 0..512 {
+            let p2e = &mut pd[p2_idx];
+            if !p2e.flags().contains(PageTableFlags::PRESENT) {
+                continue;
+            }
+            let pt_frame = p2e.addr();
+            let pt = unsafe { &mut *kv(pt_frame.as_u64()) };
+            for p1_idx in 0..512 {
+                let p1e = &mut pt[p1_idx];
+                if p1e.flags().contains(PageTableFlags::PRESENT) {
+                    unsafe {
+                        allocator.deallocate_frame(PhysFrame::containing_address(p1e.addr()));
+                    }
+                    p1e.set_unused();
+                }
+            }
+            p2e.set_unused();
+            unsafe {
+                allocator.deallocate_frame(PhysFrame::containing_address(pt_frame));
+            }
+        }
+        p3e.set_unused();
+        unsafe {
+            allocator.deallocate_frame(PhysFrame::containing_address(pd_frame));
+        }
+    }
+    p4e.set_unused();
+    unsafe {
+        allocator.deallocate_frame(PhysFrame::containing_address(pdpt_frame));
+    }
+}
 
 /// Ngân sách thời gian CPU tối đa cho một lần thực thi đồng bộ từ Explorer (`500` PIT ticks = 5 giây)
 /// để một tệp `.exe` bị treo vòng lặp vô hạn không bao giờ khóa cứng giao diện Easy OS.
@@ -69,7 +305,7 @@ pub fn run_pe32_bytes(exe_name: &str, pe_bytes: &[u8]) -> Result<Win32RunOutcome
         return Err("Tệp .EXE là 64-bit (PE32+); tầng Win32 Giai đoạn 3 hiện ưu tiên ứng dụng 32-bit (PE32)!");
     }
 
-    let phys_off = phys_memory_offset();
+    let phys_off =phys_memory_offset();
     let pml4_frame = {
         let mut allocator = FRAME_ALLOCATOR.lock();
         unsafe { create_isolated_process_pml4(phys_off, &mut *allocator)? }
@@ -227,16 +463,6 @@ pub fn run_pe32_bytes(exe_name: &str, pe_bytes: &[u8]) -> Result<Win32RunOutcome
         .with_runs_left(WIN32_WATCHDOG_TICKS);
     scheduler::add_thread(thread);
 
-    serial_println!(
-        "[WIN32] Bắt đầu chạy '{}' (Entry=0x{:08X}, ESP=0x{:08X}, CS=0x{:X}, FS=0x{:X}, relocs={}, imports={})",
-        exe_name,
-        entry_virt,
-        entry_esp,
-        user_cs,
-        GDT.1.user_teb_fs_32.0 | 3,
-        relocs,
-        imports
-    );
     crate::log_info!("Win32: khởi chạy tệp thực thi .EXE ở Ring 3");
 
     let exit_reason =
@@ -247,17 +473,8 @@ pub fn run_pe32_bytes(exe_name: &str, pe_bytes: &[u8]) -> Result<Win32RunOutcome
         st.active = false;
         let mut console = FixedStr::<768>::new();
         console.set(st.console_text());
-        if !console.is_empty() {
-            serial_println!("[WIN32 STDOUT] {}", console.text());
-        }
         (st.messagebox.take(), console, st.triggered_missing.take())
     };
-
-    serial_println!(
-        "[WIN32] Kết thúc '{}': reason={:?}",
-        exe_name,
-        exit_reason
-    );
 
     Ok(Win32RunOutcome {
         exit_reason,
@@ -278,45 +495,51 @@ pub fn execute_pe_from_vfs(
 ) -> Result<&'static str, &'static str> {
     let meta = fs.stat(target)?;
     if meta.is_dir {
-        return Err(crate::i18n::tr("Không thể thực thi thư mục."));
+        let err = crate::i18n::tr("Không thể thực thi thư mục.");
+        log_warn!("Win32: nạp tệp .EXE bị từ chối - {}", err);
+        return Err(err);
     }
     if meta.size == 0 {
-        return Err("Tệp .EXE bị rỗng.");
+        let err = "Tệp .EXE bị rỗng.";
+        log_warn!("Win32: nạp tệp .EXE bị từ chối - {}", err);
+        return Err(err);
     }
     if meta.size > MAX_WIN32_EXE_BYTES as u64 {
-        return Err("Tệp .EXE vượt quá giới hạn nạp 8 MiB hiện tại.");
+        let err = "Tệp .EXE vượt quá giới hạn nạp 64 MiB hiện tại.";
+        log_warn!("Win32: nạp tệp .EXE bị từ chối - {}", err);
+        return Err(err);
     }
 
     let file_len = meta.size as usize;
     let pages_needed = (file_len + 4095) / 4096;
-    let phys_off = phys_memory_offset();
 
-    let staging_phys = FRAME_ALLOCATOR
-        .lock()
-        .alloc_contiguous_32bit(pages_needed)
-        .ok_or("Không đủ vùng RAM liên tục để đọc tệp .EXE!")?;
+    // Kiểm tra RAM dự phòng trước khi cấp phát staging (chừa 2048 frame = 8 MiB
+    // cho kernel/tiến trình). Không cấp phát nếu không đủ.
+    {
+        let free_frames = FRAME_ALLOCATOR.lock().stats().2;
+        if free_frames < pages_needed + 2048 {
+            let err = "Không đủ RAM trống để nạp tệp .EXE!";
+            log_warn!("Win32: nạp tệp .EXE bị từ chối - {}", err);
+            return Err(err);
+        }
+    }
 
-    let free_staging = |phys: PhysAddr, count: usize| {
-        let mut allocator = FRAME_ALLOCATOR.lock();
-        for i in 0..count {
-            let frame =
-                PhysFrame::<Size4KiB>::containing_address(PhysAddr::new(phys.as_u64() + (i as u64) * 4096));
-            allocator.free(frame);
+    // Ánh xạ từng trang 4 KiB rời rạc vào vùng staging VA riêng (không cần RAM liên tục).
+    let mut staging = match Win32Staging::map(pages_needed) {
+        Ok(s) => s,
+        Err(e) => {
+            log_warn!("Win32: nạp tệp .EXE thất bại - {}", e);
+            return Err(e);
         }
     };
-
-    let staging_slice = unsafe {
-        core::slice::from_raw_parts_mut(
-            (phys_off + staging_phys.as_u64()).as_mut_ptr::<u8>(),
-            file_len,
-        )
-    };
+    let staging_slice = staging.slice(file_len);
 
     let read_res: Result<(), &'static str> = (|| {
         let mut file = fs.open(target)?;
         let mut offset = 0usize;
         while offset < file_len {
-            let n = file.read(&mut staging_slice[offset..file_len])?;
+            let chunk = (file_len - offset).min(65536);
+            let n = file.read(&mut staging_slice[offset..offset + chunk])?;
             if n == 0 {
                 break;
             }
@@ -329,17 +552,20 @@ pub fn execute_pe_from_vfs(
     })();
 
     if let Err(e) = read_res {
-        free_staging(staging_phys, pages_needed);
+        log_warn!("Win32: nạp tệp .EXE thất bại - {}", e);
+        staging.release();
         return Err(e);
     }
 
     let outcome_res = run_pe32_bytes(meta.name.text(), staging_slice);
-    // Giải phóng ngay các trang tạm chứa file .EXE thô
-    free_staging(staging_phys, pages_needed);
+    // Giải phóng toàn bộ tài nguyên staging (unmap + trả khung về FRAME_ALLOCATOR +
+    // tlb::flush_all) trước khi trả kết quả, trong mọi nhánh thành công hoặc lỗi.
+    staging.release();
 
     let outcome = match outcome_res {
         Ok(o) => o,
         Err(err) => {
+            log_warn!("Win32: nạp tệp .EXE thất bại - {}", err);
             ctx.open_message_box(
                 TAG_WIN32_DIALOG,
                 crate::i18n::tr("Không thể chạy ứng dụng Windows"),
@@ -468,4 +694,54 @@ pub fn execute_pe_from_vfs(
 
         _ => Ok(crate::i18n::tr("Đã chạy xong ứng dụng Win32 (.EXE).")),
     }
+}
+
+/// Kiểm tra cơ chế map/unmap vùng staging Win32 không rò rì khung trang vật lý
+/// và không làm hỏng ngăn xếp GUI (`KERNEL_SYSCALL_STACK`).
+/// Cấp 600 trang (2.4 MiB, buộc băng qua 2 bảng PT / 2 p2_idx khác nhau),
+/// ghi/đọc kiểm tra ở cả đầu và cuối vùng, chạy 2 vòng liên tiếp để xác nhận
+/// khung bảng trang tái sử dụng không bị rác và không báo lỗi ánh xạ trùng.
+/// Chỉ được bật khi feature `isolation-self-test`.
+#[cfg(feature = "isolation-self-test")]
+pub(crate) fn test_win32_staging_no_leak() -> Result<(), &'static str> {
+    let free_before = FRAME_ALLOCATOR.lock().stats().2;
+    const PAGES: usize = 600; // 2.4 MiB, bắt buộc phải dùng 2 bảng PT (2 p2_idx khác nhau)
+
+    for _round in 0..2u32 {
+        let mut staging = Win32Staging::map(PAGES)?;
+        let slice = staging.slice(PAGES * 4096);
+
+        // Ghi mẫu vào đầu vùng (trang 0) và cuối vùng (trang PAGES-1).
+        for i in 0..4096usize {
+            slice[i] = (i as u8).wrapping_mul(3);
+        }
+        let last_start = (PAGES - 1) * 4096;
+        for i in 0..4096usize {
+            slice[last_start + i] = (i as u8).wrapping_mul(7);
+        }
+
+        // Đọc lại kiểm tra cả hai đầu.
+        for i in 0..4096usize {
+            if slice[i] != (i as u8).wrapping_mul(3) {
+                return Err("Staging read-back mismatch at start");
+            }
+        }
+        for i in 0..4096usize {
+            if slice[last_start + i] != (i as u8).wrapping_mul(7) {
+                return Err("Staging read-back mismatch at end");
+            }
+        }
+
+        staging.release(); // unmap toàn bộ cây PML4[258] + trả khung + flush_all
+        tlb::flush_all();
+        let free_after = FRAME_ALLOCATOR.lock().stats().2;
+        if free_after != free_before {
+            return Err("Win32 staging leaked frames");
+        }
+    }
+
+    if !crate::syscall::gui_stack_intact() {
+        return Err("GUI stack corrupted by staging test");
+    }
+    Ok(())
 }

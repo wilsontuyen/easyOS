@@ -10,9 +10,8 @@ use crate::dialog::{DialogButtons, DialogIcon};
 use crate::memory::{
     ensure_user_page_in_pml4, phys_memory_offset, USER_OWNED_FRAME, FRAME_ALLOCATOR,
 };
-use crate::pe_loader::{ascii_eq_ignore_case, IsolatedPml4AddressSpace, PeAddressSpace};
+use crate::pe_loader::{ascii_eq_ignore_case, ImportSymbol, IsolatedPml4AddressSpace, PeAddressSpace};
 use crate::process::{terminate_current_process, ProcessExitReason};
-use crate::serial_println;
 use crate::ui::fixed_str::FixedStr;
 
 use super::thunk32::*;
@@ -30,6 +29,7 @@ const ERROR_INVALID_HANDLE: u32 = 6;
 const ERROR_NOT_ENOUGH_MEMORY: u32 = 8;
 const ERROR_INVALID_PARAMETER: u32 = 87;
 const ERROR_MOD_NOT_FOUND: u32 = 126;
+const ERROR_PROC_NOT_FOUND: u32 = 127;
 
 const PAGE_READONLY: u32 = 0x02;
 const PAGE_READWRITE: u32 = 0x04;
@@ -43,6 +43,34 @@ const MEM_DECOMMIT: u32 = 0x4000;
 const HEAP_ZERO_MEMORY: u32 = 0x0000_0008;
 
 const FILE_TYPE_CHAR: u32 = 0x0002;
+
+/// Bản ghi một vùng `VirtualAlloc` đã cấp phát (để `VirtualFree(MEM_RELEASE)` giải phóng đủ trang).
+#[derive(Clone, Copy)]
+pub struct VallocRegion {
+    pub base: u32,   // Địa chỉ ảo đầu trang
+    pub pages: u32,  // Số trang đã cấp
+    pub used: bool,  // Vùng đang được sử dụng
+}
+
+impl VallocRegion {
+    pub const fn empty() -> Self {
+        Self { base: 0, pages: 0, used: false }
+    }
+}
+
+/// Bản ghi một block Heap (để `HeapFree` đánh dấu trống và tái sử dụng ở lần `HeapAlloc` sau).
+#[derive(Clone, Copy)]
+pub struct HeapBlock {
+    pub ptr: u32,   // Địa chỉ block
+    pub size: u32,  // Kích thước block (đã căn lề)
+    pub used: bool, // Block đang được sử dụng hay trống
+}
+
+impl HeapBlock {
+    pub const fn empty() -> Self {
+        Self { ptr: 0, size: 0, used: false }
+    }
+}
 
 /// Thông tin hộp thoại GUI được ứng dụng Win32 yêu cầu qua `MessageBoxA` / `MessageBoxW`.
 #[derive(Clone, Copy)]
@@ -90,6 +118,15 @@ pub struct Win32RuntimeState {
     pub last_error: u32,
     pub heap_cursor: u32,
     pub valloc_cursor: u32,
+    /// Bảng theo dõi các vùng `VirtualAlloc` đã cấp (tối đa 64 vùng).
+    pub valloc_regions: [VallocRegion; 64],
+    pub valloc_region_count: usize,
+    /// Bảng theo dõi các block Heap (để tái sử dụng sau `HeapFree`).
+    pub heap_blocks: [HeapBlock; 64],
+    pub heap_block_count: usize,
+    /// Bitmap 64 bit đánh dấu slot TLS đã cấp; `tls_values` lưu giá trị tương ứng.
+    pub tls_bitmap: u64,
+    pub tls_values: [u32; WIN32_TLS_SLOTS],
     pub console_buf: [u8; 768],
     pub console_len: usize,
     pub messagebox: Option<Win32MessageBoxRecord>,
@@ -109,6 +146,12 @@ impl Win32RuntimeState {
             last_error: 0,
             heap_cursor: WIN32_HEAP_ARENA_START,
             valloc_cursor: WIN32_VALLOC_ARENA_START,
+            valloc_regions: [VallocRegion::empty(); 64],
+            valloc_region_count: 0,
+            heap_blocks: [HeapBlock::empty(); 64],
+            heap_block_count: 0,
+            tls_bitmap: 0,
+            tls_values: [0; WIN32_TLS_SLOTS],
             console_buf: [0; 768],
             console_len: 0,
             messagebox: None,
@@ -127,6 +170,12 @@ impl Win32RuntimeState {
         self.last_error = 0;
         self.heap_cursor = WIN32_HEAP_ARENA_START;
         self.valloc_cursor = WIN32_VALLOC_ARENA_START;
+        self.valloc_regions = [VallocRegion::empty(); 64];
+        self.valloc_region_count = 0;
+        self.heap_blocks = [HeapBlock::empty(); 64];
+        self.heap_block_count = 0;
+        self.tls_bitmap = 0;
+        self.tls_values = [0; WIN32_TLS_SLOTS];
         self.console_buf.fill(0);
         self.console_len = 0;
         self.messagebox = None;
@@ -250,6 +299,27 @@ fn write_user_u32(
     space.write_bytes(ptr as u64, &val.to_le_bytes())
 }
 
+/// Ghi `val` vào buffer User khi hai trang bao quát đều co phe ghi (WRITABLE).
+fn write_user_bytes(
+    space: &mut IsolatedPml4AddressSpace,
+    pml4_phys: u64,
+    ptr: u32,
+    val: &[u8],
+) -> Result<(), &'static str> {
+    if val.is_empty() {
+        return Ok(());
+    }
+    if ptr < 0x10000 {
+        return Err("bad user write ptr");
+    }
+    let p0 = (ptr as u64) & !0xFFFu64;
+    let p1 = ((ptr as u64) + val.len() as u64 - 1) & !0xFFFu64;
+    if !is_user_page_writable(pml4_phys, p0) || !is_user_page_writable(pml4_phys, p1) {
+        return Err("user target page is read-only");
+    }
+    space.write_bytes(ptr as u64, val)
+}
+
 /// Đọc chuỗi ANSI / UTF-8 kết thúc bằng `\0` từ không gian User vào `out`.
 fn read_user_ansi_str<const N: usize>(
     space: &IsolatedPml4AddressSpace,
@@ -345,6 +415,93 @@ fn read_last_error_from_teb(state: &mut Win32RuntimeState) -> u32 {
     }
 }
 
+/// Ghi giá trị TLS vào bảng trạng thái đồng bộ vào trang TEB tại
+/// `WIN32_TEB_PAGE_VIRT + WIN32_TLS_OFFSET + index * 4` (`fs:[0x0E10 + idx*4]`).
+fn write_tls_value(state: &mut Win32RuntimeState, index: usize, value: u32) {
+    state.tls_values[index] = value;
+    let mut space = make_space(state.pml4_phys);
+    let _ = space.write_bytes(
+        WIN32_TEB_PAGE_VIRT + WIN32_TLS_OFFSET as u64 + (index as u64) * 4,
+        &value.to_le_bytes(),
+    );
+}
+
+/// Tìm index block Heap theo con trỏ `ptr` (không đánh dấu, không thay đổi bảng).
+fn find_heap_block(state: &Win32RuntimeState, ptr: u32) -> Option<usize> {
+    (0..state.heap_block_count).find(|&i| {
+        state.heap_blocks[i].used && state.heap_blocks[i].ptr == ptr
+    })
+}
+
+/// Cấp phát một block Heap mới ở vùng arena (linear), map trang và ghi vào bảng.
+fn alloc_heap_block_linear(
+    state: &mut Win32RuntimeState,
+    pml4_phys: u64,
+    alloc_len: u32,
+    zero: bool,
+    space: &mut IsolatedPml4AddressSpace,
+) -> u32 {
+    let ptr = state.heap_cursor;
+    let Some(end) = ptr.checked_add(alloc_len) else {
+        return 0;
+    };
+    if end > WIN32_HEAP_ARENA_END {
+        return 0;
+    }
+    let first_page = ptr & !0xFFF;
+    let last_page = (end - 1) & !0xFFF;
+    let pml4_frame = PhysFrame::<Size4KiB>::containing_address(PhysAddr::new(pml4_phys));
+    let phys_off = phys_memory_offset();
+    let mut allocator = FRAME_ALLOCATOR.lock();
+    let mut p = first_page;
+    while p <= last_page {
+        let page = Page::<Size4KiB>::containing_address(VirtAddr::new(p as u64));
+        if unsafe {
+            ensure_user_page_in_pml4(
+                pml4_frame,
+                phys_off,
+                page,
+                true,
+                false,
+                &mut *allocator,
+            )
+        }
+        .is_err()
+        {
+            drop(allocator);
+            return 0;
+        }
+        p += 4096;
+    }
+    drop(allocator);
+    if zero {
+        let zeros = [0u8; 64];
+        let mut off = 0u32;
+        while off < alloc_len {
+            let take = ((alloc_len - off) as usize).min(zeros.len());
+            let _ = space.write_bytes((ptr + off) as u64, &zeros[..take]);
+            off += take as u32;
+        }
+    }
+    // Ghi vào bảng block (tái sử dụng slot trống hoặc thêm mới).
+    if let Some(i) = (0..state.heap_block_count).find(|&i| !state.heap_blocks[i].used) {
+        state.heap_blocks[i] = HeapBlock {
+            ptr,
+            size: alloc_len,
+            used: true,
+        };
+    } else if state.heap_block_count < 64 {
+        state.heap_blocks[state.heap_block_count] = HeapBlock {
+            ptr,
+            size: alloc_len,
+            used: true,
+        };
+        state.heap_block_count += 1;
+    }
+    state.heap_cursor = end;
+    ptr
+}
+
 fn decode_messagebox_style(u_type: u32) -> (DialogIcon, DialogButtons, u32) {
     // Win32 MessageBox button masks (bits 0..3) & return IDs: IDOK=1, IDYES=6
     let (buttons, ret_id) = match u_type & 0x0F {
@@ -410,7 +567,7 @@ fn unmap_and_free_user_range(pml4_phys: u64, base_addr: u32, size_bytes: u32) ->
 }
 
 /// Điều phối lời gọi Win32 API từ Ring 3 32-bit (`int 0x80`, `EAX = 0x5732_0000 | api_id`, `EDX = args_ptr`).
-pub fn dispatch_int80(api_id: u16, args_ptr: u32, caller_eip: u32, _caller_esp: u32) -> u32 {
+pub fn dispatch_int80(api_id: u16, args_ptr: u32, _caller_eip: u32, _caller_esp: u32) -> u32 {
     // 1. Các hàm kết thúc tiến trình (noreturn — giải phóng khoá WIN32_STATE trước khi terminate!)
     if api_id == API_KERNEL32_EXIT_PROCESS || api_id == API_MSVCRT_EXIT {
         let exit_code = {
@@ -422,11 +579,6 @@ pub fn dispatch_int80(api_id: u16, args_ptr: u32, caller_eip: u32, _caller_esp: 
                 0
             }
         };
-        serial_println!(
-            "[WIN32] ExitProcess(code={}) từ EIP=0x{:08X}",
-            exit_code,
-            caller_eip
-        );
         terminate_current_process(ProcessExitReason::Win32Exit(exit_code));
     }
 
@@ -437,11 +589,6 @@ pub fn dispatch_int80(api_id: u16, args_ptr: u32, caller_eip: u32, _caller_esp: 
             let mut state = WIN32_STATE.lock();
             if idx < state.missing_count && state.missing_slots[idx].used {
                 let label = state.missing_slots[idx].label;
-                serial_println!(
-                    "[WIN32] Ứng dụng gọi hàm DLL chưa cài đặt: {} (EIP=0x{:08X})",
-                    label.text(),
-                    caller_eip
-                );
                 state.triggered_missing = Some(label);
             } else {
                 let mut unknown = FixedStr::<80>::new();
@@ -607,6 +754,7 @@ pub fn dispatch_int80(api_id: u16, args_ptr: u32, caller_eip: u32, _caller_esp: 
                 return 0;
             }
             let aligned_size = ((size + 4095) & !4095).max(4096);
+            let pages = aligned_size / 4096;
             let base = if req_addr != 0
                 && (req_addr & 0xFFF) == 0
                 && req_addr >= WIN32_VALLOC_ARENA_START
@@ -627,20 +775,31 @@ pub fn dispatch_int80(api_id: u16, args_ptr: u32, caller_eip: u32, _caller_esp: 
                 b
             };
 
+            // Tìm (hoặc tạo) một vùng VirtualAlloc theo dõi để VirtualFree giải phóng đủ trang.
+            let region_idx = state
+                .valloc_regions
+                .iter_mut()
+                .position(|r| !r.used)
+                .unwrap_or(state.valloc_region_count);
+            if region_idx == state.valloc_region_count {
+                if state.valloc_region_count >= 64 {
+                    sync_last_error_to_teb(&mut state, ERROR_NOT_ENOUGH_MEMORY);
+                    return 0;
+                }
+                state.valloc_region_count += 1;
+            }
+
             let writable = (protect
                 & (PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE))
                 != 0
                 || protect == 0;
             let executable =
                 (protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE)) != 0;
-            if protect == PAGE_READONLY {
-                // writable = false, executable = false
-            }
 
             let pml4_frame = PhysFrame::<Size4KiB>::containing_address(PhysAddr::new(pml4_phys));
             let phys_off = phys_memory_offset();
-            let pages = aligned_size / 4096;
             let mut allocator = FRAME_ALLOCATOR.lock();
+            let mut mapped = 0u32;
             for p in 0..pages {
                 let page =
                     Page::<Size4KiB>::containing_address(VirtAddr::new((base + p * 4096) as u64));
@@ -656,11 +815,23 @@ pub fn dispatch_int80(api_id: u16, args_ptr: u32, caller_eip: u32, _caller_esp: 
                 }
                 .is_err()
                 {
+                    // Hoàn tác: unmap & giải phóng các trang đã map trong lời gọi này.
                     drop(allocator);
+                    if mapped > 0 {
+                        unmap_and_free_user_range(pml4_phys, base, mapped * 4096);
+                    }
                     sync_last_error_to_teb(&mut state, ERROR_NOT_ENOUGH_MEMORY);
                     return 0;
                 }
+                mapped += 1;
             }
+            drop(allocator);
+
+            state.valloc_regions[region_idx] = VallocRegion {
+                base,
+                pages,
+                used: true,
+            };
             base
         }
 
@@ -680,7 +851,18 @@ pub fn dispatch_int80(api_id: u16, args_ptr: u32, caller_eip: u32, _caller_esp: 
                 sync_last_error_to_teb(&mut state, ERROR_INVALID_PARAMETER);
                 return 0;
             }
-            let _ = unmap_and_free_user_range(pml4_phys, addr, size.max(4096));
+            if free_type == MEM_RELEASE {
+                // Tra đúng bản ghi theo `addr`, unmap & giải phóng ĐỦ toàn bộ số trang đã cấp.
+                if let Some(idx) = state
+                    .valloc_regions
+                    .iter_mut()
+                    .position(|r| r.used && r.base == addr)
+                {
+                    let region = state.valloc_regions[idx];
+                    unmap_and_free_user_range(pml4_phys, region.base, region.pages * 4096);
+                    state.valloc_regions[idx] = VallocRegion::empty();
+                }
+            }
             1
         }
 
@@ -691,54 +873,85 @@ pub fn dispatch_int80(api_id: u16, args_ptr: u32, caller_eip: u32, _caller_esp: 
                 return 0;
             };
             let alloc_len = ((bytes.max(1) + 15) & !15).min(16 * 1024 * 1024);
-            let ptr = state.heap_cursor;
-            let Some(end) = ptr.checked_add(alloc_len) else {
-                return 0;
-            };
-            if end > WIN32_HEAP_ARENA_END {
-                return 0;
-            }
-            let first_page = ptr & !0xFFF;
-            let last_page = (end - 1) & !0xFFF;
-            let pml4_frame = PhysFrame::<Size4KiB>::containing_address(PhysAddr::new(pml4_phys));
-            let phys_off = phys_memory_offset();
-            {
-                let mut allocator = FRAME_ALLOCATOR.lock();
-                let mut p = first_page;
-                while p <= last_page {
-                    let page = Page::<Size4KiB>::containing_address(VirtAddr::new(p as u64));
-                    if unsafe {
-                        ensure_user_page_in_pml4(
-                            pml4_frame,
-                            phys_off,
-                            page,
-                            true,
-                            false,
-                            &mut *allocator,
-                        )
+            let zero = (flags & HEAP_ZERO_MEMORY) != 0;
+            // Tái sử dụng block trống đã giải phóng trước đó (first-fit).
+            if let Some(i) = (0..state.heap_block_count).find(|&i| {
+                !state.heap_blocks[i].used && state.heap_blocks[i].size >= alloc_len
+            }) {
+                state.heap_blocks[i].used = true;
+                if zero {
+                    let ptr = state.heap_blocks[i].ptr;
+                    let zeros = [0u8; 64];
+                    let mut off = 0u32;
+                    while off < alloc_len {
+                        let take = ((alloc_len - off) as usize).min(zeros.len());
+                        let _ = space.write_bytes((ptr + off) as u64, &zeros[..take]);
+                        off += take as u32;
                     }
-                    .is_err()
-                    {
-                        return 0;
-                    }
-                    p += 4096;
                 }
+                return state.heap_blocks[i].ptr;
             }
-            if (flags & HEAP_ZERO_MEMORY) != 0 {
-                // Trang mới đã được xóa 0; xóa thêm đúng đoạn cấp phát nếu tái dùng trang cũ
-                let zeros = [0u8; 64];
-                let mut off = 0u32;
-                while off < alloc_len {
-                    let take = ((alloc_len - off) as usize).min(zeros.len());
-                    let _ = space.write_bytes((ptr + off) as u64, &zeros[..take]);
-                    off += take as u32;
-                }
-            }
-            state.heap_cursor = end;
-            ptr
+            alloc_heap_block_linear(&mut *state, pml4_phys, alloc_len, zero, &mut space)
         }
 
-        API_KERNEL32_HEAP_FREE => 1,
+        API_KERNEL32_HEAP_FREE => {
+            let (Ok(_heap), Ok(_flags), Ok(ptr)) = (arg(0), arg(1), arg(2)) else {
+                return 0;
+            };
+            if let Some(i) = find_heap_block(&*state, ptr) {
+                state.heap_blocks[i].used = false;
+            }
+            1
+        }
+
+        API_KERNEL32_HEAP_REALLOC => {
+            let (Ok(_heap), Ok(_flags), Ok(ptr), Ok(new_size)) =
+                (arg(0), arg(1), arg(2), arg(3))
+            else {
+                return 0;
+            };
+            let new_size = new_size.max(1);
+            let zero = (_flags & HEAP_ZERO_MEMORY) != 0;
+            let Some(idx) = find_heap_block(&*state, ptr) else {
+                return 0;
+            };
+            let old_size = state.heap_blocks[idx].size;
+            if new_size <= old_size {
+                state.heap_blocks[idx].size = new_size;
+                return ptr;
+            }
+            // Cấp block mới, sao chép dữ liệu cũ, giải phóng block cũ.
+            let new_ptr =
+                alloc_heap_block_linear(&mut *state, pml4_phys, new_size, zero, &mut space);
+            if new_ptr == 0 {
+                return 0;
+            }
+            let copy_len = old_size.min(new_size);
+            let mut off = 0u32;
+            while off < copy_len {
+                let mut chunk = [0u8; 64];
+                if space
+                    .read_bytes((ptr + off) as u64, &mut chunk[..(copy_len - off).min(64) as usize])
+                    .is_err()
+                {
+                    return 0;
+                }
+                let take = ((copy_len - off) as usize).min(64);
+                let _ = space.write_bytes((new_ptr + off) as u64, &chunk[..take]);
+                off += take as u32;
+            }
+            state.heap_blocks[idx].used = false;
+            new_ptr
+        }
+
+        API_KERNEL32_HEAP_SIZE => {
+            let (Ok(_heap), Ok(_flags), Ok(ptr)) = (arg(0), arg(1), arg(2)) else {
+                return 0;
+            };
+            find_heap_block(&*state, ptr)
+                .map(|i| state.heap_blocks[i].size)
+                .unwrap_or(0)
+        }
 
         API_KERNEL32_GET_CURRENT_PROCESS_ID => state.pid,
         API_KERNEL32_GET_CURRENT_THREAD_ID => state.tid,
@@ -751,15 +964,231 @@ pub fn dispatch_int80(api_id: u16, args_ptr: u32, caller_eip: u32, _caller_esp: 
         API_KERNEL32_OUTPUT_DEBUG_STRING_A => {
             if let Ok(str_ptr) = arg(0) {
                 let mut dbg = FixedStr::<256>::new();
-                if read_user_ansi_str(&space, str_ptr, &mut dbg) && !dbg.is_empty() {
-                    serial_println!("[WIN32 OutputDebugStringA] {}", dbg.text());
-                }
+                let _ = read_user_ansi_str(&space, str_ptr, &mut dbg);
             }
             0
         }
 
         API_KERNEL32_CLOSE_HANDLE | API_KERNEL32_FLUSH_FILE_BUFFERS => 1,
         API_KERNEL32_GET_FILE_TYPE => FILE_TYPE_CHAR,
+
+        // --- Nạp động DLL / GetProcAddress ---
+        API_KERNEL32_LOAD_LIBRARY_A | API_KERNEL32_LOAD_LIBRARY_W => {
+            let Ok(dll_ptr) = arg(0) else {
+                sync_last_error_to_teb(&mut state, ERROR_INVALID_PARAMETER);
+                return 0;
+            };
+            if dll_ptr == 0 {
+                sync_last_error_to_teb(&mut state, ERROR_INVALID_PARAMETER);
+                return 0;
+            };
+            let mut dll_name = FixedStr::<96>::new();
+            let ok = if api_id == API_KERNEL32_LOAD_LIBRARY_W {
+                read_user_wide_str(&space, dll_ptr, &mut dll_name)
+            } else {
+                read_user_ansi_str(&space, dll_ptr, &mut dll_name)
+            };
+            if !ok {
+                sync_last_error_to_teb(&mut state, ERROR_INVALID_PARAMETER);
+                return 0;
+            };
+            let s = dll_name.text();
+            if ascii_eq_ignore_case(s, "kernel32.dll") || ascii_eq_ignore_case(s, "kernel32")
+            {
+                HMOD_KERNEL32
+            } else if ascii_eq_ignore_case(s, "user32.dll") || ascii_eq_ignore_case(s, "user32") {
+                HMOD_USER32
+            } else if ascii_eq_ignore_case(s, "msvcrt.dll") || ascii_eq_ignore_case(s, "msvcrt")
+                || ascii_eq_ignore_case(s, "ucrtbase.dll")
+            {
+                HMOD_MSVCRT
+            } else if ascii_eq_ignore_case(s, "ntdll.dll") {
+                HMOD_NTDLL
+            } else {
+                sync_last_error_to_teb(&mut state, ERROR_MOD_NOT_FOUND);
+                0
+            }
+        }
+
+        API_KERNEL32_FREE_LIBRARY => {
+            let _ = arg(0);
+            1
+        }
+
+        API_KERNEL32_GET_PROC_ADDRESS => {
+            let (Ok(h_module), Ok(proc_ptr)) = (arg(0), arg(1)) else {
+                sync_last_error_to_teb(&mut state, ERROR_INVALID_PARAMETER);
+                return 0;
+            };
+            // Nếu proc_ptr < 0x10000 thì coi như ordinal (Windows dùng HIGHWORD=0) -> không hỗ trợ.
+            if proc_ptr < 0x10000 {
+                sync_last_error_to_teb(&mut state, ERROR_PROC_NOT_FOUND);
+                return 0;
+            }
+            let mut proc_name = FixedStr::<96>::new();
+            if !read_user_ansi_str(&space, proc_ptr, &mut proc_name) || proc_name.is_empty() {
+                sync_last_error_to_teb(&mut state, ERROR_INVALID_PARAMETER);
+                return 0;
+            }
+            let s = proc_name.text();
+            // Map pseudo-HMODULE sang tên DLL rồi tra thống nhất qua lookup_supported_win32_api,
+            // hỗ trợ toàn bộ hàm đã cài đặt (GetTickCount, VirtualAlloc, ExitProcess...).
+            let dll_name = match h_module {
+                HMOD_KERNEL32 => "kernel32.dll",
+                HMOD_USER32 => "user32.dll",
+                HMOD_MSVCRT => "msvcrt.dll",
+                HMOD_NTDLL => "ntdll.dll",
+                _ => {
+                    sync_last_error_to_teb(&mut state, ERROR_MOD_NOT_FOUND);
+                    return 0;
+                }
+            };
+            match lookup_supported_win32_api(
+                dll_name,
+                ImportSymbol::Name { hint: 0, name: s },
+            ) {
+                Some(api_id) => thunk_slot_virt(api_id),
+                None => {
+                    sync_last_error_to_teb(&mut state, ERROR_PROC_NOT_FOUND);
+                    0
+                }
+            }
+        }
+
+        // --- Thread Local Storage (TLS) ---
+        API_KERNEL32_TLS_ALLOC => {
+            for i in 0..WIN32_TLS_SLOTS {
+                if state.tls_bitmap & (1u64 << i as u64) == 0 {
+                    state.tls_bitmap |= 1u64 << i as u64;
+                    state.tls_values[i] = 0;
+                    write_tls_value(&mut *state, i, 0);
+                    return i as u32;
+                }
+            }
+            sync_last_error_to_teb(&mut state, ERROR_NOT_ENOUGH_MEMORY);
+            TLS_OUT_OF_INDEXES
+        }
+
+        API_KERNEL32_TLS_FREE => {
+            let (Ok(idx),) = (arg(0),) else {
+                return 0;
+            };
+            let idx = idx as usize;
+            if idx < WIN32_TLS_SLOTS && state.tls_bitmap & (1u64 << idx as u64) != 0 {
+                state.tls_bitmap &= !(1u64 << idx as u64);
+                state.tls_values[idx] = 0;
+                write_tls_value(&mut *state, idx, 0);
+            }
+            1
+        }
+
+        API_KERNEL32_TLS_GET_VALUE => {
+            let (Ok(idx),) = (arg(0),) else {
+                return 0;
+            };
+            let idx = idx as usize;
+            if idx < WIN32_TLS_SLOTS && state.tls_bitmap & (1u64 << idx as u64) != 0 {
+                state.tls_values[idx]
+            } else {
+                0
+            }
+        }
+
+        API_KERNEL32_TLS_SET_VALUE => {
+            let (Ok(idx), Ok(value)) = (arg(0), arg(1)) else {
+                return 0;
+            };
+            let idx = idx as usize;
+            if idx < WIN32_TLS_SLOTS && state.tls_bitmap & (1u64 << idx as u64) != 0 {
+                write_tls_value(&mut *state, idx, value);
+                1
+            } else {
+                0
+            }
+        }
+
+        // --- CRT startup tối thiểu (single-threaded an toàn) ---
+        API_KERNEL32_GET_STARTUP_INFO_A | API_KERNEL32_GET_STARTUP_INFO_W => {
+            let (Ok(lp_startup_info),) = (arg(0),) else {
+                return 0;
+            };
+            if lp_startup_info == 0 {
+                return 0;
+            }
+            // STARTUPINFOA cb = 0x44 (68), STARTUPINFOW cb = 0x68 (104). Ghi cb đầu struct.
+            let cb = if api_id == API_KERNEL32_GET_STARTUP_INFO_W { 0x68 } else { 0x44 };
+            if write_user_u32(&mut space, pml4_phys, lp_startup_info, cb).is_err() {
+                return 0;
+            }
+            0
+        }
+
+        API_KERNEL32_GET_SYSTEM_TIME_AS_FILE_TIME => {
+            let (Ok(lp_file_time),) = (arg(0),) else {
+                return 0;
+            };
+            if lp_file_time == 0 {
+                return 0;
+            }
+            // FILETIME: 2 u32 (dwLowDateTime, dwHighDateTime). Trả thời gian giả định bộ팅.
+            let ticks = crate::timer::ticks();
+            let low = (ticks * 10) as u32;
+            let mut buf = [0u8; 8];
+            buf[0..4].copy_from_slice(&low.to_le_bytes());
+            buf[4..8].copy_from_slice(&0u32.to_le_bytes());
+            if write_user_bytes(&mut space, pml4_phys, lp_file_time, &buf).is_err() {
+                return 0;
+            }
+            0
+        }
+
+        API_KERNEL32_QUERY_PERFORMANCE_COUNTER => {
+            let (Ok(lp_perf_count),) = (arg(0),) else {
+                return 0;
+            };
+            if lp_perf_count == 0 {
+                return 0;
+            }
+            // 1000 Hz (ticks * 10, khop voi QueryPerformanceFrequency = 1000).
+            let value = (crate::timer::ticks() * 10) as u64;
+            let mut buf = [0u8; 8];
+            buf[0..8].copy_from_slice(&value.to_le_bytes());
+            if write_user_bytes(&mut space, pml4_phys, lp_perf_count, &buf).is_err() {
+                return 0;
+            }
+            1
+        }
+
+        API_KERNEL32_QUERY_PERFORMANCE_FREQUENCY => {
+            let (Ok(lp_frequency),) = (arg(0),) else {
+                return 0;
+            };
+            if lp_frequency == 0 {
+                return 0;
+            }
+            // 1000 Hz, khop voi QueryPerformanceCounter (ticks * 10 o 100 Hz PIT).
+            let value: u64 = 1000;
+            let mut buf = [0u8; 8];
+            buf[0..8].copy_from_slice(&value.to_le_bytes());
+            if write_user_bytes(&mut space, pml4_phys, lp_frequency, &buf).is_err() {
+                return 0;
+            }
+            1
+        }
+
+        API_KERNEL32_INITIALIZE_CRITICAL_SECTION | API_KERNEL32_ENTER_CRITICAL_SECTION
+        | API_KERNEL32_LEAVE_CRITICAL_SECTION | API_KERNEL32_DELETE_CRITICAL_SECTION => {
+            // No-op an toàn cho tiến trình 1 luồng.
+            0
+        }
+
+        API_KERNEL32_ENCODE_POINTER | API_KERNEL32_DECODE_POINTER => {
+            let (Ok(ptr),) = (arg(0),) else {
+                return 0;
+            };
+            // Mã hóa giả định: định danh (không hoán thảo) trong môi trường đơn luồng.
+            ptr
+        }
 
         API_USER32_MESSAGE_BOX_A | API_USER32_MESSAGE_BOX_W => {
             let (Ok(_hwnd), Ok(text_ptr), Ok(caption_ptr), Ok(u_type)) =
@@ -792,13 +1221,6 @@ pub fn dispatch_int80(api_id: u16, args_ptr: u32, caller_eip: u32, _caller_esp: 
             let (icon, buttons, ret_id) = decode_messagebox_style(u_type);
             rec.icon = icon;
             rec.buttons = buttons;
-            serial_println!(
-                "[WIN32 MessageBox] title='{}' text='{}' uType=0x{:X} -> ret={}",
-                rec.title.text(),
-                rec.message.text(),
-                u_type,
-                ret_id
-            );
             state.messagebox = Some(rec);
             ret_id
         }

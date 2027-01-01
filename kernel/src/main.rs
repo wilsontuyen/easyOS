@@ -84,6 +84,8 @@ pub mod process;
 pub mod pe_format;
 pub mod pe_loader;
 pub mod win32;
+pub mod app_staging;
+pub mod bie_loader;
 
 use core::panic::PanicInfo;
 use bootloader_api::{entry_point, BootInfo, BootloaderConfig};
@@ -229,6 +231,16 @@ fn init_vfs() {
             games_id,
             "win32_demo.exe",
             crate::win32::SAMPLE_REAL_WIN32_EXE,
+        );
+        VFS.create_file(
+            games_id,
+            "sample_x64.bie",
+            crate::bie_loader::SAMPLE_BIE_X64,
+        );
+        VFS.create_file(
+            games_id,
+            "sample_x86.bie",
+            crate::bie_loader::SAMPLE_BIE_X86,
         );
         VFS.create_file(
             NodeId::ROOT,

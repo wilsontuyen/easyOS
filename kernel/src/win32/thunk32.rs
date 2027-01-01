@@ -40,6 +40,15 @@ pub const WIN32_VALLOC_ARENA_END: u32 = 0x6000_0000;
 pub const HMOD_KERNEL32: u32 = 0x7700_0000;
 pub const HMOD_USER32: u32 = 0x7710_0000;
 pub const HMOD_MSVCRT: u32 = 0x7720_0000;
+pub const HMOD_NTDLL: u32 = 0x7730_0000;
+
+/// Offset bảng TLS (Thread Local Storage) trong trang TEB (`fs:[0x0E10 + index*4]`).
+/// Kiểm tra: `CommandLineW` đặt tại `0x0B00`, nên `0x0E10` không bao giờ chạm trùng.
+pub const WIN32_TLS_OFFSET: u32 = 0x0E10;
+/// Số lượng slot TLS tối đa (64 slot, khớp `tls_bitmap: u64`).
+pub const WIN32_TLS_SLOTS: usize = 64;
+/// Mã trả về khi hết slot TLS (`TLS_OUT_OF_INDEXES`).
+pub const TLS_OUT_OF_INDEXES: u32 = 0xFFFF_FFFF;
 
 // --- Mã định danh API nội bộ (0..223 cho API đã cài đặt, 224..255 cho bẫy API chưa cài đặt) ---
 pub const API_ENTRY_RETURN_TRAMPOLINE: u16 = 0;
@@ -71,8 +80,33 @@ pub const API_KERNEL32_CLOSE_HANDLE: u16 = 25;
 pub const API_KERNEL32_FLUSH_FILE_BUFFERS: u16 = 26;
 pub const API_KERNEL32_GET_FILE_TYPE: u16 = 27;
 
+/// Nạp động & TLS (28..39, tránh 40/41 MessageBox):
+pub const API_KERNEL32_LOAD_LIBRARY_A: u16 = 28;
+pub const API_KERNEL32_LOAD_LIBRARY_W: u16 = 29;
+pub const API_KERNEL32_FREE_LIBRARY: u16 = 30;
+pub const API_KERNEL32_GET_PROC_ADDRESS: u16 = 31;
+pub const API_KERNEL32_TLS_ALLOC: u16 = 32;
+pub const API_KERNEL32_TLS_FREE: u16 = 33;
+pub const API_KERNEL32_TLS_GET_VALUE: u16 = 34;
+pub const API_KERNEL32_TLS_SET_VALUE: u16 = 35;
+pub const API_KERNEL32_GET_STARTUP_INFO_A: u16 = 36;
+pub const API_KERNEL32_GET_STARTUP_INFO_W: u16 = 37;
+pub const API_KERNEL32_GET_SYSTEM_TIME_AS_FILE_TIME: u16 = 38;
+pub const API_KERNEL32_QUERY_PERFORMANCE_COUNTER: u16 = 39;
+
 pub const API_USER32_MESSAGE_BOX_A: u16 = 40;
 pub const API_USER32_MESSAGE_BOX_W: u16 = 41;
+
+/// CRT startup & Heap mở rộng (42..50, tránh 60/61 PutS/Exit):
+pub const API_KERNEL32_QUERY_PERFORMANCE_FREQUENCY: u16 = 42;
+pub const API_KERNEL32_INITIALIZE_CRITICAL_SECTION: u16 = 43;
+pub const API_KERNEL32_ENTER_CRITICAL_SECTION: u16 = 44;
+pub const API_KERNEL32_LEAVE_CRITICAL_SECTION: u16 = 45;
+pub const API_KERNEL32_DELETE_CRITICAL_SECTION: u16 = 46;
+pub const API_KERNEL32_ENCODE_POINTER: u16 = 47;
+pub const API_KERNEL32_DECODE_POINTER: u16 = 48;
+pub const API_KERNEL32_HEAP_REALLOC: u16 = 49;
+pub const API_KERNEL32_HEAP_SIZE: u16 = 50;
 
 pub const API_MSVCRT_PUTS: u16 = 60;
 pub const API_MSVCRT_EXIT: u16 = 61;
@@ -80,6 +114,11 @@ pub const API_MSVCRT_EXIT: u16 = 61;
 /// Dải slot `224..256` (32 slot) dành cho bẫy chẩn đoán các hàm DLL chưa được hỗ trợ.
 pub const API_UNIMPLEMENTED_BASE: u16 = 224;
 pub const MAX_UNIMPLEMENTED_SLOTS: usize = 32;
+
+/// Kiểm tra thời biên: tổng số API đã cài đặt (tối đa ID) không được đụng vành bẫy 224.
+const _: () = {
+    assert!((API_MSVCRT_EXIT as usize) < (API_UNIMPLEMENTED_BASE as usize));
+};
 
 /// Mô tả tĩnh một hàm Win32 đã được hỗ trợ trên trang Synthetic Thunk.
 #[derive(Clone, Copy)]
@@ -121,6 +160,27 @@ pub const SUPPORTED_WIN32_APIS: &[Win32ApiSpec] = &[
     Win32ApiSpec { api_id: API_KERNEL32_GET_FILE_TYPE, dll: "kernel32.dll", name: "GetFileType", stdcall_bytes: 4 },
     Win32ApiSpec { api_id: API_USER32_MESSAGE_BOX_A, dll: "user32.dll", name: "MessageBoxA", stdcall_bytes: 16 },
     Win32ApiSpec { api_id: API_USER32_MESSAGE_BOX_W, dll: "user32.dll", name: "MessageBoxW", stdcall_bytes: 16 },
+    Win32ApiSpec { api_id: API_KERNEL32_LOAD_LIBRARY_A, dll: "kernel32.dll", name: "LoadLibraryA", stdcall_bytes: 4 },
+    Win32ApiSpec { api_id: API_KERNEL32_LOAD_LIBRARY_W, dll: "kernel32.dll", name: "LoadLibraryW", stdcall_bytes: 4 },
+    Win32ApiSpec { api_id: API_KERNEL32_FREE_LIBRARY, dll: "kernel32.dll", name: "FreeLibrary", stdcall_bytes: 4 },
+    Win32ApiSpec { api_id: API_KERNEL32_GET_PROC_ADDRESS, dll: "kernel32.dll", name: "GetProcAddress", stdcall_bytes: 8 },
+    Win32ApiSpec { api_id: API_KERNEL32_TLS_ALLOC, dll: "kernel32.dll", name: "TlsAlloc", stdcall_bytes: 0 },
+    Win32ApiSpec { api_id: API_KERNEL32_TLS_FREE, dll: "kernel32.dll", name: "TlsFree", stdcall_bytes: 4 },
+    Win32ApiSpec { api_id: API_KERNEL32_TLS_GET_VALUE, dll: "kernel32.dll", name: "TlsGetValue", stdcall_bytes: 4 },
+    Win32ApiSpec { api_id: API_KERNEL32_TLS_SET_VALUE, dll: "kernel32.dll", name: "TlsSetValue", stdcall_bytes: 8 },
+    Win32ApiSpec { api_id: API_KERNEL32_GET_STARTUP_INFO_A, dll: "kernel32.dll", name: "GetStartupInfoA", stdcall_bytes: 4 },
+    Win32ApiSpec { api_id: API_KERNEL32_GET_STARTUP_INFO_W, dll: "kernel32.dll", name: "GetStartupInfoW", stdcall_bytes: 4 },
+    Win32ApiSpec { api_id: API_KERNEL32_GET_SYSTEM_TIME_AS_FILE_TIME, dll: "kernel32.dll", name: "GetSystemTimeAsFileTime", stdcall_bytes: 4 },
+    Win32ApiSpec { api_id: API_KERNEL32_QUERY_PERFORMANCE_COUNTER, dll: "kernel32.dll", name: "QueryPerformanceCounter", stdcall_bytes: 4 },
+    Win32ApiSpec { api_id: API_KERNEL32_QUERY_PERFORMANCE_FREQUENCY, dll: "kernel32.dll", name: "QueryPerformanceFrequency", stdcall_bytes: 4 },
+    Win32ApiSpec { api_id: API_KERNEL32_INITIALIZE_CRITICAL_SECTION, dll: "kernel32.dll", name: "InitializeCriticalSection", stdcall_bytes: 4 },
+    Win32ApiSpec { api_id: API_KERNEL32_ENTER_CRITICAL_SECTION, dll: "kernel32.dll", name: "EnterCriticalSection", stdcall_bytes: 4 },
+    Win32ApiSpec { api_id: API_KERNEL32_LEAVE_CRITICAL_SECTION, dll: "kernel32.dll", name: "LeaveCriticalSection", stdcall_bytes: 4 },
+    Win32ApiSpec { api_id: API_KERNEL32_DELETE_CRITICAL_SECTION, dll: "kernel32.dll", name: "DeleteCriticalSection", stdcall_bytes: 4 },
+    Win32ApiSpec { api_id: API_KERNEL32_ENCODE_POINTER, dll: "kernel32.dll", name: "EncodePointer", stdcall_bytes: 4 },
+    Win32ApiSpec { api_id: API_KERNEL32_DECODE_POINTER, dll: "kernel32.dll", name: "DecodePointer", stdcall_bytes: 4 },
+    Win32ApiSpec { api_id: API_KERNEL32_HEAP_REALLOC, dll: "kernel32.dll", name: "HeapReAlloc", stdcall_bytes: 16 },
+    Win32ApiSpec { api_id: API_KERNEL32_HEAP_SIZE, dll: "kernel32.dll", name: "HeapSize", stdcall_bytes: 12 },
     Win32ApiSpec { api_id: API_MSVCRT_PUTS, dll: "msvcrt.dll", name: "puts", stdcall_bytes: 0 },
     Win32ApiSpec { api_id: API_MSVCRT_EXIT, dll: "msvcrt.dll", name: "exit", stdcall_bytes: 0 },
     Win32ApiSpec { api_id: API_MSVCRT_EXIT, dll: "msvcrt.dll", name: "_exit", stdcall_bytes: 0 },

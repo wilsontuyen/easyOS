@@ -2,20 +2,36 @@
 //! Nguyen tac: khong bao giu duoc treo vo han boot vi cong COM1 thuc su khong
 //! co mat (LSR tra ve 0x00 hoac 0xFF). Moi viec cho thanh ghi co gioi han
 //! 10_000 vong; neu het han dat `SERIAL_READY = false` va bo qua xuat serial.
+//!
+//! Xuat serial chi duoc bat khi bật feature `serial-log` (mac dinh tat);
+//! `isolation-self-test` va `context-self-test` tu bung `serial-log`. Trong
+//! build mac dinh va --release, `serial_print!` / `serial_println!` duoc bien
+//! dich thanh no-op (khong ghi ra COM1); chi `emergency_println!` (panic /
+//! Double Fault) van duoc phep xuat serial neu cong san sang.
 
-use core::fmt::Write;
 use core::sync::atomic::{AtomicBool, Ordering};
 use spin::Mutex;
+
+#[cfg(feature = "serial-log")]
+use core::fmt::Write;
+#[cfg(feature = "serial-log")]
 use x86_64::instructions::port::Port;
 
-/// Cong COM1.
+/// Cong COM1. Chi duoc su dung khi bat feature `serial-log`.
+#[cfg(feature = "serial-log")]
 const COM1: u16 = 0x3F8;
 /// Dich offset thanh ghi trong khung UART (theo COM1).
+#[cfg(feature = "serial-log")]
 const REG_DATA: u16 = 0x00; // TX/RX (DLAB=0), bo chia baud thap (DLAB=1)
+#[cfg(feature = "serial-log")]
 const REG_IER: u16 = 0x01;  // IER / bo chia baud cao (DLAB=1)
+#[cfg(feature = "serial-log")]
 const REG_FCR: u16 = 0x02;  // FCR (vi)
+#[cfg(feature = "serial-log")]
 const REG_LCR: u16 = 0x03;  // LCR
+#[cfg(feature = "serial-log")]
 const REG_MCR: u16 = 0x04;  // MCR
+#[cfg(feature = "serial-log")]
 const REG_LSR: u16 = 0x05;  // LSR (doc)
 
 /// Cong COM1 da qua test loopback va an toan de xuat (`false` = bo qua serial,
@@ -25,6 +41,7 @@ pub static SERIAL_READY: AtomicBool = AtomicBool::new(false);
 pub static SERIAL_LOCK: Mutex<()> = Mutex::new(());
 
 /// Gioi han vong cho khi cho co cong (tranh treo vo han neu cong khong co mat).
+#[cfg(feature = "serial-log")]
 const UART_POLL_LIMIT: usize = 10_000;
 
 #[macro_export]
@@ -34,6 +51,7 @@ macro_rules! emergency_println {
     };
 }
 
+#[cfg(feature = "serial-log")]
 #[macro_export]
 macro_rules! serial_print {
     ($($arg:tt)*) => {
@@ -41,6 +59,7 @@ macro_rules! serial_print {
     };
 }
 
+#[cfg(feature = "serial-log")]
 #[macro_export]
 macro_rules! serial_println {
     () => ($crate::serial_print!("\n"));
@@ -49,25 +68,45 @@ macro_rules! serial_println {
         concat!($fmt, "\n"), $($arg)*));
 }
 
+/// Build mac dinh va --release: tat toan bo xuat serial COM1.
+/// `serial_print!` / `serial_println!` duoc bien dich thanh no-op, khong ghi
+/// gi ra cong Serial. Ngoai tru: `emergency_println!` van duoc phep xuat serial
+/// neu cong san sang (dung khi panic / Double Fault).
+#[cfg(not(feature = "serial-log"))]
+#[macro_export]
+macro_rules! serial_print {
+    ($($arg:tt)*) => {{}};
+}
+
+#[cfg(not(feature = "serial-log"))]
+#[macro_export]
+macro_rules! serial_println {
+    ($($arg:tt)*) => {{}};
+}
+
 /// Tao doi tuong `Port` cua mot thanh ghi UART o COM1.
+#[cfg(feature = "serial-log")]
 #[inline]
 fn uart_port(offset: u16) -> Port<u8> {
     unsafe { Port::new(COM1 + offset) }
 }
 
 /// Doc 1 byte tu thanh ghi LSR (0x3FD).
+#[cfg(feature = "serial-log")]
 #[inline]
 fn read_lsr() -> u8 {
     unsafe { uart_port(REG_LSR).read() }
 }
 
 /// Viet 1 byte vao cong du lieu (0x3F8).
+#[cfg(feature = "serial-log")]
 #[inline]
 fn write_data(byte: u8) {
     unsafe { uart_port(REG_DATA).write(byte); }
 }
 
 /// Doc 1 byte tu cong du lieu (0x3F8).
+#[cfg(feature = "serial-log")]
 #[inline]
 fn read_data() -> u8 {
     unsafe { uart_port(REG_DATA).read() }
@@ -76,6 +115,9 @@ fn read_data() -> u8 {
 /// Khoi tao COM1: 38400 baud, 8N1, bat FIFO, chay test loopback.
 /// Neu thanh cong dat `SERIAL_READY = true`; neu that boi dat `false` va bo qua
 /// toan bo xuat serial de khong treo boot cua kernel.
+/// Chi duoc chay khi bat feature `serial-log`; trong build mac dinh / --release
+/// lam no-op de khong tac dong vao cong COM1.
+#[cfg(feature = "serial-log")]
 pub fn init() {
     let mut lcr = uart_port(REG_LCR);
 
@@ -116,9 +158,15 @@ pub fn init() {
     }
 }
 
+/// Build mac dinh / --release: serial tat, `init()` lam no-op de khong tac dong
+/// vao cong COM1 va khong treo boot tren may khong noi cong vat ly.
+#[cfg(not(feature = "serial-log"))]
+pub fn init() {}
+
 /// Viet 1 byte ra COM1 neu cong san sang. Neu het han cho hoac `LSR == 0xFF`
 /// (cong khong co mat / dong bo bi bo) thi tat `SERIAL_READY` va bo qua — khong
 /// bao giu treo vo han o day.
+#[cfg(feature = "serial-log")]
 fn serial_write_byte(byte: u8) {
     if !SERIAL_READY.load(Ordering::Relaxed) {
         return;
@@ -140,10 +188,16 @@ fn serial_write_byte(byte: u8) {
     SERIAL_READY.store(false, Ordering::SeqCst);
 }
 
+/// Build mac dinh / --release: serial tat, viet 1 byte lam no-op.
+/// `emergency_print` van duoc goi nhung khong ghi gi ra COM1 o day.
+#[cfg(not(feature = "serial-log"))]
+fn serial_write_byte(_byte: u8) {}
+
 /// Gui mot chuoi duoi dang `Arguments` ra COM1 (dung cho `serial_print!` /
 /// `serial_println!`). Dinh dang vao bo dem ngan tren stack de thoi gian
-/// duoc bao ve boi `SERIAL_LOCK` it nhat.
+/// duoc bao ve boi `SERIAL_LOCK` it nhat. Chi duoc goi khi bat `serial-log`.
 #[doc(hidden)]
+#[cfg(feature = "serial-log")]
 pub fn _print(args: ::core::fmt::Arguments) {
     use core::fmt::Write;
     x86_64::instructions::interrupts::without_interrupts(|| {

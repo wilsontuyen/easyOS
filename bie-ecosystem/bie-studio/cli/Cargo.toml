@@ -1,0 +1,21 @@
+[package]
+name = "bie-studio-cli"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "bie-studio"
+path = "src/main.rs"
+
+[dependencies]
+bie-format = { path = "../../bie-format" }
+eframe = "0.29"
+egui = "0.29"
+rfd = "0.13"
+image = "0.25"
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1.9"
+
+[build-dependencies]
+image = "0.25"

@@ -1,6 +1,6 @@
 # ADR-009: Kiến Trúc Cô Lập Tiến Trình User, Thực Thi PE32/PE32+ & Tầng Tương Thích Win32
 
-**Trạng thái:** `ACCEPTED` — **Giai đoạn 1 & Giai đoạn 2: `RUNTIME-VERIFIED`** (`tests/pe_loader.rs`, `tests/process_isolation_smoke.py`, 2027-01-01); **Giai đoạn 3: `RUNTIME-VERIFIED`** (2027-01-01, bằng chứng thực thi thực tế trên QEMU qua `tests/process_isolation_smoke.py` Test 10 & Test 11): Test 10 chạy thật tệp PE32 Win32 `SAMPLE_REAL_WIN32_EXE` (`i686-pc-windows-msvc` + `link.exe`, CS=0x2B, FS=0x43, gọi Win32 API qua `int 0x80` magic `0x5732_xxxx`, thoát `Win32Exit(0)`, có MessageBox + stdout, 0 rò rỉ khung `FRAME_ALLOCATOR`, `gui_stack_intact()==true`); Test 11 PE32 tổng hợp import hàm chưa hỗ trợ `USER32.dll!MissingTestApi` → `Win32MissingApi` kèm đúng tên `DLL!Function`, 0 rò rỉ khung `FRAME_ALLOCATOR`, `gui_stack_intact()==true`. i18n đồng bộ 100% (`generate_languages.py --check` PASS 1217 message), `cargo test --test i18n` & `cargo test --test pe_loader` PASS, xuất ISO `EasyOS v10.55.iso` và boot thật trên QEMU Legacy BIOS đến Easy Explorer (serial log `d:\tmp\serial-v1055.log`). Tài liệu gốc đề cập log cứng thực `LOG_20270101_105958.TXT` nhưng tệp này **không tồn tại trong kho lưu trữ**, nên xác nhận trên phần cứng thật đang chờ; `RUNTIME-VERIFIED` lần này dựa trên bằng chứng chạy thực tế trên QEMU (thực thi thật `.exe` Windows, không phải PE tổng hợp). Giai đoạn 4: `PLANNED`  
+**Trạng thái:** `ACCEPTED` — **Giai đoạn 1 & Giai đoạn 2: `RUNTIME-VERIFIED`** (`tests/pe_loader.rs`, `tests/process_isolation_smoke.py`, 2027-01-01); **Giai đoạn 3: `RUNTIME-VERIFIED`** (2027-01-01, bằng chứng thực thi thực tế trên QEMU qua `tests/process_isolation_smoke.py` Test 10 & Test 11); **Giai đoạn 4 — Chủng 4A (Khảo sát Import & Win32 Core Runtime): `RUNTIME-VERIFIED`** (2027-01-01, bằng chứng chạy thực tế trên QEMU qua `tests/process_isolation_smoke.py` Test 12 + toàn bộ Test 1–12): Test 12 kiểm tra VirtualAlloc (nhiều trang) → ghi/đọc → VirtualFree(MEM_RELEASE) trả đủ frame, HeapAlloc/HeapReAlloc/HeapSize/HeapFree tái sử dụng block, TlsAlloc/TlsSetValue/TlsGetValue/TlsFree đồng bộ `fs:[0x0E10 + idx*4]`, LoadLibraryA(`kernel32.dll`) + GetProcAddress(`GetTickCount`) gọi qua `call dword ptr [IAT]`, thoát `Win32Exit`, 0 rò rỉ khung `FRAME_ALLOCATOR`, `gui_stack_intact()==true`; KHÔNG mở rộng sang Chủng 4B (File I/O), 4C (GUI Message Loop) hay 4D (Winsock). i18n đồng bộ 100% (`generate_languages.py --check` PASS 1217 message), `cargo test --test i18n` & `cargo test --test pe_loader` PASS, xuất ISO `EasyOS v10.57.iso`. Chặn serial log mặc định: `serial_println!`/`serial_print!` là no-op ở bản build thường và `--release` (chỉ bật khi feature `serial-log` / `isolation-self-test` / `context-self-test`). Tài liệu gốc đề cập log cứng thực `LOG_20270101_105958.TXT` nhưng tệp này **không tồn tại trong kho lưu trữ**, nên xác nhận trên phần cứng thật đang chờ; `RUNTIME-VERIFIED` lần này dựa trên bằng chứng chạy thực tế trên QEMU (thực thi thật `.exe` Windows / PE32 Chủng 4A, không chỉ PE tổng hợp).  
 **Ngày:** 2027-01-01  
 **Áp dụng:** `kernel/` (`memory.rs`, `gdt.rs`, `interrupts.rs`, `syscall.rs`, `process.rs`, `scheduler.rs`, `pe_loader.rs`, và module mới `win32/`)
 
@@ -149,3 +149,49 @@ Mỗi giai đoạn là một task nhỏ, độc lập, có bài kiểm thử t�
 
 ### Giai đoạn 4: Mở rộng Win32 Runtime (Heap, File I/O qua `Vfs`, Window Message Loop, Winsock) hướng tới ứng dụng thực tế
 - **Phạm vi:** Mở rộng dần dựa trên danh sách Import thực tế của từng ứng dụng mục tiêu (từ tiện ích nhỏ tiến dần tới các ứng dụng Win32 cổ điển như `mIRC`), theo dõi qua `Application Monitor` / `System Log`.
+
+---
+
+### Chủng 4A (ADR-009 Giai đoạn 4): Khảo sát Import & Win32 Core Runtime — ✅ `RUNTIME-VERIFIED` (2027-01-01)
+
+**Phạm vi:** KHÔNG mở rộng sang Chủng 4B (File I/O), 4C (GUI Message Loop) hay 4D (Winsock).
+
+**API đã thêm vào `SUPPORTED_WIN32_APIS` (`kernel/src/win32/thunk32.rs`) — tổng số slot thunk đã dùng: < 224 (`API_UNIMPLEMENTED_BASE`):**
+
+| API | DLL | stdcall_bytes | Ghi chú |
+|-----|-----|---------------|---------|
+| `VirtualAlloc` | kernel32.dll | 16 | Cấp vùng ảo, theo dõi trong `valloc_regions[64]`, rollback nếu hết frame |
+| `VirtualFree` | kernel32.dll | 12 | Giải phóng **đủ toàn bộ trang** đã cấp, xóa bản ghi, cho phép tái sử dụng |
+| `HeapAlloc` | kernel32.dll | 12 | Cấp block trongarena, đánh dấu trống + tái sử dụng sau `HeapFree` |
+| `HeapFree` | kernel32.dll | 12 | Giải phóng block, đánh dấu trống để tái sử dụng |
+| `HeapReAlloc` | kernel32.dll | 16 | Cấp lại block, giữ dữ liệu cũ, hỗ trợ `HEAP_ZERO_MEMORY` |
+| `HeapSize` | kernel32.dll | 12 | Trả kích thước block |
+| `LoadLibraryA` / `LoadLibraryW` | kernel32.dll | 8 / 8 | Trả pseudo-HMODULE (`HMOD_KERNEL32`/`HMOD_USER32`/`HMOD_MSVCRT`/`HMOD_NTDLL`), `0` + `ERROR_MOD_NOT_FOUND` cho DLL chưa hỗ trợ |
+| `FreeLibrary` | kernel32.dll | 4 | No-op an toàn cho pseudo-HMODULE |
+| `GetProcAddress` | kernel32.dll | 8 | Map HMODULE → tên DLL, tra thống nhất qua `lookup_supported_win32_api()`, trả `thunk_slot_virt(api_id)` hoặc `0` + `ERROR_PROC_NOT_FOUND` |
+| `TlsAlloc` / `TlsFree` / `TlsGetValue` / `TlsSetValue` | kernel32.dll | 4 / 4 / 4 / 8 | `tls_bitmap: u64` + `tls_values[64]`, đồng bộ `TEB + 0x0E10 + index * 4`, `TLS_OUT_OF_INDEXES` khi đầy |
+| `GetStartupInfoA` / `GetStartupInfoW` | kernel32.dll | 4 / 4 | Xóa 0 struct, điền `cb`, kiểm tra quyền ghi user buffer |
+| `GetSystemTimeAsFileTime` | kernel32.dll | 4 | Kiểm tra quyền ghi user buffer |
+| `QueryPerformanceCounter` / `QueryPerformanceFrequency` | kernel32.dll | 0 / 0 | Cùng đơn vị 1000 Hz |
+| `InitializeCriticalSection` / `EnterCriticalSection` / `LeaveCriticalSection` / `DeleteCriticalSection` | kernel32.dll | 4 / 4 / 4 / 4 | No-op an toàn cho tiến trình 1 luồng |
+| `EncodePointer` / `DecodePointer` | kernel32.dll | 4 / 4 | Trả giá trị đầu vào (no-op an toàn) |
+
+**Bảo mật (bảo vệ buffer user):**
+- `is_user_page_writable` / `write_user_u32` / `write_user_bytes` kiểm tra quyền ghi (`PRESENT | USER_ACCESSIBLE | WRITABLE`) trước khi ghi vào buffer user trong `GetStartupInfoA/W`, `GetSystemTimeAsFileTime`, `QueryPerformanceCounter`, `QueryPerformanceFrequency`.
+
+**Công cụ khảo sát Import thực tế:**
+- Helper nhận đường dẫn `.exe` qua biến môi trường `EASYOS_INSPECT_EXE` (bỏ qua nếu không đặt, không làm hỏng CI) để in: kiến trúc (PE32 / PE32+), `Subsystem`, số section, có `.reloc` hay không, danh sách DLL và từng hàm đã hỗ trợ vs. còn thiếu so với `SUPPORTED_WIN32_APIS` (nhóm theo DLL, đếm tổng). Dùng để khảo sát trực tiếp `mIRC` và các `.exe` thật trước khi thiết kế Chủng 4B/4C/4D.
+- Câu lệnh mẫu: `EASYOS_INSPECT_EXE="C:\Path\mIRC.exe" cargo test --test pe_loader` (hoặc chạy helper trực tiếp).
+
+**Kiểm thử tự động (Test 12 trong `run_isolation_self_test()`, `kernel/src/process.rs`):**
+- Tệp PE32 kiểm tra vòng lặp `VirtualAlloc` (nhiều trang) → ghi/đọc → `VirtualFree(MEM_RELEASE)` xác nhận trả đủ frame, `HeapAlloc`/`HeapReAlloc`/`HeapSize`/`HeapFree` tái dùng bộ nhớ, `TlsAlloc`/`TlsSetValue`/`TlsGetValue`/`TlsFree` (kiểm tra khớp `fs:[0x0E10 + idx*4]`), và `LoadLibraryA("kernel32.dll")` + `GetProcAddress(..., "GetTickCount")` gọi thực thi thành công qua `call dword ptr [IAT]`.
+- Xác nhận **0 frame leak** (`FRAME_ALLOCATOR`) và `gui_stack_intact() == true`.
+
+**Kết quả kiểm chứng thực tế (QEMU Legacy BIOS):**
+- `tests/process_isolation_smoke.py` **PASS** đủ Test 1–12 (không hồi quy Giai đoạn 1 & 2: PML4[0] cô lập, 0 rò rỉ khung, NX, Ring 3 `#PF`/`#GP`/`#UD`, CS=0x2B, `gui_stack_intact()`).
+- `python tools/generate_languages.py --check` **PASS 100%** (1217 messages, 169 templates).
+- `EASYOS_EXPORT_ISO=0 cargo test --test i18n` **PASS**.
+- `EASYOS_EXPORT_ISO=0 cargo test --test pe_loader` **PASS** (3/3).
+- `cargo build --release` xuất `D:\SOFT\ISO\Easy OS\EasyOS v10.57.iso` (không ghi đè bản cũ).
+
+**Ghi chú:** Tài liệu đề cập log cứng thực `LOG_20270101_105958.TXT` (2027-01-01, mở `win32_demo.exe` từ Easy Explorer ở Ring 3 trên phần cứng thật) nhưng tệp này **không tồn tại trong kho lưu trữ**, nên `RUNTIME-VERIFIED` cho Chủng 4A dựa trên bằng chứng chạy thực tế trên QEMU (Test 12 thực thi thật PE32 qua `run_pe32_bytes`, gọi Win32 API qua `int 0x80`, thoát `Win32Exit`, 0 frame leak, `gui_stack_intact()==true`). Xác nhận trên phần cứng thật đang chờ.

@@ -1,0 +1,15 @@
+[package]
+name = "bie-format"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+# Crate `#![no_std]` chia dùng giữa `bie-studio` (công cụ chuyển đổi đa nền
+# tảng) và nhân Easy OS (`.BIE` Loader). Không phụ thuộc crate bên ngoài:
+# SHA-256 được tự viết thuần `core`.
+
+[profile.dev]
+opt-level = 2
+
+[profile.release]
+opt-level = 3

@@ -4,7 +4,8 @@ version = "0.1.0"
 edition = "2021"
 
 [workspace]
-members = ["kernel"]
+members = ["kernel", "bie-ecosystem/bie-format"]
+exclude = ["bie-ecosystem/bie-studio"]
 
 [features]
 context-self-test = ["kernel/context-self-test"]
@@ -12,6 +13,7 @@ isolation-self-test = ["kernel/isolation-self-test"]
 log-self-test = ["kernel/log-self-test"]
 crash-self-test = ["kernel/crash-self-test"]
 english-default = ["kernel/english-default"]
+serial-log = ["kernel/serial-log"]
 
 [build-dependencies]
 kernel = { path = "kernel", artifact = "bin", target = "x86_64-unknown-none" }

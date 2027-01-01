@@ -1,0 +1,10 @@
+D:\Data\AI Code\my_rust_os\bie-ecosystem\bie-studio\target\release\build\bitstream-io/4f0b862f1c2109c2\out\bitstream_io-4f0b862f1c2109c2.d: C:\Users\Tuyen\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\bitstream-io-4.11.0\src\lib.rs C:\Users\Tuyen\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\bitstream-io-4.11.0\src\huffman.rs C:\Users\Tuyen\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\bitstream-io-4.11.0\src\read.rs C:\Users\Tuyen\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\bitstream-io-4.11.0\src\write.rs
+
+D:\Data\AI Code\my_rust_os\bie-ecosystem\bie-studio\target\release\build\bitstream-io/4f0b862f1c2109c2\out\libbitstream_io-4f0b862f1c2109c2.rlib: C:\Users\Tuyen\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\bitstream-io-4.11.0\src\lib.rs C:\Users\Tuyen\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\bitstream-io-4.11.0\src\huffman.rs C:\Users\Tuyen\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\bitstream-io-4.11.0\src\read.rs C:\Users\Tuyen\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\bitstream-io-4.11.0\src\write.rs
+
+D:\Data\AI Code\my_rust_os\bie-ecosystem\bie-studio\target\release\build\bitstream-io/4f0b862f1c2109c2\out\libbitstream_io-4f0b862f1c2109c2.rmeta: C:\Users\Tuyen\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\bitstream-io-4.11.0\src\lib.rs C:\Users\Tuyen\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\bitstream-io-4.11.0\src\huffman.rs C:\Users\Tuyen\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\bitstream-io-4.11.0\src\read.rs C:\Users\Tuyen\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\bitstream-io-4.11.0\src\write.rs
+
+C:\Users\Tuyen\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\bitstream-io-4.11.0\src\lib.rs:
+C:\Users\Tuyen\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\bitstream-io-4.11.0\src\huffman.rs:
+C:\Users\Tuyen\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\bitstream-io-4.11.0\src\read.rs:
+C:\Users\Tuyen\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\bitstream-io-4.11.0\src\write.rs:

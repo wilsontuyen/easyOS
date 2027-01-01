@@ -41,11 +41,21 @@ pub struct UsbMsdDisk {
     sector_size: u32,     // thuong 512
     total_sectors: u64,
     initialized: bool,
+    disconnected: bool,   // xHCI bao thiet bi da rut/slot khong hoat dong
 }
 
 static mut DISKS: [Option<UsbMsdDisk>; MAX_MSD_DISKS] = [None; MAX_MSD_DISKS];
 static mut DISK_COUNT: usize = 0;
 static CBW_TAG: AtomicU32 = AtomicU32::new(1);
+
+/// Bo dem doc trua 16 KiB (32 sector x 512 byte) cho USB Mass Storage.
+/// Luu o .bss, KHONG dat tren stack. Chi mot entry toan cuc:
+/// valid, hw_slot, start_lba, sector_count.
+static mut READ_CACHE_BUF: [u8; 16384] = [0; 16384];
+static mut READ_CACHE_VALID: bool = false;
+static mut READ_CACHE_HW_SLOT: u8 = 0;
+static mut READ_CACHE_START_LBA: u64 = 0;
+static mut READ_CACHE_SECTOR_COUNT: usize = 0;
 
 pub fn disk_count() -> usize {
     unsafe { DISK_COUNT }
@@ -208,7 +218,8 @@ impl UsbMsdDisk {
     }
 
     /// READ(10) - doc `sectors` sector tu LBA vao buf (phai dai du sectors * sector_size).
-    fn read_sectors(&mut self, lba: u64, buf: &mut [u8]) -> Result<(), &'static str> {
+    /// Tra ve so byte thuc duoc doc.
+    fn read_sectors(&mut self, lba: u64, buf: &mut [u8]) -> Result<usize, &'static str> {
         let sector_count = (buf.len() / self.sector_size.max(512) as usize) as u16;
         let mut cb = [0u8; 10];
         cb[0] = SCSI_READ10;
@@ -217,8 +228,12 @@ impl UsbMsdDisk {
         cb[7] = (sector_count >> 8) as u8;
         cb[8] = (sector_count & 0xFF) as u8;
         cb[9] = 0; // Control
-        self.scsi_cmd(&cb, buf, true)?;
-        Ok(())
+        let transferred = self.scsi_cmd(&cb, buf, true)?;
+        if transferred == 0 {
+            // Doc 0 byte -> invalidate cache de lan sau khong doc du lieu cu
+            unsafe { READ_CACHE_VALID = false; }
+        }
+        Ok(transferred)
     }
 
     /// WRITE(10) - ghi `sectors` sector tu buf vao LBA.
@@ -303,6 +318,7 @@ impl UsbMsdDisk {
             sector_size: 512,
             total_sectors: 0,
             initialized: false,
+            disconnected: false,
         };
         let idx = unsafe { DISK_COUNT };
         unsafe { DISKS[idx] = Some(disk); DISK_COUNT += 1; }
@@ -376,7 +392,65 @@ impl BlockDevice for UsbMsdDisk {
         if lba >= self.total_sectors {
             return Err("MSD: LBA vuot qua dung luong.");
         }
-        self.read_sectors(lba, buffer)
+        if self.disconnected {
+            return Err("MSD: thiet bi da bi rut.");
+        }
+
+        // Cache hit: copy truc tiep 512 byte tu bo dem doc trua.
+        // Tat ca truy cap static mut duoc bao trong mot unsafe block duy one (khong lon nested).
+        unsafe {
+            if READ_CACHE_VALID
+                && READ_CACHE_HW_SLOT == self.hw_slot
+                && lba >= READ_CACHE_START_LBA
+                && lba < READ_CACHE_START_LBA + READ_CACHE_SECTOR_COUNT as u64
+            {
+                let offset = ((lba - READ_CACHE_START_LBA) as usize) * 512;
+                buffer.copy_from_slice(&READ_CACHE_BUF[offset..offset + 512]);
+                return Ok(());
+            }
+        }
+
+        // Cache miss: chi su dung read-ahead 32 sector neu sector_size == 512.
+        if self.sector_size == 512 {
+            let count = ((self.total_sectors - lba).min(32)) as usize;
+            match self.read_sectors(lba, unsafe { &mut READ_CACHE_BUF[..count * 512] }) {
+                Ok(transferred) => {
+                    let cached_sectors = transferred / 512;
+                    if cached_sectors == 0 {
+                        unsafe { READ_CACHE_VALID = false; }
+                        return Err("MSD: doc 0 byte, bo dem doc trua bi huy.");
+                    }
+                    unsafe {
+                        READ_CACHE_VALID = true;
+                        READ_CACHE_HW_SLOT = self.hw_slot;
+                        READ_CACHE_START_LBA = lba;
+                        READ_CACHE_SECTOR_COUNT = cached_sectors;
+                        buffer.copy_from_slice(&READ_CACHE_BUF[0..512]);
+                    }
+                    Ok(())
+                }
+                Err(e) => {
+                    // Neu loi la mat ket noi / slot khong hoat dong: danh dau disconnected,
+                    // invalidate cache va tra loi ngay (khong fallback doc 1 sector).
+                    // Voi loi khac (STALL, CSW status=1, USB ken kich thuoc 32 sector...):
+                    // giu disconnected = false, invalidate cache va fallback doc 1 sector.
+                    let is_disconnect_err = e == crate::i18n::tr("xHCI: thiết bị USB đã ngắt kết nối.")
+                        || e == "xHCI: thiết bị USB đã ngắt kết nối."
+                        || e == "xHCI: slot không hoạt động.";
+                    if is_disconnect_err {
+                        self.disconnected = true;
+                        unsafe { READ_CACHE_VALID = false; }
+                        Err(e)
+                    } else {
+                        unsafe { READ_CACHE_VALID = false; }
+                        self.read_sectors(lba, buffer).map(|_| ())
+                    }
+                }
+            }
+        } else {
+            // sector_size khac 512: doc thang 1 sector khong qua bo dem doc trua.
+            self.read_sectors(lba, buffer).map(|_| ())
+        }
     }
 
     fn write(&mut self, lba: u64, buffer: &Sector) -> Result<(), &'static str> {
@@ -386,6 +460,11 @@ impl BlockDevice for UsbMsdDisk {
         if lba >= self.total_sectors {
             return Err("MSD: LBA vuot qua dung luong.");
         }
+        if self.disconnected {
+            return Err("MSD: thiet bi da bi rut.");
+        }
+        // Ghi -> invalidate cache bo dem doc trua cua slot nay.
+        unsafe { READ_CACHE_VALID = false; }
         self.write_sectors(lba, buffer)
     }
 

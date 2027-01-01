@@ -243,6 +243,7 @@ impl BulkEpState {
 #[derive(Clone, Copy)]
 struct SlotState {
     active: bool,
+    disconnected: bool,   // xHCI bao thiet bi da ngat ket noi / slot chet
     dev_ctx_phys: u64,
     dev_ctx_virt: *mut u8,
     ep0_ring: TransferRing,
@@ -270,6 +271,7 @@ impl SlotState {
     const fn empty() -> Self {
         Self {
             active: false,
+            disconnected: false,
             dev_ctx_phys: 0,
             dev_ctx_virt: ptr::null_mut(),
             ep0_ring: TransferRing::empty(),
@@ -439,6 +441,22 @@ impl SingleXhci {
     unsafe fn ring_doorbell(&self, slot: u8, target: u32) {
         let addr = (self.db_base + (slot as u64) * 4) as *mut u32;
         ptr::write_volatile(addr, target);
+    }
+
+    /// Kiem tra nhanh trang thai ket noi (PORTSC_CCS) cua root port ma `hw_slot` dang gan truc tiep.
+    /// Tra ve true neu cong van co thiet bi, false neu da bi rut khoi cong (CCS == 0).
+    /// Neu `hw_slot` khong phai gan truc tiep root port (parent_hub_slot != 0), coi nhu van ket noi.
+    unsafe fn is_root_port_connected(&self, hw_slot: u8) -> bool {
+        let s = &self.slots[hw_slot as usize];
+        if s.parent_hub_slot != 0 {
+            return true;
+        }
+        let port = s.root_port_1based.saturating_sub(1) as u8;
+        if port >= self.num_ports {
+            return true;
+        }
+        let psc = self.read_port32(port, PORTSC);
+        (psc & PORTSC_CCS) != 0
     }
 
     fn alloc_zeroed_page(&self) -> Result<(u64, *mut u8), &'static str> {
@@ -1541,12 +1559,35 @@ impl SingleXhci {
     }
 
     /// Stop Endpoint + Set TR Dequeue Pointer de dong bo bulk endpoint sau khi timeout.
-    /// Bo qua loi neu endpoint da tu dung (CC = 19, Context State Error).
+    /// Neu cong da bi rut khoi cong, danh dau slot chet va tra loi ngay, khong gui lenh 15/14/16.
+    /// Neu Stop Endpoint tra cc=19 (endpoint da Halted), chuyen sang reset_bulk_endpoint (type=14 -> type=16).
     unsafe fn stop_and_sync_bulk_endpoint(&mut self, hw_slot: u8, dci: u8) -> Result<(), &'static str> {
+        // Neu cong da bi rut khoi cong, danh dau slot chet va tra loi ngay, khong gui lenh 15/14/16.
+        let parent_hub = self.slots[hw_slot as usize].parent_hub_slot;
+        let port_connected = self.is_root_port_connected(hw_slot);
+        let s = &mut self.slots[hw_slot as usize];
+        if parent_hub == 0 && !port_connected {
+            s.disconnected = true;
+            s.active = false;
+            return Err(crate::i18n::tr("xHCI: thiết bị USB đã ngắt kết nối."));
+        }
+
         // Stop Endpoint command
         let stop_flags =
             ((hw_slot as u32) << 24) | ((dci as u32) << 16) | (TRB_TYPE_STOP_ENDPOINT << TRB_TYPE_SHIFT);
-        let _ = self.submit_command(0, 0, 0, stop_flags);
+        match self.submit_command(0, 0, 0, stop_flags) {
+            Ok(ev) => {
+                let cc = ((ev.status >> 24) & 0xFF) as u8;
+                if cc == 19 {
+                    // Endpoint da Halted -> reset (type=14 -> type=16)
+                    return self.reset_bulk_endpoint(hw_slot, dci);
+                }
+            }
+            Err(_) => {
+                // Stop that bai -> reset
+                return self.reset_bulk_endpoint(hw_slot, dci);
+            }
+        }
 
         // Set TR Dequeue Pointer cho bulk endpoint ring (giu DCS bit hien tai)
         let ring_phys = self
@@ -1576,6 +1617,23 @@ impl SingleXhci {
         if hw_slot == 0 || (hw_slot as usize) > MAX_HW_SLOTS || !self.slots[hw_slot as usize].active
         {
             return Err("xHCI: slot không hoạt động.");
+        }
+        let slot_state = &self.slots[hw_slot as usize];
+        if slot_state.disconnected {
+            return Err(crate::i18n::tr("xHCI: thiết bị USB đã ngắt kết nối."));
+        }
+
+        // Neu thiet bi gan truc tiep root port, kiem tra CCS truoc khi nap TRB.
+        // Neu da bi rut khoi cong, danh dau slot chet va tra loi ngay, khong rung doorbell va khong cho 5 giay.
+        if slot_state.parent_hub_slot == 0 && !self.is_root_port_connected(hw_slot) {
+            let s = &mut self.slots[hw_slot as usize];
+            s.disconnected = true;
+            s.active = false;
+            crate::log_warn!("{} (slot={}, port={})",
+                crate::i18n::tr("xHCI: thiết bị USB đã ngắt kết nối."),
+                hw_slot,
+                s.root_port_1based);
+            return Err(crate::i18n::tr("xHCI: thiết bị USB đã ngắt kết nối."));
         }
 
         let ep_num = ep_addr & 0x0F;
@@ -1639,6 +1697,25 @@ impl SingleXhci {
                         return Err("xHCI: bulk transfer STALL.");
                     }
                     if cc != CC_SUCCESS && cc != CC_SHORT_PACKET {
+                        crate::log_warn!(
+                            "[xHCI] bulk err slot={} dci={} cc={}",
+                            hw_slot,
+                            dci,
+                            cc
+                        );
+                        // Cong con ket noi: reset endpoint de thoat trang thai Halted.
+                        let parent_hub = self.slots[hw_slot as usize].parent_hub_slot;
+                        let port_connected = self.is_root_port_connected(hw_slot);
+                        let s = &mut self.slots[hw_slot as usize];
+                        if parent_hub == 0 && !port_connected {
+                            s.disconnected = true;
+                            s.active = false;
+                            crate::log_warn!("{} (slot={})",
+                                crate::i18n::tr("xHCI: thiết bị USB đã ngắt kết nối."),
+                                hw_slot);
+                        } else {
+                            let _ = self.reset_bulk_endpoint(hw_slot, dci);
+                        }
                         return Err("xHCI: bulk transfer failed.");
                     }
                     let residual = (ev.status & 0x00FF_FFFF) as usize;
@@ -1651,6 +1728,19 @@ impl SingleXhci {
                     return Ok(transferred);
                 }
                 // Bo qua Transfer Event cu khong khop trb_phys (event tre len).
+            }
+            // Kiem tra rut khoi cong dinh ky (moi ~50ms) trong vong cho.
+            if iter & 0x3FF == 0 {
+                let s = &self.slots[hw_slot as usize];
+                if s.parent_hub_slot == 0 && !self.is_root_port_connected(hw_slot) {
+                    let s = &mut self.slots[hw_slot as usize];
+                    s.disconnected = true;
+                    s.active = false;
+                    crate::log_warn!("{} (slot={})",
+                        crate::i18n::tr("xHCI: thiết bị USB đã ngắt kết nối."),
+                        hw_slot);
+                    return Err(crate::i18n::tr("xHCI: thiết bị USB đã ngắt kết nối."));
+                }
             }
             if irq_on && ticks().wrapping_sub(start_tick) >= BULK_TIMEOUT_TICKS {
                 break;
@@ -2015,6 +2105,27 @@ impl UsbController for XhciController {
                 if let Some(c) = self.controllers[ctrl_idx].as_mut() {
                     c.enumerated_ports_mask &= !(1u32 << port);
                     c.ports[port as usize] = PortState::Empty;
+                    // Vô hiệu hóa tat ca hw_slot gan truc tiep cong nay (active hoac disconnected)
+                    // de tranh gui lenh vao slot chet, roi xoa root_port/disconnected de khong ro rỉ hw_slot.
+                    let root_port_1based = port + 1;
+                    for hw_slot in 1..=MAX_HW_SLOTS {
+                        let s = &c.slots[hw_slot as usize];
+                        if (s.active || s.disconnected)
+                            && s.parent_hub_slot == 0
+                            && s.root_port_1based == root_port_1based
+                        {
+                            // Goi disable_hw_slot truoc (borrow c mut), sau do moi mut borrow slot.
+                            unsafe { let _ = c.disable_hw_slot(hw_slot as u8); }
+                            let s = &mut c.slots[hw_slot as usize];
+                            s.root_port_1based = 0;
+                            s.disconnected = false;
+                            crate::log_warn!(
+                                "[xHCI] hotplug rut khoi cong: disable hw_slot={} (port={})",
+                                hw_slot,
+                                root_port_1based
+                            );
+                        }
+                    }
                 }
             }
             return;

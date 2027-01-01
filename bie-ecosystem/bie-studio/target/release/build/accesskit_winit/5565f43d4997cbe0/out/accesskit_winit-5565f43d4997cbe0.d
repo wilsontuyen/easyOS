@@ -1,0 +1,9 @@
+D:\Data\AI Code\my_rust_os\bie-ecosystem\bie-studio\target\release\build\accesskit_winit/5565f43d4997cbe0\out\accesskit_winit-5565f43d4997cbe0.d: C:\Users\Tuyen\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\accesskit_winit-0.22.4\src\lib.rs C:\Users\Tuyen\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\accesskit_winit-0.22.4\src\platform_impl\mod.rs C:\Users\Tuyen\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\accesskit_winit-0.22.4\src\platform_impl\windows.rs
+
+D:\Data\AI Code\my_rust_os\bie-ecosystem\bie-studio\target\release\build\accesskit_winit/5565f43d4997cbe0\out\libaccesskit_winit-5565f43d4997cbe0.rlib: C:\Users\Tuyen\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\accesskit_winit-0.22.4\src\lib.rs C:\Users\Tuyen\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\accesskit_winit-0.22.4\src\platform_impl\mod.rs C:\Users\Tuyen\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\accesskit_winit-0.22.4\src\platform_impl\windows.rs
+
+D:\Data\AI Code\my_rust_os\bie-ecosystem\bie-studio\target\release\build\accesskit_winit/5565f43d4997cbe0\out\libaccesskit_winit-5565f43d4997cbe0.rmeta: C:\Users\Tuyen\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\accesskit_winit-0.22.4\src\lib.rs C:\Users\Tuyen\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\accesskit_winit-0.22.4\src\platform_impl\mod.rs C:\Users\Tuyen\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\accesskit_winit-0.22.4\src\platform_impl\windows.rs
+
+C:\Users\Tuyen\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\accesskit_winit-0.22.4\src\lib.rs:
+C:\Users\Tuyen\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\accesskit_winit-0.22.4\src\platform_impl\mod.rs:
+C:\Users\Tuyen\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\accesskit_winit-0.22.4\src\platform_impl\windows.rs:

@@ -1,0 +1,500 @@
+//! Giao diện desktop cho bie-studio (eframe/egui + rfd).
+//! Mở khi chạy `bie-studio` không tham số dòng lệnh.
+
+use crate::model::parse_exe;
+use crate::pack::build_bie;
+use bie_format::{self, cap_mask, perms};
+
+pub struct BieStudioGui {
+    source_path: Option<String>,
+    parsed_exe: Option<crate::model::ExeFile>,
+    parse_error: Option<String>,
+    caps_vfs: bool,
+    caps_ui: bool,
+    caps_net: bool,
+    pack_error: Option<String>,
+    pack_success: Option<String>,
+    validate_result: Option<String>,
+    /// Thông tin khi người dùng mở một tệp .BIE qua "Chọn tệp nguồn" hoặc kéo-thả.
+    bie_info: Option<String>,
+    /// Icon RGBA 32x32 trích xuất từ tệp nguồn (nếu có).
+    icon_rgba: Option<(u16, u16, Vec<u8>)>,
+    log: Vec<String>,
+}
+
+impl Default for BieStudioGui {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl BieStudioGui {
+    pub fn new() -> Self {
+        Self {
+            source_path: None,
+            parsed_exe: None,
+            parse_error: None,
+            caps_vfs: false,
+            caps_ui: false,
+            caps_net: false,
+            pack_error: None,
+            pack_success: None,
+            validate_result: None,
+            bie_info: None,
+            icon_rgba: None,
+            log: Vec::new(),
+        }
+    }
+
+    fn log(&mut self, msg: String) {
+        self.log.push(msg);
+        while self.log.len() > 200 {
+            self.log.remove(0);
+        }
+    }
+
+    /// Trả về `true` nếu có tệp nguồn hợp lệ để đóng gói (không lỗi phân tích, không phải .BIE).
+    fn can_pack(&self) -> bool {
+        self.parsed_exe.is_some() && self.parse_error.is_none()
+    }
+
+    fn choose_source_file(&mut self) {
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter("PE32 / PE32+ / ELF64 / .BIE", &["exe", "elf", "bie"])
+            .pick_file()
+        {
+            self.load_source(&path);
+        }
+    }
+
+    fn load_source(&mut self, path: &std::path::Path) {
+        self.source_path = Some(path.to_string_lossy().to_string());
+        self.pack_error = None;
+        self.pack_success = None;
+        self.validate_result = None;
+        self.bie_info = None;
+        self.parsed_exe = None;
+        self.parse_error = None;
+
+        // Nếu là tệp .BIE (dựa trên phần mở rộng hoặc magic), tự động validate thay vì báo lỗi không phải PE/ELF.
+        let is_bie = path.extension().and_then(|e| e.to_str()) == Some("bie")
+            || std::fs::read(path).ok().map_or(false, |b| b.starts_with(b"BIE\0"));
+
+        if is_bie {
+            match std::fs::read(path) {
+                Ok(file) => match bie_format::parse_bie(&file) {
+                    Ok(parsed) => {
+                        let sha = bie_format::Sha256::hash(&file);
+                        self.bie_info = Some(format!(
+                            "Tệp .BIE hợp lệ\nKích thước: {} byte\nKiến trúc: {}\nĐiểm vào: 0x{:016X}\nCơ sở: 0x{:016X}\nImage: {} byte\nSections: {} | Imports: {} | Relocs: {}\nCapMask: 0x{:08X}\nSHA-256: {}",
+                            file.len(),
+                            parsed.header.arch,
+                            parsed.header.entry_vaddr,
+                            parsed.header.preferred_base,
+                            parsed.header.image_size,
+                            parsed.section_count,
+                            parsed.import_count,
+                            parsed.reloc_count,
+                            parsed.header.cap_mask,
+                            fmt_hex(&sha)
+                        ));
+                        self.log(format!("Tự động validate .BIE OK: {}", path.display()));
+                    }
+                    Err(e) => {
+                        self.parse_error = Some(format!("Tệp .BIE không hợp lệ: {e:?}"));
+                        self.log(format!("Validate .BIE thất bại: {e:?}"));
+                    }
+                },
+                Err(e) => {
+                    self.parse_error = Some(format!("không đọc được tệp: {e}"));
+                    self.log(format!("Lỗi đọc tệp: {e}"));
+                }
+            }
+            return;
+        }
+
+        match std::fs::read(path) {
+            Ok(bytes) => match parse_exe(&bytes) {
+                Ok(exe) => {
+                    self.parsed_exe = Some(exe.clone());
+                    self.parse_error = None;
+                    // Trích xuất icon nếu có
+                    self.icon_rgba = exe
+                        .icon_rgba
+                        .as_ref()
+                        .map(|rgba| (32u16, 32u16, rgba.clone()));
+                    self.log(format!("Đã phân tích '{}'", path.display()));
+                }
+                Err(e) => {
+                    self.parsed_exe = None;
+                    self.parse_error = Some(e);
+                    self.log(format!(
+                        "Phân tích thất bại: {}",
+                        self.parse_error.as_ref().unwrap()
+                    ));
+                }
+            },
+            Err(e) => {
+                self.parse_error = Some(format!("không đọc được tệp: {e}"));
+                self.log(format!("Lỗi đọc tệp: {e}"));
+            }
+        }
+    }
+
+    fn caps_from_checkboxes(&self) -> u32 {
+        let mut caps: u32 = 0;
+        if self.caps_vfs {
+            caps |= cap_mask::VFS;
+        }
+        if self.caps_ui {
+            caps |= cap_mask::UI;
+        }
+        if self.caps_net {
+            caps |= cap_mask::NET;
+        }
+        caps
+    }
+
+    fn pack_to_bie(&mut self) {
+        // Xóa kết quả validate cũ để chỉ hiển thị kết quả mới nhất.
+        self.validate_result = None;
+        let Some(exe) = &self.parsed_exe else {
+            self.pack_error = Some("Chưa có tệp nguồn để đóng gói.".into());
+            return;
+        };
+        let caps = self.caps_from_checkboxes();
+        match build_bie(exe, caps) {
+            Ok(bie) => {
+                // Tự đặt tên tệp xuất là <tên_nguồn>.bie nếu có source_path
+                let default_name = self
+                    .source_path
+                    .as_deref()
+                    .and_then(|p| std::path::Path::new(p).file_stem())
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("output");
+                if let Some(path) = rfd::FileDialog::new()
+                    .add_filter("Tệp .BIE", &["bie"])
+                    .set_file_name(format!("{default_name}.bie"))
+                    .save_file()
+                {
+                    match std::fs::write(&path, &bie) {
+                        Ok(()) => match bie_format::parse_bie(&bie) {
+                            Ok(parsed) => {
+                                let sha = bie_format::Sha256::hash(&bie);
+                                let icon_info = bie_format::extract_icon_rgba(&bie)
+                                    .map(|(w, h, _)| format!("Icon: {w}x{h} RGBA (đã nhúng vào tệp .BIE)\n"))
+                                    .unwrap_or_default();
+                                self.pack_success = Some(format!(
+                                    "Đã đóng gói '{}'\nKích thước: {} byte\nSHA-256: {}\nSections: {} | Imports: {} | Relocs: {} | CapMask: 0x{:08X}\n{icon_info}Tự xác thực qua bie_format::parse_bie(): OK",
+                                    path.display(),
+                                    bie.len(),
+                                    fmt_hex(&sha),
+                                    parsed.section_count,
+                                    parsed.import_count,
+                                    parsed.reloc_count,
+                                    parsed.header.cap_mask
+                                ));
+                                self.log(format!("Đóng gói thành công: {}", path.display()));
+                            }
+                            Err(e) => {
+                                self.pack_error = Some(format!("Tự xác thực thất bại: {e:?}"));
+                                self.log(format!("Tự xác thực thất bại: {e:?}"));
+                            }
+                        },
+                        Err(e) => {
+                            self.pack_error = Some(format!("không ghi tệp: {e}"));
+                            self.log(format!("Lỗi ghi tệp: {e}"));
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                self.pack_error = Some(format!("Đóng gói thất bại: {e}"));
+                self.log(format!("Lỗi đóng gói: {e}"));
+            }
+        }
+    }
+
+    fn validate_bie(&mut self) {
+        // Xóa kết quả đóng gói cũ để chỉ hiển thị kết quả mới nhất.
+        self.pack_error = None;
+        self.pack_success = None;
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("Tệp .BIE", &["bie"])
+            .pick_file()
+        else {
+            return;
+        };
+        match std::fs::read(&path) {
+            Ok(file) => match bie_format::parse_bie(&file) {
+                Ok(parsed) => {
+                    let sha = bie_format::Sha256::hash(&file);
+                    self.validate_result = Some(format!(
+                        "HỢP LỆ\nKích thước: {} byte\nKiến trúc: {}\nĐiểm vào: 0x{:016X}\nCơ sở: 0x{:016X}\nImage: {} byte\nSections: {} | Imports: {} | Relocs: {}\nCapMask: 0x{:08X}\nSHA-256: {}",
+                        file.len(),
+                        parsed.header.arch,
+                        parsed.header.entry_vaddr,
+                        parsed.header.preferred_base,
+                        parsed.header.image_size,
+                        parsed.section_count,
+                        parsed.import_count,
+                        parsed.reloc_count,
+                        parsed.header.cap_mask,
+                        fmt_hex(&sha)
+                    ));
+                    self.log(format!("Validate OK: {}", path.display()));
+                }
+                Err(e) => {
+                    self.validate_result = Some(format!("KHÔNG HỢP LỆ: {e:?}"));
+                    self.log(format!("Validate thất bại: {e:?}"));
+                }
+            },
+            Err(e) => {
+                self.validate_result = Some(format!("không đọc được tệp: {e}"));
+                self.log(format!("Lỗi đọc tệp validate: {e}"));
+            }
+        }
+    }
+}
+
+impl eframe::App for BieStudioGui {
+    fn update(&mut self, ctx: &eframe::egui::Context, _frame: &mut eframe::Frame) {
+        ctx.set_visuals(eframe::egui::Visuals::dark());
+
+        // Kéo-thả tệp vào cửa sổ
+        let hovered = ctx.input(|i| i.raw.hovered_files.clone());
+        for file in &hovered {
+            if let Some(path) = &file.path {
+                self.load_source(path);
+            }
+        }
+
+        // ===== Thanh công cụ trên cùng (luôn hiển thị, không bị cuộn) =====
+        eframe::egui::TopBottomPanel::top("top_panel").show(ctx, |ui| {
+            ui.heading("bie-studio — Easy OS .BIE Toolchain");
+            ui.separator();
+
+            // --- Chọn tệp nguồn ---
+            ui.horizontal(|ui| {
+                if ui.button("📁 Chọn tệp nguồn").clicked() {
+                    self.choose_source_file();
+                }
+                ui.label("Kéo-thả tệp vào cửa sổ cũng được.");
+                // Hiển thị icon 32x32 nếu có
+                if let Some((w, h, rgba)) = &self.icon_rgba {
+                    let color_image =
+                        egui::ColorImage::from_rgba_unmultiplied([*w as usize, *h as usize], rgba);
+                    let texture = ctx.load_texture("source_icon", color_image, Default::default());
+                    ui.add(egui::Image::new(&texture).fit_to_original_size(1.0));
+                }
+                if let Some(p) = &self.source_path {
+                    ui.label(p.as_str());
+                }
+            });
+
+            // --- Cảnh báo .NET (CLR/MSIL) ---
+            if let Some(exe) = &self.parsed_exe {
+                if exe.is_dotnet {
+                    ui.separator();
+                    ui.colored_label(
+                        eframe::egui::Color32::from_rgb(255, 165, 0),
+                        "⚠ Cảnh báo: Ứng dụng .NET (CLR/MSIL) — Easy OS chưa có .NET Runtime, không thể chạy trực tiếp.",
+                    );
+                }
+            }
+
+            // --- Tóm tắt kết quả phân tích ---
+            if let Some(exe) = &self.parsed_exe {
+                ui.separator();
+                ui.label(format!(
+                    "Định dạng: {} | Kiến trúc: {} | Điểm vào: 0x{:016X} | Cơ sở: 0x{:016X} | Image: {} byte | Sections: {} | Imports: {} | Relocs: {}",
+                    exe.format.name(),
+                    exe.arch,
+                    exe.entry_vaddr,
+                    exe.preferred_base,
+                    exe.image_size,
+                    exe.sections.len(),
+                    exe.imports.len(),
+                    exe.relocs.len(),
+                ));
+            }
+
+            if let Some(e) = &self.parse_error {
+                ui.colored_label(eframe::egui::Color32::RED, format!("Lỗi phân tích: {e}"));
+            }
+
+            // --- Thông tin .BIE khi mở trực tiếp tệp .BIE ---
+            if let Some(info) = &self.bie_info {
+                ui.separator();
+                ui.label(info);
+            }
+        });
+
+        // ===== Phần chính cuộn được: bảng section / import / reloc =====
+        eframe::egui::CentralPanel::default().show(ctx, |ui| {
+            if let Some(exe) = &self.parsed_exe {
+                // Bảng section
+                ui.separator();
+                ui.label(format!("Bảng section ({}):", exe.sections.len()));
+                eframe::egui::ScrollArea::vertical()
+                    .max_height(220.0)
+                    .show(ui, |ui| {
+                        eframe::egui::Grid::new("section_grid")
+                            .striped(true)
+                            .show(ui, |ui| {
+                                ui.label("Tên");
+                                ui.label("VAddr");
+                                ui.label("Kích thước");
+                                ui.label("Quyền");
+                                ui.label("Trạng thái");
+                                ui.end_row();
+                                for sec in &exe.sections {
+                                    let wx = sec.perms & perms::WRITE != 0
+                                        && sec.perms & perms::EXEC != 0;
+                                    let perms_str = format!(
+                                        "{}{}{}",
+                                        if sec.perms & perms::READ != 0 {
+                                            "R"
+                                        } else {
+                                            "-"
+                                        },
+                                        if sec.perms & perms::WRITE != 0 {
+                                            "W"
+                                        } else {
+                                            "-"
+                                        },
+                                        if sec.perms & perms::EXEC != 0 {
+                                            "X"
+                                        } else {
+                                            "-"
+                                        },
+                                    );
+                                    ui.label(&sec.name);
+                                    ui.label(format!("0x{:016X}", sec.vaddr));
+                                    ui.label(format!("{}", sec.vsize));
+                                    ui.label(&perms_str);
+                                    if wx {
+                                        ui.colored_label(
+                                            eframe::egui::Color32::RED,
+                                            "⚠ W^X vi phạm",
+                                        );
+                                    } else {
+                                        ui.label("OK");
+                                    }
+                                    ui.end_row();
+                                }
+                            });
+                    });
+
+                // Bảng import
+                if !exe.imports.is_empty() {
+                    ui.separator();
+                    ui.label(format!("Bảng import ({}):", exe.imports.len()));
+                    eframe::egui::ScrollArea::vertical()
+                        .max_height(220.0)
+                        .show(ui, |ui| {
+                            for imp in &exe.imports {
+                                ui.label(format!(
+                                    "{}!{} (conv={}, patch=0x{:016X})",
+                                    imp.dll, imp.name, imp.call_conv, imp.patch_vaddr
+                                ));
+                            }
+                        });
+                }
+
+                // Bảng reloc
+                if !exe.relocs.is_empty() {
+                    ui.separator();
+                    ui.label(format!("Bảng reloc ({}):", exe.relocs.len()));
+                    eframe::egui::ScrollArea::vertical()
+                        .max_height(220.0)
+                        .show(ui, |ui| {
+                            for rel in &exe.relocs {
+                                ui.label(format!(
+                                    "offset=0x{:016X} ty={}",
+                                    rel.offset, rel.ty
+                                ));
+                            }
+                        });
+                }
+            }
+        });
+
+        // ===== Điều khiển & Nhật ký bên dưới (luôn hiển thị, không bị che) =====
+        eframe::egui::TopBottomPanel::bottom("bottom_panel")
+            .resizable(true)
+            .show(ctx, |ui| {
+                ui.separator();
+
+                // --- Quyền Zero-Trust ---
+                ui.label("Quyền Zero-Trust:");
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut self.caps_vfs, "VFS");
+                    ui.checkbox(&mut self.caps_ui, "UI");
+                    ui.checkbox(&mut self.caps_net, "Net");
+                });
+
+                // --- Nút Đóng gói / Kiểm tra ---
+                ui.horizontal(|ui| {
+                    let pack_enabled = self.can_pack();
+                    if ui
+                        .add_enabled(
+                            pack_enabled,
+                            eframe::egui::Button::new("📦 Đóng gói sang .BIE"),
+                        )
+                        .clicked()
+                    {
+                        self.pack_to_bie();
+                    }
+                    if !pack_enabled {
+                        ui.label("(chọn tệp nguồn hợp lệ để bật)");
+                    }
+                    if ui.button("🔍 Kiểm tra tệp .BIE").clicked() {
+                        self.validate_bie();
+                    }
+                });
+
+                // --- Kết quả Đóng gói / Kiểm tra (luôn chỉ hiển thị kết quả mới nhất) ---
+                ui.separator();
+                eframe::egui::ScrollArea::vertical()
+                    .id_salt("result_scroll")
+                    .max_height(110.0)
+                    .show(ui, |ui| {
+                        if let Some(e) = &self.pack_error {
+                            ui.colored_label(eframe::egui::Color32::RED, e);
+                        }
+                        if let Some(s) = &self.pack_success {
+                            ui.colored_label(eframe::egui::Color32::GREEN, s);
+                        }
+                        if let Some(r) = &self.validate_result {
+                            let color = if r.starts_with("HỢP LỆ") {
+                                eframe::egui::Color32::GREEN
+                            } else {
+                                eframe::egui::Color32::RED
+                            };
+                            ui.colored_label(color, r);
+                        }
+                    });
+
+                // --- Nhật ký ---
+                ui.separator();
+                ui.label("Nhật ký:");
+                eframe::egui::ScrollArea::vertical()
+                    .max_height(72.0)
+                    .show(ui, |ui| {
+                        for entry in &self.log {
+                            ui.label(entry);
+                        }
+                    });
+            });
+    }
+}
+
+/// Mã hoá bytes thành chuỗi hex viết thường.
+fn fmt_hex(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        s.push_str(&format!("{b:02x}"));
+    }
+    s
+}

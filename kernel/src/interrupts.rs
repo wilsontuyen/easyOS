@@ -754,7 +754,7 @@ pub extern "C" fn compat_int80_dispatcher(
         let args_user_ptr = unsafe { (*saved_regs_ptr.add(2)) as u32 }; // saved RDX = [esp + 4]
         let ret_u32 = crate::win32::dispatch_int80(api_id, args_user_ptr, eip, esp);
         unsafe {
-            *saved_regs_ptr.add(0) = ret_u32 as u64; // ghi giá trị trả về vào RAX sẽ được pop trước iretq
+            *saved_regs_ptr.add(0) = ret_u32 as u64;
         }
         return 0;
     }

@@ -5,17 +5,19 @@ edition = "2021"
 test = false
 
 [features]
-context-self-test = []
-isolation-self-test = []
+context-self-test = ["serial-log"]
+isolation-self-test = ["serial-log"]
 log-self-test = []
 crash-self-test = []
 english-default = []
+serial-log = []
 
 [dependencies]
 bootloader_api = "0.11.7"
 spin = "0.9.8"
 x86_64 = "0.15.1"
 ui_core = { path = "../ui_core" }
+bie-format = { path = "../bie-ecosystem/bie-format" }
 
 # Raster font TTF thuần Rust, no_std + alloc (dùng vẽ chữ trực tiếp ở độ phân giải vật lý).
 fontdue = { version = "0.7", default-features = false }
