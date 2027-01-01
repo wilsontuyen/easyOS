@@ -83,6 +83,7 @@ pub mod syscall;
 pub mod process;
 pub mod pe_format;
 pub mod pe_loader;
+pub mod win32;
 
 use core::panic::PanicInfo;
 use bootloader_api::{entry_point, BootInfo, BootloaderConfig};
@@ -223,7 +224,12 @@ fn init_vfs() {
             "- Nâng cấp giao diện và vùng vẽ lại\n- Thêm trình soạn thảo Ghi chú\n- Hỗ trợ phím tắt Ctrl+S\n- Thử nghiệm hệ thống tệp RAM".as_bytes(),
         );
         VFS.create_folder(NodeId::ROOT, "Projects");
-        VFS.create_folder(NodeId::ROOT, "Games");
+        let games_id = VFS.create_folder(NodeId::ROOT, "Games").unwrap_or(NodeId::ROOT);
+        VFS.create_file(
+            games_id,
+            "win32_demo.exe",
+            crate::win32::SAMPLE_REAL_WIN32_EXE,
+        );
         VFS.create_file(
             NodeId::ROOT,
             "welcome.txt",
@@ -330,7 +336,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     serial_println!("[OK] Khởi động Kernel x86_64 MyRustOS...");
     // Moc 2 (Cam): serial da khoi tao xong.
     debug_bar(boot_info, 30, 0, 128, 255);
-    crate::log_info!("Kernel x86_64 MyRustOS bat dau khoi dong");
+    crate::log_info!("Kernel x86_64 MyRustOS bắt đầu khởi động");
     // Moc 3 (Tim): log_info dau tien da chay.
     debug_bar(boot_info, 60, 255, 0, 255);
 

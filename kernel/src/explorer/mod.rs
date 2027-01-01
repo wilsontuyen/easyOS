@@ -862,9 +862,18 @@ impl EasyExplorer {
         Ok(())
     }
 
-    fn open_file(&mut self, target: NodeId, fs: &mut Vfs) {
-        match EasyNotepad::open(target,fs,self.win_x,self.win_y,self.win_w,self.win_h){
-            Ok(note)=>self.notepad=Some(note),Err(err)=>self.status_msg=err,
+    fn open_file(&mut self, target: NodeId, fs: &mut Vfs, ctx: &mut AppContext) {
+        let Ok(meta) = fs.stat(target) else { return; };
+        if !meta.is_dir && crate::win32::is_exe_filename(meta.name.text()) {
+            self.status_msg = match crate::win32::execute_pe_from_vfs(target, fs, ctx) {
+                Ok(msg) => msg,
+                Err(err) => err,
+            };
+            return;
+        }
+        match EasyNotepad::open(target, fs, self.win_x, self.win_y, self.win_w, self.win_h) {
+            Ok(note) => self.notepad = Some(note),
+            Err(err) => self.status_msg = err,
         }
     }
 
@@ -1674,7 +1683,7 @@ impl EasyExplorer {
                                         if fs.stat(target).is_ok_and(|m|m.is_dir) {
                                             self.enter_directory(target, fs);
                                         } else {
-                                            self.open_file(target, fs);
+                                            self.open_file(target, fs, ctx);
                                         }
                                     }
                                 }
@@ -1711,7 +1720,7 @@ impl EasyExplorer {
                                     if fs.stat(target).is_ok_and(|m|m.is_dir) {
                                         self.enter_directory(target, fs);
                                     } else {
-                                        self.open_file(target, fs);
+                                        self.open_file(target, fs, ctx);
                                     }
                                 } else {
                                     self.selected_idx = clicked_row;
@@ -1757,7 +1766,7 @@ impl EasyExplorer {
                                 if fs.stat(target).is_ok_and(|m|m.is_dir) {
                                     self.enter_directory(target, fs);
                                 } else {
-                                    self.open_file(target, fs);
+                                    self.open_file(target, fs, ctx);
                                 }
                                 *need_window_redraw = true;
                             }
@@ -2017,7 +2026,7 @@ impl EasyExplorer {
                     if fs.stat(target).is_ok_and(|m|m.is_dir) {
                         self.enter_directory(target, fs);
                     } else {
-                        self.open_file(target, fs);
+                        self.open_file(target, fs, ctx);
                     }
                 }
                 1 if children_count > 0 => {

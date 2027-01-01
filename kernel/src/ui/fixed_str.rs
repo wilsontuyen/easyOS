@@ -119,3 +119,19 @@ impl<const N: usize> Default for FixedStr<N> {
         Self::new()
     }
 }
+
+impl<const N: usize> core::fmt::Write for FixedStr<N> {
+    /// Ghi chuỗi UTF-8 vào cuối bộ đệm, cắt tối đa N byte và luôn dừng đúng
+    /// ranh giới ký tự UTF-8 (không bao giờ cắt giữa ký tự đa byte).
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        let bytes = s.as_bytes();
+        let space = N.saturating_sub(self.len);
+        let n = bytes.len().min(space);
+        self.bytes[self.len..self.len + n].copy_from_slice(&bytes[..n]);
+        self.len += n;
+        while self.len > 0 && core::str::from_utf8(&self.bytes[..self.len]).is_err() {
+            self.len -= 1;
+        }
+        Ok(())
+    }
+}

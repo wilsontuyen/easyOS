@@ -17,6 +17,8 @@ REQUIRED_MARKERS = [
     "[ISOLATION TEST] PASS 6: Ring 3 NO_EXECUTE (NX) stack execution blocked + 0 frame leak",
     "[ISOLATION TEST] PASS 8: relocated PE32 (0x014C) HIGHLOW .reloc + IAT thunk + 0 frame leak",
     "[ISOLATION TEST] PASS 9: relocated PE32+ (0x8664) DIR64 .reloc + IAT thunk + 0 frame leak",
+    "[ISOLATION TEST] PASS 10: Win32 .exe thật (SAMPLE_REAL_WIN32_EXE) + MessageBox + console + 0 frame leak + GUI stack intact",
+    "[ISOLATION TEST] PASS 11: PE32 import USER32.dll!MissingTestApi -> Win32MissingApi + 0 frame leak + GUI stack intact",
     "[ISOLATION TEST] PASS ALL: PML4[0] isolation, 0 frame leak",
     "[OK] Khởi động Easy Explorer GUI",
     "[KBD] ready:",

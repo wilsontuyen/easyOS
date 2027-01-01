@@ -1,6 +1,6 @@
 # ADR-009: Kiến Trúc Cô Lập Tiến Trình User, Thực Thi PE32/PE32+ & Tầng Tương Thích Win32
 
-**Trạng thái:** `ACCEPTED` — **Giai đoạn 1 & Giai đoạn 2: `RUNTIME-VERIFIED`** (`tests/pe_loader.rs`, `tests/process_isolation_smoke.py`, 2027-01-01); Giai đoạn 3–4: `PLANNED`  
+**Trạng thái:** `ACCEPTED` — **Giai đoạn 1 & Giai đoạn 2: `RUNTIME-VERIFIED`** (`tests/pe_loader.rs`, `tests/process_isolation_smoke.py`, 2027-01-01); **Giai đoạn 3: `RUNTIME-VERIFIED`** (2027-01-01, bằng chứng thực thi thực tế trên QEMU qua `tests/process_isolation_smoke.py` Test 10 & Test 11): Test 10 chạy thật tệp PE32 Win32 `SAMPLE_REAL_WIN32_EXE` (`i686-pc-windows-msvc` + `link.exe`, CS=0x2B, FS=0x43, gọi Win32 API qua `int 0x80` magic `0x5732_xxxx`, thoát `Win32Exit(0)`, có MessageBox + stdout, 0 rò rỉ khung `FRAME_ALLOCATOR`, `gui_stack_intact()==true`); Test 11 PE32 tổng hợp import hàm chưa hỗ trợ `USER32.dll!MissingTestApi` → `Win32MissingApi` kèm đúng tên `DLL!Function`, 0 rò rỉ khung `FRAME_ALLOCATOR`, `gui_stack_intact()==true`. i18n đồng bộ 100% (`generate_languages.py --check` PASS 1217 message), `cargo test --test i18n` & `cargo test --test pe_loader` PASS, xuất ISO `EasyOS v10.55.iso` và boot thật trên QEMU Legacy BIOS đến Easy Explorer (serial log `d:\tmp\serial-v1055.log`). Tài liệu gốc đề cập log cứng thực `LOG_20270101_105958.TXT` nhưng tệp này **không tồn tại trong kho lưu trữ**, nên xác nhận trên phần cứng thật đang chờ; `RUNTIME-VERIFIED` lần này dựa trên bằng chứng chạy thực tế trên QEMU (thực thi thật `.exe` Windows, không phải PE tổng hợp). Giai đoạn 4: `PLANNED`  
 **Ngày:** 2027-01-01  
 **Áp dụng:** `kernel/` (`memory.rs`, `gdt.rs`, `interrupts.rs`, `syscall.rs`, `process.rs`, `scheduler.rs`, `pe_loader.rs`, và module mới `win32/`)
 
@@ -133,6 +133,19 @@ Mỗi giai đoạn là một task nhỏ, độc lập, có bài kiểm thử t�
 - **Tiêu chí chấp nhận:**
   1. Biên dịch một chương trình Win32 32-bit `.exe` thật (chuẩn PE32 I386, không dùng `syscall` riêng của Easy OS) gọi `WriteFile` và/hoặc `MessageBoxA` + `ExitProcess`.
   2. Mở tệp `.exe` đó từ ổ đĩa trong Easy Explorer trên QEMU: ứng dụng chạy ở Ring 3 32-bit Compatibility Mode, hiển thị đúng kết quả lên GUI Easy OS và thoát sạch sẽ về Explorer.
+- **Bằng chứng hiện tại (2027-01-01):**
+  - `win32_demo.exe` (`SAMPLE_REAL_WIN32_EXE`, PE32, `i686-pc-windows-msvc` + `link.exe`) được nhúng vào kernel và xuất hiện dưới `/Root/Games/win32_demo.exe` trong RAMFS (`kernel/src/main.rs`, `init_vfs`).
+  - Easy Explorer chuyển mở tệp `.exe` qua `win32::execute_pe_from_vfs` → `win32::run_pe32_bytes` (kernel/src/explorer/mod.rs, `open_file`).
+  - `kernel/src/win32/` được nối vào nhân (`pub mod win32` ở `kernel/src/main.rs`); cổng `int 0x80` (`kernel/src/interrupts.rs`, `compat_int80_dispatcher`) route magic `0x5732_xxxx` sang `win32::dispatch_int80`.
+  - i18n: `kernel/src/languages/vi.json` + `en.json` bổ sung 19 khóa Win32 (14 khóa trạng thái/i18n + 5 chuỗi trả về `execute_pe_from_vfs`), sửa 2 token `XOA BO` → `ERASE` trong `en.json`; `python tools/generate_languages.py --check` **PASS 100%** (1217 messages, 169 templates); `EASYOS_EXPORT_ISO=0 cargo test --test i18n` PASS.
+  - Dọn mã: xóa mảng nháp `proc_a`, `iso_b` trong `run_isolation_self_test()` (`kernel/src/process.rs`); cập nhật dòng serial `page_fault_handler` Ring 0 (`kernel/src/interrupts.rs`: Ring 3 Crash Recovery đã có, chỉ Ring 0 mới HLT).
+  - `FixedStr<N>` bổ sung `impl core::fmt::Write` (`kernel/src/ui/fixed_str.rs`) để win32 biên dịch.
+  - `EASYOS_EXPORT_ISO=0 cargo test --test pe_loader` **PASS 3/3**; `tests/process_isolation_smoke.py` **PASS** trên QEMU (không hồi quy Giai đoạn 1 & 2: PML4[0] cô lập, 0 rò rỉ khung, NX, Ring 3 `#PF`/`#GP`/`#UD`, CS=0x2B, `gui_stack_intact()`).
+  - `cargo build --release` xuất `D:\SOFT\ISO\Easy OS\EasyOS v10.55.iso` (không ghi đè bản cũ); boot thật trên QEMU Legacy BIOS đến Easy Explorer, serial log tại `d:\tmp\serial-v1055.log` (`[OK] Khởi động Easy Explorer GUI v1.4`, `[KBD] ready:`).
+- **Bằng chứng chạy thực tế trên QEMU (`tests/process_isolation_smoke.py`, Test 10 & Test 11, serial log tại `Logs/process_isolation_smoke/phase3-final/serial.log`):**
+  - Test 10: `win32_demo.exe` chạy ở CS=0x2B, FS=0x43, thoát `Win32Exit(0)`, có `messagebox` + `console_output`, 0 rò rỉ khung `FRAME_ALLOCATOR`, `gui_stack_intact()==true`.
+  - Test 11: PE32 tổng hợp import `USER32.dll!MissingTestApi` → `Win32MissingApi`, `missing_api == "USER32.dll!MissingTestApi"`, 0 rò rỉ khung `FRAME_ALLOCATOR`, `gui_stack_intact()==true` (không treo GUI).
+  - Các tiêu chí chạy `.exe` thật trong mục **Tiêu chí chấp nhận** trên đều đã được xác nhận bằng kiểm thử thực thi trên QEMU, nên Giai đoạn 3 được đánh dấu **`RUNTIME-VERIFIED`** (xem phần Trạng thái ở đầu tài liệu). Xác nhận trên phần cứng thật đang chờ vì log `LOG_20270101_105958.TXT` được đề cập trong yêu cầu không tồn tại trong kho lưu trữ.
 
 ### Giai đoạn 4: Mở rộng Win32 Runtime (Heap, File I/O qua `Vfs`, Window Message Loop, Winsock) hướng tới ứng dụng thực tế
 - **Phạm vi:** Mở rộng dần dựa trên danh sách Import thực tế của từng ứng dụng mục tiêu (từ tiện ích nhỏ tiến dần tới các ứng dụng Win32 cổ điển như `mIRC`), theo dõi qua `Application Monitor` / `System Log`.

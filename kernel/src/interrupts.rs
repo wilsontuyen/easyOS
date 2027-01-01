@@ -602,8 +602,8 @@ extern "x86-interrupt" fn page_fault_handler(
         rsp_val,
         stack_frame.stack_segment.0
     );
-    serial_println!("  Hiện tại Easy OS chưa có On-Demand Paging / Ring 3 Crash Recovery.");
-    serial_println!("  Dừng hệ thống để bảo toàn trạng thái bộ nhớ.");
+    serial_println!("  Ring 3 Crash Recovery đã có: lỗi từ ứng dụng Ring 3 bị thu giữ tiến trình, kernel/GUI vẫn chạy.");
+    serial_println!("  Chỉ lỗi ở Ring 0 (#PF) mới dừng hệ thống (HLT) để bảo toàn trạng thái bộ nhớ.");
     serial_println!("-------------------------------------------------------------");
     x86_64::instructions::interrupts::disable();
     loop {

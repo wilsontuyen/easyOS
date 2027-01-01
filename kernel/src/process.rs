@@ -580,20 +580,6 @@ pub fn run_isolation_self_test() {
     // mov eax, IMM32; mov [rsp-64], eax; mov eax, 2; syscall; cmp dword ptr [rsp-64], IMM32;
     // je ok; mov edi, 99; jmp exit; ok: xor edi, edi; exit: mov eax, 3; syscall
     #[rustfmt::skip]
-    let proc_a: [u8; 38] = [
-        0xB8, 0x44, 0x33, 0x22, 0x11,             // mov eax, 0x11223344
-        0x89, 0x44, 0x24, 0xC0,                   // mov [rsp - 64], eax
-        0xB8, 0x02, 0x00, 0x00, 0x00,             // mov eax, 2 (SYS_YIELD)
-        0x0F, 0x05,                               // syscall
-        0x81, 0x7C, 0x24, 0xC0, 0x44, 0x33, 0x22, 0x11, // cmp dword ptr [rsp - 64], 0x11223344
-        0x74, 0x07,                               // je +7 (ok)
-        0xBF, 0x63, 0x00, 0x00, 0x00,             // mov edi, 99
-        0xEB, 0x02,                               // jmp +2 (exit)
-        0x31, 0xFF,                               // xor edi, edi (exit 0)
-        0xB8, 0x03, 0x00,                         // (pad-free below)
-    ];
-    let _ = proc_a; // dùng mảng đầy đủ chuẩn xác bên dưới:
-    #[rustfmt::skip]
     let iso_a: [u8; 40] = [
         0xB8, 0x44, 0x33, 0x22, 0x11,                   // mov eax, 0x11223344
         0x89, 0x44, 0x24, 0xC0,                         // mov [rsp - 64], eax
@@ -610,20 +596,6 @@ pub fn run_isolation_self_test() {
     code_a[..40].copy_from_slice(&iso_a);
     code_a[40..44].copy_from_slice(&[0x0F, 0x05, 0xEB, 0xFE]); // syscall; jmp $
 
-    #[rustfmt::skip]
-    let iso_b: [u8; 44] = [
-        0xB8, 0xDD, 0xCC, 0xBB, 0xAA,                   // mov eax, 0xAABBCCDD
-        0x89, 0x44, 0x24, 0xC0,                         // mov [rsp - 64], eax
-        0xB8, 0x02, 0x00, 0x00, 0x00,                   // mov eax, 2 (SYS_YIELD)
-        0x0F, 0x05,                                     // syscall
-        0x81, 0x7C, 0x24, 0xC0, 0xDD, 0xCC, 0xBB, 0xAA, // cmp dword ptr [rsp - 64], 0xAABBCCDD
-        0x74, 0x07,                                     // je ok
-        0xBF, 0x62, 0x00, 0x00, 0x00,                   // mov edi, 98
-        0xEB, 0x02,                                     // jmp do_exit
-        0xBF, 0x2A, 0x00,                               // (use 5-byte mov edi, 42 below)
-        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-    ];
-    let _ = iso_b;
     #[rustfmt::skip]
     let code_b: [u8; 47] = [
         0xB8, 0xDD, 0xCC, 0xBB, 0xAA,                   // mov eax, 0xAABBCCDD
@@ -767,7 +739,76 @@ pub fn run_isolation_self_test() {
     // điền vào IAT nằm trong section .rdata chỉ đọc (R + NX), gọi qua trang Synthetic Thunk 32-bit!
     run_phase2_pe_reloc_iat_tests(baseline_free);
 
-    // 9. Xác nhận ngăn xếp KERNEL_SYSCALL_STACK của run_gui() không hề bị xâm phạm!
+    // 10. Chạy thực tế tệp PE32 Win32 mẫu (SAMPLE_REAL_WIN32_EXE) qua tầng Win32 (run_pe32_bytes)
+    let outcome10 = match crate::win32::run_pe32_bytes("win32_demo.exe", crate::win32::SAMPLE_REAL_WIN32_EXE)
+    {
+        Ok(o) => o,
+        Err(e) => panic!("run_pe32_bytes(win32_demo.exe) thất bại: {}", e),
+    };
+    assert_eq!(
+        outcome10.exit_reason,
+        ProcessExitReason::Win32Exit(0),
+        "win32_demo.exe không thoát qua Win32Exit(0)"
+    );
+    assert!(
+        outcome10.messagebox.is_some(),
+        "win32_demo.exe không để lại MessageBox"
+    );
+    assert!(
+        !outcome10.console_output.is_empty(),
+        "win32_demo.exe không xuất nội dung console"
+    );
+    assert_eq!(
+        FRAME_ALLOCATOR.lock().stats().2,
+        baseline_free,
+        "Frame leak after Test 10 (win32_demo.exe)"
+    );
+    assert!(
+        crate::syscall::gui_stack_intact(),
+        "GUI stack bị hỏng sau Test 10 (win32_demo.exe)"
+    );
+    serial_println!(
+        "[ISOLATION TEST] PASS 10: Win32 .exe thật (SAMPLE_REAL_WIN32_EXE) + MessageBox + console + 0 frame leak + GUI stack intact"
+    );
+
+    // 11. Tệp PE32 tổng hợp import hàm chưa hỗ trợ (USER32.dll!MissingTestApi) -> Win32MissingApi
+    let mut pe_missing_api = [0u8; 3072];
+    let len11 = build_pe32_missing_api(&mut pe_missing_api);
+    let pe11 = &pe_missing_api[..len11];
+    let outcome11 = match crate::win32::run_pe32_bytes("missing_test.exe", pe11) {
+        Ok(o) => o,
+        Err(e) => panic!("run_pe32_bytes(missing_test.exe) thất bại: {}", e),
+    };
+    assert_eq!(
+        outcome11.exit_reason,
+        ProcessExitReason::Win32MissingApi,
+        "PE32 import hàm chưa hỗ trợ phải trả Win32MissingApi"
+    );
+    assert!(
+        outcome11.missing_api.is_some(),
+        "Bẫy API chưa hỗ trợ phải ghim tên DLL!Function"
+    );
+    let missing = outcome11.missing_api.expect("bẫy API phải có tên");
+    let missing_text = missing.text();
+    assert_eq!(
+        missing_text,
+        "USER32.dll!MissingTestApi",
+        "Bẫy API chưa hỗ trợ phải ghim đúng tên DLL!Function"
+    );
+    assert_eq!(
+        FRAME_ALLOCATOR.lock().stats().2,
+        baseline_free,
+        "Frame leak after Test 11 (Win32MissingApi)"
+    );
+    assert!(
+        crate::syscall::gui_stack_intact(),
+        "GUI stack bị hỏng sau Test 11 (Win32MissingApi)"
+    );
+    serial_println!(
+        "[ISOLATION TEST] PASS 11: PE32 import USER32.dll!MissingTestApi -> Win32MissingApi + 0 frame leak + GUI stack intact"
+    );
+
+    // Kiểm tra ngăn xếp KERNEL_SYSCALL_STACK của run_gui() không hề bị xâm phạm!
     assert!(
         crate::syscall::gui_stack_intact(),
         "GUI stack canary corrupted during Ring 3 process execution!"
@@ -893,6 +934,67 @@ fn build_phase2_pe32_reloc_iat(buf: &mut [u8; 3072]) -> usize {
     put_le16(buf, 0xA0C, 0);
     put_le16(buf, 0xA0E, 0);
     0xC00
+}
+
+/// Xây dựng một ảnh PE32 tối giản (máy 32-bit, ImageBase = 0x0040_0000, 1 section `.text`)
+/// mà EntryPoint gọi một hàm Import chưa được hỗ trợ: `USER32.dll!MissingTestApi`.
+/// Bảng Import Directory có 1 mô tả DLL + 1 mô tả null kết thúc; ILT trỏ tới
+/// `IMAGE_IMPORT_BY_NAME` tại RVA 0x2040. Khi EntryPoint chạy `call [IAT]`, tầng
+/// Win32 sẽ chuyển vào bẫy API chưa hỗ trợ và kết thúc bằng `Win32MissingApi`.
+#[cfg(feature = "isolation-self-test")]
+fn build_pe32_missing_api(buf: &mut [u8; 3072]) -> usize {
+    use crate::pe_loader::*;
+    buf.fill(0);
+    // DOS + NT Signature
+    put_le16(buf, 0x00, IMAGE_DOS_SIGNATURE);
+    put_le32(buf, 0x3C, 0x80);
+    put_le32(buf, 0x80, IMAGE_NT_SIGNATURE);
+    // COFF File Header (0x84..0x98): I386, 1 section, OptHdr = 224
+    put_le16(buf, 0x84, IMAGE_FILE_MACHINE_I386);
+    put_le16(buf, 0x86, 2);
+    put_le16(buf, 0x94, 224);
+    put_le16(buf, 0x96, IMAGE_FILE_EXECUTABLE_IMAGE);
+    // OptionalHeader32 (0x98..0x178)
+    let opt = 0x98;
+    put_le16(buf, opt + 0x00, IMAGE_NT_OPTIONAL_HDR32_MAGIC);
+    put_le32(buf, opt + 0x04, 0x200);
+    put_le32(buf, opt + 0x10, 0x1000); // AddressOfEntryPoint
+    put_le32(buf, opt + 0x14, 0x1000); // BaseOfCode
+    put_le32(buf, opt + 0x18, 0x2000); // BaseOfData
+    put_le32(buf, opt + 0x1C, 0x0040_0000); // ImageBase
+    put_le32(buf, opt + 0x20, 0x1000); // SectionAlignment
+    put_le32(buf, opt + 0x24, 0x0200); // FileAlignment
+    put_le32(buf, opt + 0x38, 0x3000); // SizeOfImage
+    put_le32(buf, opt + 0x3C, 0x0400); // SizeOfHeaders
+    put_le16(buf, opt + 0x44, 3); // WINDOWS_CUI
+    put_le32(buf, opt + 0x5C, 16); // NumberOfRvaAndSizes
+    // DataDir[1] IMPORT: RVA 0x2010, size 40 (1 mô tả + 1 mô tả null)
+    put_le32(buf, opt + 0x60 + 1 * 8, 0x2010);
+    put_le32(buf, opt + 0x60 + 1 * 8 + 4, 40);
+    let sh = 0x178;
+    write_sec_hdr(buf, sh, b".text", 0x10, 0x1000, 0x200, 0x400, IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ);
+    write_sec_hdr(buf, sh + 40, b".rdata", 0x80, 0x2000, 0x200, 0x600, IMAGE_SCN_MEM_READ);
+    // .text (file 0x400, RVA 0x1000): EntryPoint kích hoạt trực tiếp bẫy API chưa hỗ trợ
+    // qua cổng int 0x80 (EAX = WIN32_INT80_MAGIC | api_id 224), int3 không bao giờ đến
+    let code32: [u8; 9] = [
+        0xB8, 0xE0, 0x00, 0x32, 0x57, // mov eax, 0x573200E0 (WIN32_INT80_MAGIC | 224)
+        0xCD, 0x80,                   // int 0x80 -> dispatch_int80 -> bẫy Win32MissingApi
+        0xCC, 0xCC,                   // int3 int3 (không bao giờ đến)
+    ];
+    buf[0x400..0x400 + code32.len()].copy_from_slice(&code32);
+    // .rdata (file 0x600, RVA 0x2000): IAT@0x2000, ILT@0x2008, ImportDesc@0x2010,
+    // null-desc@0x2024, "USER32.dll"@0x2040, IBN@0x2050 (không chồng lấn)
+    put_le32(buf, 0x600 + 0x08, 0x2050); // ILT entry -> IMAGE_IMPORT_BY_NAME
+    put_le32(buf, 0x600 + 0x0C, 0); // ILT null terminator
+    // Import Descriptor @ 0x2010
+    put_le32(buf, 0x600 + 0x10, 0x2008); // OriginalFirstThunk = ILT
+    put_le32(buf, 0x600 + 0x1C, 0x2040); // Name = "USER32.dll"
+    put_le32(buf, 0x600 + 0x20, 0x2000); // FirstThunk = IAT
+    // (mô tả null @ 0x2024 đã về 0 do buf.fill(0))
+    buf[0x600 + 0x40..0x600 + 0x40 + 11].copy_from_slice(b"USER32.dll\0"); // 0x2040
+    put_le16(buf, 0x600 + 0x50, 0); // Hint (IMAGE_IMPORT_BY_NAME tại 0x2050)
+    buf[0x600 + 0x52..0x600 + 0x52 + 15].copy_from_slice(b"MissingTestApi\0"); // 0x2052
+    0x700
 }
 
 #[cfg(feature = "isolation-self-test")]
