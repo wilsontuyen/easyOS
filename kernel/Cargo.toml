@@ -6,6 +6,7 @@ test = false
 
 [features]
 context-self-test = []
+isolation-self-test = []
 log-self-test = []
 crash-self-test = []
 english-default = []

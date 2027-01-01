@@ -65,6 +65,17 @@ impl CpuContext {
 #[no_mangle]
 pub static mut KERNEL_RETURN_RSP: u64 = 0;
 
+/// Con trỏ RSP của caller trong Kernel (`kernel_main` hoặc `run_gui`) khi gọi `enter_user_scheduler`.
+/// Khi toàn bộ tiến trình/luồng User kết thúc (hoặc bị thu hồi do lỗi Ring 3),
+/// `exit_user_scheduler_to_host` khôi phục đúng stack này và trả quyền về caller.
+#[no_mangle]
+pub static mut SCHEDULER_HOST_RSP: u64 = 0;
+
+#[inline]
+pub fn has_scheduler_host() -> bool {
+    unsafe { core::ptr::read_volatile(core::ptr::addr_of!(SCHEDULER_HOST_RSP)) != 0 }
+}
+
 // --- Static dùng cho cooperative yield (SYS_YIELD) ---
 /// Lưu user RIP khi vào syscall (được syscall_entry ghi trước khi gọi dispatcher)
 #[no_mangle]
@@ -142,6 +153,17 @@ global_asm!(
     // Keep the context pointer in RDI until its own value is restored last.
     // IRETQ restores the destination IF only after all GPRs are ready.
     "cli",
+    // Đặt DS/ES về selector dữ liệu DPL=3 của luồng (user_ss, thường là 0x1B) trước khi IRETQ.
+    // Nếu luồng đích là 32-bit Compatibility Mode (CS == 0x2B), nạp FS = 0x43 (user_teb_fs_32 | 3)
+    // để trỏ fs:[0x18] / fs:[0x30] về trang TEB/PEB 0x7FFD_0000 của tiến trình Win32.
+    "mov ax, word ptr [rdi + 152]",
+    "mov ds, ax",
+    "mov es, ax",
+    "cmp word ptr [rdi + 128], 0x2B",
+    "jne .Lswitch_fs_default",
+    "mov ax, 0x43",
+    ".Lswitch_fs_default:",
+    "mov fs, ax",
     "push qword ptr [rdi + 152]", // SS
     "push qword ptr [rdi + 144]", // RSP
     "push qword ptr [rdi + 136]", // RFLAGS
@@ -163,6 +185,39 @@ global_asm!(
     "mov r15, [rdi + 112]",
     "mov rdi, [rdi + 48]",
     "iretq",
+
+    ".global enter_user_scheduler",
+    "enter_user_scheduler:",
+    // RDI = first_ctx (*const CpuContext).
+    // Lưu callee-saved GPRs và RSP của caller Kernel (kernel_main hoặc run_gui)
+    // trên chính stack riêng của caller đó, rồi chuyển xuống Ring 3 qua switch_to_user.
+    "push rbp",
+    "push rbx",
+    "push r12",
+    "push r13",
+    "push r14",
+    "push r15",
+    "mov [rip + SCHEDULER_HOST_RSP], rsp",
+    "jmp switch_to_user",
+
+    ".global exit_user_scheduler_to_host",
+    "exit_user_scheduler_to_host:",
+    "cli",
+    "mov ax, 0x10",
+    "mov ds, ax",
+    "mov es, ax",
+    "mov fs, ax",
+    "mov gs, ax",
+    "mov ss, ax",
+    "mov rsp, [rip + SCHEDULER_HOST_RSP]",
+    "mov qword ptr [rip + SCHEDULER_HOST_RSP], 0",
+    "pop r15",
+    "pop r14",
+    "pop r13",
+    "pop r12",
+    "pop rbx",
+    "pop rbp",
+    "ret",
 );
 
 extern "C" {
@@ -178,6 +233,15 @@ extern "C" {
     /// Duoc khai bao trong global_asm! o tren.
     #[link_name = "switch_to_user"]
     pub fn switch_to_user(ctx: *const CpuContext) -> !;
+
+    /// Lưu ngữ cảnh caller trong Kernel (`SCHEDULER_HOST_RSP`) và nhảy vào luồng User đầu tiên.
+    /// Trả về bình thường cho caller khi `exit_user_scheduler_to_host()` được gọi.
+    #[link_name = "enter_user_scheduler"]
+    pub fn enter_user_scheduler(first_ctx: *const CpuContext);
+
+    /// Thoát khỏi vòng lập lịch User, khôi phục stack của caller Kernel và `ret`.
+    #[link_name = "exit_user_scheduler_to_host"]
+    pub fn exit_user_scheduler_to_host() -> !;
 }
 
 /// Chuyển ngữ cảnh sang IA-32e Compatibility Mode (Ring 3 32-bit) bằng lệnh IRETQ

@@ -19,20 +19,84 @@ const IA32_STAR: u32 = 0xC000_0081;
 const IA32_LSTAR: u32 = 0xC000_0082;
 const IA32_FMASK: u32 = 0xC000_0084;
 
-/// Kích thước stack dùng chung cho GUI kernel và System Call từ User Mode.
+const EFER_SCE: u64 = 1 << 0;
+const EFER_NXE: u64 = 1 << 11;
+
+/// Kích thước stack dành riêng cho vòng lặp GUI (`run_gui()`).
 /// GUI dựng bản tạm cấu trúc lớn (`EasyExplorer::new()` ~30 KiB rồi move vào
 /// `Window` trong `open()`) cùng độ sâu render — 64 KiB từng tràn khi mở cửa
 /// sổ; 256 KiB đủ cho mẫu hình "bản tạm + bản move" và tăng trưởng tương lai.
+/// Tiến trình User ở Ring 3 KHÔNG còn dùng chung stack này khi gọi `syscall`/IRQ.
 pub const SYSCALL_STACK_SIZE: usize = 256 * 1024;
-const _: () = assert!(SYSCALL_STACK_SIZE == 262144, "syscall_entry asm lệch kích thước stack");
+const _: () = assert!(SYSCALL_STACK_SIZE == 262144, "GUI stack size mismatch");
 
-/// Bộ đệm stack riêng của Kernel khi xử lý System Call từ User Mode
+/// Kích thước Kernel Stack riêng cho mỗi slot luồng User (32 KiB, căn lề 16 byte).
+pub const THREAD_KERNEL_STACK_SIZE: usize = 32 * 1024;
+
+/// Bộ đệm stack riêng của GUI Kernel (`run_gui()`)
 #[allow(dead_code)]
 #[repr(align(16))]
 struct SyscallStack([u8; SYSCALL_STACK_SIZE]);
 
 #[no_mangle]
 static mut KERNEL_SYSCALL_STACK: SyscallStack = SyscallStack([0; SYSCALL_STACK_SIZE]);
+
+/// Hồ (pool) Kernel Stack riêng biệt cho từng slot luồng User (`0..MAX_THREADS`),
+/// dùng cho cả `syscall_entry`, `TSS.RSP0` (`int 0x80`, timer IRQ và CPU exceptions từ Ring 3).
+#[repr(align(16))]
+#[derive(Clone, Copy)]
+struct ThreadKernelStack([u8; THREAD_KERNEL_STACK_SIZE]);
+
+static mut USER_THREAD_KSTACKS: [ThreadKernelStack; crate::scheduler::MAX_THREADS] =
+    [ThreadKernelStack([0; THREAD_KERNEL_STACK_SIZE]); crate::scheduler::MAX_THREADS];
+
+/// Đỉnh Kernel Stack của luồng User đang hoạt động (được `syscall_entry` nạp vào `RSP`).
+#[no_mangle]
+pub static mut ACTIVE_SYSCALL_RSP: u64 = 0;
+
+/// Trả về địa chỉ đỉnh Kernel Stack (căn lề 16 byte) của slot luồng `slot`.
+#[inline]
+pub fn thread_kernel_stack_top(slot: usize) -> u64 {
+    let idx = slot % crate::scheduler::MAX_THREADS;
+    let base = unsafe { core::ptr::addr_of!(USER_THREAD_KSTACKS[idx]).cast::<u8>() as u64 };
+    (base + THREAD_KERNEL_STACK_SIZE as u64) & !0xFu64
+}
+
+/// Kích hoạt Kernel Stack riêng của `slot` cho cả `syscall_entry` (`ACTIVE_SYSCALL_RSP`)
+/// lẫn ngắt/ngoại lệ từ Ring 3 (`TSS.privilege_stack_table[0]`).
+#[inline]
+pub fn activate_thread_kernel_stack(slot: usize) {
+    let top = thread_kernel_stack_top(slot);
+    unsafe {
+        core::ptr::write_volatile(core::ptr::addr_of_mut!(ACTIVE_SYSCALL_RSP), top);
+    }
+    crate::gdt::set_kernel_stack(x86_64::VirtAddr::new(top));
+}
+
+/// Chuyển `RSP` sang đỉnh `KERNEL_SYSCALL_STACK` (256 KiB dành riêng cho GUI) rồi chạy `run_gui()`.
+pub unsafe fn enter_gui_on_dedicated_stack(
+    boot_info: &'static mut bootloader_api::BootInfo,
+) -> ! {
+    extern "C" fn gui_trampoline(boot_info_ptr: *mut bootloader_api::BootInfo) -> ! {
+        let boot_info = unsafe { &mut *boot_info_ptr };
+        crate::run_gui(boot_info)
+    }
+
+    let gui_stack_top =
+        (core::ptr::addr_of!(KERNEL_SYSCALL_STACK).cast::<u8>() as u64 + SYSCALL_STACK_SIZE as u64)
+            & !0xFu64;
+    let ptr = boot_info as *mut bootloader_api::BootInfo;
+    core::arch::asm!(
+        "mov rsp, {stack}",
+        "xor rbp, rbp",
+        "call {entry}",
+        "ud2",
+        stack = in(reg) gui_stack_top,
+        entry = sym gui_trampoline,
+        in("rdi") ptr,
+        options(noreturn)
+    );
+}
 
 static GUI_STACK_GUARD: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
@@ -102,10 +166,10 @@ global_asm!(
     ".intel_syntax noprefix",
     ".global syscall_entry",
     "syscall_entry:",
-    // 1. Lưu User RSP vào biến scratch và chuyển ngay sang Kernel Syscall Stack
-    // (offset = SYSCALL_STACK_SIZE — const assert phía trên giữ hai chỗ khớp)
+    // 1. Lưu User RSP vào biến scratch và chuyển ngay sang Kernel Stack riêng của luồng hiện tại
+    // (KHÔNG đụng vào KERNEL_SYSCALL_STACK của run_gui!)
     "mov [rip + USER_RSP_SCRATCH], rsp",
-    "lea rsp, [rip + KERNEL_SYSCALL_STACK + 262144]",
+    "mov rsp, [rip + ACTIVE_SYSCALL_RSP]",
     // A completed yield must not redirect a later, ordinary syscall.
     "mov qword ptr [rip + YIELD_REQUESTED], 0",
     "mov qword ptr [rip + YIELD_TARGET_CTX], 0",
@@ -232,15 +296,17 @@ pub extern "C" fn syscall_dispatcher(id: u64, arg1: u64, arg2: u64, arg3: u64) -
             };
 
             if let Some((ctx_ptr, new_cr3)) = result {
-                // Neu CR3 thay doi (doi process), reload PML4
                 let old_cr3 = x86_64::registers::control::Cr3::read().0.start_address().as_u64();
                 if new_cr3 != old_cr3 {
                     unsafe { write_cr3(new_cr3) };
                 }
+                crate::process::reap_pending_isolated_pml4s();
                 unsafe {
                     YIELD_REQUESTED = 1;
                     YIELD_TARGET_CTX = ctx_ptr;
                 }
+            } else {
+                crate::process::reap_pending_isolated_pml4s();
             }
             0
         }
@@ -250,42 +316,7 @@ pub extern "C" fn syscall_dispatcher(id: u64, arg1: u64, arg2: u64, arg3: u64) -
             serial_println!("[SYSCALL SYS_EXIT] Thread Ring 3 kết thúc với mã thoát: {}", arg1);
             trace::trace_syscall_exit(arg1);
             crate::log_info!("GỌI HỆ THỐNG: SYS_EXIT");
-
-            let result = {
-                let mut sched = SCHEDULER.lock();
-                sched.mark_current_terminated();
-                unsafe { sched.schedule_next() }
-            };
-
-            if let Some((ctx_ptr, new_cr3)) = result {
-                // Neu CR3 thay doi (doi process), reload PML4
-                let old_cr3 = x86_64::registers::control::Cr3::read().0.start_address().as_u64();
-                if new_cr3 != old_cr3 {
-                    unsafe { write_cr3(new_cr3) };
-                }
-                unsafe {
-                    YIELD_REQUESTED = 1;
-                    YIELD_TARGET_CTX = ctx_ptr;
-                }
-                0
-            } else {
-                #[cfg(feature = "context-self-test")]
-                crate::context_self_test::verify_complete();
-                // Khong con thread nao de chay, bat ngat va khoi dong GUI (huong 2)
-                unsafe { x86_64::instructions::interrupts::enable(); }
-                match unsafe { crate::SAVED_BOOT_INFO.take() } {
-                    Some(boot_info) => {
-                        serial_println!("[GUI] SAVED_BOOT_INFO lấy được, khởi động run_gui()...");
-                        crate::run_gui(boot_info);
-                    }
-                    None => {
-                        serial_println!("[GUI LỖI] SAVED_BOOT_INFO là None, không thể khởi động GUI!");
-                    }
-                }
-                loop {
-                    x86_64::instructions::hlt();
-                }
-            }
+            crate::process::terminate_current_process(crate::process::ProcessExitReason::Normal(arg1));
         }
         SYS_GETPID => {
             1
@@ -303,40 +334,7 @@ pub extern "C" fn syscall_dispatcher(id: u64, arg1: u64, arg2: u64, arg3: u64) -
         SYS_THREAD_EXIT => {
             serial_println!("[SYSCALL SYS_THREAD_EXIT] Thread hiện tại kết thúc.");
             crate::log_info!("GỌI HỆ THỐNG: SYS_THREAD_EXIT");
-
-            let result = {
-                let mut sched = SCHEDULER.lock();
-                sched.mark_current_terminated();
-                unsafe { sched.schedule_next() }
-            };
-
-            if let Some((ctx_ptr, new_cr3)) = result {
-                // Neu CR3 thay doi (doi process), reload PML4
-                let old_cr3 = x86_64::registers::control::Cr3::read().0.start_address().as_u64();
-                if new_cr3 != old_cr3 {
-                    unsafe { write_cr3(new_cr3) };
-                }
-                unsafe {
-                    YIELD_REQUESTED = 1;
-                    YIELD_TARGET_CTX = ctx_ptr;
-                }
-                0
-            } else {
-                // Khong con thread nao de chay, bat ngat va khoi dong GUI (huong 2)
-                unsafe { x86_64::instructions::interrupts::enable(); }
-                match unsafe { crate::SAVED_BOOT_INFO.take() } {
-                    Some(boot_info) => {
-                        serial_println!("[GUI] SAVED_BOOT_INFO lấy được, khởi động run_gui()...");
-                        crate::run_gui(boot_info);
-                    }
-                    None => {
-                        serial_println!("[GUI LỖI] SAVED_BOOT_INFO là None, không thể khởi động GUI!");
-                    }
-                }
-                loop {
-                    x86_64::instructions::hlt();
-                }
-            }
+            crate::process::terminate_current_process(crate::process::ProcessExitReason::Normal(0));
         }
         _ => {
             serial_println!("[SYSCALL] Yeu cau System Call khong xac dinh: ID={}", id);
@@ -353,12 +351,31 @@ pub extern "C" fn syscall_dispatcher(id: u64, arg1: u64, arg2: u64, arg3: u64) -
     ret
 }
 
+/// Kiểm tra CPU có hỗ trợ bit `NX` (`IA32_EFER.NXE`, CPUID `0x8000_0001` EDX bit 20) hay không.
+fn cpuid_nx_supported() -> bool {
+    let max_ext = unsafe { core::arch::x86_64::__cpuid(0x8000_0000).eax };
+    if max_ext < 0x8000_0001 {
+        return false;
+    }
+    let ext_features = unsafe { core::arch::x86_64::__cpuid(0x8000_0001).edx };
+    (ext_features & (1 << 20)) != 0
+}
+
 /// Khoi tao cac thanh ghi MSR cho System Call (IA32_EFER, IA32_STAR, IA32_LSTAR, IA32_FMASK)
 pub fn init() {
+    let nx_ok = cpuid_nx_supported();
     unsafe {
-        // 1. Kich hoat System Call Extensions (SCE, bit 0) trong IA32_EFER
+        // 0. Kích hoạt Kernel Stack riêng của slot 0 làm mặc định ban đầu cho Ring 3
+        activate_thread_kernel_stack(0);
+
+        // 1. Kích hoạt System Call Extensions (SCE, bit 0) và No-Execute Enable (NXE, bit 11) trong IA32_EFER
         let efer = read_msr(IA32_EFER);
-        write_msr(IA32_EFER, efer | 1);
+        let mut new_efer = efer | EFER_SCE;
+        if nx_ok {
+            new_efer |= EFER_NXE;
+        }
+        write_msr(IA32_EFER, new_efer);
+        crate::memory::set_nx_enabled(nx_ok);
 
         // 2. Cau hinh IA32_STAR:
         // Bits [47:32] = Kernel CS/SS base selector: 0x0008 (Kernel CS = 0x08, Kernel SS = 0x10)
@@ -375,7 +392,8 @@ pub fn init() {
     }
 
     serial_println!(
-        "[SYSCALL] Đã thiết lập IA32_LSTAR=0x{:X}, IA32_STAR đã kích hoạt cho Ring 3!",
-        syscall_entry as *const () as usize as u64
+        "[SYSCALL] Đã thiết lập IA32_LSTAR=0x{:X}, IA32_STAR & NXE={} đã kích hoạt cho Ring 3!",
+        syscall_entry as *const () as usize as u64,
+        nx_ok
     );
 }

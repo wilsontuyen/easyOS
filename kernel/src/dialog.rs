@@ -392,7 +392,7 @@ impl Dialog {
                 let mut out = [empty; 3];
                 let n = (*count).min(3);
                 for i in 0..n {
-                    out[i] = labels[i];
+                    out[i] = i18n::tr(labels[i]);
                 }
                 (out, n)
             }
@@ -457,7 +457,7 @@ impl Dialog {
             let inner_w = w.saturating_sub(2 * PAD);
             let text_avail = inner_w.saturating_sub(icon_w);
             let max_cells = text_avail / text::FONT_WIDTH;
-            for seg in self.message.text().split('\n') {
+            for seg in i18n::tr(self.message.text()).split('\n') {
                 Self::wrap_into(&mut lines, seg, max_cells);
             }
             if lines.count == 0 {

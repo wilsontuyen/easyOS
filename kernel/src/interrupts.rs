@@ -290,9 +290,22 @@ extern "x86-interrupt" fn general_protection_fault_handler(
     stack_frame: InterruptStackFrame,
     error_code: u64,
 ) {
-    use crate::emergency_println as serial_println;
     let rip = stack_frame.instruction_pointer.as_u64();
     let rsp = stack_frame.stack_pointer.as_u64();
+    let cs = stack_frame.code_segment.0;
+    if (cs & 3) == 3 {
+        crate::process::terminate_current_on_user_fault(crate::process::UserFaultInfo {
+            vector: 13,
+            tag: "#GP",
+            error_code,
+            rip,
+            rsp,
+            cr2: 0,
+            cs,
+        });
+    }
+
+    use crate::emergency_println as serial_println;
     record_last_exception(13, rip);
 
     fatal_screen(
@@ -333,10 +346,24 @@ extern "x86-interrupt" fn general_protection_fault_handler(
 // im lặng, mất hết dấu vết). Bắt hết để luôn dừng có kiểm soát với thông báo
 // trên màn hình và chẩn đoán trong Nhật ký hệ thống.
 
-fn freeze_common(tag: &str, vec: u64, frame: &InterruptStackFrame, code: Option<u64>, capture: bool) -> ! {
-    use crate::emergency_println as serial_println;
+fn freeze_common(tag: &'static str, vec: u64, frame: &InterruptStackFrame, code: Option<u64>, capture: bool) -> ! {
     let rip = frame.instruction_pointer.as_u64();
     let rsp = frame.stack_pointer.as_u64();
+    let cs = frame.code_segment.0;
+    // Thu giữ lỗi ứng dụng Ring 3 (trừ #NMI vec=2 và #MC vec=18 là sự cố phần cứng/ngoại vi).
+    if vec != 2 && vec != 18 && (cs & 3) == 3 {
+        crate::process::terminate_current_on_user_fault(crate::process::UserFaultInfo {
+            vector: vec as u8,
+            tag,
+            error_code: code.unwrap_or(0),
+            rip,
+            rsp,
+            cr2: 0,
+            cs,
+        });
+    }
+
+    use crate::emergency_println as serial_println;
     record_last_exception(vec, rip);
 
     match code {
@@ -469,10 +496,23 @@ extern "x86-interrupt" fn page_fault_handler(
     stack_frame: InterruptStackFrame,
     error_code: PageFaultErrorCode,
 ) {
-    use crate::emergency_println as serial_println;
     let fault_addr_raw = Cr2::read_raw();
     let rip_val = stack_frame.instruction_pointer.as_u64();
     let rsp_val = stack_frame.stack_pointer.as_u64();
+    let cs_val = stack_frame.code_segment.0;
+    if error_code.contains(PageFaultErrorCode::USER_MODE) || (cs_val & 3) == 3 {
+        crate::process::terminate_current_on_user_fault(crate::process::UserFaultInfo {
+            vector: 14,
+            tag: "#PF",
+            error_code: error_code.bits(),
+            rip: rip_val,
+            rsp: rsp_val,
+            cr2: fault_addr_raw,
+            cs: cs_val,
+        });
+    }
+
+    use crate::emergency_println as serial_println;
     record_last_exception(14, rip_val);
 
     // Vẽ màn hình khẩn trước với CR2 / RIP / CODE có nhãn rõ ràng, hex có dấu gạch dưới.
@@ -637,10 +677,12 @@ global_asm!(
     "push rcx",
     "push rax",
 
-    // System V ABI: rdi = stack_frame_ptr, rsi = rax, rdx = rbx
+    // System V ABI: rdi = stack_frame_ptr, rsi = rax, rdx = rbx, rcx = saved_regs_ptr (rsp)
+    // Layout tại saved_regs_ptr: [0]=rax, [1]=rcx, [2]=rdx, [3]=rsi, [4]=rdi, ...
     "lea rdi, [rsp + 11 * 8]",
     "mov rsi, rax",
     "mov rdx, rbx",
+    "mov rcx, rsp",
     "call compat_int80_dispatcher",
 
     // Kiểm tra giá trị trả về trong RAX:
@@ -690,6 +732,7 @@ pub extern "C" fn compat_int80_dispatcher(
     stack_frame_ptr: *const x86_64::structures::idt::InterruptStackFrameValue,
     eax: u64,
     ebx: u64,
+    saved_regs_ptr: *mut u64,
 ) -> u64 {
     let frame = unsafe { &*stack_frame_ptr };
     let cs = frame.code_segment.0;
@@ -702,6 +745,18 @@ pub extern "C" fn compat_int80_dispatcher(
     if (cs & 3) != 3 {
         serial_println!("[INT 0x80 CANH BAO] Từ chối xử lý: yêu cầu không phải từ Ring 3 (CS=0x{:X})", cs);
         return 1;
+    }
+
+    // Nhánh cầu nối Win32 API (Synthetic DLL Thunk -> int 0x80 với tiền tố 0x5732_xxxx)
+    let code32 = eax as u32;
+    if (code32 & 0xFFFF_0000) == crate::win32::WIN32_INT80_MAGIC {
+        let api_id = (code32 & 0xFFFF) as u16;
+        let args_user_ptr = unsafe { (*saved_regs_ptr.add(2)) as u32 }; // saved RDX = [esp + 4]
+        let ret_u32 = crate::win32::dispatch_int80(api_id, args_user_ptr, eip, esp);
+        unsafe {
+            *saved_regs_ptr.add(0) = ret_u32 as u64; // ghi giá trị trả về vào RAX sẽ được pop trước iretq
+        }
+        return 0;
     }
 
     match eax as u32 {
@@ -732,10 +787,20 @@ pub extern "C" fn compat_int80_dispatcher(
             }
             serial_println!("  Hành động             : Hoàn tất chu trình 32-bit, trở về an toàn 64-bit Kernel!");
             serial_println!("======================================================================");
-            1 // Trả về 1 để thoát về 64-bit kernel
+            if crate::scheduler::current_id().is_some() {
+                crate::process::terminate_current_process(
+                    crate::process::ProcessExitReason::CompatInt80(ebx as u32),
+                );
+            }
+            1 // Trả về 1 để thoát về 64-bit kernel (nhánh jump_to_compat_user_mode cũ)
         }
         _ => {
             serial_println!("[INT 0x80] Mã lệnh chẩn đoán không xác định: EAX=0x{:X}", eax);
+            if crate::scheduler::current_id().is_some() {
+                crate::process::terminate_current_process(
+                    crate::process::ProcessExitReason::CompatInt80(eax as u32),
+                );
+            }
             1
         }
     }

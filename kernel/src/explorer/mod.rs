@@ -3035,7 +3035,7 @@ impl NetworkProbeApp {
         let status_text = self.export_msg
             .or(self.status_msg)
             .unwrap_or(if self.is_running { "Đang chạy…" } else { "Sẵn sàng" });
-        canvas.draw_text_clipped(x + 4, status_y + 4, status_text, crate::theme::BLACK, crate::theme::NEUTRAL_100, w.saturating_sub(8));
+        canvas.draw_text_clipped(x + 4, status_y + 4, crate::i18n::tr(status_text), crate::theme::BLACK, crate::theme::NEUTRAL_100, w.saturating_sub(8));
     }
 
     /// Vẽ dialog chọn ổ xuất file (overlay).

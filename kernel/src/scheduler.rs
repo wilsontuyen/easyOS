@@ -3,7 +3,7 @@ use crate::serial_println;
 use crate::thread::{Thread, ThreadId, ThreadState};
 use spin::Mutex;
 
-const MAX_THREADS: usize = 8;
+pub const MAX_THREADS: usize = 8;
 
 pub struct Scheduler {
     threads: [Option<Thread>; MAX_THREADS],
@@ -15,6 +15,9 @@ pub struct Scheduler {
     next_id: ThreadId,
     /// CR3 (địa chỉ PML4) của thread đang chạy hiện tại. Dùng để biết khi nào cần reload CR3.
     current_cr3: u64,
+    /// Danh sách địa chỉ vật lý các `PML4` cô lập của tiến trình vừa kết thúc, chờ thu hồi frame.
+    reaped_pml4s: [u64; MAX_THREADS],
+    reaped_count: usize,
 }
 
 impl Scheduler {
@@ -28,11 +31,42 @@ impl Scheduler {
             current: None,
             next_id: 0,
             current_cr3: 0,
+            reaped_pml4s: [0; MAX_THREADS],
+            reaped_count: 0,
         }
+    }
+
+    #[inline]
+    fn queue_reaped_pml4(&mut self, pml4_phys: u64) {
+        if pml4_phys != 0 && self.reaped_count < MAX_THREADS {
+            self.reaped_pml4s[self.reaped_count] = pml4_phys;
+            self.reaped_count += 1;
+        }
+    }
+
+    /// Rút toàn bộ danh sách `PML4` cô lập cần giải phóng khỏi hàng đợi chờ thu hồi.
+    pub fn drain_reaped_pml4s(&mut self, out: &mut [u64; MAX_THREADS]) -> usize {
+        let count = self.reaped_count;
+        for i in 0..count {
+            out[i] = self.reaped_pml4s[i];
+            self.reaped_pml4s[i] = 0;
+        }
+        self.reaped_count = 0;
+        count
     }
 
     /// Thêm một thread mới vào scheduler, trả về thread_id
     pub fn add_thread(&mut self, mut thread: Thread) -> ThreadId {
+        // Dọn các slot đã Terminated còn sót lại (nếu có) trước khi tìm slot trống.
+        for slot in 0..MAX_THREADS {
+            if let Some(t) = self.threads[slot] {
+                if t.state == ThreadState::Terminated && self.current != Some(t.id) {
+                    self.queue_reaped_pml4(t.isolated_pml4);
+                    self.threads[slot] = None;
+                }
+            }
+        }
+
         let id = self.next_id;
         self.next_id += 1;
 
@@ -43,9 +77,15 @@ impl Scheduler {
             .expect("Easy OS: qua nhieu thread (toi da 8)");
 
         thread.id = id;
+        thread.slot = slot;
         self.threads[slot] = Some(thread);
         self.ready_push(id);
-        serial_println!("[SCHED] Tao thread #{} '{}'", id, self.threads[slot].as_ref().unwrap().name);
+        serial_println!(
+            "[SCHED] Tao thread #{} '{}' (slot={})",
+            id,
+            self.threads[slot].as_ref().unwrap().name,
+            slot
+        );
         crate::log_info!("SCHED: tạo thread mới");
         id
     }
@@ -87,36 +127,45 @@ impl Scheduler {
     /// Tra ve tuple (con tro den CpuContext, CR3 cua thread moi).
     /// Con tro chi hop ly khi Scheduler chua duoc thay doi (dung ngay trong cung lan goi).
     pub unsafe fn schedule_next(&mut self) -> Option<(*mut CpuContext, u64)> {
-        // Danh dau thread hien tai (duoc goi tu SYS_YIELD hoac SYS_EXIT)
-        // Dung index thay vì &mut reference de tranh double borrow voi self.ready_push().
         if let Some(cur_id) = self.current {
-            let slot = self.threads.iter().position(|t| t.as_ref().map_or(false, |t| t.id == cur_id));
+            let slot = self
+                .threads
+                .iter()
+                .position(|t| t.as_ref().map_or(false, |t| t.id == cur_id));
             if let Some(slot) = slot {
-                let mut t = self.threads[slot].unwrap(); // Thread la Copy, borrow ket thúc ngay
+                let mut t = self.threads[slot].unwrap();
                 match t.state {
                     ThreadState::Running => {
-                        // Thread yeu cau nhang CPU (SYS_YIELD): giam so lan chay con lai.
-                        // Neu con lan chay, dua ve Ready queue; neu het, danh dau Terminated.
-                        if t.runs_left > 0 {
+                        if t.unlimited_runs {
+                            t.state = ThreadState::Ready;
+                            self.threads[slot] = Some(t);
+                            self.ready_push(cur_id);
+                        } else if t.runs_left > 0 {
                             t.runs_left -= 1;
                             if t.runs_left > 0 {
                                 t.state = ThreadState::Ready;
                                 self.threads[slot] = Some(t);
                                 self.ready_push(cur_id);
-                                serial_println!("[SCHED] Thread #{} chuyển sang Ready (con {} lần)", cur_id, t.runs_left);
+                                serial_println!(
+                                    "[SCHED] Thread #{} chuyển sang Ready (con {} lần)",
+                                    cur_id,
+                                    t.runs_left
+                                );
                             } else {
-                                t.state = ThreadState::Terminated;
-                                self.threads[slot] = Some(t);
+                                self.queue_reaped_pml4(t.isolated_pml4);
+                                self.threads[slot] = None;
                                 serial_println!("[SCHED] Thread #{} hết lượt chạy, kết thúc", cur_id);
                             }
                         } else {
-                            t.state = ThreadState::Terminated;
-                            self.threads[slot] = Some(t);
+                            self.queue_reaped_pml4(t.isolated_pml4);
+                            self.threads[slot] = None;
                             serial_println!("[SCHED] Thread #{} đã hết lượt, kết thúc", cur_id);
                         }
                     }
                     ThreadState::Terminated => {
-                        serial_println!("[SCHED] Thread #{} đã kết thúc, bỏ qua", cur_id);
+                        self.queue_reaped_pml4(t.isolated_pml4);
+                        self.threads[slot] = None;
+                        serial_println!("[SCHED] Thread #{} đã kết thúc, giải phóng slot {}", cur_id, slot);
                     }
                     _ => {}
                 }
@@ -132,38 +181,65 @@ impl Scheduler {
             }
             let next_id = self.ready_pop().unwrap();
 
-            // Lay con tro context truoc (borrow ket thúc trong block nay)
-            let ctx_ptr = {
+            let picked = {
                 if let Some(t) = self.thread_by_id_mut(next_id) {
                     if t.state == ThreadState::Ready {
-                        &mut t.context as *mut CpuContext
+                        t.state = ThreadState::Running;
+                        Some((&mut t.context as *mut CpuContext, t.cr3, t.slot, t.name))
                     } else {
-                        core::ptr::null_mut()
+                        None
                     }
                 } else {
-                    core::ptr::null_mut()
+                    None
                 }
             };
 
-            if !ctx_ptr.is_null() {
-                // Borrow tiep tuc de doi state
-                if let Some(t) = self.thread_by_id_mut(next_id) {
-                    t.state = ThreadState::Running;
-                }
+            if let Some((ctx_ptr, new_cr3, next_slot, name)) = picked {
                 self.current = Some(next_id);
-                let new_cr3 = self.thread_by_id(next_id).map(|t| t.cr3).unwrap_or(0);
                 self.current_cr3 = new_cr3;
+                crate::syscall::activate_thread_kernel_stack(next_slot);
                 serial_println!(
-                    "[SCHED] Chuyen den thread #{} '{}' (CR3=0x{:016X})",
+                    "[SCHED] Chuyen den thread #{} '{}' (slot={}, CR3=0x{:016X})",
                     next_id,
-                    self.thread_by_id(next_id).map_or("<unknown>", |t| t.name),
+                    name,
+                    next_slot,
                     new_cr3
                 );
                 crate::log_info!("SCHED: chuyển đến thread tiếp theo");
                 return Some((ctx_ptr, new_cr3));
             }
-            // Neu thread khong phai Ready (da terminated), bo qua va chon tiep
         }
+    }
+
+    /// Chọn luồng `Ready` đầu tiên để bắt đầu chạy từ trạng thái idle (`current == None`).
+    pub fn start_first_ready(&mut self) -> Option<(*const CpuContext, u64)> {
+        while let Some(first_id) = self.ready_pop() {
+            let picked = if let Some(t) = self.thread_by_id_mut(first_id) {
+                if t.state == ThreadState::Ready {
+                    t.state = ThreadState::Running;
+                    Some((&t.context as *const CpuContext, t.cr3, t.slot, t.name))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            if let Some((ctx_ptr, cr3, slot, name)) = picked {
+                self.current = Some(first_id);
+                self.current_cr3 = cr3;
+                crate::syscall::activate_thread_kernel_stack(slot);
+                serial_println!(
+                    "[SCHED] Bắt đầu thread đầu tiên #{} '{}' (slot={}, CR3=0x{:016X})",
+                    first_id,
+                    name,
+                    slot,
+                    cr3
+                );
+                return Some((ctx_ptr, cr3));
+            }
+        }
+        None
     }
 
     pub fn current_id(&self) -> Option<ThreadId> {
@@ -174,19 +250,33 @@ impl Scheduler {
         self.current_cr3
     }
 
-    pub fn mark_current_terminated(&mut self) {
+    /// Đánh dấu thread hiện tại kết thúc, giải phóng ngay slot và đưa `isolated_pml4` vào danh sách thu hồi.
+    pub fn mark_current_terminated(&mut self) -> Option<ThreadId> {
         if let Some(cur_id) = self.current {
-            if let Some(t) = self.thread_by_id_mut(cur_id) {
-                t.state = ThreadState::Terminated;
-                serial_println!("[SCHED] Thread #{} kết thúc (Terminated)", cur_id);
-                crate::log_info!("SCHED: thread hiện tại kết thúc");
+            if let Some(slot) = self
+                .threads
+                .iter()
+                .position(|t| t.as_ref().map_or(false, |t| t.id == cur_id))
+            {
+                if let Some(t) = self.threads[slot].take() {
+                    self.queue_reaped_pml4(t.isolated_pml4);
+                    serial_println!(
+                        "[SCHED] Thread #{} '{}' kết thúc (Terminated, giải phóng slot {})",
+                        cur_id,
+                        t.name,
+                        slot
+                    );
+                    crate::log_info!("SCHED: thread hiện tại kết thúc");
+                }
             }
+            self.current = None;
+            return Some(cur_id);
         }
+        None
     }
 
-    /// Dat thread hien tai (duoc goi truoc khi switch_to_user lan dau tu kernel_main)
+    /// Dat thread hien tai (duoc goi truoc khi switch_to_user lan dau tu kernel_main / context_self_test)
     pub fn set_current(&mut self, id: ThreadId) {
-        // Initial dispatch must remove this thread's existing ready entry.
         let queued = self.ready_count;
         for _ in 0..queued {
             if let Some(ready_id) = self.ready_pop() {
@@ -196,7 +286,13 @@ impl Scheduler {
             }
         }
         self.current = Some(id);
-        self.current_cr3 = self.thread_by_id(id).map_or(0, |t| t.cr3);
+        let (cr3, slot_opt) = self
+            .thread_by_id(id)
+            .map_or((0, None), |t| (t.cr3, Some(t.slot)));
+        self.current_cr3 = cr3;
+        if let Some(slot) = slot_opt {
+            crate::syscall::activate_thread_kernel_stack(slot);
+        }
         if let Some(t) = self.thread_by_id_mut(id) {
             t.state = ThreadState::Running;
             serial_println!("[SCHED] Đặt thread hiện tại #{} '{}'", id, t.name);
@@ -204,37 +300,47 @@ impl Scheduler {
     }
 
     /// Danh dau thread hien tai da bi ngat timer preempt la Ready va dua vao ready queue.
-    /// TIEU HAO 1 runs_left: neu het luot, danh dau Terminated (de ket thuc va cho GUI khoi dong).
+    /// Khi `!unlimited_runs`, tiêu hao 1 `runs_left`: nếu hết lượt thì giải phóng slot & thu hồi PML4.
     pub unsafe fn preempt_current(&mut self) {
         if let Some(cur_id) = self.current {
-            let runs_left = {
-                if let Some(t) = self.thread_by_id_mut(cur_id) {
-                    if t.state == ThreadState::Running {
-                        if t.runs_left > 0 {
-                            t.runs_left -= 1;
-                        }
-                        t.runs_left
-                    } else {
-                        return;
-                    }
-                } else {
-                    return;
-                }
+            let slot = match self
+                .threads
+                .iter()
+                .position(|t| t.as_ref().map_or(false, |t| t.id == cur_id))
+            {
+                Some(s) => s,
+                None => return,
             };
 
-            if runs_left == 0 {
-                if let Some(t) = self.thread_by_id_mut(cur_id) {
-                    t.state = ThreadState::Terminated;
-                }
+            let mut t = match self.threads[slot] {
+                Some(thread) if thread.state == ThreadState::Running => thread,
+                _ => return,
+            };
+
+            if t.unlimited_runs {
+                t.state = ThreadState::Ready;
+                self.threads[slot] = Some(t);
+                self.ready_push(cur_id);
+                return;
+            }
+
+            if t.runs_left > 0 {
+                t.runs_left -= 1;
+            }
+
+            if t.runs_left == 0 {
+                self.queue_reaped_pml4(t.isolated_pml4);
+                self.threads[slot] = None;
+                self.current = None;
                 serial_println!("[SCHED] Timer preempt thread #{} hết lượt, kết thúc", cur_id);
             } else {
-                if let Some(t) = self.thread_by_id_mut(cur_id) {
-                    t.state = ThreadState::Ready;
-                }
+                t.state = ThreadState::Ready;
+                self.threads[slot] = Some(t);
                 self.ready_push(cur_id);
                 serial_println!(
                     "[SCHED] Timer preempt thread #{} -> Ready (con {} lần)",
-                    cur_id, runs_left
+                    cur_id,
+                    t.runs_left
                 );
             }
         }
@@ -261,7 +367,7 @@ pub fn current_cr3() -> u64 {
     SCHEDULER.lock().current_cr3
 }
 
-pub fn mark_current_terminated() {
+pub fn mark_current_terminated() -> Option<ThreadId> {
     SCHEDULER.lock().mark_current_terminated()
 }
 

@@ -69,7 +69,7 @@ impl Toast {
         canvas.fill_round_rect(rect.x, rect.y, rect.w, rect.h, RADIUS, theme::NEUTRAL_800);
         canvas.stroke_round_rect(rect.x, rect.y, rect.w, rect.h, RADIUS, theme::NEUTRAL_600);
 
-        let msg = self.msg.text();
+        let msg = crate::i18n::tr(self.msg.text());
         // Clip nội dung theo chiều rộng hộp (trừ padding 2 bên) để thông báo dài không tràn.
         let avail_w = rect.w.saturating_sub(20);
         let tx = rect.x.saturating_add(10);

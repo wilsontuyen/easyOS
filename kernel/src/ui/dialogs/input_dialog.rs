@@ -197,10 +197,10 @@ impl InputDialog {
         canvas.fill_rect(x, y, w, h, theme::DLG_SURFACE);
         canvas.draw_border(x, y, w, h, theme::DLG_BORDER);
         canvas.fill_rect(x, y, w, 46, theme::DLG_FOOTER);
-        canvas.draw_text_clipped(x + PAD, y + 12, self.title.text(), theme::DLG_TEXT, theme::DLG_FOOTER, w.saturating_sub(2 * PAD));
+        canvas.draw_text_clipped(x + PAD, y + 12, i18n::tr(self.title.text()), theme::DLG_TEXT, theme::DLG_FOOTER, w.saturating_sub(2 * PAD));
 
         // Nhãn hướng dẫn.
-        canvas.draw_text_clipped(x + PAD, y + 72, self.prompt.text(), theme::DLG_MUTED, theme::DLG_SURFACE, w.saturating_sub(2 * PAD));
+        canvas.draw_text_clipped(x + PAD, y + 72, i18n::tr(self.prompt.text()), theme::DLG_MUTED, theme::DLG_SURFACE, w.saturating_sub(2 * PAD));
 
         // Ô nhập.
         let box_y = y + 108;

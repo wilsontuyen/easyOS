@@ -1,4 +1,5 @@
 use bootloader_api::info::{MemoryRegionKind, MemoryRegions};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use spin::Mutex;
 use x86_64::instructions::tlb;
 use x86_64::registers::control::Cr3;
@@ -25,6 +26,69 @@ pub const HIGHER_HALF_MAP_SIZE: u64 = 256 * 1024 * 1024;
 /// Dùng để dựng `OffsetPageTable` tạm khi module probe (network_probling) cần ánh xạ MMIO/DMA
 /// sau khi kernel đã khởi động xong.
 pub static mut PHYS_MEMORY_OFFSET: u64 = 0;
+
+/// Bản lưu nguyên tử của `CR3` gốc của Kernel (PML4 master) và `physical_memory_offset`.
+static KERNEL_CR3: AtomicU64 = AtomicU64::new(0);
+static PHYS_MEMORY_OFFSET_ATOMIC: AtomicU64 = AtomicU64::new(0);
+static NX_ENABLED: AtomicBool = AtomicBool::new(false);
+
+/// Vùng địa chỉ ảo User hợp lệ nằm trọn trong `PML4[0]` (`< 512 GiB`), chừa 64 KiB đầu bắt NULL.
+pub const USER_ADDR_MIN: u64 = 0x0000_0000_0001_0000;
+/// Giới hạn không gian User 32-bit chuẩn Win32 (`2 GiB`).
+pub const USER_SPACE_32_END: u64 = 0x0000_0000_8000_0000;
+/// Giới hạn không gian User 64-bit (`512 GiB` = toàn bộ `PML4[0]`).
+pub const USER_SPACE_64_END: u64 = 0x0000_0080_0000_0000;
+/// Bit phần mềm (OS-available bit 9 trong PTE x86_64) đánh dấu frame vật lý thuộc sở hữu riêng của tiến trình.
+pub const USER_OWNED_FRAME: PageTableFlags = PageTableFlags::BIT_9;
+
+#[inline]
+pub fn set_nx_enabled(enabled: bool) {
+    NX_ENABLED.store(enabled, Ordering::Relaxed);
+}
+
+#[inline]
+pub fn nx_enabled() -> bool {
+    NX_ENABLED.load(Ordering::Relaxed)
+}
+
+/// Trả về `CR3` gốc của Kernel đã ghi nhận trong `memory::init()`.
+#[inline]
+pub fn kernel_cr3() -> u64 {
+    let saved = KERNEL_CR3.load(Ordering::Relaxed);
+    if saved != 0 {
+        saved
+    } else {
+        active_kernel_cr3()
+    }
+}
+
+/// Trả về `VirtAddr` của `physical_memory_offset` đã ghi nhận trong `memory::init()`.
+#[inline]
+pub fn phys_memory_offset() -> VirtAddr {
+    VirtAddr::new(PHYS_MEMORY_OFFSET_ATOMIC.load(Ordering::Relaxed))
+}
+
+/// Kiểm tra dải địa chỉ `[start, start + size)` có nằm gọn trong vùng User hợp lệ hay không.
+pub fn validate_user_range(start: u64, size: u64, is_32bit: bool) -> Result<(), &'static str> {
+    if size == 0 {
+        return Err("Kích thước vùng nhớ user bằng 0!");
+    }
+    if start < USER_ADDR_MIN {
+        return Err("Địa chỉ user nằm trong vùng bảo vệ NULL (< 0x10000)!");
+    }
+    let end = start
+        .checked_add(size)
+        .ok_or("Tràn số khi tính giới hạn vùng nhớ user!")?;
+    let limit = if is_32bit {
+        USER_SPACE_32_END
+    } else {
+        USER_SPACE_64_END
+    };
+    if end > limit {
+        return Err("Vùng nhớ user vượt quá ranh giới không gian địa chỉ cho phép!");
+    }
+    Ok(())
+}
 
 /// Số lượng khung trang (4KiB) quản lý tối đa trong Bitmap (2,097,152 frames = 8 GiB RAM)
 const MAX_FRAMES: usize = 2_097_152;
@@ -274,6 +338,205 @@ pub unsafe fn create_process_pml4(
     Ok(new_pml4_frame)
 }
 
+/// Tạo bảng `PML4` cô lập thực sự cho tiến trình User (ADR-009 §4.1):
+/// - `PML4[0]` (`0 .. 512 GiB`) được khởi tạo hoàn toàn trống (`unused`) cho riêng tiến trình.
+/// - `PML4[1..512]` kế thừa ánh xạ của `KERNEL_CR3` nhưng **xóa cờ `USER_ACCESSIBLE`** ở cấp PML4
+///   để chặn tuyệt đối Ring 3 đọc/ghi/thực thi bất kỳ trang nào của Kernel, PhysMemOffset hay MMIO.
+pub unsafe fn create_isolated_process_pml4(
+    physical_memory_offset: VirtAddr,
+    frame_allocator: &mut impl FrameAllocator<Size4KiB>,
+) -> Result<PhysFrame<Size4KiB>, &'static str> {
+    let new_pml4_frame = frame_allocator
+        .allocate_frame()
+        .ok_or("Không thể cấp phát frame cho PML4 tiến trình cô lập!")?;
+
+    let k_cr3 = kernel_cr3();
+    let kernel_pml4 = &*((physical_memory_offset + k_cr3).as_ptr::<PageTable>());
+    let new_pml4 = &mut *((physical_memory_offset + new_pml4_frame.start_address().as_u64())
+        .as_mut_ptr::<PageTable>());
+
+    new_pml4.zero();
+    new_pml4[0].set_unused();
+    for i in 1..512 {
+        if !kernel_pml4[i].is_unused() {
+            let flags = kernel_pml4[i].flags() & !PageTableFlags::USER_ACCESSIBLE;
+            new_pml4[i].set_addr(kernel_pml4[i].addr(), flags);
+        }
+    }
+
+    Ok(new_pml4_frame)
+}
+
+/// Cấp phát (hoặc cập nhật quyền nếu trang đã tồn tại trong cùng tiến trình) một trang 4 KiB
+/// thuộc vùng User (`PML4[0]`) bên trong `pml4_frame` cô lập, kèm cờ `NO_EXECUTE` (`W^X`) và `USER_OWNED_FRAME`.
+pub unsafe fn ensure_user_page_in_pml4(
+    pml4_frame: PhysFrame<Size4KiB>,
+    physical_memory_offset: VirtAddr,
+    page: Page<Size4KiB>,
+    writable: bool,
+    executable: bool,
+    frame_allocator: &mut impl FrameAllocator<Size4KiB>,
+) -> Result<PhysFrame<Size4KiB>, &'static str> {
+    let vaddr = page.start_address().as_u64();
+    validate_user_range(vaddr, 4096, false)?;
+
+    let parent_flags =
+        PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::USER_ACCESSIBLE;
+
+    let pml4 = &mut *((physical_memory_offset + pml4_frame.start_address().as_u64())
+        .as_mut_ptr::<PageTable>());
+
+    // Cấp 4 -> Cấp 3 (PDPT tại PML4[0])
+    let p4e = &mut pml4[usize::from(page.p4_index())];
+    if !p4e.flags().contains(PageTableFlags::PRESENT) {
+        let pdpt_frame = frame_allocator
+            .allocate_frame()
+            .ok_or("Không đủ RAM cấp phát bảng PDPT cho tiến trình!")?;
+        let pdpt_ptr = (physical_memory_offset + pdpt_frame.start_address().as_u64())
+            .as_mut_ptr::<PageTable>();
+        (*pdpt_ptr).zero();
+        p4e.set_frame(pdpt_frame, parent_flags);
+    } else {
+        p4e.set_flags(p4e.flags() | parent_flags);
+    }
+
+    // Cấp 3 -> Cấp 2 (PD)
+    let pdpt = &mut *((physical_memory_offset + p4e.addr().as_u64()).as_mut_ptr::<PageTable>());
+    let p3e = &mut pdpt[usize::from(page.p3_index())];
+    if !p3e.flags().contains(PageTableFlags::PRESENT) {
+        let pd_frame = frame_allocator
+            .allocate_frame()
+            .ok_or("Không đủ RAM cấp phát bảng PD cho tiến trình!")?;
+        let pd_ptr =
+            (physical_memory_offset + pd_frame.start_address().as_u64()).as_mut_ptr::<PageTable>();
+        (*pd_ptr).zero();
+        p3e.set_frame(pd_frame, parent_flags);
+    } else {
+        p3e.set_flags(p3e.flags() | parent_flags);
+    }
+
+    // Cấp 2 -> Cấp 1 (PT)
+    let pd = &mut *((physical_memory_offset + p3e.addr().as_u64()).as_mut_ptr::<PageTable>());
+    let p2e = &mut pd[usize::from(page.p2_index())];
+    if !p2e.flags().contains(PageTableFlags::PRESENT) {
+        let pt_frame = frame_allocator
+            .allocate_frame()
+            .ok_or("Không đủ RAM cấp phát bảng PT cho tiến trình!")?;
+        let pt_ptr =
+            (physical_memory_offset + pt_frame.start_address().as_u64()).as_mut_ptr::<PageTable>();
+        (*pt_ptr).zero();
+        p2e.set_frame(pt_frame, parent_flags);
+    } else {
+        p2e.set_flags(p2e.flags() | parent_flags);
+    }
+
+    // Cấp 1 -> Khung trang vật lý 4 KiB
+    let pt = &mut *((physical_memory_offset + p2e.addr().as_u64()).as_mut_ptr::<PageTable>());
+    let p1e = &mut pt[usize::from(page.p1_index())];
+
+    let mut leaf_flags =
+        PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE | USER_OWNED_FRAME;
+    if writable {
+        leaf_flags |= PageTableFlags::WRITABLE;
+    }
+    if !executable && nx_enabled() {
+        leaf_flags |= PageTableFlags::NO_EXECUTE;
+    }
+
+    if !p1e.flags().contains(PageTableFlags::PRESENT) {
+        let data_frame = frame_allocator
+            .allocate_frame()
+            .ok_or("Không đủ RAM cấp phát trang dữ liệu/code cho tiến trình!")?;
+        let dst =
+            (physical_memory_offset + data_frame.start_address().as_u64()).as_mut_ptr::<u8>();
+        core::ptr::write_bytes(dst, 0, 4096);
+        p1e.set_frame(data_frame, leaf_flags);
+        Ok(data_frame)
+    } else {
+        let existing_frame = PhysFrame::containing_address(p1e.addr());
+        let mut merged = p1e.flags() | (leaf_flags & PageTableFlags::WRITABLE);
+        if executable {
+            merged.remove(PageTableFlags::NO_EXECUTE);
+        }
+        p1e.set_flags(merged);
+        Ok(existing_frame)
+    }
+}
+
+/// Thu hồi toàn bộ khung trang dữ liệu (`USER_OWNED_FRAME`), các bảng `PT`/`PD`/`PDPT` dưới `PML4[0]`
+/// và chính khung `pml4_frame` của một tiến trình cô lập. Trả về tổng số frame 4 KiB đã giải phóng.
+pub unsafe fn destroy_isolated_process_pml4(
+    pml4_frame: PhysFrame<Size4KiB>,
+    physical_memory_offset: VirtAddr,
+    frame_allocator: &mut BitmapFrameAllocator,
+) -> usize {
+    let pml4_phys = pml4_frame.start_address().as_u64();
+    let k_cr3 = kernel_cr3();
+    if pml4_phys == 0 || pml4_phys == k_cr3 {
+        return 0;
+    }
+
+    // Nếu CPU vẫn đang trỏ CR3 vào bảng trang sắp hủy, chuyển ngay về CR3 gốc của Kernel.
+    let (active_frame, _) = Cr3::read();
+    if active_frame == pml4_frame && k_cr3 != 0 {
+        crate::context::write_cr3(k_cr3);
+    }
+
+    let mut freed = 0usize;
+    let pml4 =
+        &mut *((physical_memory_offset + pml4_phys).as_mut_ptr::<PageTable>());
+
+    let p4e = &mut pml4[0];
+    if p4e.flags().contains(PageTableFlags::PRESENT) {
+        let pdpt_phys = p4e.addr();
+        let pdpt = &mut *((physical_memory_offset + pdpt_phys.as_u64()).as_mut_ptr::<PageTable>());
+        for i3 in 0..512 {
+            let p3e = &mut pdpt[i3];
+            if p3e.flags().contains(PageTableFlags::PRESENT)
+                && !p3e.flags().contains(PageTableFlags::HUGE_PAGE)
+            {
+                let pd_phys = p3e.addr();
+                let pd =
+                    &mut *((physical_memory_offset + pd_phys.as_u64()).as_mut_ptr::<PageTable>());
+                for i2 in 0..512 {
+                    let p2e = &mut pd[i2];
+                    if p2e.flags().contains(PageTableFlags::PRESENT)
+                        && !p2e.flags().contains(PageTableFlags::HUGE_PAGE)
+                    {
+                        let pt_phys = p2e.addr();
+                        let pt = &mut *((physical_memory_offset + pt_phys.as_u64())
+                            .as_mut_ptr::<PageTable>());
+                        for i1 in 0..512 {
+                            let p1e = &mut pt[i1];
+                            if p1e.flags().contains(PageTableFlags::PRESENT) {
+                                if p1e.flags().contains(USER_OWNED_FRAME) {
+                                    frame_allocator.free(PhysFrame::containing_address(p1e.addr()));
+                                    freed += 1;
+                                }
+                                p1e.set_unused();
+                            }
+                        }
+                        p2e.set_unused();
+                        frame_allocator.free(PhysFrame::containing_address(pt_phys));
+                        freed += 1;
+                    }
+                }
+                p3e.set_unused();
+                frame_allocator.free(PhysFrame::containing_address(pd_phys));
+                freed += 1;
+            }
+        }
+        p4e.set_unused();
+        frame_allocator.free(PhysFrame::containing_address(pdpt_phys));
+        freed += 1;
+    }
+
+    pml4.zero();
+    frame_allocator.free(pml4_frame);
+    freed += 1;
+    freed
+}
+
 /// Đọc và hiển thị thông tin Memory Map từ Bootloader ra cổng Serial COM1
 pub fn print_memory_map(regions: &MemoryRegions) {
     serial_println!("========== [MEMORY MAP (bootloader_api)] ==========");
@@ -426,6 +689,8 @@ pub fn init(
     // 3. Khởi tạo bảng phân trang 4 cấp (OffsetPageTable)
     let phys_offset = physical_memory_offset
         .expect("Bootloader phải bật mapping physical memory!");
+    PHYS_MEMORY_OFFSET_ATOMIC.store(phys_offset, Ordering::Relaxed);
+    KERNEL_CR3.store(active_kernel_cr3(), Ordering::Relaxed);
     let phys_virt = VirtAddr::new(phys_offset);
 
     let mut mapper = unsafe { init_offset_page_table(phys_virt) };
@@ -469,7 +734,6 @@ pub fn init(
                 let flags = PageTableFlags::PRESENT | PageTableFlags::WRITABLE;
                 unsafe {
                     let _ = mapper.map_to(page, frame, flags, &mut *allocator);
-                    ensure_user_accessible_hierarchy(phys_virt, page);
                 }
                 serial_println!(
                     "[MEM] Kernel stack page duoc map: Virt 0x{:016X} -> Phys {:?}",
@@ -492,7 +756,6 @@ pub fn init(
                 let flags = PageTableFlags::PRESENT | PageTableFlags::WRITABLE;
                 unsafe {
                     let _ = mapper.map_to(page, frame, flags, &mut *allocator);
-                    ensure_user_accessible_hierarchy(phys_virt, page);
                 }
                 serial_println!(
                     "[MEM] Double Fault IST stack page duoc map: Virt 0x{:016X} -> Phys {:?}",

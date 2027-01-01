@@ -201,7 +201,7 @@ pub extern "C" fn timer_rust_handler(regs: *const u64) -> *mut CpuContext {
             return core::ptr::null_mut();
         }
 
-        let result = {
+        let (result, had_user_thread) = {
             let mut sched = scheduler::SCHEDULER.lock();
             if let Some(cur_id) = sched.current_id() {
                 #[cfg(feature = "context-self-test")]
@@ -213,19 +213,17 @@ pub extern "C" fn timer_rust_handler(regs: *const u64) -> *mut CpuContext {
                     sched.preempt_current();
                 }
 
-                // Chon luong tiep theo tu ready queue. Chi goi schedule_next khi co thread
-                // hien tai (trong giai doan da luong). O che do GUI (khong con thread), tra ve None
-                // de bo qua thong bao "Khong con thread san sang" o moi tick timer.
-                unsafe { sched.schedule_next() }
+                // Chon luong tiep theo tu ready queue.
+                (unsafe { sched.schedule_next() }, true)
             } else {
-                // Che do GUI: khong co thread nao, giu nguyen luong hien tai (trac nghiem).
-                None
+                // Che do GUI: khong co thread nao, giu nguyen luong hien tai.
+                (None, false)
             }
         };
 
         match result {
             Some((next_ctx_ptr, new_cr3)) => {
-                // Neu CR3 thay doi (doi process), reload PML4 TRUOC KHI switch_to_user
+                // Neu CR3 thay doi (doi process), reload PML4 TRUOC KHI switch_to_user va thu hoi PML4 cu
                 let old_cr3 = x86_64::registers::control::Cr3::read().0.start_address().as_u64();
                 if new_cr3 != old_cr3 {
                     serial_println!(
@@ -235,10 +233,17 @@ pub extern "C" fn timer_rust_handler(regs: *const u64) -> *mut CpuContext {
                     );
                     write_cr3(new_cr3);
                 }
+                crate::process::reap_pending_isolated_pml4s();
                 next_ctx_ptr
             }
             None => {
-                // Khong con luong san sang nao: giu nguyen luong cu (xu ly tiep o .timer_irq_same)
+                if had_user_thread {
+                    // Luồng User cuối cùng vừa hết lượt chạy trong timer IRQ:
+                    // Thu hồi PML4 cô lập và trả quyền về host Kernel / GUI (tránh iretq về luồng đã hủy).
+                    crate::process::finish_when_no_threads_remain(
+                        crate::process::ProcessExitReason::PreemptBudgetExhausted,
+                    );
+                }
                 core::ptr::null_mut()
             }
         }

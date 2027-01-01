@@ -81,6 +81,7 @@ pub mod context;
 mod context_self_test;
 pub mod syscall;
 pub mod process;
+pub mod pe_format;
 pub mod pe_loader;
 
 use core::panic::PanicInfo;
@@ -514,177 +515,55 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
         context_self_test::run(boot_info, &mut mapper, phys_offset_virt);
     }
 
-    // 6. Khởi động đa luồng preemptive + PE test (đo thời gian)
+    // 6. Khởi động đa luồng preemptive + PE test trong không gian PML4[0] cô lập (đo thời gian)
     let boot_t_threads_pe_start = crate::timer::ticks() * 10;
-    extern "C" {
-        fn user_sample_code_start();
-        fn user_sample_code_end();
-    }
-    let code_start = user_sample_code_start as *const () as usize as u64;
-    let code_len = (user_sample_code_end as *const () as usize) - (user_sample_code_start as *const () as usize);
-
-    // Copy ma user_sample_code vao trang co USER_ACCESSIBLE (giong run_sample_user_process)
-    let mut allocator = memory::FRAME_ALLOCATOR.lock();
-    let code_frame = allocator.allocate_frame().expect("Không thể cấp phát frame cho thread code");
-    drop(allocator);
-    let code_page = x86_64::structures::paging::Page::<x86_64::structures::paging::Size4KiB>::containing_address(
-        x86_64::VirtAddr::new(crate::process::USER_CODE_VIRT_ADDR),
-    );
-    let flags = x86_64::structures::paging::PageTableFlags::PRESENT
-        | x86_64::structures::paging::PageTableFlags::WRITABLE
-        | x86_64::structures::paging::PageTableFlags::USER_ACCESSIBLE;
-    let mut allocator = memory::FRAME_ALLOCATOR.lock();
-    unsafe {
-        let _ = mapper.map_to(code_page, code_frame, flags, &mut *allocator);
-        crate::memory::ensure_user_accessible_hierarchy(phys_offset_virt, code_page);
-        let code_dst = (phys_offset_virt + code_frame.start_address().as_u64()).as_mut_ptr::<u8>();
-        let code_src = code_start as *const u8;
-        core::ptr::copy_nonoverlapping(code_src, code_dst, code_len);
-    }
-    drop(allocator);
-
-    // Ánh xạ 4 trang stack user mode (16 KiB) tại USER_STACK_VIRT_ADDR
-    let stack_pages_count = crate::process::USER_STACK_SIZE / 4096;
-    let stack_base_virt = x86_64::VirtAddr::new(crate::process::USER_STACK_VIRT_ADDR);
-    let mut allocator = memory::FRAME_ALLOCATOR.lock();
-    for i in 0..stack_pages_count {
-        let stack_frame = allocator
-            .allocate_frame()
-            .expect("Không thể cấp phát frame cho user stack!");
-        let stack_page = x86_64::structures::paging::Page::<
-            x86_64::structures::paging::Size4KiB,
-        >::containing_address(stack_base_virt + (i as u64) * 4096);
-        unsafe {
-            let _ = mapper.map_to(stack_page, stack_frame, flags, &mut *allocator);
-            crate::memory::ensure_user_accessible_hierarchy(phys_offset_virt, stack_page);
-        }
-    }
-    drop(allocator);
+    let code_start = process::user_sample_code_start as *const () as usize;
+    let code_len = (process::user_sample_code_end as *const () as usize) - code_start;
+    let sample_code_slice =
+        unsafe { core::slice::from_raw_parts(code_start as *const u8, code_len) };
 
     display::advance_boot_loading_step();
 
-    serial_println!(
-        "[THREAD] Đã copy {} bytes mã user vào Virt 0x{:016X}",
-        code_len,
-        crate::process::USER_CODE_VIRT_ADDR
-    );
-    crate::log_info!("Đã copy mã user_sample_code vào bộ nhớ user");
-
-    let user_cs = (gdt::GDT.1.user_code.0 | 3) as u64;
-    let user_ss = (gdt::GDT.1.user_data.0 | 3) as u64;
-
-    // Tao thread 0 (thread dau tien) vao scheduler
-    let user_stack_top = crate::process::USER_STACK_VIRT_ADDR + (crate::process::USER_STACK_SIZE as u64) - 16;
-
-    let thread0 = thread::Thread::new(
-        0,
+    // Cả hai luồng user_sample_thread 0 và 1 đều ánh xạ tại CÙNG địa chỉ ảo USER_CODE_VIRT_ADDR
+    // và USER_STACK_VIRT_ADDR trên hai bảng PML4[0] cô lập riêng biệt.
+    process::spawn_isolated_raw_thread(
         "user_sample_thread",
+        sample_code_slice,
         crate::process::USER_CODE_VIRT_ADDR,
-        user_stack_top,
-        user_cs,
-        user_ss,
-    ).with_runs_left(2);
-    scheduler::add_thread(thread0);
+        crate::process::USER_STACK_VIRT_ADDR,
+        crate::process::USER_STACK_SIZE,
+        false,
+        Some(2),
+    )
+    .expect("Không thể tạo thread 0 cô lập");
     crate::log_info!("Tạo thread 0 'user_sample_thread' vào scheduler");
 
-    // Tao thread 1 de kiem tra round-robin preemptive scheduling
-    let code_frame_1 = {
-        let mut allocator = memory::FRAME_ALLOCATOR.lock();
-        allocator.allocate_frame().expect("Không thể cấp phát frame cho thread 1 code")
-    };
-    let code_page_1 = x86_64::structures::paging::Page::<
-        x86_64::structures::paging::Size4KiB,
-    >::containing_address(x86_64::VirtAddr::new(0x0000_0000_4000_2000));
-    let code_src_1 = code_start as *const u8;
-    let mut allocator = memory::FRAME_ALLOCATOR.lock();
-    unsafe {
-        let _ = mapper.map_to(code_page_1, code_frame_1, flags, &mut *allocator);
-        crate::memory::ensure_user_accessible_hierarchy(phys_offset_virt, code_page_1);
-        let code_dst_1 = (phys_offset_virt + code_frame_1.start_address().as_u64()).as_mut_ptr::<u8>();
-        core::ptr::copy_nonoverlapping(code_src_1, code_dst_1, code_len);
-    }
-    drop(allocator);
-
-    // Map stack cho thread 1 (4 trang tai 0x7000_0000)
-    let stack_base_virt_1 = x86_64::VirtAddr::new(0x0000_0000_7000_0000);
-    let mut allocator = memory::FRAME_ALLOCATOR.lock();
-    for i in 0..stack_pages_count {
-        let stack_frame = allocator
-            .allocate_frame()
-            .expect("Không thể cấp phát frame cho user stack thread 1!");
-        let stack_page = x86_64::structures::paging::Page::<
-            x86_64::structures::paging::Size4KiB,
-        >::containing_address(stack_base_virt_1 + (i as u64) * 4096);
-        unsafe {
-            let _ = mapper.map_to(stack_page, stack_frame, flags, &mut *allocator);
-            crate::memory::ensure_user_accessible_hierarchy(phys_offset_virt, stack_page);
-        }
-    }
-    drop(allocator);
-
-    let user_stack_top_1 = 0x0000_0000_7000_3FF0u64;
-
-    let thread1 = thread::Thread::new(
-        1,
+    process::spawn_isolated_raw_thread(
         "user_sample_thread_1",
-        0x0000_0000_4000_2000,
-        user_stack_top_1,
-        user_cs,
-        user_ss,
-    ).with_runs_left(2);
-    scheduler::add_thread(thread1);
+        sample_code_slice,
+        crate::process::USER_CODE_VIRT_ADDR,
+        crate::process::USER_STACK_VIRT_ADDR,
+        crate::process::USER_STACK_SIZE,
+        false,
+        Some(2),
+    )
+    .expect("Không thể tạo thread 1 cô lập");
     crate::log_info!("Tạo thread 1 'user_sample_thread_1' vào scheduler");
 
     display::advance_boot_loading_step();
 
-    // PE TEST: Map file PE vao bo nho va tao thread 2 chay EntryPoint qua scheduler
+    // PE TEST: Nạp SAMPLE_WINDOWS_EXE vào PML4[0] cô lập riêng kèm stack NX
     trace::TRACE_RECORDER.lock().enable();
-    match pe_loader::load_pe_binary(pe_loader::SAMPLE_WINDOWS_EXE, &mut mapper, phys_offset_virt) {
-        Ok(loaded) => {
-            serial_println!(
-                "[PE TEST] Đã sẵn sàng thực thi PE EntryPoint: 0x{:016X}",
-                loaded.entry_point.as_u64()
-            );
-            let stack_base = x86_64::VirtAddr::new(0x0000_0000_6000_0000);
-            let stack_size: u64 = 16 * 1024;
-            let mut allocator = memory::FRAME_ALLOCATOR.lock();
-            for p in 0..(stack_size / 4096) {
-                if let Some(frame) = allocator.allocate_frame() {
-                    let page = x86_64::structures::paging::Page::containing_address(stack_base + p * 4096);
-                    unsafe {
-                        let _ = mapper.map_to(page, frame, flags, &mut *allocator);
-                        memory::ensure_user_accessible_hierarchy(phys_offset_virt, page);
-                    }
-                }
-            }
-            drop(allocator);
-
-            let pe_stack_top = stack_base + stack_size - 16;
-
-            let pe_pml4 = {
-                let mut allocator = memory::FRAME_ALLOCATOR.lock();
-                unsafe {
-                    memory::create_process_pml4(phys_offset_virt, &mut *allocator)
-                }
-            }.expect("Không thể tạo PML4 cho process PE");
-
-            serial_println!(
-                "[PE TEST] Tạo PML4 mới tại 0x{:016X} cho process PE",
-                pe_pml4.start_address().as_u64()
-            );
-
-            let thread2 = thread::Thread::with_cr3(
-                2,
-                "pe_test_thread",
-                loaded.entry_point.as_u64(),
-                pe_stack_top.as_u64(),
-                user_cs,
-                user_ss,
-                pe_pml4.start_address().as_u64(),
-            ).with_runs_left(1);
-            scheduler::add_thread(thread2);
+    match process::spawn_isolated_pe64_thread(
+        "pe_test_thread",
+        pe_loader::SAMPLE_WINDOWS_EXE,
+        0x0000_0000_6000_0000,
+        16 * 1024,
+        Some(1),
+    ) {
+        Ok(_) => {
             crate::log_info!("Tạo thread 2 'pe_test_thread' (PE EntryPoint, CR3 riêng) vào scheduler");
-            serial_println!("[PE TEST] Thread 2 sẵn sàng chạy PE .EXE qua scheduler");
+            serial_println!("[PE TEST] Thread 2 sẵn sàng chạy PE .EXE cô lập qua scheduler");
         }
         Err(e) => {
             trace::TRACE_RECORDER.lock().disable();
@@ -694,43 +573,29 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
 
     display::advance_boot_loading_step();
 
-    let ctx_ptr = {
-        let sched = scheduler::SCHEDULER.lock();
-        if let Some(t) = sched.thread_by_id(0) {
-            &t.context as *const CpuContext
-        } else {
-            core::ptr::null()
-        }
-    };
+    unsafe { x86_64::instructions::interrupts::enable(); }
+    serial_println!("[DEBUG] CPU interrupts enabled (STI)");
+    crate::log_info!("CPU ngắt được bật (STI), timer có thể ngắt tiến trình");
 
-    if !ctx_ptr.is_null() {
-        scheduler::set_current(0);
-        unsafe { SAVED_BOOT_INFO = Some(boot_info); }
-        unsafe { x86_64::instructions::interrupts::enable(); }
-        serial_println!("[DEBUG] CPU interrupts enabled (STI)");
-        crate::log_info!("CPU ngắt được bật (STI), timer có thể ngắt tiến trình");
+    serial_println!("[THREAD] Chạy các tiến trình User khởi động qua run_scheduled_threads_until_idle...");
+    crate::log_info!("Bắt đầu chuyển ngang đến thread 0 (switch_to_user)");
+    let _ = process::run_scheduled_threads_until_idle();
+    trace::TRACE_RECORDER.lock().disable();
 
-        let boot_t_threads_pe_end = crate::timer::ticks() * 10;
-        serial_println!(
-            "[BOOT-PERF] user_threads+pe_loader: {} ms",
-            boot_t_threads_pe_end - boot_t_threads_pe_start
-        );
-        crate::log_info!(
-            "[BOOT-PERF] user_threads+pe_loader: {} ms",
-            boot_t_threads_pe_end - boot_t_threads_pe_start
-        );
+    let boot_t_threads_pe_end = crate::timer::ticks() * 10;
+    serial_println!(
+        "[BOOT-PERF] user_threads+pe_loader: {} ms",
+        boot_t_threads_pe_end - boot_t_threads_pe_start
+    );
+    crate::log_info!(
+        "[BOOT-PERF] user_threads+pe_loader: {} ms",
+        boot_t_threads_pe_end - boot_t_threads_pe_start
+    );
 
-        serial_println!("[THREAD] Bắt đầu chạy thread 0 qua switch_to_user...");
-        crate::log_info!("Bắt đầu chuyển ngang đến thread 0 (switch_to_user)");
-        unsafe {
-            context::switch_to_user(ctx_ptr);
-        }
-    } else {
-        serial_println!("[THREAD LỖI] Không thể lấy context thread 0");
-        crate::log_error!("Không thể lấy context thread 0 để switch_to_user");
+    // Chuyển sang ngăn xếp 256 KiB dành riêng cho GUI và khởi chạy Easy Explorer
+    unsafe {
+        syscall::enter_gui_on_dedicated_stack(boot_info);
     }
-
-    unreachable!();
 }
 
 #[panic_handler]
@@ -1055,6 +920,9 @@ pub fn run_gui(boot_info: &'static mut BootInfo) -> ! {
     explorer.init(screen_w, screen_h, fs);
     gui_ticks = boot_perf_ms("run_gui::explorer.init", gui_t_explorer_init_start);
     assert!(syscall::gui_stack_intact(), "GUI stack overflow during desktop initialization");
+
+    #[cfg(feature = "isolation-self-test")]
+    process::run_isolation_self_test();
 
     let gui_t_render_start = gui_ticks;
     explorer.render_scene(&mut canvas, fs);

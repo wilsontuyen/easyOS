@@ -114,9 +114,9 @@ impl ProgressDialog {
         canvas.fill_rect(rect.x, rect.y, rect.w, rect.h, theme::DLG_SURFACE);
         canvas.draw_border(rect.x, rect.y, rect.w, rect.h, theme::DLG_BORDER);
         canvas.fill_rect(rect.x, rect.y, rect.w, 46, theme::DLG_FOOTER);
-        canvas.draw_text_clipped(rect.x + PAD, rect.y + 12, self.title.text(), theme::DLG_TEXT, theme::DLG_FOOTER, rect.w.saturating_sub(2 * PAD));
+        canvas.draw_text_clipped(rect.x + PAD, rect.y + 12, crate::i18n::tr(self.title.text()), theme::DLG_TEXT, theme::DLG_FOOTER, rect.w.saturating_sub(2 * PAD));
 
-        canvas.draw_text_clipped(rect.x + PAD, rect.y + 72, self.message.text(), theme::DLG_MUTED, theme::DLG_SURFACE, rect.w.saturating_sub(2 * PAD));
+        canvas.draw_text_clipped(rect.x + PAD, rect.y + 72, crate::i18n::tr(self.message.text()), theme::DLG_MUTED, theme::DLG_SURFACE, rect.w.saturating_sub(2 * PAD));
 
         // Thanh nền tiến trình.
         let bar_y = rect.y + 108;

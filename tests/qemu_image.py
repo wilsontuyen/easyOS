@@ -11,10 +11,11 @@ import subprocess
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def build_image(context_self_test=False, build_log=None, log_self_test=False, crash_self_test=False, english_default=False):
+def build_image(context_self_test=False, build_log=None, log_self_test=False, crash_self_test=False, english_default=False, isolation_self_test=False):
     command = ["cargo", "build", "--offline", "--message-format=json"]
     features = []
     if context_self_test: features.append("context-self-test")
+    if isolation_self_test: features.append("isolation-self-test")
     if log_self_test: features.append("log-self-test")
     if crash_self_test: features.append("crash-self-test")
     if english_default: features.append("english-default")

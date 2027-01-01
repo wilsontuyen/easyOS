@@ -10,6 +10,22 @@ use crate::memory::HIGHER_HALF_BASE;
 
 pub const DOUBLE_FAULT_IST_INDEX: u16 = 0;
 
+/// Địa chỉ ảo cố định của trang `TEB + PEB` (4 KiB) trong không gian User 32-bit (`PML4[0]`).
+/// Được ánh xạ vào thanh ghi đoạn `FS` (`fs:[0x18]` = TEB, `fs:[0x30]` = PEB) cho tiến trình Win32.
+pub const WIN32_TEB_BASE: u32 = 0x7FFD_0000;
+pub const WIN32_TEB_LIMIT: u16 = 0x0FFF;
+
+/// Tạo descriptor GDT 32-bit Data Segment (Ring 3, Read/Write, Byte-granularity) cho `FS` (Win32 TEB).
+const fn make_user_data32_descriptor(base: u32, limit: u16) -> u64 {
+    let limit_lo = (limit as u64) & 0xFFFF;
+    let base_lo = ((base as u64) & 0xFFFF) << 16;
+    let base_mid = (((base as u64) >> 16) & 0xFF) << 32;
+    let access = 0xF3u64 << 40; // P=1, DPL=3, S=1, Type=Data RW+Accessed
+    let flags_limit_hi = 0x40u64 << 48; // G=0 (byte limit), D/B=1 (32-bit), L=0
+    let base_hi = (((base as u64) >> 24) & 0xFF) << 56;
+    limit_lo | base_lo | base_mid | access | flags_limit_hi | base_hi
+}
+
 #[repr(align(16))]
 struct KernelStack(UnsafeCell<[u8; 16 * 1024]>);
 unsafe impl Sync for KernelStack {}
@@ -27,10 +43,11 @@ pub struct Selectors {
     pub user_code: SegmentSelector,
     pub user_code_32: SegmentSelector,
     pub tss: SegmentSelector,
+    pub user_teb_fs_32: SegmentSelector,
 }
 
-pub static GDT: Lazy<(GlobalDescriptorTable, Selectors)> = Lazy::new(|| {
-    let mut gdt = GlobalDescriptorTable::new();
+pub static GDT: Lazy<(GlobalDescriptorTable<10>, Selectors)> = Lazy::new(|| {
+    let mut gdt = GlobalDescriptorTable::<10>::empty();
 
     // 1. Kernel Code 64-bit (Ring 0) - Index 1 (Offset 0x08)
     let kernel_code = gdt.append(Descriptor::kernel_code_segment());
@@ -63,6 +80,14 @@ pub static GDT: Lazy<(GlobalDescriptorTable, Selectors)> = Lazy::new(|| {
     // 6. TSS Segment - Index 6 & 7 (Offset 0x30, dài 16 bytes trong x86_64)
     let tss = gdt.append(Descriptor::tss_segment(tss_ref));
 
+    // 7. Win32 TEB FS Data Segment (Ring 3, base = 0x7FFD_0000, limit = 4 KiB) - Index 8 (Offset 0x40, RPL3 = 0x43)
+    let user_teb_fs_32 = gdt.append(Descriptor::UserSegment(make_user_data32_descriptor(
+        WIN32_TEB_BASE,
+        WIN32_TEB_LIMIT,
+    )));
+    assert_eq!(user_code_32.0 | 3, 0x2B);
+    assert_eq!(user_teb_fs_32.0 | 3, 0x43);
+
     (
         gdt,
         Selectors {
@@ -72,6 +97,7 @@ pub static GDT: Lazy<(GlobalDescriptorTable, Selectors)> = Lazy::new(|| {
             user_code,
             user_code_32,
             tss,
+            user_teb_fs_32,
         },
     )
 });

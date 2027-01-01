@@ -31,6 +31,7 @@ pub static ENGLISH: &[(&str, &str)] = &[
     ("< Ổ trước", "< Prev disk"),
     ("< Ổ đĩa [Bksp]", "< Drives [Bksp]"),
     ("<Máy in chia sẻ>", "<Shared printer>"),
+    ("<SSID nhị phân>", "<Binary SSID>"),
     ("<Thiết bị chia sẻ>", "<Shared device>"),
     ("<Thư mục chia sẻ>", "<Shared folder>"),
     ("<Thư mục mạng>", "<Network folder>"),
@@ -41,8 +42,11 @@ pub static ENGLISH: &[(&str, &str)] = &[
     ("AHCI: BAR5 không hợp lệ.", "AHCI: invalid BAR5."),
     ("AHCI: LBA vượt giới hạn ổ đĩa.", "AHCI: LBA outside disk bounds."),
     ("AHCI: cổng đã dừng sau lỗi I/O; cần khởi động lại.", "AHCI: port stopped after I/O error; restart required."),
+    ("AHCI: không có thiết bị trên cổng (floating bus).", "AHCI: no device on port (floating bus)."),
+    ("AHCI: lệnh hết thời gian chờ; cần khởi động lại.", "AHCI: command timed out; restart required."),
     ("AHCI: lệnh thất bại hoặc hết thời gian chờ; cần khởi động lại.", "AHCI: command failed or timed out; restart required."),
     ("AHCI: lệnh vẫn đang chạy.", "AHCI: command still active."),
+    ("AHCI: lỗi thanh ghi AHCI; cần khởi động lại.", "AHCI: AHCI register fault; restart required."),
     ("AHCI: truyền sector chưa hoàn tất; cần khởi động lại.", "AHCI: incomplete sector transfer; restart required."),
     ("AHCI: địa chỉ DMA không được hỗ trợ.", "AHCI: unsupported DMA address."),
     ("AHCI: ổ đĩa bị vô hiệu hóa sau lỗi I/O.", "AHCI: disk disabled after I/O error."),
@@ -50,10 +54,18 @@ pub static ENGLISH: &[(&str, &str)] = &[
     ("AHCI: ổ đĩa đang bận.", "AHCI: disk busy."),
     ("AP yêu cầu thuật toán EAPOL khác HMAC-SHA1/AES.", "AP requires EAPOL cipher other than HMAC-SHA1/AES."),
     ("ATA báo lỗi đọc/ghi.", "ATA read/write error."),
+    ("ATA đang bận quá lâu.", "ATA device busy timeout."),
     ("Access Point từ chối 802.11 Association.", "Access Point rejected 802.11 Association."),
     ("Access Point từ chối 802.11 Auth.", "Access Point rejected 802.11 Auth."),
     ("Access Point đã ngắt kết nối (Deauth).", "Access Point disconnected (Deauth)."),
     ("BPB FAT32 không được hỗ trợ hoặc bị hỏng.", "Unsupported or damaged FAT32 BPB."),
+    ("BitLocker: phân vùng mã hóa, không hỗ trợ mở.", "BitLocker: encrypted partition cannot be opened."),
+    ("BitLocker: phân vùng mã hóa, không đo được dung lượng.", "BitLocker: encrypted partition, usage unavailable."),
+    ("Btrfs chưa gắn kết.", "Btrfs volume is not mounted."),
+    ("Btrfs chỉ hỗ trợ đọc (chế độ cứu hộ).", "Btrfs is read-only (rescue mode)."),
+    ("Btrfs chỉ đọc: Enter mở, Esc về trước. Không ghi/xoá được.", "Btrfs read-only: Enter to open, Esc to go back. Writing/deleting disabled."),
+    ("Btrfs: superblock hỏng (CRC).", "Btrfs: damaged superblock (CRC)."),
+    ("Btrfs: tệp nén (zlib/lzo/zstd) chưa hỗ trợ.", "Btrfs: compressed files (zlib/lzo/zstd) are not supported yet."),
     ("Báo", "Warn"),
     ("Báo [W]", "Warn [W]"),
     ("Bạn chắc chắn muốn khởi động lại máy tính?", "Are you sure you want to restart the computer?"),
@@ -80,11 +92,13 @@ pub static ENGLISH: &[(&str, &str)] = &[
     ("CHẾ ĐỘ XEM (Ổ CỨNG)", "VIEW MODE (DISK BOOT)"),
     ("CPU ngắt được bật (STI), timer có thể ngắt tiến trình", "CPU interrupts enabled (STI), timer can preempt threads"),
     ("Card Wi-Fi PCIe không phải họ Intel iwlwifi.", "PCIe Wi-Fi card is not Intel iwlwifi family."),
+    ("Card Wi-Fi PCIe thuộc hãng chưa có trình điều khiển (hiện hỗ trợ Intel & Qualcomm).", "PCIe Wi-Fi vendor has no driver yet (currently Intel & Qualcomm supported)."),
     ("Card Wi-Fi không gửi được 802.11 Assoc Request.", "Wi-Fi adapter could not send 802.11 Assoc Request."),
     ("Card Wi-Fi thuộc thế hệ Gen 2 TFH (chưa bật bộ nạp Gen 2).", "Wi-Fi card is Gen 2 TFH (Gen 2 loader not yet enabled)."),
     ("Card Wi-Fi từ chối lệnh quét UMAC.", "Wi-Fi card rejected the UMAC scan request."),
     ("Card Wi-Fi đang bận, không gửi được 802.11 Auth.", "Wi-Fi adapter busy, could not send 802.11 Auth."),
     ("Card Wi-Fi:", "Wi-Fi adapter:"),
+    ("Card màn hình VMware SVGA II từ chối độ phân giải đã chọn.", "VMware SVGA II adapter rejected the selected resolution."),
     ("Card màn hình chưa hỗ trợ đổi độ phân giải.", "The display adapter cannot change resolution."),
     ("Card màn hình từ chối độ phân giải đã chọn.", "The display adapter rejected this resolution."),
     ("Chi tiết:", "Details:"),
@@ -100,6 +114,7 @@ pub static ENGLISH: &[(&str, &str)] = &[
     ("Chuỗi tệp vượt giới hạn backend FAT32.", "The file chain exceeds FAT32 backend limits."),
     ("Chưa chia phân vùng: {} MiB", "Unallocated: {} MiB"),
     ("Chưa chọn ổ đĩa FAT32.", "No FAT32 drive selected."),
+    ("Chưa chọn ổ đĩa.", "No drive selected."),
     ("Chưa có DNS server", "No DNS server"),
     ("Chưa có FAT32. Nhấn N để tạo ổ mới từ dung lượng trống.", "No FAT32 drives. Press N to create one from free space."),
     ("Chưa có Gateway", "No gateway"),
@@ -113,28 +128,40 @@ pub static ENGLISH: &[(&str, &str)] = &[
     ("Chưa có địa chỉ IP (DHCP chưa kết nối).", "No IP address (DHCP is not connected)."),
     ("Chưa có ổ đĩa. Nhấn N để tạo ổ mới từ dung lượng trống.", "No drives yet. Press N to create a drive from unallocated space."),
     ("Chưa khởi tạo radio Qualcomm Atheros.", "Qualcomm Atheros radio is not initialized yet."),
+    ("Chưa kết nối", "Disconnected"),
     ("Chưa kết nối signaling", "Not connected to signaling"),
     ("Chưa nạp firmware Wi-Fi (ALIVE) hoặc radio đang bận.", "Wi-Fi firmware not loaded (ALIVE) or radio is busy."),
+    ("Chưa nạp firmware Wi-Fi.", "Wi-Fi firmware is not loaded."),
     ("Chưa nạp firmware cho card Wi-Fi.", "Firmware has not been loaded for Wi-Fi adapter."),
     ("Chưa phát hiện máy tính khác phản hồi trên LAN. Nhấn [S] để quét lại.", "No other computers responded on LAN. Press [S] to rescan."),
     ("Chưa phát hiện ổ cứng IDE/SATA (hỗ trợ ATA PIO và SATA/AHCI).", "No IDE/SATA disk detected (ATA PIO and SATA/AHCI supported)."),
     ("Chưa rõ", "Unknown"),
     ("Chưa thực hiện được", "Unable to complete the operation"),
+    ("Chưa tìm thấy tệp firmware .ucode cho Gen 2 trong /firmware/wifi.", "No Gen 2 .ucode firmware found in /firmware/wifi."),
+    ("Chưa tìm thấy tệp firmware .ucode cho Gen 3 trong /firmware/wifi.", "No Gen 3 .ucode firmware found in /firmware/wifi."),
     ("Chưa tìm thấy tệp firmware .ucode trong /firmware/wifi.", "Firmware .ucode file not found in /firmware/wifi."),
     ("Chưa định dạng", "Not formatted"),
     ("Chưa đọc lại được phân vùng mới trong bảng EBR.", "Cannot find the new partition in the EBR table."),
     ("Chẩn đoán nguồn trước đó đã khôi phục từ ổ đĩa:", "Previous power diagnostic recovered from disk:"),
     ("Chế độ này lớn hơn khung hình VBE gốc của máy thật.", "This mode exceeds the native VBE framebuffer."),
+    ("Chế độ này vượt khả năng backing buffer virtio-gpu.", "This resolution exceeds the virtio-gpu backing buffer."),
     ("Chế độ này vượt khả năng framebuffer đã ánh xạ.", "This mode exceeds the mapped framebuffer."),
+    ("Chế độ này vượt độ phân giải tối đa của VMware SVGA II.", "This resolution exceeds the VMware SVGA II maximum limit."),
     ("Chỉ có thể Xóa một phân vùng đang chọn.", "Select a partition before deleting it."),
     ("Chỉ có thể xuất nhật ký ra ổ FAT32 hoặc NTFS.", "Log can only be exported to FAT32 or NTFS drive."),
+    ("Chỉ có thể xuất ra ổ FAT32.", "Logs can only be exported to a FAT32 drive."),
     ("Chỉ phân vùng NTFS mới mở được ở chế độ chỉ đọc.", "Only NTFS partitions can be opened in read-only mode."),
+    ("Chỉ phân vùng NTFS/BTRFS/EXT mở được ở chế độ chỉ đọc.", "Only NTFS/BTRFS/EXT partitions can be opened in read-only mode."),
     ("Chỉ đọc", "Read-only"),
     ("Chỉ đọc (đĩa cứu hộ)", "Read-only (rescue disk)"),
     ("Chọn ngôn ngữ giao diện", "Choose display language"),
+    ("Chọn ngôn ngữ giao diện Cài đặt là tiếng Việt", "Selected Vietnamese for Setup display language"),
+    ("Chọn ngôn ngữ trước khi cài đặt Easy OS:", "Choose your language before installing Easy OS:"),
     ("Chọn phân vùng hoặc Vùng trống để Tạo mới [N], Xóa [D], Định dạng [F], Cài đặt [Enter].", "Select a partition or free space: New [N], Delete [D], Format [F], Install [Enter]."),
+    ("Chọn phân vùng hoặc Vùng trống, chuột phải để Tạo mới, Xóa, Định dạng, Xóa MBR, Xóa nhanh, Xóa toàn bộ ổ. Cài đặt [Enter].", "Select a partition or Free space; right-click for New, Delete, Format, Wipe MBR, Quick Erase, Erase All. Install [Enter]."),
     ("Chọn độ phân giải:", "Select a resolution:"),
     ("Chọn ổ xuất nhật ký", "Select drive for log export"),
+    ("Chọn ổ để xuất log Thám sát Mạng.", "Select a drive to export Network Prober log."),
     ("Chờ nạp ({})", "Pending ({})"),
     ("Chữ ký phản hồi SMB2 không hợp lệ.", "Invalid SMB2 response signature."),
     ("Cluster FAT32 bị hỏng.", "Damaged FAT32 cluster."),
@@ -159,6 +186,8 @@ pub static ENGLISH: &[(&str, &str)] = &[
     ("Có phân vùng cũ chồng lên vùng khởi động đầu đĩa. Hãy Xóa [D] trước.", "An existing partition overlaps the boot area. Delete [D] it first."),
     ("Công tắc phần cứng RF-Kill (Chế độ máy bay) trên laptop đang khóa Wi-Fi.", "Laptop hardware RF-Kill switch (Airplane mode) is blocking Wi-Fi."),
     ("Công tắc phần cứng RF-Kill (Chế độ máy bay) đang khóa Wi-Fi.", "Hardware RF-Kill switch (Airplane mode) is blocking Wi-Fi."),
+    ("Công tắc phần cứng RF-Kill đang khóa Wi-Fi Qualcomm.", "Hardware RF-Kill switch is blocking Qualcomm Wi-Fi."),
+    ("Công tắc phần cứng RF-Kill đang khóa Wi-Fi.", "Hardware RF-Kill switch is blocking Wi-Fi."),
     ("Cảnh báo", "Warning"),
     ("Cấu trúc FAT32 không hợp lệ.", "Invalid FAT32 structure."),
     ("Cần Xóa [D]", "Delete [D] first"),
@@ -182,14 +211,19 @@ pub static ENGLISH: &[(&str, &str)] = &[
     ("Dung lượng: ", "Capacity: "),
     ("Dung lượng: {} MiB ({} byte)", "Capacity: {} MiB ({} bytes)"),
     ("Dành riêng", "Reserved"),
+    ("Dán", "Paste"),
     ("Dán [V]", "Paste [V]"),
     ("Dữ liệu FAT32 đọc kiểm tra không khớp.", "FAT32 verification readback mismatch."),
     ("Dữ liệu danh sách chia sẻ không hợp lệ.", "Invalid share list data."),
+    ("Dữ liệu dung lượng chia se không hợp lệ.", "Invalid shared drive capacity data."),
     ("Dữ liệu trong RAM sẽ mất.", "Data in RAM will be lost."),
     ("Dữ liệu vùng khởi động đọc lại không khớp.", "Boot area readback mismatch."),
     ("Dữ liệu vượt dung lượng bộ nhớ tạm.", "Data exceeds clipboard capacity."),
     ("EBR bị tràn.", "EBR overflow."),
     ("EBR có mục không được hỗ trợ.", "Unsupported EBR entry."),
+    ("EXT chưa gắn kết.", "EXT volume is not mounted."),
+    ("EXT chỉ hỗ trợ đọc (chế độ cứu hộ).", "EXT is read-only (rescue mode)."),
+    ("EXT chỉ đọc: Enter mở, Esc về trước. Không ghi/xoá được.", "EXT read-only: Enter to open, Esc to go back. Writing/deleting disabled."),
     ("Easy Remote Desktop — Hỗ trợ từ xa", "Easy Remote Desktop — Remote support"),
     ("Enter / Esc: đóng", "Enter / Esc: close"),
     ("Enter/Xem: Thuộc tính phân vùng   |   Nút phải: Menu chức năng   |   Backspace: Quay lại danh sách ổ đĩa", "Enter: Partition properties   |   Right-click: Menu   |   Backspace: Drive list"),
@@ -198,9 +232,19 @@ pub static ENGLISH: &[(&str, &str)] = &[
     ("FAT32 chưa gắn kết.", "FAT32 is not mounted."),
     ("FAT32: N tạo thư mục, F tạo tệp, Ctrl+S lưu xuống đĩa.", "FAT32: N creates a folder, F creates a file, Ctrl+S saves to disk."),
     ("File đã tồn tại. Bạn có muốn ghi đè không?", "File exists. Do you want to overwrite?"),
+    ("Firmware Gen 2 bị lỗi", "Gen 2 Wi-Fi firmware fault"),
+    ("Firmware Gen 2 bị lỗi, không thể khôi phục", "Gen 2 Wi-Fi firmware fault, recovery failed"),
+    ("Firmware Gen 2 chưa khởi động (ALIVE).", "Gen 2 Wi-Fi firmware is not running (ALIVE)."),
+    ("Firmware Gen 3 bị lỗi", "Gen 3 Wi-Fi firmware fault"),
+    ("Firmware Gen 3 chưa khởi động (ALIVE).", "Gen 3 Wi-Fi firmware is not running (ALIVE)."),
+    ("Firmware Wi-Fi bị lỗi SW_ERR", "Wi-Fi firmware SW_ERR fault"),
+    ("Firmware Wi-Fi bị lỗi, không thể khôi phục", "Wi-Fi firmware fault, recovery failed"),
+    ("Firmware Wi-Fi chưa khởi động (ALIVE).", "Wi-Fi firmware is not running (ALIVE)."),
     ("Firmware Wi-Fi không phản hồi lệnh (hết thời gian).", "Wi-Fi firmware did not answer the command (timeout)."),
     ("Firmware Wi-Fi:", "Wi-Fi firmware:"),
     ("GDT & TSS đã khởi tạo", "GDT & TSS initialized"),
+    ("GPT bị hỏng (CRC bảng mục).", "Damaged GPT (partition entry array CRC mismatch)."),
+    ("GPT bị hỏng (CRC header).", "Damaged GPT (header CRC mismatch)."),
     ("Ghi chú", "Notepad"),
     ("Ghi chú - ", "Notepad - "),
     ("Ghi chú còn nội dung chưa lưu.", "Notepad has unsaved changes."),
@@ -214,6 +258,7 @@ pub static ENGLISH: &[(&str, &str)] = &[
     ("Gói tin:", "Packets:"),
     ("Gói xác thực NTLM không hợp lệ.", "Invalid NTLM authentication challenge."),
     ("Gõ chính xác cụm từ XOA BO để xác nhận ghi xuống ổ đĩa:", "Type ERASE exactly to confirm writing to disk:"),
+    ("Gõ chính xác cụm từ dưới đây để xác nhận:", "Type the exact phrase below to confirm:"),
     ("GỌI HỆ THỐNG: SYS_EXIT", "SYSCALL: SYS_EXIT"),
     ("GỌI HỆ THỐNG: SYS_THREAD_CREATE", "SYSCALL: SYS_THREAD_CREATE"),
     ("GỌI HỆ THỐNG: SYS_THREAD_EXIT", "SYSCALL: SYS_THREAD_EXIT"),
@@ -221,12 +266,16 @@ pub static ENGLISH: &[(&str, &str)] = &[
     ("Gốc FAT32 không hợp lệ.", "Invalid FAT32 root."),
     ("Gợi ý: Administrator  |  .\\Administrator  |  TENMAY\\Administrator", "Hint: Administrator  |  .\\Administrator  |  COMPUTER\\Administrator"),
     ("Gửi: {}   Nhận: {}", "Sent: {}   Received: {}"),
+    ("HFS+ chưa gắn kết.", "HFS+ volume is not mounted."),
+    ("HFS+ chỉ hỗ trợ đọc (chế độ cứu hộ).", "HFS+ is read-only (rescue mode)."),
+    ("HFS+ chỉ đọc: Enter mở, Esc về trước. Không ghi/xoá được.", "HFS+ read-only: Enter to open, Esc to go back. Writing/deleting disabled."),
     ("Hai bảng FAT không khớp. Ngừng ghi để bảo vệ dữ liệu.", "The two FAT tables differ. Writes stopped to protect data."),
     ("Handle VFS không hợp lệ.", "Invalid VFS handle."),
     ("Hiện [Tab]", "Show [Tab]"),
     ("Hoàn tác [R]", "Undo [R]"),
     ("Hoàn tất & Đóng [Esc]", "Finish & Close [Esc]"),
     ("Hãy chọn dòng 'Vùng trống (Chưa phân bổ)' để tạo phân vùng mới.", "Select an 'Unallocated' row to create a partition."),
+    ("Hãy chọn một phân vùng để cài đặt.", "Please select a partition to install Easy OS."),
     ("Hãy chọn một phân vùng để đánh dấu Định dạng FAT32.", "Select a partition to mark for FAT32 formatting."),
     ("Hãy nhập dung lượng theo MiB.", "Enter capacity in MiB."),
     ("Hãy nhập tài khoản Windows của máy tính đích.", "Enter a Windows account for the destination computer."),
@@ -239,9 +288,12 @@ pub static ENGLISH: &[(&str, &str)] = &[
     ("Hệ thống đang chạy từ ổ cứng. Hãy khởi động từ ISO để cài đặt.", "Running from disk. Boot from the ISO to install."),
     ("Hỗ trợ từ xa", "Remote desktop"),
     ("Hỗ trợ từ xa [H]", "Remote support [H]"),
+    ("Hỗ trợ từ xa đã mở", "Remote Assistance opened"),
+    ("Hỗ trợ từ xa: ID và mật khẩu hiển thị trên cửa sổ.", "Remote Assistance: ID and password are shown in the window."),
     ("Hủy", "Cancel"),
     ("Hủy bỏ [Esc]", "Cancel [Esc]"),
     ("Hủy chọn ổ xuất nhật ký.", "Cancelled drive selection for log export."),
+    ("Hủy chọn ổ xuất.", "Cancelled export drive selection."),
     ("Hủy ghi đè file nhật ký.", "Cancelled log file overwrite."),
     ("ID của bạn:", "Your ID:"),
     ("IDT đã khởi tạo (exception + int 0x80 + timer IRQ 0x20)", "IDT initialized (exception + int 0x80 + timer IRQ 0x20)"),
@@ -260,6 +312,7 @@ pub static ENGLISH: &[(&str, &str)] = &[
     ("Không có phân vùng nào.", "No partition."),
     ("Không có sự kiện phù hợp.", "No matching log events."),
     ("Không có ổ để chọn.", "No drive to select."),
+    ("Không dán được.", "Cannot paste here."),
     ("Không gửi được 802.11 Assoc Request.", "Could not send 802.11 Assoc Request."),
     ("Không khả dụng ({} chỉ đọc)", "Unavailable ({} read-only)"),
     ("Không phát hiện ổ cứng IDE/SATA nào.", "No IDE/SATA disk detected."),
@@ -267,7 +320,13 @@ pub static ENGLISH: &[(&str, &str)] = &[
     ("Không phát hiện ổ cứng IDE/SATA. Nhấn [S] để quét lại.", "No IDE/SATA disk detected. Press [S] to rescan."),
     ("Không phân giải được ARP tới máy tính LAN.", "Cannot resolve the LAN computer through ARP."),
     ("Không phân tích được danh sách chia sẻ.", "Cannot parse the share list."),
+    ("Không phải phân vùng Btrfs hợp lệ.", "Not a valid Btrfs partition."),
+    ("Không phải phân vùng EXT hợp lệ.", "Not a valid EXT partition."),
+    ("Không phải phân vùng HFS+ hợp lệ.", "Not a valid HFS+ partition."),
+    ("Không phải phân vùng NTFS hợp lệ.", "Not a valid NTFS partition."),
+    ("Không phải phân vùng NTFS.", "Not an NTFS partition."),
     ("Không phải thư mục FAT32.", "Not a FAT32 folder."),
+    ("Không phải thư mục NTFS.", "Not an NTFS folder."),
     ("Không thương lượng được SMB2.", "Cannot negotiate SMB2."),
     ("Không thể chuyển kênh tần số trên card Wi-Fi.", "Failed to switch radio channel on Wi-Fi adapter."),
     ("Không thể cấu hình ngữ cảnh trạm (Station Context) trên card Wi-Fi.", "Failed to configure Station Context on Wi-Fi adapter."),
@@ -279,12 +338,16 @@ pub static ENGLISH: &[(&str, &str)] = &[
     ("Không thể xóa thư mục gốc.", "Cannot delete the root folder."),
     ("Không thể đọc thư mục như tệp.", "Cannot read a folder as a file."),
     ("Không thể đổi tên thư mục gốc.", "Cannot rename the root folder."),
+    ("Không truy cập được ổ đĩa.", "Cannot access the drive."),
     ("Không tìm thấy card Wi-Fi Intel hỗ trợ kết nối.", "No supported Intel Wi-Fi adapter found for connecting."),
     ("Không tìm thấy card Wi-Fi Intel hỗ trợ quét sóng.", "No supported Intel Wi-Fi adapter found for scanning."),
+    ("Không tìm thấy card Wi-Fi PCIe hỗ trợ kết nối.", "No supported PCIe Wi-Fi adapter found for connection."),
+    ("Không tìm thấy card Wi-Fi PCIe hỗ trợ quét sóng.", "No supported PCIe Wi-Fi adapter found for scanning."),
     ("Không tìm thấy card Wi-Fi PCIe trên máy.", "No PCIe Wi-Fi adapter found."),
     ("Không tìm thấy card mạng PCI.", "No PCI network adapter found."),
     ("Không tìm thấy payload cài đặt ESSETUP1.", "Installation payload ESSETUP1 not found."),
     ("Không tìm thấy phân vùng nào để xuất log.", "No partition found to export log."),
+    ("Không tìm thấy phân vùng nào để xuất.", "No partition available for export."),
     ("Không tìm thấy thư mục chia sẻ trên máy LAN.", "Shared folder not found on the LAN computer."),
     ("Không tìm thấy tệp hoặc thư mục.", "File or folder not found."),
     ("Không tìm thấy đường dẫn trên máy LAN.", "Path not found on the LAN computer."),
@@ -294,11 +357,13 @@ pub static ENGLISH: &[(&str, &str)] = &[
     ("Không tạo được thư mục.", "Cannot create the folder."),
     ("Không tạo được tên ngắn FAT32.", "Cannot create a FAT32 short name."),
     ("Không tạo được tệp.", "Cannot create the file."),
+    ("Không xác định", "Unknown"),
     ("Không đọc được", "Cannot read"),
     ("Không đọc được gói xác thực NTLM.", "Cannot read the NTLM authentication challenge."),
     ("Không đủ 36 MiB trống để tạo FAT32.", "Not enough free space (36 MiB) to create FAT32."),
     ("Không đủ chỗ tạo tệp mới.", "Not enough space to create a file."),
     ("Không đủ không gian tạo phân vùng.", "Not enough space to create a partition."),
+    ("Không đủ quyền đọc dung lượng chia se.", "Insufficient permissions to read shared drive capacity."),
     ("Khởi động", "Boot"),
     ("Khởi động lại", "Restart"),
     ("Khởi động lại Easy OS?", "Restart Easy OS?"),
@@ -314,6 +379,7 @@ pub static ENGLISH: &[(&str, &str)] = &[
     ("LBA vượt giới hạn ổ đĩa.", "LBA exceeds disk bounds."),
     ("Liên hệ: Mr. Tuyền - 0941 261 771", "Contact: Mr. Tuyen - 0941 261 771"),
     ("Liên kết EBR không hợp lệ.", "Invalid EBR link."),
+    ("Log trống, không có gì để xuất.", "Log is empty; nothing to export."),
     ("Loại", "Type"),
     ("Loại thiết bị:", "Device type:"),
     ("Loại:", "Type:"),
@@ -332,11 +398,13 @@ pub static ENGLISH: &[(&str, &str)] = &[
     ("Lên/Xuống: chọn  Enter: xuất ở đây  Esc: hủy", "Up/Down: select  Enter: export here  Esc: cancel"),
     ("Lên/Xuống: chọn mạng   Enter: kết nối   Tab: nút   Esc: quay lại", "Up/Down: select   Enter: connect   Tab: buttons   Esc: back"),
     ("Lên/Xuống: chọn ô nhập. Enter: tạo. Esc: hủy.", "Up/Down: select field. Enter: create. Esc: cancel."),
+    ("Lưu", "Save"),
     ("Lưu ý: Tháo đĩa ISO trước khi khởi động từ ổ cứng.", "Note: Remove the ISO before booting from disk."),
     ("Lịch sử sập máy không có sẵn: không có phân vùng FAT32 Easy OS hợp lệ", "Crash history unavailable: no eligible Easy OS FAT32 volume"),
     ("Lỗi", "Error"),
     ("Lỗi [E]", "Error [E]"),
     ("Lỗi ghi ổ đĩa khi xóa.", "Error writing to disk during wipe."),
+    ("Lỗi kết nối", "Connection error"),
     ("Lỗi nghiêm trọng trước đó đã khôi phục từ ổ đĩa:", "Previous fatal error recovered from disk:"),
     ("Lỗi tạo khung 802.11 Association Request.", "Failed to build 802.11 Association Request."),
     ("Lỗi tạo khung 802.11 Auth.", "Failed to build 802.11 Auth frame."),
@@ -346,11 +414,14 @@ pub static ENGLISH: &[(&str, &str)] = &[
     ("MBR đã dùng 4 mục chính. Cần một mục trống cho phân vùng mở rộng.", "MBR already uses 4 primary entries. An empty entry is needed for an extended partition."),
     ("MBR đọc kiểm tra lại không khớp.", "MBR verification readback mismatch."),
     ("MSR System Call (IA32_EFER/STAR/LSTAR/FMASK) đã thiết lập", "MSR System Call (IA32_EFER/STAR/LSTAR/FMASK) configured"),
+    ("Ma trận test Wi-Fi xong.", "Wi-Fi test matrix completed."),
     ("Màn hình nền", "Desktop"),
     ("Màn hình nền - Easy OS", "Desktop - Easy OS"),
     ("Máy bạn có {} ổ và {} phân vùng", "Your machine has {} drives and {} partitions"),
     ("Máy chủ DHCP:", "DHCP server:"),
+    ("Máy chủ không cung cấp thông tin dung lượng chia se.", "Server did not provide shared drive capacity info."),
     ("Máy chủ không hỗ trợ thao tác SMB2 này.", "The server does not support this SMB2 operation."),
+    ("Máy chủ không trả về thông tin dung lượng.", "Server did not return capacity information."),
     ("Máy chủ từ chối tham số yêu cầu SMB2.", "The server rejected the SMB2 request parameters."),
     ("Máy cục bộ [Easy OS] chưa bật dịch vụ chia sẻ SMB.", "The local [Easy OS] computer has no SMB sharing service."),
     ("Máy in chia sẻ", "Shared printer"),
@@ -376,6 +447,7 @@ pub static ENGLISH: &[(&str, &str)] = &[
     ("Mã ổ đĩa đã tồn tại.", "Drive code already exists."),
     ("Mã ổ đĩa đã tồn tại. Hãy chọn mã khác.", "Drive code already exists. Choose another code."),
     ("Mã ổ: chữ + số, ví dụ C1, B99, K000 (tối đa 24 ký tự).", "Drive code: letter + digits, e.g. C1, B99, K000 (up to 24 characters)."),
+    ("Mũi tên trái/phải để chọn, [Enter] tiếp tục, [Esc] dùng Tiếng Việt.", "Left/Right arrows to select, [Enter] to continue, [Esc] for Tiếng Việt."),
     ("Mạng", "Network"),
     ("Mạng DHCP NAK; đang quét lại", "Network DHCP NAK; restarting discovery"),
     ("Mạng DHCP đã hết hạn; đang cấp lại", "Network DHCP lease expired; reacquiring"),
@@ -398,19 +470,25 @@ pub static ENGLISH: &[(&str, &str)] = &[
     ("Mật khẩu tạm thời:", "Temporary password:"),
     ("Mật khẩu:", "Password:"),
     ("Mặt nạ mạng:", "Subnet mask:"),
+    ("MỌI sector trên ổ sẽ được ghi 0. DỮ LIỆU KHÔNG THỂ KHÔI PHỤC.", "EVERY sector on this disk will be zeroed. DATA CANNOT BE RECOVERED."),
     ("Mở", "Open"),
     ("Mở [Enter]", "Open [Enter]"),
     ("Mở chia sẻ [Enter]", "Open shares [Enter]"),
     ("Mở cửa sổ mới", "Open new window"),
     ("Mở ghi chú", "Open Notepad"),
     ("Mở máy tính", "Open Computer"),
+    ("Mở mới...", "Open..."),
     ("Mở nhật ký hệ thống", "Open System Log"),
     ("Mở rộng", "Extended"),
     ("Mục FAT32 không còn tồn tại.", "The FAT32 entry no longer exists."),
     ("Mục FAT32 không tồn tại.", "The FAT32 entry does not exist."),
     ("Mục MBR không hợp lệ.", "Invalid MBR entry."),
     ("Mức", "Level"),
+    ("NTFS chưa gắn kết.", "NTFS volume is not mounted."),
+    ("NTFS chỉ hỗ trợ đọc (chế độ cứu hộ).", "NTFS is read-only (rescue mode)."),
+    ("NTFS chỉ đọc", "NTFS read-only"),
     ("NTFS chỉ đọc: Enter mở, Esc về trước. Không ghi/xoá được.", "Read-only NTFS: Enter to open, Esc to go back. Writing/deleting is disabled."),
+    ("NVMe hiện chỉ hỗ trợ đọc.", "NVMe currently supports read-only mode."),
     ("Ngày / Giờ", "Date / Time"),
     ("Ngày giờ tạo:", "Created:"),
     ("Ngày sửa:", "Modified:"),
@@ -428,6 +506,8 @@ pub static ENGLISH: &[(&str, &str)] = &[
     ("Nhấp đúp / Enter: Mở FAT32   |   R: Phân vùng   |   Backspace: RAM", "Double-click / Enter: Open FAT32   |   R: Partitions   |   Backspace: RAM"),
     ("Nhấp đúp / Enter: Mở máy tính xem thư mục chia sẻ  |  S: Quét lại  |  N: Đổi tên", "Double-click / Enter: View computer shares  |  S: Rescan  |  N: Rename"),
     ("Nhấp đúp / Enter: Mở thư mục con hoặc xem tệp  |  Bksp: Quay lại", "Double-click / Enter: Open folder or view file  |  Bksp: Back"),
+    ("Nhấp đúp / Enter: Mở ổ đĩa   |   R: Phân vùng", "Double-click / Enter: Open drive   |   R: Partitions"),
+    ("Nhấp đúp / Enter: Mở ổ đĩa   |   R: Phân vùng   |   Backspace: RAM", "Double-click / Enter: Open drive   |   R: Partitions   |   Backspace: RAM"),
     ("Nhập 8-63 ký tự, Enter để kết nối, Esc để hủy.", "Enter 8-63 characters, Enter to connect, Esc to cancel."),
     ("Nhập dung lượng MiB và nhấn Enter để tạo phân vùng FAT32.", "Enter the size in MiB and press Enter to create a FAT32 partition."),
     ("Nhập lại tài khoản và mật khẩu để thử lại.", "Please re-enter username and password to try again."),
@@ -459,15 +539,18 @@ pub static ENGLISH: &[(&str, &str)] = &[
     ("Phân vùng chọn nằm trong vùng khởi động đầu đĩa.", "The selected partition is inside the boot area."),
     ("Phân vùng chồng lên vùng khởi động BIOS.", "The partition overlaps the BIOS boot area."),
     ("Phân vùng cài đặt không hợp lệ.", "Invalid installation partition."),
+    ("Phân vùng exFAT - Đã định dạng (Easy OS chưa đọc được exFAT)", "exFAT partition - Formatted (exFAT read not supported yet)"),
     ("Phân vùng không tồn tại.", "The partition does not exist."),
     ("Phân vùng logic chồng lên nhau.", "Logical partitions overlap."),
     ("Phân vùng logic không hợp lệ.", "Invalid logical partition."),
     ("Phân vùng nay chồng lên vùng khởi động. Hãy Xóa [D] và Tạo mới [N].", "This partition overlaps the boot area. Delete [D] and create [N] it again."),
     ("Phân vùng quá nhỏ cho bảng FAT32.", "The partition is too small for FAT32 tables."),
+    ("Phân vùng vượt giới hạn FAT32 (2 TiB).", "Partition exceeds the FAT32 limit (2 TiB)."),
     ("Phân vùng vượt giới hạn ổ đĩa.", "The partition exceeds disk bounds."),
     ("Phân vùng vượt quá giới hạn ổ đĩa.", "The partition exceeds disk bounds."),
     ("Phân vùng {}", "Partition {}"),
     ("Phân vùng {} [{}]", "Partition {} [{}]"),
+    ("Phân vùng đang được mã hóa bằng Windows BitLocker. Easy OS chưa hỗ trợ mở trực tiếp phân vùng này.", "This partition is encrypted with Windows BitLocker. Direct opening is not supported in Easy OS yet."),
     ("Phân vùng đã chọn không hợp lệ.", "The selected partition is invalid."),
     ("Phân vùng đã thay đổi. Hãy khởi động lại.", "The partition changed. Restart the computer."),
     ("Phân vùng ảnh cài đặt không hợp lệ.", "Invalid partition in the installation image."),
@@ -477,6 +560,7 @@ pub static ENGLISH: &[(&str, &str)] = &[
     ("Phản hồi RPC Bind bị cắt ngắn.", "The RPC Bind response was truncated."),
     ("Phản hồi SMB2 bị thiếu dữ liệu.", "The SMB2 response is missing data."),
     ("Phản hồi SMB2 không hợp lệ.", "Invalid SMB2 response."),
+    ("Phản hồi dung lượng chia se bị cắt.", "Truncated shared drive capacity response."),
     ("Phụ trợ", "Accessories"),
     ("Quay lại", "Back"),
     ("Quyền:", "Permissions:"),
@@ -486,16 +570,20 @@ pub static ENGLISH: &[(&str, &str)] = &[
     ("Quá thời gian chờ phản hồi 802.11 Auth.", "Timed out waiting for 802.11 Auth response."),
     ("Quét LAN", "Scan LAN"),
     ("Quét LAN hoàn tất: {} máy tìm được", "LAN scan complete: {} computers found"),
+    ("Quét LAN hoàn tất: {} máy tìm được, ARP học được {} địa chỉ", "LAN scan complete: {} host(s) found, ARP learned {} address(es)"),
     ("Quét lại LAN [S]", "Rescan LAN [S]"),
     ("Quét lại [S]", "Rescan [S]"),
     ("Quét sóng", "Scan"),
     ("Quét thiết bị", "Scan Devices"),
+    ("Quét thiết bị xong.", "Device scan completed."),
     ("Quét ổ đĩa", "Drive scan"),
     ("Quét ổ đĩa hoàn tất", "Drive scan complete"),
+    ("Quét: {}k {}b {}p {}rx | UMAC: {} {} {} {} {} T{} | {} mạng", "Scan: {}ch {}b {}p {}rx | UMAC: {} {} {} {} {} T{} | {} net(s)"),
     ("RAMFS đã gắn kết tại /.", "RAMFS is already mounted at /."),
     ("RAMFS đã hết dung lượng.", "RAMFS is out of space."),
     ("RAMFS đã hết inode.", "RAMFS is out of inodes."),
     ("RAMFS: không phải thư mục.", "RAMFS: not a folder."),
+    ("Radio Qualcomm Atheros chưa sẵn sàng.", "Qualcomm Atheros radio is not ready."),
     ("SCHED: chuyển đến thread tiếp theo", "SCHED: switched to next thread"),
     ("SCHED: thread hiện tại kết thúc", "SCHED: current thread finished"),
     ("SCHED: tạo thread mới", "SCHED: created new thread"),
@@ -507,6 +595,7 @@ pub static ENGLISH: &[(&str, &str)] = &[
     ("Sau >", "Next >"),
     ("Sau > *", "Next > *"),
     ("Sau [PgDn]", "Next [PgDn]"),
+    ("Sector 0 (bảng phân vùng + bộ nạp BIOS) sẽ bị xóa. Dữ liệu phân vùng còn lại nhưng ổ sẽ không khởi động cho đến khi tạo bảng mới.", "Sector 0 (partition table + BIOS boot code) will be wiped. Partition data remains, but the disk will not boot until repartitioned."),
     ("Sector nằm ngoài phân vùng.", "Sector is outside the partition."),
     ("Server:", "Server:"),
     ("Setup payload ESSETUP1 đã sẵn sàng trong ramdisk", "Setup payload ESSETUP1 ready in ramdisk"),
@@ -520,20 +609,24 @@ pub static ENGLISH: &[(&str, &str)] = &[
     ("Số cluster nằm ngoài giới hạn chuẩn FAT32.", "Cluster count is outside FAT32 limits."),
     ("Số phân vùng: {}  |  Đã chia: {} MiB", "Partitions: {}  |  Allocated: {} MiB"),
     ("Số sê-ri: {}", "Serial: {}"),
+    ("Sửa đổi", "Edit"),
     ("Tab/Mũi tên: chọn   Enter: thực hiện   Esc: đóng", "Tab/Arrows: select   Enter: run   Esc: close"),
     ("Tab: chọn  •  Enter: đồng ý  •  Esc: hủy", "Tab: select  •  Enter: confirm   •   Esc: cancel"),
     ("Test LAN", "Probe LAN"),
     ("Test Wi-Fi", "Probe Wi-Fi"),
+    ("Test Wi-Fi đang chạy lúc boot.", "Boot-time Wi-Fi test is running."),
     ("Thao tác: Tạo thư mục [N], Tạo tệp [F], Xóa [D]", "Actions: New folder [N], New file [F], Delete [D]"),
     ("Theo dõi [F]: Bật", "Follow [F]: ON"),
     ("Theo dõi [F]: Tắt", "Follow [F]: OFF"),
     ("Thiết bị PCI:", "PCI device:"),
     ("Thiết bị chia sẻ", "Shared device"),
     ("Thiết bị chia sẻ trên mạng (Thiết bị chia sẻ) - Trạng thái: Trực tuyến.", "Network device - Status: Online."),
+    ("Thiết bị từ chối firmware.", "Device rejected firmware."),
     ("Thiết bị: IDE {}  |  LBA bắt đầu: {}", "Device: IDE {}  |  Starting LBA: {}"),
     ("Thiết bị: {} {}  |  LBA bắt đầu: {}", "Device: {} {}  |  Starting LBA: {}"),
     ("Thiết bị: Ổ đĩa {}  |  {}  |  512 byte/sector", "Device: Disk {}  |  {}  |  512 bytes/sector"),
     ("Thiếu khoảng EBR 1 MiB cho phân vùng mở rộng.", "An extended partition needs a 1 MiB EBR gap."),
+    ("Thoát", "Exit"),
     ("Thuộc tính", "Properties"),
     ("Thuộc tính [R]", "Properties [R]"),
     ("Thuộc tính chia sẻ mạng (SMB2)", "Network share properties (SMB2)"),
@@ -546,12 +639,15 @@ pub static ENGLISH: &[(&str, &str)] = &[
     ("Thuộc tính...", "Properties..."),
     ("Thuộc tính: {}", "Properties: {}"),
     ("Thành phần đường dẫn không phải thư mục.", "A path component is not a folder."),
+    ("Thám sát LAN xong.", "LAN probe completed."),
     ("Thám sát Mạng", "Network Prober"),
     ("Thông báo", "Information"),
     ("Thư mục", "Folder"),
     ("Thư mục FAT32 quá lớn.", "The FAT32 folder is too large."),
     ("Thư mục FAT32 vượt giới hạn 4096 mục.", "The FAT32 folder exceeds the 4096-entry limit."),
     ("Thư mục FAT32 đầy.", "The FAT32 folder is full."),
+    ("Thư mục NTFS mã hoá — không đọc được.", "Encrypted NTFS folder — cannot read."),
+    ("Thư mục NTFS nén — chưa hỗ trợ.", "Compressed NTFS folder — not supported yet."),
     ("Thư mục cha không có trong cache FAT32.", "Parent folder is not in the FAT32 cache."),
     ("Thư mục cha không hợp lệ.", "Invalid parent folder."),
     ("Thư mục chia sẻ", "Shared folder"),
@@ -583,6 +679,7 @@ pub static ENGLISH: &[(&str, &str)] = &[
     ("Trạng thái:", "Status:"),
     ("Trạng thái: Đang lưu {}/{} đối tượng trong RAM", "Status: {}/{} objects stored in RAM"),
     ("Trống", "Free"),
+    ("Trợ giúp", "Help"),
     ("Trực tuyến", "Online"),
     ("Trực tuyến (SMB2)", "Online (SMB2)"),
     ("Tài khoản [L]", "Account [L]"),
@@ -591,12 +688,16 @@ pub static ENGLISH: &[(&str, &str)] = &[
     ("Tên chia sẻ:", "Share name:"),
     ("Tên không hợp lệ (tối đa 24 byte UTF-8).", "Invalid name (up to 24 UTF-8 bytes)."),
     ("Tên máy", "Computer name"),
+    ("Tên máy chứa ký tự không hợp lệ.", "Computer name contains invalid characters."),
+    ("Tên máy không được bỏ trống.", "Computer name cannot be empty."),
     ("Tên máy tính mới:", "New computer name:"),
     ("Tên máy tính:", "Computer name:"),
+    ("Tên máy tối đa 32 ký tự.", "Computer name must be at most 32 characters."),
     ("Tên mới:", "New name:"),
     ("Tên phân vùng", "Partition name"),
     ("Tên phân vùng (", "Partition name ("),
     ("Tên thư mục:", "Folder name:"),
+    ("Tên tệp không hợp lệ.", "Invalid file name."),
     ("Tên tệp/thư mục đã tồn tại.", "File or folder name already exists."),
     ("Tên tệp:", "File name:"),
     ("Tên vượt giới hạn 32 byte.", "Name exceeds the 32-byte limit."),
@@ -604,6 +705,7 @@ pub static ENGLISH: &[(&str, &str)] = &[
     ("Tính năng: Tạo mới [N], Xóa [D], Định dạng [F]", "Features: New [N], Delete [D], Format [F]"),
     ("Tùy chọn", "Options"),
     ("Tạo [Enter]", "Create [Enter]"),
+    ("Tạo mới [N]", "New [N]"),
     ("Tạo phân vùng FAT32 mới", "Create FAT32 partition"),
     ("Tạo thread 0 'user_sample_thread' vào scheduler", "Created thread 0 'user_sample_thread' in scheduler"),
     ("Tạo thread 1 'user_sample_thread_1' vào scheduler", "Created thread 1 'user_sample_thread_1' in scheduler"),
@@ -614,12 +716,17 @@ pub static ENGLISH: &[(&str, &str)] = &[
     ("Tạo tệp văn bản mới (ví dụ note.txt):", "New text file (e.g. note.txt):"),
     ("Tải lại [S]", "Reload [S]"),
     ("Tất cả [A]", "All [A]"),
+    ("Tất cả firmware Gen 3 đều thất bại.", "All Gen 3 Wi-Fi firmware images failed."),
+    ("Tất cả firmware nhúng sẵn đều thất bại.", "All bundled Wi-Fi firmware images failed."),
+    ("Tập tin", "File"),
     ("Tắt máy", "Shut down"),
     ("Tắt máy / Khởi động lại Easy OS (Alt + F4)", "Shut down / Restart Easy OS (Alt + F4)"),
     ("Tắt máy Easy OS?", "Shut down Easy OS?"),
     ("Tắt máy tính", "Shut down the computer"),
     ("Tệp", "File"),
     ("Tệp FAT32 chỉ cho phép đọc.", "This FAT32 file is read-only."),
+    ("Tệp NTFS mã hoá (EFS) — không đọc được.", "Encrypted NTFS file (EFS) — cannot read."),
+    ("Tệp NTFS nén — chưa hỗ trợ (bản sau sẽ thêm LZNT1).", "Compressed NTFS file — not supported yet."),
     ("Tệp firmware .ucode bị rỗng.", "Firmware .ucode file is empty."),
     ("Tệp firmware .ucode không đúng định dạng IWL TLV.", "Firmware .ucode file is not valid IWL TLV format."),
     ("Tệp firmware .ucode vượt quá vùng đệm 1.5 MiB.", "Firmware .ucode file exceeds 1.5 MiB buffer."),
@@ -636,6 +743,8 @@ pub static ENGLISH: &[(&str, &str)] = &[
     ("Tối đa 64 cửa sổ. Hãy đóng bớt.", "Up to 64 windows. Close some windows first."),
     ("Tổng sector: {}", "Total sectors: {}"),
     ("Tổng tệp hiện tại:", "Files in this folder:"),
+    ("VMware SVGA II FIFO chưa sẵn sàng.", "VMware SVGA II FIFO is not ready."),
+    ("VRAM của VMware SVGA II không đủ cho độ phân giải đã chọn.", "Insufficient VMware SVGA II VRAM for the selected resolution."),
     ("Vui lòng nhập tên tài khoản Windows.", "Enter a Windows account name."),
     ("Vùng ghi vượt kích thước tệp.", "The write region exceeds the file size."),
     ("Vùng khởi động BIOS (Hệ thống)", "BIOS boot area (System)"),
@@ -652,12 +761,14 @@ pub static ENGLISH: &[(&str, &str)] = &[
     ("Wi-Fi: hết thời gian chính lệnh quét UMAC", "Wi-Fi: UMAC scan command timed out"),
     ("Wi-Fi: không tìm thấy mạng nào sau quét UMAC, thử lại", "Wi-Fi: no networks found after UMAC scan, retrying"),
     ("Wi-Fi: quét UMAC không trả kết quả, chuyển sang quét kênh phần mềm", "Wi-Fi: UMAC scan returned no results, switching to software channel sweep"),
+    ("Wi-Fi: thông báo hoàn tất quét UMAC đã nhận", "Wi-Fi: UMAC scan complete notification received"),
     ("Wi-Fi: thông báo hoàn tất quét UMAC được nhận", "Wi-Fi: UMAC scan complete notification received"),
     ("Wi-Fi: trả lời host cmd qid=0 idx={} cmd=0x{:02x} flags=0x{:02x} len={}", "Wi-Fi: host cmd reply qid=0 idx={} cmd=0x{:02x} flags=0x{:02x} len={}"),
     ("Wi-Fi: tìm thấy {} mạng sau quét", "Wi-Fi: found {} networks after scan"),
     ("Xem thêm: ID phiên và mật khẩu kết nối", "Details: Session ID and connection password"),
     ("Xin lại IP", "Renew IP"),
     ("Xung đột", "Conflict"),
+    ("Xuất", "Export"),
     ("Xuất [X]", "Export [X]"),
     ("Xuất nhật ký", "Export log"),
     ("Xuất nhật ký mạng", "Export network log"),
@@ -674,15 +785,165 @@ pub static ENGLISH: &[(&str, &str)] = &[
     ("Xác nhận Cài đặt [Enter]", "Confirm install [Enter]"),
     ("Xác nhận [Enter]", "Confirm [Enter]"),
     ("Xác nhận ghi đè", "Confirm overwrite"),
+    ("Xác nhận xóa [Enter]", "Confirm erase [Enter]"),
+    ("Xóa", "Clear"),
+    ("Xóa MBR [W]", "Wipe MBR [W]"),
+    ("Xóa MBR và sector boot (sector đầu) của mỗi phân vùng. Dữ liệu cũ VẪN CÒN trong ổ, có thể khôi phục bằng công cụ chuyên dụng. Nhanh, không đợi hàng giờ.", "Wipes MBR and the first boot sector of each partition. Old data REMAINS on disk and may be recoverable with forensic tools. Fast."),
     ("Xóa [D]", "Delete [D]"),
     ("Xóa mất I/O ổ đích", "Wipe I/O lost target disk"),
+    ("Xóa nhanh [Q]", "Quick erase [Q]"),
+    ("Xóa toàn bộ ổ [X]", "Erase entire disk [X]"),
     ("Yêu cầu khởi động lại hệ thống", "System restart requested"),
     ("Yêu cầu tắt hệ thống", "System shutdown requested"),
+    ("[ATH9K] AR_CR sau khi bật RX=0x{:08X}", "[ATH9K] AR_CR after enabling RX=0x{:08X}"),
+    ("[ATH9K] AR_CR=0x{:08X} RXE tắt, đang bật lại RX ring", "[ATH9K] AR_CR=0x{:08X} RXE off, re-enabling RX ring"),
+    ("[ATH9K] Bắt đầu quét Wi-Fi, kênh 1", "[ATH9K] Starting Wi-Fi scan, channel 1"),
+    ("[ATH9K] Card Qualcomm không hỗ trợ: dev_id=0x{:04X} srev=0x{:08X} mac_version=0x{:03X} mac_rev=0x{:X} ({})", "[ATH9K] Unsupported Qualcomm card: dev_id=0x{:04X} srev=0x{:08X} mac_version=0x{:03X} mac_rev=0x{:X} ({})"),
+    ("[ATH9K] Chuyển kênh {} ({} MHz)", "[ATH9K] Switched to channel {} ({} MHz)"),
+    ("[ATH9K] Kênh {} (>2484 MHz) chưa hỗ trợ", "[ATH9K] Channel {} (>2484 MHz) not supported yet"),
+    ("[ATH9K] RF-Kill chặn: AR9003 eeprom rf_silent=0x{:04X} GPIO{}={} polarity={}", "[ATH9K] RF-Kill blocked: AR9003 eeprom rf_silent=0x{:04X} GPIO{}={} polarity={}"),
+    ("[ATH9K] RF-Kill chặn: eeprom rf_silent=0x{:04X} GPIO{}={} polarity={}", "[ATH9K] RF-Kill blocked: eeprom rf_silent=0x{:04X} GPIO{}={} polarity={}"),
+    ("[ATH9K] RX frame {} byte, RSSI {} dBm, kênh {}", "[ATH9K] RX frame {} bytes, RSSI {} dBm, channel {}"),
+    ("[ATH9K] Sau tune kênh {}: AR_CR=0x{:08X} AR_RX_FILTER=0x{:08X} AR_DIAG_SW=0x{:08X}", "[ATH9K] After tuning channel {}: AR_CR=0x{:08X} AR_RX_FILTER=0x{:08X} AR_DIAG_SW=0x{:08X}"),
+    ("[ATH9K] clear_station_context: đã reset trạng thái liên kết", "[ATH9K] clear_station_context: link state reset"),
+    ("[DISPLAY] CPU không hỗ trợ PAT (Page Attribute Table), bỏ qua Write-Combining cho framebuffer", "[DISPLAY] CPU lacks PAT (Page Attribute Table), skipping framebuffer Write-Combining"),
+    ("[DISPLAY] Direct physical render: logic {}x{} -> vật lý {}x{}, font TTF động", "[DISPLAY] Direct physical render: logical {}x{} -> physical {}x{}, dynamic TTF font"),
+    ("[DISPLAY] Framebuffer VRAM bật Write-Combining (PAT khe PA{}, 4K={} 2M={}, {} bytes)", "[DISPLAY] Framebuffer VRAM enabled Write-Combining (PAT slot PA{}, 4K={} 2M={}, {} bytes)"),
+    ("[DISPLAY] Không thể bật Write-Combining cho framebuffer: {}", "[DISPLAY] Could not enable Write-Combining for framebuffer: {}"),
+    ("[DISPLAY] mở cài đặt màn hình (hiện tại {} x {})", "[DISPLAY] opened display settings (current {} x {})"),
+    ("[DISPLAY] set_mode VMware req={}x{}: FIFO chưa sẵn sàng", "[DISPLAY] set_mode VMware req={}x{}: FIFO not ready"),
+    ("[DISPLAY] set_mode VMware req={}x{}: VRAM không đủ (vram={} need={})", "[DISPLAY] set_mode VMware req={}x{}: insufficient VRAM (vram={} need={})"),
+    ("[DISPLAY] set_mode VMware req={}x{}: phần cứng từ chối (actual={}x{} pitch={} total={} vram={} back_buf={})", "[DISPLAY] set_mode VMware req={}x{}: rejected by hardware (actual={}x{} pitch={} total={} vram={} back_buf={})"),
+    ("[DISPLAY] set_mode VMware req={}x{}: vượt MAX_WIDTH/MAX_HEIGHT (max={}x{})", "[DISPLAY] set_mode VMware req={}x{}: exceeds MAX_WIDTH/MAX_HEIGHT (max={}x{})"),
+    ("[DISPLAY] set_mode VMware req={}x{}: vượt giới hạn bộ đệm (overflow)", "[DISPLAY] set_mode VMware req={}x{}: buffer size overflow"),
+    ("[DISPLAY] set_mode VMware req={}x{}: vượt khả năng framebuffer (vram={} back_buf={} need={})", "[DISPLAY] set_mode VMware req={}x{}: exceeds framebuffer capacity (vram={} back_buf={} need={})"),
+    ("[DISPLAY] set_mode req={}x{}: bỏ chấp nhận độ phân giải (DISPI)", "[DISPLAY] set_mode req={}x{}: resolution rejected by DISPI"),
+    ("[DISPLAY] set_mode req={}x{}: chiều rộng không chia hết cho 8", "[DISPLAY] set_mode req={}x{}: width is not divisible by 8"),
+    ("[DISPLAY] set_mode req={}x{}: không hỗ trợ đổi độ phân giải (không có boot_fb)", "[DISPLAY] set_mode req={}x{}: mode change unsupported (no boot_fb)"),
+    ("[DISPLAY] set_mode req={}x{}: lớn hơn khung VBE gốc (boot={}x{})", "[DISPLAY] set_mode req={}x{}: exceeds native VBE frame (boot={}x{})"),
+    ("[DISPLAY] set_mode req={}x{}: vượt giới hạn bộ đệm (overflow)", "[DISPLAY] set_mode req={}x{}: buffer size overflow"),
+    ("[DISPLAY] set_mode req={}x{}: vượt khả năng framebuffer (mapped={} back_buf={} need={})", "[DISPLAY] set_mode req={}x{}: exceeds framebuffer capacity (mapped={} back_buf={} need={})"),
+    ("[DISPLAY] set_mode req={}x{}: vượt khả năng khung hình (need={} hw_len={} boot={}x{} stride={} bpp={})", "[DISPLAY] set_mode req={}x{}: exceeds frame capacity (need={} hw_len={} boot={}x{} stride={} bpp={})"),
+    ("[DISPLAY] virtio-gpu: GET_DISPLAY_INFO thất bại resp={:?}", "[DISPLAY] virtio-gpu: GET_DISPLAY_INFO failed resp={:?}"),
+    ("[DISPLAY] virtio-gpu: backing buffer quá phân mảnh (runs={})", "[DISPLAY] virtio-gpu: backing buffer too fragmented (runs={})"),
+    ("[DISPLAY] virtio-gpu: mode boot {}x{} vượt backing buffer", "[DISPLAY] virtio-gpu: boot mode {}x{} exceeds backing buffer"),
+    ("[DISPLAY] virtio-gpu: status={:#06x} không có capability list", "[DISPLAY] virtio-gpu: status={:#06x} lacks PCI capability list"),
+    ("[DISPLAY] virtio-gpu: vram không map tại off={:#x}", "[DISPLAY] virtio-gpu: VRAM unmapped at off={:#x}"),
+    ("[DRIVES] bỏ qua phân vùng {} đĩa {}: {}", "[DRIVES] skipped partition {} on disk {}: {}"),
+    ("[DRIVES] mở ổ BitLocker (đang khóa) start={} bị chặn: mã hóa", "[DRIVES] opening locked BitLocker drive start={} blocked: encrypted"),
+    ("[DRIVES] phân vùng BitLocker (đang khóa) start={}", "[DRIVES] locked BitLocker partition start={}"),
+    ("[IWL2] ADD_STA sta_id={} addr={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} ok=1 (không có phản hồi status)", "[IWL2] ADD_STA sta_id={} addr={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} ok=1 (no status payload)"),
+    ("[IWL2] ALIVE trả về status khác 0xCAFE: status=0x{:04x} len={}", "[IWL2] ALIVE returned non-0xCAFE status: status=0x{:04x} len={}"),
+    ("[IWL2] BINDING ADD lmac={} ok=1 (không có phản hồi status)", "[IWL2] BINDING ADD lmac={} ok=1 (no status payload)"),
+    ("[IWL2] Bắt đầu recovery firmware sau SW_ERR / crash (fw_crashed=true)...", "[IWL2] Starting firmware recovery after SW_ERR / crash (fw_crashed=true)..."),
+    ("[IWL2] Bắt đầu recovery firmware sau cmd_timeouts={} >= 3", "[IWL2] Starting firmware recovery after cmd_timeouts={} >= 3"),
+    ("[IWL2] INIT_COMPLETE notification nhận được", "[IWL2] INIT_COMPLETE notification received"),
+    ("[IWL2] INIT_COMPLETE đã nhận trước đó (notif), bỏ qua chờ", "[IWL2] INIT_COMPLETE already received earlier, skipping wait"),
+    ("[IWL2] INIT_EXTENDED_CFG từ chối (có thể bỏ qua)", "[IWL2] INIT_EXTENDED_CFG rejected (ignorable)"),
+    ("[IWL2] MAC từ CSR: {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}", "[IWL2] MAC from CSR: {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}"),
+    ("[IWL2] NVM_ACCESS_COMPLETE gửi (grp=0x{:02x} cmd=0x{:02x})", "[IWL2] NVM_ACCESS_COMPLETE sent (grp=0x{:02x} cmd=0x{:02x})"),
+    ("[IWL2] Ngữ cảnh trạm cũ đã xóa (best-effort)", "[IWL2] Previous station context cleared (best-effort)"),
+    ("[IWL2] RX lỗi CSR_INT=0x{:08x} fw_crashed=true", "[IWL2] RX fault CSR_INT=0x{:08x} fw_crashed=true"),
+    ("[IWL2] RX lỗi CSR_INT=0x{:08x} umac_pc=0x{:08x} lmac_pc=0x{:08x}", "[IWL2] RX fault CSR_INT=0x{:08x} umac_pc=0x{:08x} lmac_pc=0x{:08x}"),
+    ("[IWL2] SCAN_ABORT_UMAC gửi trước khi đổi kênh ch={}", "[IWL2] SCAN_ABORT_UMAC sent before switching to ch={}"),
+    ("[IWL2] SCD_QUEUE_CFG ver={} sta_id={} tid=MGMT(15) bc_tbl=0x{:016x} tfdq=0x{:016x} ok=1 (không có phản hồi)", "[IWL2] SCD_QUEUE_CFG ver={} sta_id={} tid=MGMT(15) bc_tbl=0x{:016x} tfdq=0x{:016x} ok=1 (no status payload)"),
+    ("[IWL2] SESSION_PROTECTION ADD bỏ qua (SKIP_SESSION_PROT_FOR_TEST)", "[IWL2] SESSION_PROTECTION ADD skipped (SKIP_SESSION_PROT_FOR_TEST)"),
+    ("[IWL2] SESSION_PROTECTION ADD conf=ASSOC duration=900TU xử lý xong", "[IWL2] SESSION_PROTECTION ADD conf=ASSOC duration=900TU completed"),
+    ("[IWL2] SW_ERR/HW_ERR phát hiện khi drain TX, dừng stop_station_context", "[IWL2] SW_ERR/HW_ERR detected during TX drain, aborting stop_station_context"),
+    ("[IWL2] TXPATH_FLUSH thất bại hoặc firmware crash, dừng stop_station_context", "[IWL2] TXPATH_FLUSH failed or firmware crashed, aborting stop_station_context"),
+    ("[IWL2] alloc_dma thiếu vùng DMA: {}", "[IWL2] alloc_dma out of DMA memory: {}"),
+    ("[IWL2] apm_init thất bại: MAC_CLOCK_READY không phản hồi", "[IWL2] apm_init failed: MAC_CLOCK_READY timed out"),
+    ("[IWL2] apm_init thất bại: NIC_READY không phản hồi", "[IWL2] apm_init failed: NIC_READY timed out"),
+    ("[IWL2] boot bundled ucode thất bại: {} err={}", "[IWL2] Boot bundled ucode failed: {} err={}"),
+    ("[IWL2] firmware crash sau BINDING REMOVE, dừng stop_station_context", "[IWL2] Firmware crashed after BINDING REMOVE, aborting stop_station_context"),
+    ("[IWL2] firmware crash sau MAC_CONTEXT MODIFY, dừng stop_station_context", "[IWL2] Firmware crashed after MAC_CONTEXT MODIFY, aborting stop_station_context"),
+    ("[IWL2] firmware crash sau MAC_CONTEXT REMOVE, dừng stop_station_context", "[IWL2] Firmware crashed after MAC_CONTEXT REMOVE, aborting stop_station_context"),
+    ("[IWL2] firmware crash sau REMOVE_STA, dừng stop_station_context", "[IWL2] Firmware crashed after REMOVE_STA, aborting stop_station_context"),
+    ("[IWL2] firmware crash sau SCD_QUEUE_CFG REMOVE, dừng stop_station_context", "[IWL2] Firmware crashed after SCD_QUEUE_CFG REMOVE, aborting stop_station_context"),
+    ("[IWL2] firmware crash sau SESSION_PROTECTION REMOVE, dừng stop_station_context", "[IWL2] Firmware crashed after SESSION_PROTECTION REMOVE, aborting stop_station_context"),
+    ("[IWL2] host cmd lỗi lmac_err_tbl=0x{:08x} umac_err_tbl=0x{:08x}", "[IWL2] Host cmd fault lmac_err_tbl=0x{:08x} umac_err_tbl=0x{:08x}"),
+    ("[IWL2] init_rfh_rx: RFH không idle sau 50ms", "[IWL2] init_rfh_rx: RFH not idle after 50ms"),
+    ("[IWL2] init_rfh_rx: không grab nic access", "[IWL2] init_rfh_rx: failed to grab NIC access"),
+    ("[IWL2] map_mmio_gen2 thất bại: {}", "[IWL2] map_mmio_gen2 failed: {}"),
+    ("[IWL2] on_associated: MAC context chưa thêm, bỏ qua MODIFY", "[IWL2] on_associated: MAC context not added, skipping MODIFY"),
+    ("[IWL2] recovery firmware thành công từ VFS blob", "[IWL2] Firmware recovery succeeded from VFS blob"),
+    ("[IWL2] recovery firmware thành công: {}", "[IWL2] Firmware recovery succeeded: {}"),
+    ("[IWL2] recovery: boot từ VFS blob thất bại: {}", "[IWL2] Recovery: boot from VFS blob failed: {}"),
+    ("[IWL2] recovery: thử boot bundled ucode: {}", "[IWL2] Recovery: trying bundled ucode: {}"),
+    ("[IWL2] thử boot bundled ucode: {}", "[IWL2] Trying bundled ucode: {}"),
+    ("[IWL2] wait_for_alive lỗi CSR_INT=0x{:08x} SW_ERR/HW_ERR umac_pc=0x{:08x} lmac_pc=0x{:08x} gp=0x{:08x} msix=0x{:08x}", "[IWL2] wait_for_alive fault CSR_INT=0x{:08x} SW_ERR/HW_ERR umac_pc=0x{:08x} lmac_pc=0x{:08x} gp=0x{:08x} msix=0x{:08x}"),
+    ("[IWL2] wait_for_init_complete lỗi CSR_INT=0x{:08x} SW_ERR/HW_ERR", "[IWL2] wait_for_init_complete fault CSR_INT=0x{:08x} SW_ERR/HW_ERR"),
+    ("[IWL2] write_targ_wrptr: grab_nic_access thất bại, ghi MMIO trực tiếp", "[IWL2] write_targ_wrptr: grab_nic_access failed, writing MMIO directly"),
+    ("[IWL3] Bắt đầu recovery firmware sau SW_ERR / crash (fw_crashed=true)...", "[IWL3] Starting firmware recovery after SW_ERR / crash (fw_crashed=true)..."),
+    ("[IWL3] MAC từ CSR: {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}", "[IWL3] MAC from CSR: {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}"),
+    ("[IWL3] MAC_PM_POWER_TABLE (0xA9) bị firmware từ chối hoặc crash", "[IWL3] MAC_PM_POWER_TABLE (0xA9) rejected by firmware or crashed"),
+    ("[IWL3] MCAST_FILTER (0xD0) bị firmware từ chối hoặc crash", "[IWL3] MCAST_FILTER (0xD0) rejected by firmware or crashed"),
+    ("[IWL3] Ngữ cảnh trạm cũ đã xóa (best-effort)", "[IWL3] Previous station context cleared (best-effort)"),
+    ("[IWL3] RX lỗi CSR_INT=0x{:08x} fw_crashed=true", "[IWL3] RX fault CSR_INT=0x{:08x} fw_crashed=true"),
+    ("[IWL3] SW_ERR/HW_ERR phát hiện khi chờ drain TX, dừng clear_station_context", "[IWL3] SW_ERR/HW_ERR detected during TX drain, aborting clear_station_context"),
+    ("[IWL3] TXPATH_FLUSH thất bại hoặc firmware crash, dừng clear_station_context", "[IWL3] TXPATH_FLUSH failed or firmware crashed, aborting clear_station_context"),
+    ("[IWL3] alloc_dma thiếu vùng DMA: {}", "[IWL3] alloc_dma out of DMA memory: {}"),
+    ("[IWL3] apm_init thất bại: MAC_CLOCK_READY không phản hồi", "[IWL3] apm_init failed: MAC_CLOCK_READY timed out"),
+    ("[IWL3] apm_init thất bại: NIC_READY không phản hồi", "[IWL3] apm_init failed: NIC_READY timed out"),
+    ("[IWL3] boot bundled ucode thất bại: {} err={}", "[IWL3] Boot bundled ucode failed: {} err={}"),
+    ("[IWL3] firmware crash sau BINDING REMOVE, dừng teardown", "[IWL3] Firmware crashed after BINDING REMOVE, aborting teardown"),
+    ("[IWL3] firmware crash sau MAC_CONTEXT MODIFY trong stop_station_context, dừng teardown", "[IWL3] Firmware crashed after MAC_CONTEXT MODIFY in stop_station_context, aborting teardown"),
+    ("[IWL3] firmware crash sau MAC_CONTEXT REMOVE, dừng teardown", "[IWL3] Firmware crashed after MAC_CONTEXT REMOVE, aborting teardown"),
+    ("[IWL3] firmware crash sau REMOVE_STA, dừng teardown", "[IWL3] Firmware crashed after REMOVE_STA, aborting teardown"),
+    ("[IWL3] firmware crash sau SCD_QUEUE_CFG REMOVE, dừng teardown", "[IWL3] Firmware crashed after SCD_QUEUE_CFG REMOVE, aborting teardown"),
+    ("[IWL3] firmware crash sau SESSION_PROTECTION REMOVE, dừng teardown", "[IWL3] Firmware crashed after SESSION_PROTECTION REMOVE, aborting teardown"),
+    ("[IWL3] init_rfh_rx_gen3: không grab nic access", "[IWL3] init_rfh_rx_gen3: failed to grab NIC access"),
+    ("[IWL3] map_mmio_gen3 thất bại: {}", "[IWL3] map_mmio_gen3 failed: {}"),
+    ("[IWL3] recovery firmware thành công: {}", "[IWL3] Firmware recovery succeeded: {}"),
+    ("[IWL3] recovery firmware thất bại: {}", "[IWL3] Firmware recovery failed: {}"),
+    ("[IWL3] recovery: boot bundled ucode thất bại: {} err={}", "[IWL3] Recovery: boot bundled ucode failed: {} err={}"),
+    ("[IWL3] recovery: thử boot bundled ucode: {}", "[IWL3] Recovery: trying bundled ucode: {}"),
+    ("[IWL3] thử boot bundled ucode: {}", "[IWL3] Trying bundled ucode: {}"),
+    ("[IWL3] write_targ_wrptr: grab_nic_access thất bại, ghi MMIO trực tiếp", "[IWL3] write_targ_wrptr: grab_nic_access failed, writing MMIO directly"),
+    ("[IWL] Bắt đầu recovery firmware sau SW_ERR / crash (fw_crashed=true)...", "[IWL] Starting firmware recovery after SW_ERR / crash (fw_crashed=true)..."),
+    ("[IWL] Bắt đầu recovery firmware sau cmd_timeouts={} >= 3", "[IWL] Starting firmware recovery after cmd_timeouts={} >= 3"),
+    ("[IWL] MAC_CTXT is_assoc=1 (on_associated) nhưng ép mc[100..104]=0, aid={}", "[IWL] MAC_CTXT is_assoc=1 (on_associated) forcing mc[100..104]=0, aid={}"),
+    ("[IWL] recovery firmware thành công từ VFS blob", "[IWL] Firmware recovery succeeded from VFS blob"),
+    ("[IWL] recovery firmware thành công: {}", "[IWL] Firmware recovery succeeded: {}"),
+    ("[IWL] recovery: boot từ VFS blob thất bại: {}", "[IWL] Recovery: boot from VFS blob failed: {}"),
+    ("[IWL] recovery: thử boot bundled ucode: {}", "[IWL] Recovery: trying bundled ucode: {}"),
+    ("[IWL] stop_station_context: firmware crash trong quá trình teardown", "[IWL] stop_station_context: firmware crashed during teardown"),
     ("[Lưu] (Ctrl+S)", "[Save] (Ctrl+S)"),
+    ("[MOUNT] lỗi gắn kết", "[MOUNT] mount error"),
+    ("[MOUNT] lỗi: {} (start={} sectors={})", "[MOUNT] error: {} (start={} sectors={})"),
+    ("[NVMe] controller {} BDF={:02x}:{:02x}.{} đã sẵn sàng", "[NVMe] controller {} BDF={:02x}:{:02x}.{} ready"),
+    ("[NVMe] controller {} khởi tạo thất bại: {}", "[NVMe] controller {} initialization failed: {}"),
+    ("[NVMe] identify controller thất bại: {}", "[NVMe] identify controller failed: {}"),
+    ("[NVMe] identify namespace {} thất bại: {}", "[NVMe] identify namespace {} failed: {}"),
+    ("[NVMe] init thất bại: {}", "[NVMe] initialization failed: {}"),
+    ("[NVMe] không tìm thấy controller NVMe.", "[NVMe] no NVMe controller found."),
+    ("[NVMe] tạo IO CQ thất bại: {}", "[NVMe] failed to create IO CQ: {}"),
+    ("[NVMe] tạo IO SQ thất bại: {}", "[NVMe] failed to create IO SQ: {}"),
+    ("[NVMe] {} controller, {} ổ NVMe đã khởi tạo.", "[NVMe] {} controller(s), {} NVMe drive(s) initialized."),
+    ("[NVMe] ổ {} model={} nsid={} sectors={} sector_size={} BDF={:02x}:{:02x}.{}", "[NVMe] drive {} model={} nsid={} sectors={} sector_size={} BDF={:02x}:{:02x}.{}"),
+    ("[REMOTE-SESSION] Chưa có Gateway", "[REMOTE-SESSION] No gateway configured"),
+    ("[REMOTE-SESSION] Không có IP LAN", "[REMOTE-SESSION] No LAN IP address"),
+    ("[REMOTE-SESSION] Không có card mạng", "[REMOTE-SESSION] No network adapter"),
+    ("[REMOTE-SESSION] Kết nối relay timeout", "[REMOTE-SESSION] Relay connection timed out"),
+    ("[REMOTE-SESSION] Relay phiên mất kết nối", "[REMOTE-SESSION] Session relay disconnected"),
+    ("[REMOTE-SESSION] Xác thực relay timeout", "[REMOTE-SESSION] Relay authentication timed out"),
+    ("[SETUP] begin_confirm_install: validate_for_commit lỗi: {}", "[SETUP] begin_confirm_install: validate_for_commit error: {}"),
+    ("[SETUP] start_install_now: Job::new lỗi: {}", "[SETUP] start_install_now: Job::new error: {}"),
+    ("[SETUP] start_install_now: không tìm thấy payload ESSETUP1.", "[SETUP] start_install_now: ESSETUP1 payload not found."),
+    ("[SETUP] start_install_now: ổ đĩa đã ngắt kết nối.", "[SETUP] start_install_now: disk was disconnected."),
     ("[TEST] Cảnh báo trực tiếp đến khi Nhật ký hệ thống đang mở", "[TEST] Live warning arrived while System Log was open"),
     ("[TEST] Sự kiện Cảnh báo cho Nhật ký hệ thống", "[TEST] Warning event for System Log"),
     ("[TEST] Sự kiện Info cho Nhật ký hệ thống", "[TEST] Info event for System Log"),
     ("[TEST] Sự kiện Lỗi với tin nhắn dài phải tràn sang dòng khác bên trong khung Nhật ký.", "[TEST] Error event with a long message that must wrap onto another line inside the log window."),
+    ("[USB-MSD] init dev_idx={} lỗi: {}", "[USB-MSD] init dev_idx={} error: {}"),
+    ("[USB-MSD] register dev_idx={} lỗi: {}", "[USB-MSD] register dev_idx={} error: {}"),
+    ("[USB-MSD] đã đăng ký ở USB dev_idx={} hw_slot={}", "[USB-MSD] registered USB storage dev_idx={} hw_slot={}"),
+    ("[WIFI] UMAC scan không trả kết quả; fallback về quét kênh phần mềm", "[WIFI] UMAC scan returned no results; falling back to software channel sweep"),
+    ("[xHCI {:02x}:{:02x}.{}] init lỗi: {}", "[xHCI {:02x}:{:02x}.{}] init error: {}"),
+    ("[xHCI {:02x}:{:02x}.{}] map MMIO lỗi: {}", "[xHCI {:02x}:{:02x}.{}] map MMIO error: {}"),
+    ("[xHCI] Khởi tạo thất bại: {}", "[xHCI] Initialization failed: {}"),
+    ("[xHCI] port={} address_device lỗi: {}", "[xHCI] port={} address_device error: {}"),
+    ("[xHCI] port={} enable_slot lỗi: {}", "[xHCI] port={} enable_slot error: {}"),
     ("[{}]   Máy tính Windows / LAN (Nhấp đúp để mở)", "[{}]   Windows / LAN computer (Double-click to open)"),
     ("[Đóng] (Esc)", "[Close] (Esc)"),
     ("\\\\{}\\{}  |  {} mục", "\\\\{}\\{}  |  {} items"),
@@ -712,6 +973,11 @@ pub static ENGLISH: &[(&str, &str)] = &[
     ("iwlwifi: thiếu vùng RAM 32-bit liên tục cho vòng DMA", "iwlwifi: insufficient contiguous 32-bit RAM for DMA rings"),
     ("iwlwifi: vi xử lý Wi-Fi báo lỗi SW_ERR/HW_ERR khi khởi động", "iwlwifi: Wi-Fi processor reported SW_ERR/HW_ERR on boot"),
     ("iwlwifi: xung nhịp MAC_CLOCK_READY không phản hồi", "iwlwifi: MAC_CLOCK_READY clock timed out"),
+    ("virtio-gpu chưa sẵn sàng.", "virtio-gpu is not ready."),
+    ("virtio-gpu mất giao tiếp với host.", "virtio-gpu lost communication with host."),
+    ("virtio-gpu từ chối gắn backing buffer.", "virtio-gpu rejected attaching backing buffer."),
+    ("virtio-gpu từ chối tạo resource mới.", "virtio-gpu rejected creating new resource."),
+    ("virtio-gpu từ chối độ phân giải đã chọn.", "virtio-gpu rejected the selected resolution."),
     ("{}  |  Máy chủ {}.{}.{}.{}", "{}  |  Server {}.{}.{}.{}"),
     ("{} B / đơn vị  |  Ghi chú: {}", "{} B / unit  |  Comment: {}"),
     ("{} B / đơn vị cấp phát", "{} B / allocation unit"),
@@ -724,7 +990,10 @@ pub static ENGLISH: &[(&str, &str)] = &[
     ("Áp dụng trong phiên này; không cần khởi động lại.", "Applies to this session; no restart needed."),
     ("Đang bắt tay mật khẩu WPA2 với {}...", "WPA2 4-Way Handshaking with {}..."),
     ("Đang chuẩn bị...", "Preparing..."),
+    ("Đang chép Easy OS và bộ nạp khởi động BIOS + UEFI...", "Copying Easy OS and BIOS + UEFI bootloaders..."),
     ("Đang chép Easy OS và bộ nạp khởi động BIOS...", "Copying Easy OS and the BIOS bootloader..."),
+    ("Đang chạy ma trận test Wi-Fi…", "Running Wi-Fi test matrix…"),
+    ("Đang chạy…", "Running…"),
     ("Đang chỉnh sửa...", "Editing..."),
     ("Đang chờ DHCP (dùng IP dự phòng).", "Waiting for DHCP (using fallback IP)."),
     ("Đang cài đặt Easy OS...", "Installing Easy OS..."),
@@ -734,7 +1003,9 @@ pub static ENGLISH: &[(&str, &str)] = &[
     ("Đang dò các kênh tần số 2.4 GHz & 5 GHz...", "Probing 2.4 GHz & 5 GHz channels..."),
     ("Đang ghi 0 vào mọi sector...", "Writing zeros to all sectors..."),
     ("Đang ghi bảng phân vùng MBR và kích hoạt khởi động...", "Writing the MBR partition table and enabling boot..."),
+    ("Đang ghi ra ổ USB...", "Writing to USB drive..."),
     ("Đang ghi ổ đĩa, vui lòng chờ...", "Writing to disk, please wait..."),
+    ("Đang khóa", "Locked"),
     ("Đang kết nối SMB2 tới máy tính LAN để lấy danh sách thư mục chia sẻ...", "Connecting to the LAN computer over SMB2 to list shares..."),
     ("Đang kết nối máy tính LAN (SMB2 cổng 445) để tải thư mục chia sẻ...", "Connecting to the LAN computer (SMB2 port 445) to load shares..."),
     ("Đang kết nối signaling...", "Connecting to signaling..."),
@@ -750,10 +1021,14 @@ pub static ENGLISH: &[(&str, &str)] = &[
     ("Đang quét các mạng Wi-Fi 2.4 GHz & 5 GHz...", "Scanning 2.4 GHz & 5 GHz Wi-Fi networks..."),
     ("Đang quét lại mạng LAN (ARP / NetBIOS / WSD)...", "Rescanning LAN (ARP / NetBIOS / WSD)..."),
     ("Đang quét mạng LAN (ARP / NetBIOS / WSD)... Các máy Windows sẽ hiện tự động.", "Scanning LAN (ARP / NetBIOS / WSD)... Windows computers appear automatically."),
+    ("Đang quét phân vùng…", "Scanning partitions…"),
     ("Đang quét sóng 2.4/5 GHz... ({} mạng tìm thấy)", "Scanning 2.4/5 GHz... ({} networks found)"),
+    ("Đang quét thiết bị…", "Scanning devices…"),
     ("Đang quét ổ {}/{}... Vui lòng đợi!", "Scanning drive {}/{}... Please wait!"),
     ("Đang quét ổ {}/{}... {}% Vui lòng đợi!", "Scanning drive {}/{}... {}% Please wait!"),
+    ("Đang quét ổ đĩa", "Scanning drives"),
     ("Đang quét...", "Scanning..."),
+    ("Đang thám sát LAN…", "Probing LAN…"),
     ("Đang truy vấn ngày tạo và dung lượng từ máy LAN...", "Querying creation time and capacity from the LAN computer..."),
     ("Đang tìm Gateway (ARP)...", "Finding gateway (ARP)..."),
     ("Đang tải lại danh sách thư mục chia sẻ...", "Reloading the share list..."),
@@ -767,7 +1042,9 @@ pub static ENGLISH: &[(&str, &str)] = &[
     ("Đang xóa MBR / bộ nạp BIOS...", "Wiping MBR / bootloader..."),
     ("Đang xóa MBR và sector boot của các phân vùng...", "Wiping MBR and partition boot sectors..."),
     ("Đang xóa nhanh...", "Quick wiping..."),
+    ("Đang xóa sector 0 (MBR)...", "Wiping sector 0 (MBR)..."),
     ("Đang xóa toàn bộ ổ đĩa...", "Wiping entire disk..."),
+    ("Đang yêu cầu quét mạng Wi-Fi...", "Requesting Wi-Fi network scan..."),
     ("Đang được điều khiển từ xa", "Being controlled remotely"),
     ("Đang định dạng nhanh phân vùng FAT32...", "Quick-formatting the FAT32 partition..."),
     ("Đang đọc kiểm tra dữ liệu trên ổ đĩa...", "Verifying data on disk..."),
@@ -780,6 +1057,7 @@ pub static ENGLISH: &[(&str, &str)] = &[
     ("Điểm gắn kết đang được sử dụng.", "The mount point is in use."),
     ("Điểm gắn kết đã tồn tại.", "The mount point already exists."),
     ("Điểm kiểm tra đã khôi phục từ ổ đĩa:", "Checkpoint recovered from disk:"),
+    ("Đây là thư mục NTFS, không đọc như tệp.", "This is an NTFS folder and cannot be read as a file."),
     ("Đây là vùng khởi động BIOS. Hãy chọn Phân vùng hoặc Vùng trống bên dưới.", "This is the BIOS boot area. Select a partition or free space below it."),
     ("Đã chọn máy tính. Nhấp đúp chuột hoặc nhấn Enter để mở chia sẻ!", "Computer selected. Double-click or press Enter to open shares!"),
     ("Đã chọn phân vùng - Nhấn R để tải lại.", "Partition selected - Press R to reload."),
@@ -789,6 +1067,8 @@ pub static ENGLISH: &[(&str, &str)] = &[
     ("Đã có bộ nạp", "Bootloader present"),
     ("Đã cập nhật tên!", "Name updated!"),
     ("Đã dán nội dung từ bộ nhớ tạm.", "Pasted from clipboard."),
+    ("Đã dán từ clipboard", "Pasted from clipboard"),
+    ("Đã dán từ clipboard!", "Pasted from clipboard!"),
     ("Đã ghi đè file nhật ký.", "Log file overwritten."),
     ("Đã hết mã tự động.", "Automatic drive codes exhausted."),
     ("Đã hủy sửa đường dẫn.", "Path editing canceled."),
@@ -798,6 +1078,7 @@ pub static ENGLISH: &[(&str, &str)] = &[
     ("Đã hủy xóa ổ. Không có byte nào bị ghi xuống ổ đĩa.", "Wipe canceled. No bytes were written to disk."),
     ("Đã hủy đăng nhập máy tính LAN.", "LAN computer sign-in canceled."),
     ("Đã kết nối (DHCP).", "Connected (DHCP)."),
+    ("Đã kết nối TCP", "TCP connected"),
     ("Đã kết nối signaling", "Signaling connected"),
     ("Đã kết nối: {} (Kênh {})", "Connected: {} (Ch {})"),
     ("Đã kết nối: {} (Kênh {}, IP {}.{}.{}.{})", "Connected: {} (Ch {}, IP {}.{}.{}.{})"),
@@ -812,18 +1093,24 @@ pub static ENGLISH: &[(&str, &str)] = &[
     ("Đã quay lại danh sách ổ đĩa.", "Returned to the drive list."),
     ("Đã quay lại hệ thống tệp RAM.", "Returned to RAM files."),
     ("Đã quét lại các ổ đĩa.", "Disks rescanned."),
+    ("Đã quét lại ổ đĩa", "Rescanned drives"),
     ("Đã sao chép", "Copied"),
+    ("Đã sao chép vào clipboard!", "Copied to clipboard!"),
     ("Đã sao chép đường dẫn. Ctrl+V để dán.", "Path copied. Ctrl+V to paste."),
     ("Đã sử dụng:", "Used:"),
     ("Đã tạo phân vùng FAT32 mới (chưa ghi xuống ổ cho đến khi Cài đặt).", "FAT32 partition created (not written to disk until Install)."),
     ("Đã tạo phân vùng FAT32 và lưu mã ổ đĩa.", "FAT32 partition created and drive code saved."),
+    ("Đã tạo thư mục mới", "Created new folder"),
     ("Đã tạo thư mục mới thành công!", "Folder created successfully!"),
+    ("Đã tạo tệp văn bản mới", "Created new text file"),
     ("Đã tạo tệp văn bản mới thành công!", "Text file created successfully!"),
     ("Đã tải lại bảng phân vùng.", "Partition table reloaded."),
     ("Đã xuất nhật ký ra ổ NTFS được chọn.", "Exported log to selected NTFS drive."),
     ("Đã xuất nhật ký ra ổ đã chọn.", "Exported log to selected drive."),
+    ("Đã xuất: {}.", "Exported: {}."),
     ("Đã xóa MBR / bộ nạp BIOS (sector 0).", "Wiped MBR / bootloader (sector 0)."),
     ("Đã xóa MBR và sector boot của các phân vùng (xóa nhanh).", "Wiped MBR and partition boot sectors (quick wipe)."),
+    ("Đã xóa log.", "Cleared log."),
     ("Đã xóa phân vùng thành vùng trống (chưa ghi xuống ổ).", "Partition deleted to free space (not yet written to disk)."),
     ("Đã xóa thành công!", "Deleted successfully!"),
     ("Đã xóa toàn bộ ổ đĩa (mọi sector = 0).", "Wiped entire disk (all sectors = 0)."),
@@ -831,12 +1118,15 @@ pub static ENGLISH: &[(&str, &str)] = &[
     ("Đã yêu cầu quét LAN.", "LAN scan requested."),
     ("Đã đánh dấu định dạng nhanh FAT32 cho phân vùng.", "Partition marked for FAT32 quick format."),
     ("Đã đóng Ghi chú, quay lại Trình quản lý tệp.", "Notepad closed. Returned to File Manager."),
+    ("Đã đăng ký ID", "ID registered"),
     ("Đã đăng ký ID phiên", "Session ID registered"),
     ("Đã đạt giới hạn 512 byte!", "The 512-byte limit has been reached!"),
     ("Đã định dạng", "Formatted"),
     ("Đã đọc bảng phân vùng.", "Partition table read."),
     ("Đã đổi ngôn ngữ giao diện.", "Display language changed."),
+    ("Đã đổi tên máy tính", "Renamed computer"),
     ("Đã đổi tên máy tính thành công!", "Computer renamed successfully!"),
+    ("Đã đổi tên thành công", "Renamed successfully"),
     ("Đã đổi và lưu độ phân giải màn hình.", "Display resolution changed and saved."),
     ("Đã đổi độ phân giải màn hình.", "Display resolution changed."),
     ("Đóng", "Close"),
@@ -879,6 +1169,11 @@ pub static ENGLISH: &[(&str, &str)] = &[
     ("Ảnh cài đặt quá lớn.", "The installation image is too large."),
     ("Ẩn [Tab]", "Hide [Tab]"),
     ("Ổ GPT chưa được hỗ trợ.", "GPT disks are not supported yet."),
+    ("Ổ GPT chỉ xem được, không tạo phân vùng trong trình cài đặt.", "GPT disks are view-only; creating partitions in Setup is not supported."),
+    ("Ổ GPT chỉ xem được, không xóa phân vùng trong trình cài đặt.", "GPT disks are view-only; deleting partitions in Setup is not supported."),
+    ("Ổ GPT chỉ xem được, không đánh dấu định dạng trong trình cài đặt.", "GPT disks are view-only; formatting partitions in Setup is not supported."),
+    ("Ổ GPT chỉ xem được: Easy OS khởi động kiểu BIOS/MBR.", "GPT disks are view-only: Easy OS installs using MBR layout."),
+    ("Ổ GPT: chưa hỗ trợ tạo phân vùng Easy OS.", "GPT disk: creating Easy OS partitions is not supported yet."),
     ("Ổ cứng", "Disk"),
     ("Ổ cứng #{} (Trái/Phải để đổi)", "Disk #{} (Left/Right to change)"),
     ("Ổ tiếp >", "Next disk >"),
@@ -887,6 +1182,7 @@ pub static ENGLISH: &[(&str, &str)] = &[
     ("Ổ đĩa #", "Disk #"),
     ("Ổ đĩa #{} ({}){} | {} | SN: {} | {} MiB", "Disk #{} ({}){} | {} | SN: {} | {} MiB"),
     ("Ổ đĩa ATA", "ATA disk"),
+    ("Ổ đĩa GPT trên 2 TiB chỉ hỗ trợ đọc cứu hộ trong Explorer, không hỗ trợ cài đặt trực tiếp.", "GPT disks over 2 TiB only support read-only rescue in Explorer, not direct installation."),
     ("Ổ đĩa chưa có bảng phân vùng MBR.", "The disk has no MBR partition table."),
     ("Ổ đĩa chưa gắn kết.", "The drive is not mounted."),
     ("Ổ đĩa không có MBR hợp lệ. Không ghi đè dữ liệu.", "No valid MBR on disk. Existing data will not be overwritten."),
@@ -901,6 +1197,7 @@ pub static ENGLISH: &[(&str, &str)] = &[
     ("Ổ đĩa: <{}>   |   Hệ thống tệp: FAT32", "Drive: <{}>   |   Filesystem: FAT32"),
     ("Ổ đĩa: <{}>   |   Hệ thống tệp: {}", "Drive: <{}>   |   Filesystem: {}"),
     ("Ổ đĩa: {}  |  Tên file: {}  |  Dung lượng cũ: {} MiB", "Drive: {}  |  File: {}  |  Old size: {} MiB"),
+    ("Ứng dụng Ring 3 bị đóng do lỗi bộ nhớ hoặc lệnh không hợp lệ", "Ring 3 application was closed due to a memory or illegal instruction fault"),
 ];
 
 #[macro_export]
@@ -1067,6 +1364,18 @@ macro_rules! tr_write {
             $crate::i18n::Language::English => core::write!($out, "LAN scan complete: {} computers found" $(, $args)*),
         }
     };
+    ($out:expr, "Quét LAN hoàn tất: {} máy tìm được, ARP học được {} địa chỉ" $(, $args:expr)* $(,)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::Vietnamese => core::write!($out, "Quét LAN hoàn tất: {} máy tìm được, ARP học được {} địa chỉ" $(, $args)*),
+            $crate::i18n::Language::English => core::write!($out, "LAN scan complete: {} host(s) found, ARP learned {} address(es)" $(, $args)*),
+        }
+    };
+    ($out:expr, "Quét: {}k {}b {}p {}rx | UMAC: {} {} {} {} {} T{} | {} mạng" $(, $args:expr)* $(,)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::Vietnamese => core::write!($out, "Quét: {}k {}b {}p {}rx | UMAC: {} {} {} {} {} T{} | {} mạng" $(, $args)*),
+            $crate::i18n::Language::English => core::write!($out, "Scan: {}ch {}b {}p {}rx | UMAC: {} {} {} {} {} T{} | {} net(s)" $(, $args)*),
+        }
+    };
     ($out:expr, "Sẵn sàng ({} mạng Wi-Fi trong vùng phủ sóng)" $(, $args:expr)* $(,)?) => {
         match $crate::i18n::language() {
             $crate::i18n::Language::Vietnamese => core::write!($out, "Sẵn sàng ({} mạng Wi-Fi trong vùng phủ sóng)" $(, $args)*),
@@ -1193,6 +1502,540 @@ macro_rules! tr_write {
             $crate::i18n::Language::English => core::write!($out, "Wi-Fi: found {} networks after scan" $(, $args)*),
         }
     };
+    ($out:expr, "[ATH9K] AR_CR sau khi bật RX=0x{:08X}" $(, $args:expr)* $(,)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::Vietnamese => core::write!($out, "[ATH9K] AR_CR sau khi bật RX=0x{:08X}" $(, $args)*),
+            $crate::i18n::Language::English => core::write!($out, "[ATH9K] AR_CR after enabling RX=0x{:08X}" $(, $args)*),
+        }
+    };
+    ($out:expr, "[ATH9K] AR_CR=0x{:08X} RXE tắt, đang bật lại RX ring" $(, $args:expr)* $(,)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::Vietnamese => core::write!($out, "[ATH9K] AR_CR=0x{:08X} RXE tắt, đang bật lại RX ring" $(, $args)*),
+            $crate::i18n::Language::English => core::write!($out, "[ATH9K] AR_CR=0x{:08X} RXE off, re-enabling RX ring" $(, $args)*),
+        }
+    };
+    ($out:expr, "[ATH9K] Card Qualcomm không hỗ trợ: dev_id=0x{:04X} srev=0x{:08X} mac_version=0x{:03X} mac_rev=0x{:X} ({})" $(, $args:expr)* $(,)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::Vietnamese => core::write!($out, "[ATH9K] Card Qualcomm không hỗ trợ: dev_id=0x{:04X} srev=0x{:08X} mac_version=0x{:03X} mac_rev=0x{:X} ({})" $(, $args)*),
+            $crate::i18n::Language::English => core::write!($out, "[ATH9K] Unsupported Qualcomm card: dev_id=0x{:04X} srev=0x{:08X} mac_version=0x{:03X} mac_rev=0x{:X} ({})" $(, $args)*),
+        }
+    };
+    ($out:expr, "[ATH9K] Chuyển kênh {} ({} MHz)" $(, $args:expr)* $(,)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::Vietnamese => core::write!($out, "[ATH9K] Chuyển kênh {} ({} MHz)" $(, $args)*),
+            $crate::i18n::Language::English => core::write!($out, "[ATH9K] Switched to channel {} ({} MHz)" $(, $args)*),
+        }
+    };
+    ($out:expr, "[ATH9K] Kênh {} (>2484 MHz) chưa hỗ trợ" $(, $args:expr)* $(,)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::Vietnamese => core::write!($out, "[ATH9K] Kênh {} (>2484 MHz) chưa hỗ trợ" $(, $args)*),
+            $crate::i18n::Language::English => core::write!($out, "[ATH9K] Channel {} (>2484 MHz) not supported yet" $(, $args)*),
+        }
+    };
+    ($out:expr, "[ATH9K] RF-Kill chặn: AR9003 eeprom rf_silent=0x{:04X} GPIO{}={} polarity={}" $(, $args:expr)* $(,)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::Vietnamese => core::write!($out, "[ATH9K] RF-Kill chặn: AR9003 eeprom rf_silent=0x{:04X} GPIO{}={} polarity={}" $(, $args)*),
+            $crate::i18n::Language::English => core::write!($out, "[ATH9K] RF-Kill blocked: AR9003 eeprom rf_silent=0x{:04X} GPIO{}={} polarity={}" $(, $args)*),
+        }
+    };
+    ($out:expr, "[ATH9K] RF-Kill chặn: eeprom rf_silent=0x{:04X} GPIO{}={} polarity={}" $(, $args:expr)* $(,)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::Vietnamese => core::write!($out, "[ATH9K] RF-Kill chặn: eeprom rf_silent=0x{:04X} GPIO{}={} polarity={}" $(, $args)*),
+            $crate::i18n::Language::English => core::write!($out, "[ATH9K] RF-Kill blocked: eeprom rf_silent=0x{:04X} GPIO{}={} polarity={}" $(, $args)*),
+        }
+    };
+    ($out:expr, "[ATH9K] RX frame {} byte, RSSI {} dBm, kênh {}" $(, $args:expr)* $(,)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::Vietnamese => core::write!($out, "[ATH9K] RX frame {} byte, RSSI {} dBm, kênh {}" $(, $args)*),
+            $crate::i18n::Language::English => core::write!($out, "[ATH9K] RX frame {} bytes, RSSI {} dBm, channel {}" $(, $args)*),
+        }
+    };
+    ($out:expr, "[ATH9K] Sau tune kênh {}: AR_CR=0x{:08X} AR_RX_FILTER=0x{:08X} AR_DIAG_SW=0x{:08X}" $(, $args:expr)* $(,)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::Vietnamese => core::write!($out, "[ATH9K] Sau tune kênh {}: AR_CR=0x{:08X} AR_RX_FILTER=0x{:08X} AR_DIAG_SW=0x{:08X}" $(, $args)*),
+            $crate::i18n::Language::English => core::write!($out, "[ATH9K] After tuning channel {}: AR_CR=0x{:08X} AR_RX_FILTER=0x{:08X} AR_DIAG_SW=0x{:08X}" $(, $args)*),
+        }
+    };
+    ($out:expr, "[DISPLAY] Direct physical render: logic {}x{} -> vật lý {}x{}, font TTF động" $(, $args:expr)* $(,)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::Vietnamese => core::write!($out, "[DISPLAY] Direct physical render: logic {}x{} -> vật lý {}x{}, font TTF động" $(, $args)*),
+            $crate::i18n::Language::English => core::write!($out, "[DISPLAY] Direct physical render: logical {}x{} -> physical {}x{}, dynamic TTF font" $(, $args)*),
+        }
+    };
+    ($out:expr, "[DISPLAY] Framebuffer VRAM bật Write-Combining (PAT khe PA{}, 4K={} 2M={}, {} bytes)" $(, $args:expr)* $(,)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::Vietnamese => core::write!($out, "[DISPLAY] Framebuffer VRAM bật Write-Combining (PAT khe PA{}, 4K={} 2M={}, {} bytes)" $(, $args)*),
+            $crate::i18n::Language::English => core::write!($out, "[DISPLAY] Framebuffer VRAM enabled Write-Combining (PAT slot PA{}, 4K={} 2M={}, {} bytes)" $(, $args)*),
+        }
+    };
+    ($out:expr, "[DISPLAY] Không thể bật Write-Combining cho framebuffer: {}" $(, $args:expr)* $(,)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::Vietnamese => core::write!($out, "[DISPLAY] Không thể bật Write-Combining cho framebuffer: {}" $(, $args)*),
+            $crate::i18n::Language::English => core::write!($out, "[DISPLAY] Could not enable Write-Combining for framebuffer: {}" $(, $args)*),
+        }
+    };
+    ($out:expr, "[DISPLAY] mở cài đặt màn hình (hiện tại {} x {})" $(, $args:expr)* $(,)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::Vietnamese => core::write!($out, "[DISPLAY] mở cài đặt màn hình (hiện tại {} x {})" $(, $args)*),
+            $crate::i18n::Language::English => core::write!($out, "[DISPLAY] opened display settings (current {} x {})" $(, $args)*),
+        }
+    };
+    ($out:expr, "[DISPLAY] set_mode VMware req={}x{}: FIFO chưa sẵn sàng" $(, $args:expr)* $(,)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::Vietnamese => core::write!($out, "[DISPLAY] set_mode VMware req={}x{}: FIFO chưa sẵn sàng" $(, $args)*),
+            $crate::i18n::Language::English => core::write!($out, "[DISPLAY] set_mode VMware req={}x{}: FIFO not ready" $(, $args)*),
+        }
+    };
+    ($out:expr, "[DISPLAY] set_mode VMware req={}x{}: VRAM không đủ (vram={} need={})" $(, $args:expr)* $(,)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::Vietnamese => core::write!($out, "[DISPLAY] set_mode VMware req={}x{}: VRAM không đủ (vram={} need={})" $(, $args)*),
+            $crate::i18n::Language::English => core::write!($out, "[DISPLAY] set_mode VMware req={}x{}: insufficient VRAM (vram={} need={})" $(, $args)*),
+        }
+    };
+    ($out:expr, "[DISPLAY] set_mode VMware req={}x{}: phần cứng từ chối (actual={}x{} pitch={} total={} vram={} back_buf={})" $(, $args:expr)* $(,)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::Vietnamese => core::write!($out, "[DISPLAY] set_mode VMware req={}x{}: phần cứng từ chối (actual={}x{} pitch={} total={} vram={} back_buf={})" $(, $args)*),
+            $crate::i18n::Language::English => core::write!($out, "[DISPLAY] set_mode VMware req={}x{}: rejected by hardware (actual={}x{} pitch={} total={} vram={} back_buf={})" $(, $args)*),
+        }
+    };
+    ($out:expr, "[DISPLAY] set_mode VMware req={}x{}: vượt MAX_WIDTH/MAX_HEIGHT (max={}x{})" $(, $args:expr)* $(,)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::Vietnamese => core::write!($out, "[DISPLAY] set_mode VMware req={}x{}: vượt MAX_WIDTH/MAX_HEIGHT (max={}x{})" $(, $args)*),
+            $crate::i18n::Language::English => core::write!($out, "[DISPLAY] set_mode VMware req={}x{}: exceeds MAX_WIDTH/MAX_HEIGHT (max={}x{})" $(, $args)*),
+        }
+    };
+    ($out:expr, "[DISPLAY] set_mode VMware req={}x{}: vượt giới hạn bộ đệm (overflow)" $(, $args:expr)* $(,)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::Vietnamese => core::write!($out, "[DISPLAY] set_mode VMware req={}x{}: vượt giới hạn bộ đệm (overflow)" $(, $args)*),
+            $crate::i18n::Language::English => core::write!($out, "[DISPLAY] set_mode VMware req={}x{}: buffer size overflow" $(, $args)*),
+        }
+    };
+    ($out:expr, "[DISPLAY] set_mode VMware req={}x{}: vượt khả năng framebuffer (vram={} back_buf={} need={})" $(, $args:expr)* $(,)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::Vietnamese => core::write!($out, "[DISPLAY] set_mode VMware req={}x{}: vượt khả năng framebuffer (vram={} back_buf={} need={})" $(, $args)*),
+            $crate::i18n::Language::English => core::write!($out, "[DISPLAY] set_mode VMware req={}x{}: exceeds framebuffer capacity (vram={} back_buf={} need={})" $(, $args)*),
+        }
+    };
+    ($out:expr, "[DISPLAY] set_mode req={}x{}: bỏ chấp nhận độ phân giải (DISPI)" $(, $args:expr)* $(,)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::Vietnamese => core::write!($out, "[DISPLAY] set_mode req={}x{}: bỏ chấp nhận độ phân giải (DISPI)" $(, $args)*),
+            $crate::i18n::Language::English => core::write!($out, "[DISPLAY] set_mode req={}x{}: resolution rejected by DISPI" $(, $args)*),
+        }
+    };
+    ($out:expr, "[DISPLAY] set_mode req={}x{}: chiều rộng không chia hết cho 8" $(, $args:expr)* $(,)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::Vietnamese => core::write!($out, "[DISPLAY] set_mode req={}x{}: chiều rộng không chia hết cho 8" $(, $args)*),
+            $crate::i18n::Language::English => core::write!($out, "[DISPLAY] set_mode req={}x{}: width is not divisible by 8" $(, $args)*),
+        }
+    };
+    ($out:expr, "[DISPLAY] set_mode req={}x{}: không hỗ trợ đổi độ phân giải (không có boot_fb)" $(, $args:expr)* $(,)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::Vietnamese => core::write!($out, "[DISPLAY] set_mode req={}x{}: không hỗ trợ đổi độ phân giải (không có boot_fb)" $(, $args)*),
+            $crate::i18n::Language::English => core::write!($out, "[DISPLAY] set_mode req={}x{}: mode change unsupported (no boot_fb)" $(, $args)*),
+        }
+    };
+    ($out:expr, "[DISPLAY] set_mode req={}x{}: lớn hơn khung VBE gốc (boot={}x{})" $(, $args:expr)* $(,)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::Vietnamese => core::write!($out, "[DISPLAY] set_mode req={}x{}: lớn hơn khung VBE gốc (boot={}x{})" $(, $args)*),
+            $crate::i18n::Language::English => core::write!($out, "[DISPLAY] set_mode req={}x{}: exceeds native VBE frame (boot={}x{})" $(, $args)*),
+        }
+    };
+    ($out:expr, "[DISPLAY] set_mode req={}x{}: vượt giới hạn bộ đệm (overflow)" $(, $args:expr)* $(,)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::Vietnamese => core::write!($out, "[DISPLAY] set_mode req={}x{}: vượt giới hạn bộ đệm (overflow)" $(, $args)*),
+            $crate::i18n::Language::English => core::write!($out, "[DISPLAY] set_mode req={}x{}: buffer size overflow" $(, $args)*),
+        }
+    };
+    ($out:expr, "[DISPLAY] set_mode req={}x{}: vượt khả năng framebuffer (mapped={} back_buf={} need={})" $(, $args:expr)* $(,)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::Vietnamese => core::write!($out, "[DISPLAY] set_mode req={}x{}: vượt khả năng framebuffer (mapped={} back_buf={} need={})" $(, $args)*),
+            $crate::i18n::Language::English => core::write!($out, "[DISPLAY] set_mode req={}x{}: exceeds framebuffer capacity (mapped={} back_buf={} need={})" $(, $args)*),
+        }
+    };
+    ($out:expr, "[DISPLAY] set_mode req={}x{}: vượt khả năng khung hình (need={} hw_len={} boot={}x{} stride={} bpp={})" $(, $args:expr)* $(,)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::Vietnamese => core::write!($out, "[DISPLAY] set_mode req={}x{}: vượt khả năng khung hình (need={} hw_len={} boot={}x{} stride={} bpp={})" $(, $args)*),
+            $crate::i18n::Language::English => core::write!($out, "[DISPLAY] set_mode req={}x{}: exceeds frame capacity (need={} hw_len={} boot={}x{} stride={} bpp={})" $(, $args)*),
+        }
+    };
+    ($out:expr, "[DISPLAY] virtio-gpu: GET_DISPLAY_INFO thất bại resp={:?}" $(, $args:expr)* $(,)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::Vietnamese => core::write!($out, "[DISPLAY] virtio-gpu: GET_DISPLAY_INFO thất bại resp={:?}" $(, $args)*),
+            $crate::i18n::Language::English => core::write!($out, "[DISPLAY] virtio-gpu: GET_DISPLAY_INFO failed resp={:?}" $(, $args)*),
+        }
+    };
+    ($out:expr, "[DISPLAY] virtio-gpu: backing buffer quá phân mảnh (runs={})" $(, $args:expr)* $(,)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::Vietnamese => core::write!($out, "[DISPLAY] virtio-gpu: backing buffer quá phân mảnh (runs={})" $(, $args)*),
+            $crate::i18n::Language::English => core::write!($out, "[DISPLAY] virtio-gpu: backing buffer too fragmented (runs={})" $(, $args)*),
+        }
+    };
+    ($out:expr, "[DISPLAY] virtio-gpu: mode boot {}x{} vượt backing buffer" $(, $args:expr)* $(,)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::Vietnamese => core::write!($out, "[DISPLAY] virtio-gpu: mode boot {}x{} vượt backing buffer" $(, $args)*),
+            $crate::i18n::Language::English => core::write!($out, "[DISPLAY] virtio-gpu: boot mode {}x{} exceeds backing buffer" $(, $args)*),
+        }
+    };
+    ($out:expr, "[DISPLAY] virtio-gpu: status={:#06x} không có capability list" $(, $args:expr)* $(,)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::Vietnamese => core::write!($out, "[DISPLAY] virtio-gpu: status={:#06x} không có capability list" $(, $args)*),
+            $crate::i18n::Language::English => core::write!($out, "[DISPLAY] virtio-gpu: status={:#06x} lacks PCI capability list" $(, $args)*),
+        }
+    };
+    ($out:expr, "[DISPLAY] virtio-gpu: vram không map tại off={:#x}" $(, $args:expr)* $(,)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::Vietnamese => core::write!($out, "[DISPLAY] virtio-gpu: vram không map tại off={:#x}" $(, $args)*),
+            $crate::i18n::Language::English => core::write!($out, "[DISPLAY] virtio-gpu: VRAM unmapped at off={:#x}" $(, $args)*),
+        }
+    };
+    ($out:expr, "[DRIVES] bỏ qua phân vùng {} đĩa {}: {}" $(, $args:expr)* $(,)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::Vietnamese => core::write!($out, "[DRIVES] bỏ qua phân vùng {} đĩa {}: {}" $(, $args)*),
+            $crate::i18n::Language::English => core::write!($out, "[DRIVES] skipped partition {} on disk {}: {}" $(, $args)*),
+        }
+    };
+    ($out:expr, "[DRIVES] mở ổ BitLocker (đang khóa) start={} bị chặn: mã hóa" $(, $args:expr)* $(,)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::Vietnamese => core::write!($out, "[DRIVES] mở ổ BitLocker (đang khóa) start={} bị chặn: mã hóa" $(, $args)*),
+            $crate::i18n::Language::English => core::write!($out, "[DRIVES] opening locked BitLocker drive start={} blocked: encrypted" $(, $args)*),
+        }
+    };
+    ($out:expr, "[DRIVES] phân vùng BitLocker (đang khóa) start={}" $(, $args:expr)* $(,)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::Vietnamese => core::write!($out, "[DRIVES] phân vùng BitLocker (đang khóa) start={}" $(, $args)*),
+            $crate::i18n::Language::English => core::write!($out, "[DRIVES] locked BitLocker partition start={}" $(, $args)*),
+        }
+    };
+    ($out:expr, "[IWL2] ADD_STA sta_id={} addr={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} ok=1 (không có phản hồi status)" $(, $args:expr)* $(,)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::Vietnamese => core::write!($out, "[IWL2] ADD_STA sta_id={} addr={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} ok=1 (không có phản hồi status)" $(, $args)*),
+            $crate::i18n::Language::English => core::write!($out, "[IWL2] ADD_STA sta_id={} addr={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} ok=1 (no status payload)" $(, $args)*),
+        }
+    };
+    ($out:expr, "[IWL2] ALIVE trả về status khác 0xCAFE: status=0x{:04x} len={}" $(, $args:expr)* $(,)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::Vietnamese => core::write!($out, "[IWL2] ALIVE trả về status khác 0xCAFE: status=0x{:04x} len={}" $(, $args)*),
+            $crate::i18n::Language::English => core::write!($out, "[IWL2] ALIVE returned non-0xCAFE status: status=0x{:04x} len={}" $(, $args)*),
+        }
+    };
+    ($out:expr, "[IWL2] BINDING ADD lmac={} ok=1 (không có phản hồi status)" $(, $args:expr)* $(,)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::Vietnamese => core::write!($out, "[IWL2] BINDING ADD lmac={} ok=1 (không có phản hồi status)" $(, $args)*),
+            $crate::i18n::Language::English => core::write!($out, "[IWL2] BINDING ADD lmac={} ok=1 (no status payload)" $(, $args)*),
+        }
+    };
+    ($out:expr, "[IWL2] Bắt đầu recovery firmware sau cmd_timeouts={} >= 3" $(, $args:expr)* $(,)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::Vietnamese => core::write!($out, "[IWL2] Bắt đầu recovery firmware sau cmd_timeouts={} >= 3" $(, $args)*),
+            $crate::i18n::Language::English => core::write!($out, "[IWL2] Starting firmware recovery after cmd_timeouts={} >= 3" $(, $args)*),
+        }
+    };
+    ($out:expr, "[IWL2] MAC từ CSR: {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}" $(, $args:expr)* $(,)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::Vietnamese => core::write!($out, "[IWL2] MAC từ CSR: {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}" $(, $args)*),
+            $crate::i18n::Language::English => core::write!($out, "[IWL2] MAC from CSR: {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}" $(, $args)*),
+        }
+    };
+    ($out:expr, "[IWL2] NVM_ACCESS_COMPLETE gửi (grp=0x{:02x} cmd=0x{:02x})" $(, $args:expr)* $(,)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::Vietnamese => core::write!($out, "[IWL2] NVM_ACCESS_COMPLETE gửi (grp=0x{:02x} cmd=0x{:02x})" $(, $args)*),
+            $crate::i18n::Language::English => core::write!($out, "[IWL2] NVM_ACCESS_COMPLETE sent (grp=0x{:02x} cmd=0x{:02x})" $(, $args)*),
+        }
+    };
+    ($out:expr, "[IWL2] RX lỗi CSR_INT=0x{:08x} fw_crashed=true" $(, $args:expr)* $(,)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::Vietnamese => core::write!($out, "[IWL2] RX lỗi CSR_INT=0x{:08x} fw_crashed=true" $(, $args)*),
+            $crate::i18n::Language::English => core::write!($out, "[IWL2] RX fault CSR_INT=0x{:08x} fw_crashed=true" $(, $args)*),
+        }
+    };
+    ($out:expr, "[IWL2] RX lỗi CSR_INT=0x{:08x} umac_pc=0x{:08x} lmac_pc=0x{:08x}" $(, $args:expr)* $(,)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::Vietnamese => core::write!($out, "[IWL2] RX lỗi CSR_INT=0x{:08x} umac_pc=0x{:08x} lmac_pc=0x{:08x}" $(, $args)*),
+            $crate::i18n::Language::English => core::write!($out, "[IWL2] RX fault CSR_INT=0x{:08x} umac_pc=0x{:08x} lmac_pc=0x{:08x}" $(, $args)*),
+        }
+    };
+    ($out:expr, "[IWL2] SCAN_ABORT_UMAC gửi trước khi đổi kênh ch={}" $(, $args:expr)* $(,)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::Vietnamese => core::write!($out, "[IWL2] SCAN_ABORT_UMAC gửi trước khi đổi kênh ch={}" $(, $args)*),
+            $crate::i18n::Language::English => core::write!($out, "[IWL2] SCAN_ABORT_UMAC sent before switching to ch={}" $(, $args)*),
+        }
+    };
+    ($out:expr, "[IWL2] SCD_QUEUE_CFG ver={} sta_id={} tid=MGMT(15) bc_tbl=0x{:016x} tfdq=0x{:016x} ok=1 (không có phản hồi)" $(, $args:expr)* $(,)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::Vietnamese => core::write!($out, "[IWL2] SCD_QUEUE_CFG ver={} sta_id={} tid=MGMT(15) bc_tbl=0x{:016x} tfdq=0x{:016x} ok=1 (không có phản hồi)" $(, $args)*),
+            $crate::i18n::Language::English => core::write!($out, "[IWL2] SCD_QUEUE_CFG ver={} sta_id={} tid=MGMT(15) bc_tbl=0x{:016x} tfdq=0x{:016x} ok=1 (no status payload)" $(, $args)*),
+        }
+    };
+    ($out:expr, "[IWL2] alloc_dma thiếu vùng DMA: {}" $(, $args:expr)* $(,)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::Vietnamese => core::write!($out, "[IWL2] alloc_dma thiếu vùng DMA: {}" $(, $args)*),
+            $crate::i18n::Language::English => core::write!($out, "[IWL2] alloc_dma out of DMA memory: {}" $(, $args)*),
+        }
+    };
+    ($out:expr, "[IWL2] boot bundled ucode thất bại: {} err={}" $(, $args:expr)* $(,)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::Vietnamese => core::write!($out, "[IWL2] boot bundled ucode thất bại: {} err={}" $(, $args)*),
+            $crate::i18n::Language::English => core::write!($out, "[IWL2] Boot bundled ucode failed: {} err={}" $(, $args)*),
+        }
+    };
+    ($out:expr, "[IWL2] host cmd lỗi lmac_err_tbl=0x{:08x} umac_err_tbl=0x{:08x}" $(, $args:expr)* $(,)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::Vietnamese => core::write!($out, "[IWL2] host cmd lỗi lmac_err_tbl=0x{:08x} umac_err_tbl=0x{:08x}" $(, $args)*),
+            $crate::i18n::Language::English => core::write!($out, "[IWL2] Host cmd fault lmac_err_tbl=0x{:08x} umac_err_tbl=0x{:08x}" $(, $args)*),
+        }
+    };
+    ($out:expr, "[IWL2] map_mmio_gen2 thất bại: {}" $(, $args:expr)* $(,)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::Vietnamese => core::write!($out, "[IWL2] map_mmio_gen2 thất bại: {}" $(, $args)*),
+            $crate::i18n::Language::English => core::write!($out, "[IWL2] map_mmio_gen2 failed: {}" $(, $args)*),
+        }
+    };
+    ($out:expr, "[IWL2] recovery firmware thành công: {}" $(, $args:expr)* $(,)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::Vietnamese => core::write!($out, "[IWL2] recovery firmware thành công: {}" $(, $args)*),
+            $crate::i18n::Language::English => core::write!($out, "[IWL2] Firmware recovery succeeded: {}" $(, $args)*),
+        }
+    };
+    ($out:expr, "[IWL2] recovery: boot từ VFS blob thất bại: {}" $(, $args:expr)* $(,)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::Vietnamese => core::write!($out, "[IWL2] recovery: boot từ VFS blob thất bại: {}" $(, $args)*),
+            $crate::i18n::Language::English => core::write!($out, "[IWL2] Recovery: boot from VFS blob failed: {}" $(, $args)*),
+        }
+    };
+    ($out:expr, "[IWL2] recovery: thử boot bundled ucode: {}" $(, $args:expr)* $(,)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::Vietnamese => core::write!($out, "[IWL2] recovery: thử boot bundled ucode: {}" $(, $args)*),
+            $crate::i18n::Language::English => core::write!($out, "[IWL2] Recovery: trying bundled ucode: {}" $(, $args)*),
+        }
+    };
+    ($out:expr, "[IWL2] thử boot bundled ucode: {}" $(, $args:expr)* $(,)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::Vietnamese => core::write!($out, "[IWL2] thử boot bundled ucode: {}" $(, $args)*),
+            $crate::i18n::Language::English => core::write!($out, "[IWL2] Trying bundled ucode: {}" $(, $args)*),
+        }
+    };
+    ($out:expr, "[IWL2] wait_for_alive lỗi CSR_INT=0x{:08x} SW_ERR/HW_ERR umac_pc=0x{:08x} lmac_pc=0x{:08x} gp=0x{:08x} msix=0x{:08x}" $(, $args:expr)* $(,)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::Vietnamese => core::write!($out, "[IWL2] wait_for_alive lỗi CSR_INT=0x{:08x} SW_ERR/HW_ERR umac_pc=0x{:08x} lmac_pc=0x{:08x} gp=0x{:08x} msix=0x{:08x}" $(, $args)*),
+            $crate::i18n::Language::English => core::write!($out, "[IWL2] wait_for_alive fault CSR_INT=0x{:08x} SW_ERR/HW_ERR umac_pc=0x{:08x} lmac_pc=0x{:08x} gp=0x{:08x} msix=0x{:08x}" $(, $args)*),
+        }
+    };
+    ($out:expr, "[IWL2] wait_for_init_complete lỗi CSR_INT=0x{:08x} SW_ERR/HW_ERR" $(, $args:expr)* $(,)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::Vietnamese => core::write!($out, "[IWL2] wait_for_init_complete lỗi CSR_INT=0x{:08x} SW_ERR/HW_ERR" $(, $args)*),
+            $crate::i18n::Language::English => core::write!($out, "[IWL2] wait_for_init_complete fault CSR_INT=0x{:08x} SW_ERR/HW_ERR" $(, $args)*),
+        }
+    };
+    ($out:expr, "[IWL3] MAC từ CSR: {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}" $(, $args:expr)* $(,)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::Vietnamese => core::write!($out, "[IWL3] MAC từ CSR: {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}" $(, $args)*),
+            $crate::i18n::Language::English => core::write!($out, "[IWL3] MAC from CSR: {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}" $(, $args)*),
+        }
+    };
+    ($out:expr, "[IWL3] RX lỗi CSR_INT=0x{:08x} fw_crashed=true" $(, $args:expr)* $(,)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::Vietnamese => core::write!($out, "[IWL3] RX lỗi CSR_INT=0x{:08x} fw_crashed=true" $(, $args)*),
+            $crate::i18n::Language::English => core::write!($out, "[IWL3] RX fault CSR_INT=0x{:08x} fw_crashed=true" $(, $args)*),
+        }
+    };
+    ($out:expr, "[IWL3] alloc_dma thiếu vùng DMA: {}" $(, $args:expr)* $(,)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::Vietnamese => core::write!($out, "[IWL3] alloc_dma thiếu vùng DMA: {}" $(, $args)*),
+            $crate::i18n::Language::English => core::write!($out, "[IWL3] alloc_dma out of DMA memory: {}" $(, $args)*),
+        }
+    };
+    ($out:expr, "[IWL3] boot bundled ucode thất bại: {} err={}" $(, $args:expr)* $(,)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::Vietnamese => core::write!($out, "[IWL3] boot bundled ucode thất bại: {} err={}" $(, $args)*),
+            $crate::i18n::Language::English => core::write!($out, "[IWL3] Boot bundled ucode failed: {} err={}" $(, $args)*),
+        }
+    };
+    ($out:expr, "[IWL3] map_mmio_gen3 thất bại: {}" $(, $args:expr)* $(,)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::Vietnamese => core::write!($out, "[IWL3] map_mmio_gen3 thất bại: {}" $(, $args)*),
+            $crate::i18n::Language::English => core::write!($out, "[IWL3] map_mmio_gen3 failed: {}" $(, $args)*),
+        }
+    };
+    ($out:expr, "[IWL3] recovery firmware thành công: {}" $(, $args:expr)* $(,)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::Vietnamese => core::write!($out, "[IWL3] recovery firmware thành công: {}" $(, $args)*),
+            $crate::i18n::Language::English => core::write!($out, "[IWL3] Firmware recovery succeeded: {}" $(, $args)*),
+        }
+    };
+    ($out:expr, "[IWL3] recovery firmware thất bại: {}" $(, $args:expr)* $(,)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::Vietnamese => core::write!($out, "[IWL3] recovery firmware thất bại: {}" $(, $args)*),
+            $crate::i18n::Language::English => core::write!($out, "[IWL3] Firmware recovery failed: {}" $(, $args)*),
+        }
+    };
+    ($out:expr, "[IWL3] recovery: boot bundled ucode thất bại: {} err={}" $(, $args:expr)* $(,)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::Vietnamese => core::write!($out, "[IWL3] recovery: boot bundled ucode thất bại: {} err={}" $(, $args)*),
+            $crate::i18n::Language::English => core::write!($out, "[IWL3] Recovery: boot bundled ucode failed: {} err={}" $(, $args)*),
+        }
+    };
+    ($out:expr, "[IWL3] recovery: thử boot bundled ucode: {}" $(, $args:expr)* $(,)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::Vietnamese => core::write!($out, "[IWL3] recovery: thử boot bundled ucode: {}" $(, $args)*),
+            $crate::i18n::Language::English => core::write!($out, "[IWL3] Recovery: trying bundled ucode: {}" $(, $args)*),
+        }
+    };
+    ($out:expr, "[IWL3] thử boot bundled ucode: {}" $(, $args:expr)* $(,)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::Vietnamese => core::write!($out, "[IWL3] thử boot bundled ucode: {}" $(, $args)*),
+            $crate::i18n::Language::English => core::write!($out, "[IWL3] Trying bundled ucode: {}" $(, $args)*),
+        }
+    };
+    ($out:expr, "[IWL] Bắt đầu recovery firmware sau cmd_timeouts={} >= 3" $(, $args:expr)* $(,)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::Vietnamese => core::write!($out, "[IWL] Bắt đầu recovery firmware sau cmd_timeouts={} >= 3" $(, $args)*),
+            $crate::i18n::Language::English => core::write!($out, "[IWL] Starting firmware recovery after cmd_timeouts={} >= 3" $(, $args)*),
+        }
+    };
+    ($out:expr, "[IWL] MAC_CTXT is_assoc=1 (on_associated) nhưng ép mc[100..104]=0, aid={}" $(, $args:expr)* $(,)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::Vietnamese => core::write!($out, "[IWL] MAC_CTXT is_assoc=1 (on_associated) nhưng ép mc[100..104]=0, aid={}" $(, $args)*),
+            $crate::i18n::Language::English => core::write!($out, "[IWL] MAC_CTXT is_assoc=1 (on_associated) forcing mc[100..104]=0, aid={}" $(, $args)*),
+        }
+    };
+    ($out:expr, "[IWL] recovery firmware thành công: {}" $(, $args:expr)* $(,)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::Vietnamese => core::write!($out, "[IWL] recovery firmware thành công: {}" $(, $args)*),
+            $crate::i18n::Language::English => core::write!($out, "[IWL] Firmware recovery succeeded: {}" $(, $args)*),
+        }
+    };
+    ($out:expr, "[IWL] recovery: boot từ VFS blob thất bại: {}" $(, $args:expr)* $(,)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::Vietnamese => core::write!($out, "[IWL] recovery: boot từ VFS blob thất bại: {}" $(, $args)*),
+            $crate::i18n::Language::English => core::write!($out, "[IWL] Recovery: boot from VFS blob failed: {}" $(, $args)*),
+        }
+    };
+    ($out:expr, "[IWL] recovery: thử boot bundled ucode: {}" $(, $args:expr)* $(,)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::Vietnamese => core::write!($out, "[IWL] recovery: thử boot bundled ucode: {}" $(, $args)*),
+            $crate::i18n::Language::English => core::write!($out, "[IWL] Recovery: trying bundled ucode: {}" $(, $args)*),
+        }
+    };
+    ($out:expr, "[MOUNT] lỗi: {} (start={} sectors={})" $(, $args:expr)* $(,)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::Vietnamese => core::write!($out, "[MOUNT] lỗi: {} (start={} sectors={})" $(, $args)*),
+            $crate::i18n::Language::English => core::write!($out, "[MOUNT] error: {} (start={} sectors={})" $(, $args)*),
+        }
+    };
+    ($out:expr, "[NVMe] controller {} BDF={:02x}:{:02x}.{} đã sẵn sàng" $(, $args:expr)* $(,)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::Vietnamese => core::write!($out, "[NVMe] controller {} BDF={:02x}:{:02x}.{} đã sẵn sàng" $(, $args)*),
+            $crate::i18n::Language::English => core::write!($out, "[NVMe] controller {} BDF={:02x}:{:02x}.{} ready" $(, $args)*),
+        }
+    };
+    ($out:expr, "[NVMe] controller {} khởi tạo thất bại: {}" $(, $args:expr)* $(,)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::Vietnamese => core::write!($out, "[NVMe] controller {} khởi tạo thất bại: {}" $(, $args)*),
+            $crate::i18n::Language::English => core::write!($out, "[NVMe] controller {} initialization failed: {}" $(, $args)*),
+        }
+    };
+    ($out:expr, "[NVMe] identify controller thất bại: {}" $(, $args:expr)* $(,)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::Vietnamese => core::write!($out, "[NVMe] identify controller thất bại: {}" $(, $args)*),
+            $crate::i18n::Language::English => core::write!($out, "[NVMe] identify controller failed: {}" $(, $args)*),
+        }
+    };
+    ($out:expr, "[NVMe] identify namespace {} thất bại: {}" $(, $args:expr)* $(,)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::Vietnamese => core::write!($out, "[NVMe] identify namespace {} thất bại: {}" $(, $args)*),
+            $crate::i18n::Language::English => core::write!($out, "[NVMe] identify namespace {} failed: {}" $(, $args)*),
+        }
+    };
+    ($out:expr, "[NVMe] init thất bại: {}" $(, $args:expr)* $(,)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::Vietnamese => core::write!($out, "[NVMe] init thất bại: {}" $(, $args)*),
+            $crate::i18n::Language::English => core::write!($out, "[NVMe] initialization failed: {}" $(, $args)*),
+        }
+    };
+    ($out:expr, "[NVMe] tạo IO CQ thất bại: {}" $(, $args:expr)* $(,)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::Vietnamese => core::write!($out, "[NVMe] tạo IO CQ thất bại: {}" $(, $args)*),
+            $crate::i18n::Language::English => core::write!($out, "[NVMe] failed to create IO CQ: {}" $(, $args)*),
+        }
+    };
+    ($out:expr, "[NVMe] tạo IO SQ thất bại: {}" $(, $args:expr)* $(,)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::Vietnamese => core::write!($out, "[NVMe] tạo IO SQ thất bại: {}" $(, $args)*),
+            $crate::i18n::Language::English => core::write!($out, "[NVMe] failed to create IO SQ: {}" $(, $args)*),
+        }
+    };
+    ($out:expr, "[NVMe] {} controller, {} ổ NVMe đã khởi tạo." $(, $args:expr)* $(,)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::Vietnamese => core::write!($out, "[NVMe] {} controller, {} ổ NVMe đã khởi tạo." $(, $args)*),
+            $crate::i18n::Language::English => core::write!($out, "[NVMe] {} controller(s), {} NVMe drive(s) initialized." $(, $args)*),
+        }
+    };
+    ($out:expr, "[NVMe] ổ {} model={} nsid={} sectors={} sector_size={} BDF={:02x}:{:02x}.{}" $(, $args:expr)* $(,)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::Vietnamese => core::write!($out, "[NVMe] ổ {} model={} nsid={} sectors={} sector_size={} BDF={:02x}:{:02x}.{}" $(, $args)*),
+            $crate::i18n::Language::English => core::write!($out, "[NVMe] drive {} model={} nsid={} sectors={} sector_size={} BDF={:02x}:{:02x}.{}" $(, $args)*),
+        }
+    };
+    ($out:expr, "[SETUP] begin_confirm_install: validate_for_commit lỗi: {}" $(, $args:expr)* $(,)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::Vietnamese => core::write!($out, "[SETUP] begin_confirm_install: validate_for_commit lỗi: {}" $(, $args)*),
+            $crate::i18n::Language::English => core::write!($out, "[SETUP] begin_confirm_install: validate_for_commit error: {}" $(, $args)*),
+        }
+    };
+    ($out:expr, "[SETUP] start_install_now: Job::new lỗi: {}" $(, $args:expr)* $(,)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::Vietnamese => core::write!($out, "[SETUP] start_install_now: Job::new lỗi: {}" $(, $args)*),
+            $crate::i18n::Language::English => core::write!($out, "[SETUP] start_install_now: Job::new error: {}" $(, $args)*),
+        }
+    };
+    ($out:expr, "[USB-MSD] init dev_idx={} lỗi: {}" $(, $args:expr)* $(,)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::Vietnamese => core::write!($out, "[USB-MSD] init dev_idx={} lỗi: {}" $(, $args)*),
+            $crate::i18n::Language::English => core::write!($out, "[USB-MSD] init dev_idx={} error: {}" $(, $args)*),
+        }
+    };
+    ($out:expr, "[USB-MSD] register dev_idx={} lỗi: {}" $(, $args:expr)* $(,)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::Vietnamese => core::write!($out, "[USB-MSD] register dev_idx={} lỗi: {}" $(, $args)*),
+            $crate::i18n::Language::English => core::write!($out, "[USB-MSD] register dev_idx={} error: {}" $(, $args)*),
+        }
+    };
+    ($out:expr, "[USB-MSD] đã đăng ký ở USB dev_idx={} hw_slot={}" $(, $args:expr)* $(,)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::Vietnamese => core::write!($out, "[USB-MSD] đã đăng ký ở USB dev_idx={} hw_slot={}" $(, $args)*),
+            $crate::i18n::Language::English => core::write!($out, "[USB-MSD] registered USB storage dev_idx={} hw_slot={}" $(, $args)*),
+        }
+    };
+    ($out:expr, "[xHCI {:02x}:{:02x}.{}] init lỗi: {}" $(, $args:expr)* $(,)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::Vietnamese => core::write!($out, "[xHCI {:02x}:{:02x}.{}] init lỗi: {}" $(, $args)*),
+            $crate::i18n::Language::English => core::write!($out, "[xHCI {:02x}:{:02x}.{}] init error: {}" $(, $args)*),
+        }
+    };
+    ($out:expr, "[xHCI {:02x}:{:02x}.{}] map MMIO lỗi: {}" $(, $args:expr)* $(,)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::Vietnamese => core::write!($out, "[xHCI {:02x}:{:02x}.{}] map MMIO lỗi: {}" $(, $args)*),
+            $crate::i18n::Language::English => core::write!($out, "[xHCI {:02x}:{:02x}.{}] map MMIO error: {}" $(, $args)*),
+        }
+    };
+    ($out:expr, "[xHCI] Khởi tạo thất bại: {}" $(, $args:expr)* $(,)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::Vietnamese => core::write!($out, "[xHCI] Khởi tạo thất bại: {}" $(, $args)*),
+            $crate::i18n::Language::English => core::write!($out, "[xHCI] Initialization failed: {}" $(, $args)*),
+        }
+    };
+    ($out:expr, "[xHCI] port={} address_device lỗi: {}" $(, $args:expr)* $(,)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::Vietnamese => core::write!($out, "[xHCI] port={} address_device lỗi: {}" $(, $args)*),
+            $crate::i18n::Language::English => core::write!($out, "[xHCI] port={} address_device error: {}" $(, $args)*),
+        }
+    };
+    ($out:expr, "[xHCI] port={} enable_slot lỗi: {}" $(, $args:expr)* $(,)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::Vietnamese => core::write!($out, "[xHCI] port={} enable_slot lỗi: {}" $(, $args)*),
+            $crate::i18n::Language::English => core::write!($out, "[xHCI] port={} enable_slot error: {}" $(, $args)*),
+        }
+    };
     ($out:expr, "[{}]   Máy tính Windows / LAN (Nhấp đúp để mở)" $(, $args:expr)* $(,)?) => {
         match $crate::i18n::language() {
             $crate::i18n::Language::Vietnamese => core::write!($out, "[{}]   Máy tính Windows / LAN (Nhấp đúp để mở)" $(, $args)*),
@@ -1299,6 +2142,12 @@ macro_rules! tr_write {
         match $crate::i18n::language() {
             $crate::i18n::Language::Vietnamese => core::write!($out, "Đã kết nối: {} (Kênh {}, IP {}.{}.{}.{})" $(, $args)*),
             $crate::i18n::Language::English => core::write!($out, "Connected: {} (Ch {}, IP {}.{}.{}.{})" $(, $args)*),
+        }
+    };
+    ($out:expr, "Đã xuất: {}." $(, $args:expr)* $(,)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::Vietnamese => core::write!($out, "Đã xuất: {}." $(, $args)*),
+            $crate::i18n::Language::English => core::write!($out, "Exported: {}." $(, $args)*),
         }
     };
     ($out:expr, "Đăng nhập máy tính \\\\{}" $(, $args:expr)* $(,)?) => {
