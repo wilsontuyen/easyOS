@@ -2,7 +2,7 @@
 //! Mở khi chạy `bie-studio` không tham số dòng lệnh.
 
 use crate::model::parse_exe;
-use crate::pack::{build_bie, build_bie_adaptive};
+use crate::pack::{build_bie, build_bie_adaptive, sign_bie};
 use crate::profile::AppProfile;
 use bie_format::{self, cap_mask, perms};
 use egui::Widget;
@@ -19,6 +19,10 @@ pub struct BieStudioGui {
     validate_result: Option<String>,
     /// Thông tin khi người dùng mở một tệp .BIE qua "Chọn tệp nguồn" hoặc kéo-thả.
     bie_info: Option<String>,
+    /// Trạng thái ký Ed25519 của tệp .BIE đang xem (từ validate/load trực tiếp).
+    bie_signed: Option<bool>,
+    /// Đường dẫn tệp .BIE lần cuối được validate (dùng để xác thực chữ ký với .pub).
+    bie_validated_path: Option<String>,
     /// Icon RGBA 32x32 trích xuất từ tệp nguồn (nếu có).
     icon_rgba: Option<(u16, u16, Vec<u8>)>,
     log: Vec<String>,
@@ -28,6 +32,9 @@ pub struct BieStudioGui {
     profile_error: Option<String>,
     /// Chế độ Adaptive: cho phép đóng gói thử khi còn import chưa có ánh xạ ABI.
     adaptive_mode: bool,
+    /// Tệp khóa bí mật Ed25519 (.key, 32 byte) đã chọn để ký khi đóng gói.
+    sign_key_path: Option<String>,
+    sign_key_display: Option<String>,
 }
 
 impl Default for BieStudioGui {
@@ -55,6 +62,10 @@ impl BieStudioGui {
             profile_path: None,
             profile_error: None,
             adaptive_mode: false,
+            sign_key_path: None,
+            sign_key_display: None,
+            bie_signed: None,
+            bie_validated_path: None,
         }
     }
 
@@ -85,6 +96,8 @@ impl BieStudioGui {
         self.pack_success = None;
         self.validate_result = None;
         self.bie_info = None;
+        self.bie_signed = None;
+        self.bie_validated_path = None;
         self.parsed_exe = None;
         self.parse_error = None;
 
@@ -97,8 +110,11 @@ impl BieStudioGui {
                 Ok(file) => match bie_format::parse_bie(&file) {
                     Ok(parsed) => {
                         let sha = bie_format::Sha256::hash(&file);
+                        let signed = bie_format::ed25519::is_signed(&parsed.header.signature_ed25519);
+                        self.bie_signed = Some(signed);
+                        self.bie_validated_path = Some(path.to_string_lossy().to_string());
                         self.bie_info = Some(format!(
-                            "Tệp .BIE hợp lệ\nKích thước: {} byte\nKiến trúc: {}\nĐiểm vào: 0x{:016X}\nCơ sở: 0x{:016X}\nImage: {} byte\nSections: {} | Imports: {} | Relocs: {}\nCapMask: 0x{:08X}\nSHA-256: {}",
+                            "Tệp .BIE hợp lệ\nKích thước: {} byte\nKiến trúc: {}\nĐiểm vào: 0x{:016X}\nCơ sở: 0x{:016X}\nImage: {} byte\nSections: {} | Imports: {} | Relocs: {}\nCapMask: 0x{:08X}\nSHA-256: {}\nEd25519: {}",
                             file.len(),
                             parsed.header.arch,
                             parsed.header.entry_vaddr,
@@ -108,7 +124,8 @@ impl BieStudioGui {
                             parsed.import_count,
                             parsed.reloc_count,
                             parsed.header.cap_mask,
-                            fmt_hex(&sha)
+                            fmt_hex(&sha),
+                            if signed { "Đã ký" } else { "Chưa ký" }
                         ));
                         self.log(format!("Tự động validate .BIE OK: {}", path.display()));
                     }
@@ -168,8 +185,11 @@ impl BieStudioGui {
     }
 
     fn pack_to_bie(&mut self) {
-        // Xóa kết quả validate cũ để chỉ hiển thị kết quả mới nhất.
+        // Xóa kết quả validate / đóng gói cũ để không hiện đồng thời lỗi cũ
+        // và thành công mới.
         self.validate_result = None;
+        self.pack_error = None;
+        self.pack_success = None;
         let Some(exe) = &self.parsed_exe else {
             self.pack_error = Some("Chưa có tệp nguồn để đóng gói.".into());
             return;
@@ -180,7 +200,7 @@ impl BieStudioGui {
         } else {
             build_bie(exe, caps).map(|bie| (bie, Vec::new()))
         };
-        let (bie, fallbacks) = match pack_result {
+        let (mut bie, fallbacks) = match pack_result {
             Ok(result) => result,
             Err(e) => {
                 self.pack_error = Some(format!("Đóng gói thất bại: {e}"));
@@ -188,6 +208,31 @@ impl BieStudioGui {
                 return;
             }
         };
+        // Ký Ed25519 nếu người dùng đã chọn khóa bí mật (.key).
+        let mut signed = false;
+        if let Some(path) = &self.sign_key_path {
+            match std::fs::read(path) {
+                Ok(sk_bytes) if sk_bytes.len() == 32 => {
+                    let mut sk: [u8; 32] = [0; 32];
+                    sk.copy_from_slice(&sk_bytes);
+                    if let Err(e) = sign_bie(&mut bie, &sk) {
+                        self.pack_error = Some(format!("Ký Ed25519 thất bại: {e}"));
+                        self.log(format!("Lỗi ký Ed25519: {e}"));
+                        return;
+                    }
+                    signed = true;
+                    self.log("Đã ký Ed25519 (tự xác thực OK).".into());
+                }
+                Ok(_) => {
+                    self.pack_error = Some("Khóa bí mật phải đúng 32 byte".into());
+                    return;
+                }
+                Err(e) => {
+                    self.pack_error = Some(format!("không đọc khóa ký: {e}"));
+                    return;
+                }
+            }
+        }
         // Tự đặt tên tệp xuất là <tên_nguồn>.bie nếu có source_path
         let default_name = self
             .source_path
@@ -217,6 +262,9 @@ impl BieStudioGui {
                             parsed.reloc_count,
                             parsed.header.cap_mask
                         );
+                        if signed {
+                            pack_success.push_str("\nEd25519: Đã ký (tự xác thực OK)");
+                        }
                         if !fallbacks.is_empty() {
                             pack_success.push_str(&format!(
                                 "\n\nCẢNH BÁO Adaptive: {} hàm nhập chưa có ánh xạ ABI đã được gán service_id=0x00FF (fn_id tăng dần) và sẽ nhận E_UNSUPPORTED sạch tại runtime (không crash):\n  - {}",
@@ -259,8 +307,11 @@ impl BieStudioGui {
             Ok(file) => match bie_format::parse_bie(&file) {
                 Ok(parsed) => {
                     let sha = bie_format::Sha256::hash(&file);
+                    let signed = bie_format::ed25519::is_signed(&parsed.header.signature_ed25519);
+                    self.bie_signed = Some(signed);
+                    self.bie_validated_path = Some(path.to_string_lossy().to_string());
                     self.validate_result = Some(format!(
-                        "HỢP LỆ\nKích thước: {} byte\nKiến trúc: {}\nĐiểm vào: 0x{:016X}\nCơ sở: 0x{:016X}\nImage: {} byte\nSections: {} | Imports: {} | Relocs: {}\nCapMask: 0x{:08X}\nSHA-256: {}",
+                        "HỢP LỆ\nKích thước: {} byte\nKiến trúc: {}\nĐiểm vào: 0x{:016X}\nCơ sở: 0x{:016X}\nImage: {} byte\nSections: {} | Imports: {} | Relocs: {}\nCapMask: 0x{:08X}\nSHA-256: {}\nEd25519: {}",
                         file.len(),
                         parsed.header.arch,
                         parsed.header.entry_vaddr,
@@ -270,7 +321,8 @@ impl BieStudioGui {
                         parsed.import_count,
                         parsed.reloc_count,
                         parsed.header.cap_mask,
-                        fmt_hex(&sha)
+                        fmt_hex(&sha),
+                        if signed { "Đã ký" } else { "Chưa ký" }
                     ));
                     self.log(format!("Validate OK: {}", path.display()));
                 }
@@ -282,6 +334,39 @@ impl BieStudioGui {
             Err(e) => {
                 self.validate_result = Some(format!("không đọc được tệp: {e}"));
                 self.log(format!("Lỗi đọc tệp validate: {e}"));
+            }
+        }
+    }
+
+    /// Xác thực chữ ký Ed25519 của tệp .BIE lần cuối được kiểm tra với khóa công khai (.pub) người dùng chọn.
+    fn verify_signature(&mut self, pub_path: &std::path::Path) {
+        let Some(bie_path) = &self.bie_validated_path else {
+            self.validate_result = Some(
+                "Chưa có tệp .BIE để xác thực (mở hoặc kiểm tra tệp .BIE trước).".into(),
+            );
+            return;
+        };
+        let Ok(pub_bytes) = std::fs::read(pub_path) else {
+            self.validate_result = Some(format!("không đọc '{}'", pub_path.display()));
+            return;
+        };
+        let Ok(pk) = <[u8; 32]>::try_from(pub_bytes) else {
+            self.validate_result = Some("khóa công khai phải đúng 32 byte".into());
+            return;
+        };
+        let Ok(file) = std::fs::read(bie_path) else {
+            self.validate_result =
+                Some(format!("không đọc lại tệp .BIE '{}'", bie_path));
+            return;
+        };
+        match bie_format::ed25519::verify_bie(&file, &pk) {
+            Ok(()) => {
+                self.validate_result = Some("Ed25519: HỢP LỆ".into());
+                self.log(format!("Xác thực chữ ký OK: {}", pub_path.display()));
+            }
+            Err(e) => {
+                self.validate_result = Some(format!("Ed25519: KHÔNG HỢP LỆ ({e:?})"));
+                self.log(format!("Xác thực chữ ký thất bại: {e:?}"));
             }
         }
     }
@@ -367,6 +452,7 @@ impl BieStudioGui {
     /// Gộp một tệp trace / Nhật ký hệ thống (.txt/.log) vào hồ sơ hiện tại
     /// qua `parse_trace_file()` + `AppProfile::merge_session()`.
     fn merge_trace_log(&mut self) {
+        self.profile_error = None;
         let Some(path) = rfd::FileDialog::new()
             .add_filter("Nhật ký / Trace", &["txt", "log"])
             .pick_file()
@@ -379,8 +465,9 @@ impl BieStudioGui {
         };
         match crate::profile::parse_trace_file(&path.to_string_lossy()) {
             Ok((apis, resources)) => {
-                let sessions_count = profile.sessions_count;
                 let (new_apis, new_resources) = profile.merge_session(&apis, &resources);
+                // Đọc sessions_count sau merge_session để in tổng số phiên mới.
+                let sessions_count = profile.sessions_count;
                 self.log(format!(
                     "Đã gộp trace '{}': API mới {}, Tài nguyên mới {}, tổng phiên {}",
                     path.display(),
@@ -429,6 +516,38 @@ impl eframe::App for BieStudioGui {
                 }
                 if let Some(p) = &self.source_path {
                     ui.label(p.as_str());
+                }
+            });
+
+            // --- Chọn khóa ký Ed25519 (dùng khi đóng gói) ---
+            ui.horizontal(|ui| {
+                if ui.button("🔑 Chọn khóa ký (.key)").clicked() {
+                    if let Some(path) = rfd::FileDialog::new()
+                        .add_filter("Khóa Ed25519", &["key"])
+                        .pick_file()
+                    {
+                        self.sign_key_path = Some(path.to_string_lossy().to_string());
+                        self.sign_key_display =
+                            path.file_name().and_then(|s| s.to_str()).map(|s| s.to_owned());
+                        self.log(format!("Đã chọn khóa ký: {}", path.display()));
+                    }
+                }
+                if let Some(path) = &self.sign_key_path {
+                    ui.label(format!(
+                        "Khóa: {}",
+                        self.sign_key_display
+                            .as_deref()
+                            .unwrap_or(path.as_str())
+                    ));
+                    if ui
+                        .button("✕")
+                        .on_hover_text("Bỏ chọn khóa ký (đóng gói sẽ không ký)")
+                        .clicked()
+                    {
+                        self.sign_key_path = None;
+                        self.sign_key_display = None;
+                        self.log("Đã bỏ chọn khóa ký.".into());
+                    }
                 }
             });
 
@@ -582,6 +701,7 @@ impl eframe::App for BieStudioGui {
                                     self.clear_profile();
                                 }
                             } else {
+                                ui.add_enabled(false, egui::Button::new("Gộp trace / Nhật ký"));
                                 ui.add_enabled(false, egui::Button::new("Lưu hồ sơ"));
                                 ui.add_enabled(false, egui::Button::new("Xóa hồ sơ"));
                             }
@@ -684,6 +804,16 @@ impl eframe::App for BieStudioGui {
                     if ui.button("🔍 Kiểm tra tệp .BIE").clicked() {
                         self.validate_bie();
                     }
+                    if self.bie_validated_path.is_some() {
+                        if ui.button("🔐 Xác thực chữ ký (.pub)").clicked() {
+                            if let Some(path) = rfd::FileDialog::new()
+                                .add_filter("Khóa công khai Ed25519", &["pub"])
+                                .pick_file()
+                            {
+                                self.verify_signature(&path);
+                            }
+                        }
+                    }
                 });
 
                 // --- Kết quả Đóng gói / Kiểm tra (luôn chỉ hiển thị kết quả mới nhất) ---
@@ -699,11 +829,12 @@ impl eframe::App for BieStudioGui {
                             ui.colored_label(eframe::egui::Color32::GREEN, s);
                         }
                         if let Some(r) = &self.validate_result {
-                            let color = if r.starts_with("HỢP LỆ") {
-                                eframe::egui::Color32::GREEN
-                            } else {
-                                eframe::egui::Color32::RED
-                            };
+                            let color =
+                                if r.starts_with("HỢP LỆ") || r == "Ed25519: HỢP LỆ" {
+                                    eframe::egui::Color32::GREEN
+                                } else {
+                                    eframe::egui::Color32::RED
+                                };
                             ui.colored_label(color, r);
                         }
                     });

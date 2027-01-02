@@ -79,6 +79,8 @@ fn map_bie_error(e: BieError) -> &'static str {
         BieError::SectionBeyondImage => tr("Section `.BIE` nằm ngoài image_size!"),
         BieError::WxSection => tr("Section `.BIE` vi phạm W^X (WRITE | EXEC)!"),
         BieError::Sha256Mismatch => tr("Sai mã băm SHA-256 của tệp `.BIE`!"),
+        BieError::NotSigned => tr("Tệp `.BIE` chưa được ký Ed25519!"),
+        BieError::InvalidSignature => tr("Chữ ký Ed25519 của tệp `.BIE` không hợp lệ!"),
     }
 }
 

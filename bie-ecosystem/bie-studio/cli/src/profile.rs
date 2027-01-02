@@ -436,8 +436,9 @@ pub(crate) fn parse_trace_file(path: &str) -> Result<(Vec<String>, Vec<String>),
 /// `"... (service=0x0003, fn=0x0007) ..."`), dừng ở ký tự đầu không phải hex.
 fn hex_u16_after(line: &str, prefix: &str) -> Option<u16> {
     let start = line.find(prefix)? + prefix.len();
-    let end = start + line[start..].find(|c: char| !c.is_ascii_hexdigit())?;
-    u16::from_str_radix(&line[start..end], 16).ok()
+    let rest = &line[start..];
+    let end = rest.find(|c: char| !c.is_ascii_hexdigit()).unwrap_or(rest.len());
+    u16::from_str_radix(&rest[..end], 16).ok()
 }
 
 /// Hiển thị tóm tắt hồ sơ (dùng cho `init` / `status`).
@@ -812,7 +813,7 @@ mod tests {
                 },
                 crate::model::ExeImport {
                     dll: "WS2_32.DLL".to_string(),
-                    name: "connect".to_string(),
+                    name: "gethostbyname".to_string(),
                     patch_vaddr: 0,
                     call_conv: 1,
                 },
@@ -832,10 +833,10 @@ mod tests {
         assert_eq!(profile.sessions_count, 0);
         assert_eq!(
             profile.static_imports,
-            vec!["KERNEL32.DLL!CreateFileW", "USER32.DLL!MessageBoxW", "WS2_32.DLL!connect"]
+            vec!["KERNEL32.DLL!CreateFileW", "USER32.DLL!MessageBoxW", "WS2_32.DLL!gethostbyname"]
         );
         assert_eq!(profile.observed_apis, profile.static_imports);
-        assert_eq!(profile.unmapped_apis, vec!["WS2_32.DLL!connect"]);
+        assert_eq!(profile.unmapped_apis, vec!["WS2_32.DLL!gethostbyname"]);
     }
 
     #[test]
@@ -877,7 +878,7 @@ mod tests {
         assert_eq!(profile.sessions_count, 1);
         assert_eq!(profile.stable_sessions, 0);
         assert!(profile.observed_resources.contains(&"HKEY_CURRENT_USER\\Run".to_string()));
-        assert_eq!(profile.unmapped_apis.len(), 1); // chỉ còn WS2_32.DLL!connect
+        assert_eq!(profile.unmapped_apis.len(), 1); // chỉ còn WS2_32.DLL!gethostbyname
 
         // Phiên không có API mới: stable_sessions +1, new counts = 0.
         let (na, nr) = profile.merge_session(&[], &[]);
@@ -912,7 +913,7 @@ mod tests {
         assert!(report
             .recommendations
             .iter()
-            .any(|r| r.contains("WS2_32.DLL!connect")));
+            .any(|r| r.contains("WS2_32.DLL!gethostbyname")));
     }
 
     #[test]
@@ -945,7 +946,7 @@ mod tests {
     #[test]
     fn recommended_cap_mask_bat_bit_dich_vu_duoc_su_dung() {
         let mut profile = AppProfile::from_exe("demo.exe", &make_exe());
-        // CreateFileW (easy.vfs) + MessageBoxW (easy.ui); connect chưa ánh xạ → bỏ qua.
+        // CreateFileW (easy.vfs) + MessageBoxW (easy.ui); gethostbyname chưa ánh xạ → bỏ qua.
         assert_eq!(profile.recommended_cap_mask(), cap_mask::VFS | cap_mask::UI);
 
         // ExitProcess (easy.sys, không cần bit) + ReadFile (easy.vfs, đã có bit).
@@ -992,5 +993,9 @@ mod tests {
         // Không có mẫu service/fn -> không thêm api nào.
         let (apis, _res) = parse_trace_str("[BIE-FALLBACK] PID=42 gọi ABI chưa hỗ trợ");
         assert!(apis.is_empty());
+
+        // Số hex nằm ở cuối dòng vẫn bắt được (không cần ký tự ngăn cách sau).
+        let (apis, _res) = parse_trace_str("[BIE-FALLBACK] service=0x0003, fn=0x0007");
+        assert_eq!(apis, vec!["FALLBACK!0x0003:0x0007"]);
     }
 }

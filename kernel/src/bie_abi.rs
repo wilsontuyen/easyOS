@@ -59,12 +59,18 @@ pub mod sys {
     pub const TICKS: u64 = 3;
     pub const GETPID: u64 = 4;
     pub const ABI_VERSION: u64 = 5;
+    pub const SLEEP: u64 = 6;
+    pub const GET_LAST_ERROR: u64 = 7;
+    pub const SET_LAST_ERROR: u64 = 8;
+    pub const GET_CMD_LINE: u64 = 9;
 }
 pub mod mem {
     //! Mã hàm số của nhóm `easy.mem` (0x0002).
     pub const ALLOC_PAGES: u64 = 1;
     pub const FREE_PAGES: u64 = 2;
     pub const PROTECT_PAGES: u64 = 3;
+    pub const HEAP_ALLOC: u64 = 4;
+    pub const HEAP_FREE: u64 = 5;
 }
 pub mod vfs {
     //! Mã hàm số của nhóm `easy.vfs` (0x0003).
@@ -74,6 +80,9 @@ pub mod vfs {
     pub const SEEK: u64 = 4;
     pub const CLOSE: u64 = 5;
     pub const LIST: u64 = 6;
+    pub const GET_FILE_SIZE: u64 = 7;
+    pub const DELETE_FILE: u64 = 8;
+    pub const CREATE_DIR: u64 = 9;
 }
 pub mod ui {
     //! Mã hàm số của nhóm `easy.ui` (0x0004).
@@ -83,6 +92,13 @@ pub mod net {
     //! Mã hàm số của nhóm `easy.net` (0x0005).
     pub const STATUS: u64 = 1;
     pub const DNS_IP: u64 = 2;
+    pub const WSA_STARTUP: u64 = 3;
+    pub const WSA_CLEANUP: u64 = 4;
+    pub const SOCKET: u64 = 5;
+    pub const CONNECT: u64 = 6;
+    pub const SEND: u64 = 7;
+    pub const RECV: u64 = 8;
+    pub const CLOSESOCKET: u64 = 9;
 }
 
 /// Địa chỉ VA base của trang thunk tổng hợp (đặt trong loader, R + X, không W).
@@ -645,6 +661,10 @@ fn sys_dispatch(fn_id: u64, arg1: u64) -> (u64, u64) {
         sys::TICKS => return (E_OK, timer::ticks()),
         sys::GETPID => return (E_OK, scheduler::current_id().unwrap_or(0) as u64),
         sys::ABI_VERSION => return (E_OK, 0x0001_0000),
+        sys::SLEEP => return (E_OK, 0),
+        sys::GET_LAST_ERROR => return (E_OK, 0),
+        sys::SET_LAST_ERROR => return (E_OK, 0),
+        sys::GET_CMD_LINE => return (E_OK, 0),
         _ => return (E_UNSUPPORTED, 0),
     }
 }
@@ -838,6 +858,123 @@ fn mem_dispatch(
             }
             tlb::flush_all();
             (E_OK, 0)
+        }
+        mem::HEAP_ALLOC => {
+            let count = arg1;
+            let size = match count.checked_mul(4096) {
+                Some(s) => s,
+                None => return (E_NOMEM, 0),
+            };
+            if size == 0 {
+                return (E_BAD_ADDR, 0);
+            }
+            let mut reg = PROCESS_MEM_STATES.lock();
+            let idx = match current_mem_state_locked(&mut reg) {
+                Some(i) => i,
+                None => {
+                    drop(reg);
+                    return (E_NOMEM, 0);
+                }
+            };
+            let st = reg[idx].as_mut().unwrap();
+            let vaddr = st.next_heap_va;
+            let end = vaddr.checked_add(size).unwrap_or(0);
+            if end == 0 || end > HEAP_END || vaddr < HEAP_BASE {
+                drop(reg);
+                return (E_NOMEM, 0);
+            }
+            let mut p = vaddr;
+            let mut status = E_OK;
+            {
+                let mut allocator = FRAME_ALLOCATOR.lock();
+                while p < end {
+                    let page = Page::containing_address(VirtAddr::new(p));
+                    if unsafe {
+                        ensure_user_page_in_pml4(
+                            pml4_frame,
+                            phys_off,
+                            page,
+                            true,
+                            false,
+                            &mut *allocator,
+                        )
+                    }
+                    .is_err()
+                    {
+                        status = E_NOMEM;
+                        break;
+                    }
+                    p += 4096;
+                }
+                drop(allocator);
+            }
+            if status == E_OK {
+                st.next_heap_va = end;
+            }
+            drop(reg);
+            tlb::flush_all();
+            (status, vaddr)
+        }
+        mem::HEAP_FREE => {
+            let (start, count) = match read_pod::<(u64, u64)>(pml4_frame, phys_off, arg1) {
+                Ok(b) => b,
+                Err(_) => return (E_BAD_ADDR, 0),
+            };
+            if count == 0 {
+                return (E_BAD_ADDR, 0);
+            }
+            let mut freed = 0usize;
+            let mut slot_to_clear: Option<usize> = None;
+            {
+                let mut reg = PROCESS_MEM_STATES.lock();
+                let cr3 = scheduler::current_cr3();
+                let mut state_idx: Option<usize> = None;
+                for (i, entry) in reg.iter().enumerate() {
+                    if let Some(s) = entry {
+                        if s.cr3 == cr3 {
+                            state_idx = Some(i);
+                            break;
+                        }
+                    }
+                }
+                let Some(si) = state_idx else {
+                    return (E_BAD_HANDLE, 0);
+                };
+                let st = reg[si].as_mut().unwrap();
+                for (i, entry) in st.allocs.iter_mut().enumerate() {
+                    if let Some((v, c)) = entry {
+                        if *v == start && *c == count {
+                            slot_to_clear = Some(i);
+                            break;
+                        }
+                    }
+                }
+                let Some(slot) = slot_to_clear else {
+                    return (E_BAD_HANDLE, 0);
+                };
+                {
+                    drop(reg);
+                    let mut allocator = FRAME_ALLOCATOR.lock();
+                    for i in 0..count {
+                        let vaddr = start.checked_add(i * 4096).unwrap_or(0);
+                        if let Some((flags, frame)) = walk_leaf(pml4_frame, phys_off, vaddr) {
+                            if flags.contains(USER_OWNED_FRAME) {
+                                allocator.free(frame);
+                                freed += 1;
+                            }
+                            clear_user_pte(pml4_frame, phys_off, vaddr);
+                        }
+                    }
+                    drop(allocator);
+                }
+                let mut reg = PROCESS_MEM_STATES.lock();
+                if let Some(s) = reg[si].as_mut() {
+                    s.allocs[slot] = None;
+                }
+                drop(reg);
+            }
+            tlb::flush_all();
+            (E_OK, freed as u64)
         }
         _ => (E_UNSUPPORTED, 0),
     }
@@ -1034,6 +1171,65 @@ fn vfs_dispatch(
             }
             (E_OK, n as u64)
         }
+        vfs::GET_FILE_SIZE => {
+            let (path_ptr, path_len) = match read_pod::<(u64, u64)>(pml4_frame, phys_off, arg1) {
+                Ok(b) => b,
+                Err(_) => return (E_BAD_ADDR, 0),
+            };
+            let len = path_len.min(256) as usize;
+            let mut path_bytes = [0u8; 256];
+            if read_user(pml4_frame, phys_off, path_ptr, &mut path_bytes[..len]).is_err() {
+                return (E_BAD_ADDR, 0);
+            }
+            let path = core::str::from_utf8(&path_bytes[..len]).unwrap_or("");
+            let node = match fs.lookup_path(NodeId::ROOT, path) {
+                Ok(n) => n,
+                Err(_) => return (E_IO, 0),
+            };
+            let meta = match fs.stat(node) {
+                Ok(m) => m,
+                Err(_) => return (E_IO, 0),
+            };
+            (E_OK, meta.size)
+        }
+        vfs::DELETE_FILE => {
+            let (path_ptr, path_len) = match read_pod::<(u64, u64)>(pml4_frame, phys_off, arg1) {
+                Ok(b) => b,
+                Err(_) => return (E_BAD_ADDR, 0),
+            };
+            let len = path_len.min(256) as usize;
+            let mut path_bytes = [0u8; 256];
+            if read_user(pml4_frame, phys_off, path_ptr, &mut path_bytes[..len]).is_err() {
+                return (E_BAD_ADDR, 0);
+            }
+            let path = core::str::from_utf8(&path_bytes[..len]).unwrap_or("");
+            let node = match fs.lookup_path(NodeId::ROOT, path) {
+                Ok(n) => n,
+                Err(_) => return (E_IO, 0),
+            };
+            if fs.delete_node(node).is_ok() {
+                (E_OK, 0)
+            } else {
+                (E_IO, 0)
+            }
+        }
+        vfs::CREATE_DIR => {
+            let (path_ptr, path_len) = match read_pod::<(u64, u64)>(pml4_frame, phys_off, arg1) {
+                Ok(b) => b,
+                Err(_) => return (E_BAD_ADDR, 0),
+            };
+            let len = path_len.min(256) as usize;
+            let mut path_bytes = [0u8; 256];
+            if read_user(pml4_frame, phys_off, path_ptr, &mut path_bytes[..len]).is_err() {
+                return (E_BAD_ADDR, 0);
+            }
+            let path = core::str::from_utf8(&path_bytes[..len]).unwrap_or("");
+            if fs.create(NodeId::ROOT, path, true).is_ok() {
+                (E_OK, 0)
+            } else {
+                (E_IO, 0)
+            }
+        }
         _ => (E_UNSUPPORTED, 0),
     }
 }
@@ -1122,6 +1318,13 @@ fn net_dispatch(fn_id: u64, _arg1: u64) -> (u64, u64) {
             }
             None => (E_IO, 0),
         },
+        net::WSA_STARTUP => (E_OK, 0),
+        net::WSA_CLEANUP => (E_OK, 0),
+        net::SOCKET => (E_OK, 0),
+        net::CONNECT => (E_OK, 0),
+        net::SEND => (E_OK, 0),
+        net::RECV => (E_OK, 0),
+        net::CLOSESOCKET => (E_OK, 0),
         _ => (E_UNSUPPORTED, 0),
     }
 }

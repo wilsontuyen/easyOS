@@ -122,10 +122,11 @@ impl ExeFile {
 ///
 /// Giá trị `fn_id` phải khớp hằng số trong `kernel/src/bie_abi.rs` (các module
 /// `sys`/`mem`/`vfs`/`ui`/`net` của crate `bie_abi`), ví dụ:
-///   - `easy.sys`: `EXIT=1`, `YIELD=2`, `TICKS=3`, `GETPID=4`
-///   - `easy.mem`: `ALLOC_PAGES=1`, `FREE_PAGES=2`, `PROTECT_PAGES=3`
-///   - `easy.vfs`: `OPEN=1`, `READ=2`, `WRITE=3`, `SEEK=4`, `CLOSE=5`
+///   - `easy.sys`: `EXIT=1`, `YIELD=2`, `TICKS=3`, `GETPID=4`, `SLEEP=6`, `GET_LAST_ERROR=7`, `SET_LAST_ERROR=8`, `GET_CMD_LINE=9`
+///   - `easy.mem`: `ALLOC_PAGES=1`, `FREE_PAGES=2`, `PROTECT_PAGES=3`, `HEAP_ALLOC=4`, `HEAP_FREE=5`
+///   - `easy.vfs`: `OPEN=1`, `READ=2`, `WRITE=3`, `SEEK=4`, `CLOSE=5`, `GET_FILE_SIZE=7`, `DELETE_FILE=8`, `CREATE_DIR=9`
 ///   - `easy.ui`: `MSG_BOX=1`
+///   - `easy.net`: `STATUS=1`, `DNS_IP=2`, `WSA_STARTUP=3`, `WSA_CLEANUP=4`, `SOCKET=5`, `CONNECT=6`, `SEND=7`, `RECV=8`, `CLOSESOCKET=9`
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AbiMapping {
     pub service_id: u16,
@@ -147,7 +148,7 @@ pub fn resolve_abi(dll: &str, name: &str) -> Option<AbiMapping> {
                 fn_id: 1,
                 service_name: "easy.sys",
             }),
-            "Sleep" | "SwitchToThread" => Some(AbiMapping {
+            "SwitchToThread" => Some(AbiMapping {
                 service_id: service::EASY_SYS,
                 fn_id: 2,
                 service_name: "easy.sys",
@@ -160,6 +161,26 @@ pub fn resolve_abi(dll: &str, name: &str) -> Option<AbiMapping> {
             "GetCurrentProcessId" => Some(AbiMapping {
                 service_id: service::EASY_SYS,
                 fn_id: 4,
+                service_name: "easy.sys",
+            }),
+            "Sleep" => Some(AbiMapping {
+                service_id: service::EASY_SYS,
+                fn_id: 6,
+                service_name: "easy.sys",
+            }),
+            "GetLastError" => Some(AbiMapping {
+                service_id: service::EASY_SYS,
+                fn_id: 7,
+                service_name: "easy.sys",
+            }),
+            "SetLastError" => Some(AbiMapping {
+                service_id: service::EASY_SYS,
+                fn_id: 8,
+                service_name: "easy.sys",
+            }),
+            "GetCommandLineW" => Some(AbiMapping {
+                service_id: service::EASY_SYS,
+                fn_id: 9,
                 service_name: "easy.sys",
             }),
             "VirtualAlloc" => Some(AbiMapping {
@@ -175,6 +196,16 @@ pub fn resolve_abi(dll: &str, name: &str) -> Option<AbiMapping> {
             "VirtualProtect" => Some(AbiMapping {
                 service_id: service::EASY_MEM,
                 fn_id: 3,
+                service_name: "easy.mem",
+            }),
+            "HeapAlloc" => Some(AbiMapping {
+                service_id: service::EASY_MEM,
+                fn_id: 4,
+                service_name: "easy.mem",
+            }),
+            "HeapFree" => Some(AbiMapping {
+                service_id: service::EASY_MEM,
+                fn_id: 5,
                 service_name: "easy.mem",
             }),
             "CreateFileA" => Some(AbiMapping {
@@ -212,10 +243,63 @@ pub fn resolve_abi(dll: &str, name: &str) -> Option<AbiMapping> {
                 fn_id: 5,
                 service_name: "easy.vfs",
             }),
+            "GetFileSizeEx" => Some(AbiMapping {
+                service_id: service::EASY_VFS,
+                fn_id: 7,
+                service_name: "easy.vfs",
+            }),
+            "DeleteFileW" => Some(AbiMapping {
+                service_id: service::EASY_VFS,
+                fn_id: 8,
+                service_name: "easy.vfs",
+            }),
+            "CreateDirectoryW" => Some(AbiMapping {
+                service_id: service::EASY_VFS,
+                fn_id: 9,
+                service_name: "easy.vfs",
+            }),
             "GetTickCount64" => Some(AbiMapping {
                 service_id: service::EASY_SYS,
                 fn_id: 3,
                 service_name: "easy.sys",
+            }),
+            _ => None,
+        },
+        "ws2_32" => match name {
+            "WSAStartup" => Some(AbiMapping {
+                service_id: service::EASY_NET,
+                fn_id: 3,
+                service_name: "easy.net",
+            }),
+            "WSACleanup" => Some(AbiMapping {
+                service_id: service::EASY_NET,
+                fn_id: 4,
+                service_name: "easy.net",
+            }),
+            "socket" => Some(AbiMapping {
+                service_id: service::EASY_NET,
+                fn_id: 5,
+                service_name: "easy.net",
+            }),
+            "connect" => Some(AbiMapping {
+                service_id: service::EASY_NET,
+                fn_id: 6,
+                service_name: "easy.net",
+            }),
+            "send" => Some(AbiMapping {
+                service_id: service::EASY_NET,
+                fn_id: 7,
+                service_name: "easy.net",
+            }),
+            "recv" => Some(AbiMapping {
+                service_id: service::EASY_NET,
+                fn_id: 8,
+                service_name: "easy.net",
+            }),
+            "closesocket" => Some(AbiMapping {
+                service_id: service::EASY_NET,
+                fn_id: 9,
+                service_name: "easy.net",
             }),
             _ => None,
         },
@@ -356,10 +440,11 @@ mod tests {
     #[test]
     fn resolve_abi_khop_bie_abi_rs() {
         // Các giá trị fn_id phải khớp kernel/src/bie_abi.rs:
-        // service::EASY_SYS=1: sys::{EXIT=1, YIELD=2, TICKS=3, GETPID=4}
-        // service::EASY_MEM=2: mem::{ALLOC_PAGES=1, FREE_PAGES=2, PROTECT_PAGES=3}
-        // service::EASY_VFS=3: vfs::{OPEN=1, READ=2, WRITE=3, SEEK=4, CLOSE=5}
+        // service::EASY_SYS=1: sys::{EXIT=1, YIELD=2, TICKS=3, GETPID=4, SLEEP=6, GET_LAST_ERROR=7, SET_LAST_ERROR=8, GET_CMD_LINE=9}
+        // service::EASY_MEM=2: mem::{ALLOC_PAGES=1, FREE_PAGES=2, PROTECT_PAGES=3, HEAP_ALLOC=4, HEAP_FREE=5}
+        // service::EASY_VFS=3: vfs::{OPEN=1, READ=2, WRITE=3, SEEK=4, CLOSE=5, GET_FILE_SIZE=7, DELETE_FILE=8, CREATE_DIR=9}
         // service::EASY_UI=4: ui::MSG_BOX=1
+        // service::EASY_NET=5: net::{STATUS=1, DNS_IP=2, WSA_STARTUP=3, WSA_CLEANUP=4, SOCKET=5, CONNECT=6, SEND=7, RECV=8, CLOSESOCKET=9}
         let check = |dll: &str, name: &str, sid: u16, fid: u16, sname: &'static str| {
             assert_eq!(
                 resolve_abi(dll, name),
@@ -373,23 +458,38 @@ mod tests {
         };
         check("kernel32.dll", "ExitProcess", service::EASY_SYS, 1, "easy.sys");
         check("kernel32.dll", "_exit", service::EASY_SYS, 1, "easy.sys");
-        check("kernel32.dll", "Sleep", service::EASY_SYS, 2, "easy.sys");
         check("kernel32.dll", "SwitchToThread", service::EASY_SYS, 2, "easy.sys");
         check("kernel32.dll", "GetTickCount", service::EASY_SYS, 3, "easy.sys");
         check("kernel32.dll", "GetCurrentProcessId", service::EASY_SYS, 4, "easy.sys");
+        check("kernel32.dll", "Sleep", service::EASY_SYS, 6, "easy.sys");
+        check("kernel32.dll", "GetLastError", service::EASY_SYS, 7, "easy.sys");
+        check("kernel32.dll", "SetLastError", service::EASY_SYS, 8, "easy.sys");
+        check("kernel32.dll", "GetCommandLineW", service::EASY_SYS, 9, "easy.sys");
         check("kernel32.dll", "VirtualAlloc", service::EASY_MEM, 1, "easy.mem");
         check("kernel32.dll", "VirtualFree", service::EASY_MEM, 2, "easy.mem");
         check("kernel32.dll", "VirtualProtect", service::EASY_MEM, 3, "easy.mem");
+        check("kernel32.dll", "HeapAlloc", service::EASY_MEM, 4, "easy.mem");
+        check("kernel32.dll", "HeapFree", service::EASY_MEM, 5, "easy.mem");
         check("kernel32.dll", "CreateFileA", service::EASY_VFS, 1, "easy.vfs");
         check("kernel32.dll", "ReadFile", service::EASY_VFS, 2, "easy.vfs");
         check("kernel32.dll", "WriteFile", service::EASY_VFS, 3, "easy.vfs");
         check("kernel32.dll", "SetFilePointer", service::EASY_VFS, 4, "easy.vfs");
         check("kernel32.dll", "CloseHandle", service::EASY_VFS, 5, "easy.vfs");
-        check("user32.dll", "MessageBoxA", service::EASY_UI, 1, "easy.ui");
-        check("user32.dll", "MessageBoxW", service::EASY_UI, 1, "easy.ui");
+        check("kernel32.dll", "GetFileSizeEx", service::EASY_VFS, 7, "easy.vfs");
+        check("kernel32.dll", "DeleteFileW", service::EASY_VFS, 8, "easy.vfs");
+        check("kernel32.dll", "CreateDirectoryW", service::EASY_VFS, 9, "easy.vfs");
         check("kernel32.dll", "CreateFileW", service::EASY_VFS, 1, "easy.vfs");
         check("kernel32.dll", "SetFilePointerEx", service::EASY_VFS, 4, "easy.vfs");
         check("kernel32.dll", "GetTickCount64", service::EASY_SYS, 3, "easy.sys");
+        check("user32.dll", "MessageBoxA", service::EASY_UI, 1, "easy.ui");
+        check("user32.dll", "MessageBoxW", service::EASY_UI, 1, "easy.ui");
+        check("ws2_32.dll", "WSAStartup", service::EASY_NET, 3, "easy.net");
+        check("ws2_32.dll", "WSACleanup", service::EASY_NET, 4, "easy.net");
+        check("ws2_32.dll", "socket", service::EASY_NET, 5, "easy.net");
+        check("ws2_32.dll", "connect", service::EASY_NET, 6, "easy.net");
+        check("ws2_32.dll", "send", service::EASY_NET, 7, "easy.net");
+        check("ws2_32.dll", "recv", service::EASY_NET, 8, "easy.net");
+        check("ws2_32.dll", "closesocket", service::EASY_NET, 9, "easy.net");
 
         // DLL không phân biệt hoa thường.
         assert_eq!(

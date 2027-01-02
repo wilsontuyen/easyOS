@@ -14,14 +14,9 @@ const BIE_HEADER_SIZE: usize = 160;
 /// mặc định): hàm chưa có ánh xạ -> từ chối và liệt kê toàn bộ, thay vì sinh
 /// `.BIE` mà nhân kernel không thể nạp.
 pub fn build_bie(exe: &ExeFile, caps: u32) -> Result<Vec<u8>, String> {
-    let (bie, fallbacks) = build_bie_inner(exe, caps, false)?;
-    if !fallbacks.is_empty() {
-        return Err(format!(
-            "Các hàm nhập chưa có ánh xạ Native ABI Easy OS (xem kernel/src/bie_abi.rs): {}\n\
-             Bổ sung bản ánh xạ trong resolve_abi() (bie-studio/cli/src/model.rs) trước khi pack.",
-            fallbacks.join(", ")
-        ));
-    }
+    // adaptive=false ⇒ build_bie_inner đã trả Err khi có import chưa ánh xạ,
+    // nên fallbacks luôn rỗng ở đây; không cần kiểm tra lại.
+    let (bie, _) = build_bie_inner(exe, caps, false)?;
     Ok(bie)
 }
 
@@ -227,6 +222,23 @@ fn build_bie_inner(
     }
 
     Ok((out, fallbacks))
+}
+
+/// Ký tệp `.BIE` v1 (Ed25519 RFC 8032, thuần `bie_format`): ký 96 byte đầu
+/// (`bie[0..96]`, chứa magic...payload_sha256) và ghi 64 byte chữ ký vào
+/// `bie[96..160]`. Sau khi ký, tự xác thực bằng khóa công khai suy ra từ
+/// `secret_key`.
+pub fn sign_bie(bie: &mut [u8], secret_key: &[u8; 32]) -> Result<(), String> {
+    if bie.len() < BIE_HEADER_SIZE {
+        return Err("tệp .BIE quá ngắn để ký".into());
+    }
+    let pubkey = bie_format::ed25519::secret_to_public(secret_key);
+    let sig = bie_format::ed25519::sign_message(secret_key, &bie[0..96]);
+    bie[96..160].copy_from_slice(&sig);
+    // Tự xác thực theo quy tắc loader nhân sẽ áp dụng (chữ ký đối với 96 byte đầu).
+    bie_format::ed25519::verify_signature(&pubkey, &bie[0..96], &sig)
+        .map_err(|e| format!("tự xác thực chữ ký sau khi ký thất bại: {:?}", e))?;
+    Ok(())
 }
 
 pub fn perms_str(perms: u64) -> String {

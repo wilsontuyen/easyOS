@@ -153,11 +153,21 @@ fn run(args: &[String]) -> Result<(), String> {
                     caps & bie_format::cap_mask::NET != 0
                 );
             }
-            let (bie, fallbacks) = if opts.adaptive {
+            let (mut bie, fallbacks) = if opts.adaptive {
                 pack::build_bie_adaptive(&exe, caps)?
             } else {
                 (pack::build_bie(&exe, caps)?, Vec::new())
             };
+            // Ký Ed25519 nếu người dùng chọn khóa bí mật (--sign <file.key>).
+            if let Some(key_path) = opts.sign {
+                let sk_bytes = fs::read(key_path).map_err(|e| {
+                    format!("không đọc khóa bí mật '{key_path}': {e}")
+                })?;
+                let sk: [u8; 32] =
+                    <[u8; 32]>::try_from(sk_bytes).map_err(|_| "khóa bí mật phải có đúng 32 byte".to_string())?;
+                pack::sign_bie(&mut bie, &sk).map_err(|e| format!("ký Ed25519 thất bại: {e}"))?;
+                println!("Đã ký Ed25519 (tự xác thực OK)");
+            }
             // Nếu không chỉ định -o, tự động đặt tên tệp xuất là <tên_nguồn>.bie
             let output_path = opts.output.unwrap_or_else(|| {
                 Path::new(opts.input)
@@ -213,6 +223,52 @@ fn run(args: &[String]) -> Result<(), String> {
             let p = bie_format::parse_bie(&file)
                 .map_err(|e| format!(".BIE không hợp lệ: {:?}", e))?;
             print!("{}", pack::validate_summary(&p, &file)?);
+            // --pubkey <file.pub> tùy chọn: xác thực chữ ký Ed25519 của tệp .BIE.
+            let mut pubkey_path: Option<&str> = None;
+            let mut i = 1;
+            while i < rest.len() {
+                match rest[i] {
+                    "--pubkey" => {
+                        pubkey_path = Some(rest.get(i + 1).ok_or("--pubkey cần <file.pub>")?);
+                        i += 2;
+                    }
+                    s => return Err(format!("tùy chọn không xác định của 'validate': '{s}'")),
+                }
+            }
+            if let Some(path) = pubkey_path {
+                let pk_bytes =
+                    fs::read(path).map_err(|e| format!("không đọc '{path}': {e}"))?;
+                let pk: [u8; 32] =
+                    <[u8; 32]>::try_from(pk_bytes).map_err(|_| "khóa công khai phải có đúng 32 byte".to_string())?;
+                match bie_format::ed25519::verify_bie(&file, &pk) {
+                    Ok(()) => println!("Ed25519: HỢP LỆ"),
+                    Err(e) => return Err(format!("Ed25519: KHÔNG HỢP LỆ ({:?})", e)),
+                }
+            }
+            Ok(())
+        }
+        "keygen" => {
+            // Sinh cặp khóa Ed25519: <prefix>.key (bí mật 32 byte) + <prefix>.pub (công khai 32 byte).
+            let mut prefix: Option<&str> = None;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i] {
+                    "-o" => {
+                        prefix = Some(rest.get(i + 1).ok_or("-o cần <prefix>")?);
+                        i += 2;
+                    }
+                    s => return Err(format!("tùy chọn không xác định của 'keygen': '{s}'")),
+                }
+            }
+            let prefix = prefix.ok_or("keygen cần -o <prefix>")?;
+            let mut sk = [0u8; 32];
+            fill_random(&mut sk)?;
+            let pk = bie_format::ed25519::secret_to_public(&sk);
+            fs::write(format!("{prefix}.key"), &sk)
+                .map_err(|e| format!("không ghi '{prefix}.key': {e}"))?;
+            fs::write(format!("{prefix}.pub"), &pk)
+                .map_err(|e| format!("không ghi '{prefix}.pub': {e}"))?;
+            println!("Đã sinh khóa Ed25519: '{prefix}.key' + '{prefix}.pub'");
             Ok(())
         }
         "profile" => {
@@ -230,7 +286,7 @@ fn run(args: &[String]) -> Result<(), String> {
             }
         }
         _ => Err(format!(
-            "lệnh không xác định: '{command}' (dùng inspect / pack / validate / profile)"
+            "lệnh không xác định: '{command}' (dùng inspect / pack / validate / keygen / profile)"
         )),
     }
 }
@@ -240,8 +296,9 @@ fn usage() {
         "bie-studio CLI (Easy OS .BIE toolchain) — Chặng 10B
 Usage:
   bie-studio inspect <input>
-  bie-studio pack <input> -o <output.bie> [--caps vfs,ui,net] [--profile <profile.json>] [--adaptive]
-  bie-studio validate <file.bie>
+  bie-studio pack <input> -o <output.bie> [--caps vfs,ui,net] [--profile <profile.json>] [--adaptive] [--sign <file.key>]
+  bie-studio validate <file.bie> [--pubkey <file.pub>]
+  bie-studio keygen -o <prefix>
   bie-studio profile init <input> -o <profile.json>
   bie-studio profile merge <profile.json> [--api <dll!fn>]... [--resource <item>]... [--trace <file.txt>]
   bie-studio profile status <profile.json>
@@ -261,6 +318,8 @@ struct PackOpts<'a> {
     profile: Option<&'a str>,
     /// Dùng `build_bie_adaptive` (cho phép đóng gói thử khi còn API thiếu).
     adaptive: bool,
+    /// Đường dẫn tệp khóa bí mật Ed25519 (32 byte) nếu yêu cầu ký sau khi đóng gói.
+    sign: Option<&'a str>,
 }
 
 fn parse_pack_opts<'a>(rest: &'a [&'a str]) -> Result<PackOpts<'a>, String> {
@@ -270,6 +329,7 @@ fn parse_pack_opts<'a>(rest: &'a [&'a str]) -> Result<PackOpts<'a>, String> {
     let mut caps_given = false;
     let mut profile: Option<&'a str> = None;
     let mut adaptive = false;
+    let mut sign: Option<&'a str> = None;
     let mut i = 0;
     while i < rest.len() {
         match rest[i] {
@@ -299,6 +359,10 @@ fn parse_pack_opts<'a>(rest: &'a [&'a str]) -> Result<PackOpts<'a>, String> {
                 adaptive = true;
                 i += 1;
             }
+            "--sign" => {
+                sign = Some(rest.get(i + 1).ok_or("--sign cần <file.key>")?);
+                i += 2;
+            }
             s => {
                 input = Some(s);
                 i += 1;
@@ -313,6 +377,7 @@ fn parse_pack_opts<'a>(rest: &'a [&'a str]) -> Result<PackOpts<'a>, String> {
         caps_given,
         profile,
         adaptive,
+        sign,
     })
 }
 
@@ -335,6 +400,57 @@ fn ensure_args(rest: &[&str], n: usize, cmd: &str) -> Result<(), String> {
         return Err(format!("lệnh '{cmd}' cần {} đối số", n));
     }
     Ok(())
+}
+
+/// Điền `buf` bằng byte ngẫu nhiên từ hệ thống để sinh khóa bí mật Ed25519.
+/// Trên Windows dùng `CryptGenRandom` (advapi32); trên Unix đọc `/dev/urandom`.
+fn fill_random(buf: &mut [u8]) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::raw::c_void;
+        const PROV_RSA_FULL: u32 = 1;
+        const CRYPT_VERIFYCONTEXT: u32 = 0xF0000000;
+        extern "system" {
+            fn CryptAcquireContextW(
+                ph_prov: *mut *mut c_void,
+                psz_container: *const u16,
+                psz_provider: *const u16,
+                dw_prov_type: u32,
+                dw_flags: u32,
+            ) -> i32;
+            fn CryptGenRandom(h_prov: *mut c_void, dw_len: u32, pb_buffer: *mut u8) -> i32;
+            fn CryptReleaseContext(h_prov: *mut c_void, dw_flags: u32) -> bool;
+        }
+        let mut prov: *mut c_void = std::ptr::null_mut();
+        let acquired = unsafe {
+            CryptAcquireContextW(
+                &mut prov,
+                std::ptr::null(),
+                std::ptr::null(),
+                PROV_RSA_FULL,
+                CRYPT_VERIFYCONTEXT,
+            )
+        };
+        if acquired == 0 {
+            return Err("không mở supplied ngữ cảnh mã hóa Windows".into());
+        }
+        let ok = unsafe { CryptGenRandom(prov, buf.len() as u32, buf.as_mut_ptr()) };
+        let released = unsafe { CryptReleaseContext(prov, 0) };
+        let _ = released;
+        if ok == 0 {
+            return Err("CryptGenRandom thất bại".into());
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        use std::io::Read;
+        let mut f = std::fs::File::open("/dev/urandom")
+            .map_err(|e| format!("không mở /dev/urandom: {e}"))?;
+        f.read_exact(buf)
+            .map_err(|e| format!("không đọc đủ entropy từ /dev/urandom: {e}"))?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -749,5 +865,27 @@ mod tests {
         let report = pack::inspect_report(&exe);
         assert!(report.contains("KERNEL32"));
         assert!(report.contains("ExitProcess"));
+    }
+
+    #[test]
+    fn pack_sign_and_verify_roundtrip() {
+        let exe = model::parse_exe(&make_pe32()).unwrap();
+        let mut bie = pack::build_bie(&exe, 0).unwrap();
+        let sk: [u8; 32] = [0x42; 32];
+        let pk = bie_format::ed25519::secret_to_public(&sk);
+        pack::sign_bie(&mut bie, &sk).unwrap();
+        // Xác thực chữ ký thành công.
+        assert!(bie_format::ed25519::verify_bie(&bie, &pk).is_ok());
+        // Sửa 1 byte trong vùng đã ký (cap_mask tại byte 16) -> chữ ký sai.
+        let mut tampered = bie.clone();
+        tampered[16] ^= 0x01;
+        assert!(bie_format::ed25519::verify_bie(&tampered, &pk).is_err());
+        // Sửa 1 byte payload section -> parse_bie lỗi Sha256Mismatch trước khi kiểm tra chữ ký.
+        let mut tampered2 = bie.clone();
+        let payload_offset =
+            u64::from_le_bytes([bie[176], bie[177], bie[178], bie[179], bie[180], bie[181], bie[182], bie[183]])
+                as usize;
+        tampered2[payload_offset] ^= 0x01;
+        assert!(bie_format::ed25519::verify_bie(&tampered2, &pk).is_err());
     }
 }
