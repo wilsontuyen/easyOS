@@ -8,7 +8,7 @@
 //! theo `AI_RULES.md` §8.3).
 
 use crate::app_staging::AppStaging;
-use crate::bie_abi::{ABI_GATEWAY_ID, ABI_THUNK_VA, THUNK_STUB_SIZE};
+use crate::bie_abi::{ABI_GATEWAY_ID, ABI_THUNK_VA, THUNK_STUB_SIZE, set_process_cmd_line};
 use bie_format::{self, cap_mask, perms, reloc, service, BieArch, BieError, ParsedBie};
 use crate::dialog::{DialogButtons, DialogIcon};
 use crate::gdt::GDT;
@@ -451,6 +451,10 @@ pub fn bie_load_from_vfs(target: NodeId, fs: &mut Vfs) -> Result<ProcessExitReas
     .with_cap_mask(header.cap_mask)
     .with_isolated_pml4(pml4_phys)
     .with_runs_left(BIE_WATCHDOG_TICKS);
+    // Gán chuỗi dòng lệnh (tên tệp .BIE) theo CR3 = PML4[0] của tiến trình,
+    // để `easy.sys::GET_CMD_LINE` đọc được tên tệp/dòng lệnh tại runtime
+    // (không cấp phát Kernel Heap, không ghi Serial).
+    set_process_cmd_line(pml4_phys, meta.name.text());
     scheduler::add_thread(thread);
 
     let mut entry_buf = [0u8; 16];

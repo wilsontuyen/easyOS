@@ -195,6 +195,8 @@ pub fn cleanup_process_mem(cr3: u64) {
     cleanup_process_fallback(cr3);
     // Dọn trạng thái `easy.sys` của tiến trình này (last_error, cmd_line, theo CR3).
     cleanup_process_sys(cr3);
+    // Đóng mọi handle VFS của tiến trình này (cô hoạt theo CR3, không cấp phát Kernel Heap).
+    cleanup_process_vfs(cr3);
     // Đóng mọi socket TCP và giải phóng slot của tiến trình này.
     network::tcp_close_process(cr3);
 }
@@ -434,12 +436,16 @@ fn write_fmt_args(buf: &mut impl core::fmt::Write, mut fmt: &str, args: &[&str])
 }
 
 /// Một handle VFS đang mở (index 0 trong bảng = không dùng).
+/// `cr3` là địa chỉ PML4[0] (CR3) của tiến trình mở handle — dùng để cô lập
+/// handle giữa các tiến trình: tiến trình khác không thể đọc/ghi/seek/đóng
+/// handle của tiến trình này qua `easy.vfs`.
 #[derive(Clone, Copy)]
 struct VfsHandle {
     node: NodeId,
     position: u64,
     readable: bool,
     writable: bool,
+    cr3: u64,
 }
 
 /// Ngữ cảnh GUI (`WindowManager::app_ctx`) đã đăng ký để `easy.ui` mở hộp thoại thông báo.
@@ -1136,6 +1142,10 @@ fn vfs_dispatch(
                     Some(s) => s,
                     None => return (E_BAD_HANDLE, 0),
                 };
+                // Cô lập handle: chỉ tiến trình đã mở handle (CR3 khớp) mới được thao tác.
+                if slot.cr3 != scheduler::current_cr3() {
+                    return (E_BAD_HANDLE, 0);
+                }
                 if (fn_id == vfs::READ && !slot.readable)
                     || (fn_id == vfs::WRITE && !slot.writable)
                 {
@@ -1202,14 +1212,17 @@ fn vfs_dispatch(
                 _ => return (E_BAD_HANDLE, 0),
             };
             let mut table = vfs_handles().lock();
-            if let Some(slot) = table.get_mut(h).and_then(|s| s.as_mut()) {
-                slot.position = offset;
-                drop(table);
-                (E_OK, offset)
-            } else {
-                drop(table);
-                (E_BAD_HANDLE, 0)
+            let slot = match table.get_mut(h).and_then(|s| s.as_mut()) {
+                Some(s) => s,
+                None => return (E_BAD_HANDLE, 0),
+            };
+            // Cô lập handle giữa các tiến trình (CR3 phải khớp).
+            if slot.cr3 != scheduler::current_cr3() {
+                return (E_BAD_HANDLE, 0);
             }
+            slot.position = offset;
+            drop(table);
+            (E_OK, offset)
         }
         vfs::CLOSE => {
             let handle = match read_pod::<u64>(pml4_frame, phys_off, arg1) {
@@ -1221,7 +1234,16 @@ fn vfs_dispatch(
                 _ => return (E_BAD_HANDLE, 0),
             };
             let mut table = vfs_handles().lock();
-            if table.get_mut(h).and_then(|s| s.take()).is_some() {
+            let Some(slot) = table.get_mut(h) else {
+                drop(table);
+                return (E_BAD_HANDLE, 0);
+            };
+            // Cô lập handle giữa các tiến trình (CR3 phải khớp).
+            if slot.as_ref().map_or(false, |s| s.cr3 != scheduler::current_cr3()) {
+                drop(table);
+                return (E_BAD_HANDLE, 0);
+            }
+            if slot.take().is_some() {
                 drop(table);
                 (E_OK, 0)
             } else {
@@ -1577,11 +1599,30 @@ fn alloc_vfs_handle(
                 position: 0,
                 readable,
                 writable,
+                cr3: scheduler::current_cr3(),
             });
             return Ok((i + 1) as u64);
         }
     }
     Err("Bảng handle VFS đã đầy")
+}
+
+/// Giải phóng mọi slot `VFS_HANDLES` thuộc tiến trình có CR3 `cr3` (gọi khi
+/// PML4[0] của tiến trình bị thu hồi). Chỉ hoạt động nếu bảng đã khởi tạo
+/// (dùng `VFS_HANDLES.get()` thay vì `call_once`, tránh khởi tạo bảng rỗng);
+/// KHÔNG cấp phát Kernel Heap.
+fn cleanup_process_vfs(cr3: u64) {
+    let Some(table) = VFS_HANDLES.get() else {
+        return;
+    };
+    let mut reg = table.lock();
+    for entry in reg.iter_mut() {
+        if let Some(s) = entry {
+            if s.cr3 == cr3 {
+                *entry = None;
+            }
+        }
+    }
 }
 
 /// Kiểu `MutexGuard` của `spin` (tránh gõ dài).
