@@ -677,7 +677,7 @@ fn mem_dispatch(
     arg1: u64,
 ) -> (u64, u64) {
     match fn_id {
-        mem::ALLOC_PAGES => {
+        mem::ALLOC_PAGES | mem::HEAP_ALLOC => {
             let count = arg1;
             let size = match count.checked_mul(4096) {
                 Some(s) => s,
@@ -749,7 +749,7 @@ fn mem_dispatch(
             tlb::flush_all();
             (status, aligned)
         }
-        mem::FREE_PAGES => {
+        mem::FREE_PAGES | mem::HEAP_FREE => {
             let (start, count) = match read_pod::<(u64, u64)>(pml4_frame, phys_off, arg1) {
                 Ok(b) => b,
                 Err(_) => return (E_BAD_ADDR, 0),
@@ -858,123 +858,6 @@ fn mem_dispatch(
             }
             tlb::flush_all();
             (E_OK, 0)
-        }
-        mem::HEAP_ALLOC => {
-            let count = arg1;
-            let size = match count.checked_mul(4096) {
-                Some(s) => s,
-                None => return (E_NOMEM, 0),
-            };
-            if size == 0 {
-                return (E_BAD_ADDR, 0);
-            }
-            let mut reg = PROCESS_MEM_STATES.lock();
-            let idx = match current_mem_state_locked(&mut reg) {
-                Some(i) => i,
-                None => {
-                    drop(reg);
-                    return (E_NOMEM, 0);
-                }
-            };
-            let st = reg[idx].as_mut().unwrap();
-            let vaddr = st.next_heap_va;
-            let end = vaddr.checked_add(size).unwrap_or(0);
-            if end == 0 || end > HEAP_END || vaddr < HEAP_BASE {
-                drop(reg);
-                return (E_NOMEM, 0);
-            }
-            let mut p = vaddr;
-            let mut status = E_OK;
-            {
-                let mut allocator = FRAME_ALLOCATOR.lock();
-                while p < end {
-                    let page = Page::containing_address(VirtAddr::new(p));
-                    if unsafe {
-                        ensure_user_page_in_pml4(
-                            pml4_frame,
-                            phys_off,
-                            page,
-                            true,
-                            false,
-                            &mut *allocator,
-                        )
-                    }
-                    .is_err()
-                    {
-                        status = E_NOMEM;
-                        break;
-                    }
-                    p += 4096;
-                }
-                drop(allocator);
-            }
-            if status == E_OK {
-                st.next_heap_va = end;
-            }
-            drop(reg);
-            tlb::flush_all();
-            (status, vaddr)
-        }
-        mem::HEAP_FREE => {
-            let (start, count) = match read_pod::<(u64, u64)>(pml4_frame, phys_off, arg1) {
-                Ok(b) => b,
-                Err(_) => return (E_BAD_ADDR, 0),
-            };
-            if count == 0 {
-                return (E_BAD_ADDR, 0);
-            }
-            let mut freed = 0usize;
-            let mut slot_to_clear: Option<usize> = None;
-            {
-                let mut reg = PROCESS_MEM_STATES.lock();
-                let cr3 = scheduler::current_cr3();
-                let mut state_idx: Option<usize> = None;
-                for (i, entry) in reg.iter().enumerate() {
-                    if let Some(s) = entry {
-                        if s.cr3 == cr3 {
-                            state_idx = Some(i);
-                            break;
-                        }
-                    }
-                }
-                let Some(si) = state_idx else {
-                    return (E_BAD_HANDLE, 0);
-                };
-                let st = reg[si].as_mut().unwrap();
-                for (i, entry) in st.allocs.iter_mut().enumerate() {
-                    if let Some((v, c)) = entry {
-                        if *v == start && *c == count {
-                            slot_to_clear = Some(i);
-                            break;
-                        }
-                    }
-                }
-                let Some(slot) = slot_to_clear else {
-                    return (E_BAD_HANDLE, 0);
-                };
-                {
-                    drop(reg);
-                    let mut allocator = FRAME_ALLOCATOR.lock();
-                    for i in 0..count {
-                        let vaddr = start.checked_add(i * 4096).unwrap_or(0);
-                        if let Some((flags, frame)) = walk_leaf(pml4_frame, phys_off, vaddr) {
-                            if flags.contains(USER_OWNED_FRAME) {
-                                allocator.free(frame);
-                                freed += 1;
-                            }
-                            clear_user_pte(pml4_frame, phys_off, vaddr);
-                        }
-                    }
-                    drop(allocator);
-                }
-                let mut reg = PROCESS_MEM_STATES.lock();
-                if let Some(s) = reg[si].as_mut() {
-                    s.allocs[slot] = None;
-                }
-                drop(reg);
-            }
-            tlb::flush_all();
-            (E_OK, freed as u64)
         }
         _ => (E_UNSUPPORTED, 0),
     }
@@ -1320,11 +1203,7 @@ fn net_dispatch(fn_id: u64, _arg1: u64) -> (u64, u64) {
         },
         net::WSA_STARTUP => (E_OK, 0),
         net::WSA_CLEANUP => (E_OK, 0),
-        net::SOCKET => (E_OK, 0),
-        net::CONNECT => (E_OK, 0),
-        net::SEND => (E_OK, 0),
-        net::RECV => (E_OK, 0),
-        net::CLOSESOCKET => (E_OK, 0),
+        net::SOCKET | net::CONNECT | net::SEND | net::RECV | net::CLOSESOCKET => (E_UNSUPPORTED, 0),
         _ => (E_UNSUPPORTED, 0),
     }
 }

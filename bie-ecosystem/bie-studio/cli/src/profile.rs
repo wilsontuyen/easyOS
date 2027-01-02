@@ -962,6 +962,13 @@ mod tests {
         // Dòng FALLBACK (từ [BIE-FALLBACK]) không qua resolve_abi_spec → không bật bit NET.
         profile.merge_session(&["FALLBACK!0x0005:0x0001".to_string()], &[]);
         assert_eq!(profile.recommended_cap_mask(), cap_mask::VFS | cap_mask::UI);
+
+        // WS2_32.DLL!connect đã được ánh xạ sang easy.net (fn_id=6) → bật bit NET.
+        profile.merge_session(&["WS2_32.DLL!connect".to_string()], &[]);
+        assert_eq!(
+            profile.recommended_cap_mask(),
+            cap_mask::VFS | cap_mask::UI | cap_mask::NET
+        );
     }
 
     #[test]

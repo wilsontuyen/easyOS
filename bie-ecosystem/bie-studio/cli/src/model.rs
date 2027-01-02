@@ -341,7 +341,7 @@ pub fn resolve_abi_spec(spec: &str) -> Option<(u16, u16)> {
             // Chỉ tên hàm đơn lẻ: thử các DLL known để khớp tên (tên hàm trong
             // bảng ánh xạ là duy nhất qua các DLL, nên khớp đầu tiên là đủ).
             let name = spec;
-            ["kernel32.dll", "user32.dll"]
+            ["kernel32.dll", "user32.dll", "ws2_32.dll"]
                 .iter()
                 .find_map(|dll| resolve_abi(dll, name).map(|m| (m.service_id, m.fn_id)))
         }
