@@ -82,6 +82,7 @@ pub struct ExeFile {
 pub enum ExeFormat {
     Pe32,
     Pe32Plus,
+    Elf32,
     Elf64,
     /// Mach-O x86_64 (macOS) — Chặng 10D-1.
     MachO64,
@@ -92,6 +93,7 @@ impl ExeFormat {
         match self {
             ExeFormat::Pe32 => "PE32",
             ExeFormat::Pe32Plus => "PE32+",
+            ExeFormat::Elf32 => "ELF32",
             ExeFormat::Elf64 => "ELF64",
             ExeFormat::MachO64 => "Mach-O x86_64",
         }
@@ -122,10 +124,10 @@ impl ExeFile {
 ///
 /// Giá trị `fn_id` phải khớp hằng số trong `kernel/src/bie_abi.rs` (các module
 /// `sys`/`mem`/`vfs`/`ui`/`net` của crate `bie_abi`), ví dụ:
-///   - `easy.sys`: `EXIT=1`, `YIELD=2`, `TICKS=3`, `GETPID=4`, `SLEEP=6`, `GET_LAST_ERROR=7`, `SET_LAST_ERROR=8`, `GET_CMD_LINE=9`
+///   - `easy.sys`: `EXIT=1`, `YIELD=2`, `TICKS=3`, `GETPID=4`, `SLEEP=6`, `GET_LAST_ERROR=7`, `SET_LAST_ERROR=8`, `GET_CMD_LINE=9`, `LOG_STR=10`
 ///   - `easy.mem`: `ALLOC_PAGES=1`, `FREE_PAGES=2`, `PROTECT_PAGES=3`, `HEAP_ALLOC=4`, `HEAP_FREE=5`
 ///   - `easy.vfs`: `OPEN=1`, `READ=2`, `WRITE=3`, `SEEK=4`, `CLOSE=5`, `GET_FILE_SIZE=7`, `DELETE_FILE=8`, `CREATE_DIR=9`
-///   - `easy.ui`: `MSG_BOX=1`
+///   - `easy.ui`: `MSG_BOX=1`, `TOAST=2`
 ///   - `easy.net`: `STATUS=1`, `DNS_IP=2`, `WSA_STARTUP=3`, `WSA_CLEANUP=4`, `SOCKET=5`, `CONNECT=6`, `SEND=7`, `RECV=8`, `CLOSESOCKET=9`
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AbiMapping {
@@ -182,6 +184,31 @@ pub fn resolve_abi(dll: &str, name: &str) -> Option<AbiMapping> {
                 service_id: service::EASY_SYS,
                 fn_id: 9,
                 service_name: "easy.sys",
+            }),
+            "GetCommandLineA" => Some(AbiMapping {
+                service_id: service::EASY_SYS,
+                fn_id: 9,
+                service_name: "easy.sys",
+            }),
+            "GetCurrentThreadId" => Some(AbiMapping {
+                service_id: service::EASY_SYS,
+                fn_id: 4,
+                service_name: "easy.sys",
+            }),
+            "OutputDebugStringA" | "OutputDebugStringW" => Some(AbiMapping {
+                service_id: service::EASY_SYS,
+                fn_id: 10,
+                service_name: "easy.sys",
+            }),
+            "DeleteFileA" => Some(AbiMapping {
+                service_id: service::EASY_VFS,
+                fn_id: 8,
+                service_name: "easy.vfs",
+            }),
+            "CreateDirectoryA" => Some(AbiMapping {
+                service_id: service::EASY_VFS,
+                fn_id: 9,
+                service_name: "easy.vfs",
             }),
             "VirtualAlloc" => Some(AbiMapping {
                 service_id: service::EASY_MEM,
@@ -392,9 +419,7 @@ pub fn detect_format(bytes: &[u8]) -> Result<(), String> {
             return Err("Tệp ELF quá ngắn — không đủ EI_CLASS".into());
         }
         match bytes[4] {
-            1 => {
-                return Err("Tệp ELF 32-bit (EI_CLASS=1) — chưa hỗ trợ ở Chặng 10B".into())
-            }
+            1 => return Ok(()),
             2 => return Ok(()),
             other => {
                 return Err(format!(
@@ -440,7 +465,7 @@ mod tests {
     #[test]
     fn resolve_abi_khop_bie_abi_rs() {
         // Các giá trị fn_id phải khớp kernel/src/bie_abi.rs:
-        // service::EASY_SYS=1: sys::{EXIT=1, YIELD=2, TICKS=3, GETPID=4, SLEEP=6, GET_LAST_ERROR=7, SET_LAST_ERROR=8, GET_CMD_LINE=9}
+        // service::EASY_SYS=1: sys::{EXIT=1, YIELD=2, TICKS=3, GETPID=4, SLEEP=6, GET_LAST_ERROR=7, SET_LAST_ERROR=8, GET_CMD_LINE=9, LOG_STR=10}
         // service::EASY_MEM=2: mem::{ALLOC_PAGES=1, FREE_PAGES=2, PROTECT_PAGES=3, HEAP_ALLOC=4, HEAP_FREE=5}
         // service::EASY_VFS=3: vfs::{OPEN=1, READ=2, WRITE=3, SEEK=4, CLOSE=5, GET_FILE_SIZE=7, DELETE_FILE=8, CREATE_DIR=9}
         // service::EASY_UI=4: ui::MSG_BOX=1
@@ -465,6 +490,12 @@ mod tests {
         check("kernel32.dll", "GetLastError", service::EASY_SYS, 7, "easy.sys");
         check("kernel32.dll", "SetLastError", service::EASY_SYS, 8, "easy.sys");
         check("kernel32.dll", "GetCommandLineW", service::EASY_SYS, 9, "easy.sys");
+        check("kernel32.dll", "GetCommandLineA", service::EASY_SYS, 9, "easy.sys");
+        check("kernel32.dll", "GetCurrentThreadId", service::EASY_SYS, 4, "easy.sys");
+        check("kernel32.dll", "OutputDebugStringA", service::EASY_SYS, 10, "easy.sys");
+        check("kernel32.dll", "OutputDebugStringW", service::EASY_SYS, 10, "easy.sys");
+        check("kernel32.dll", "DeleteFileA", service::EASY_VFS, 8, "easy.vfs");
+        check("kernel32.dll", "CreateDirectoryA", service::EASY_VFS, 9, "easy.vfs");
         check("kernel32.dll", "VirtualAlloc", service::EASY_MEM, 1, "easy.mem");
         check("kernel32.dll", "VirtualFree", service::EASY_MEM, 2, "easy.mem");
         check("kernel32.dll", "VirtualProtect", service::EASY_MEM, 3, "easy.mem");

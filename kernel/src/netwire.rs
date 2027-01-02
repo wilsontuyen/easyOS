@@ -323,6 +323,92 @@ pub fn nbns_reply(frame: &[u8], mac: [u8;6], ip: [u8;4], out: &mut [u8;FRAME_SIZ
     let mut data = [0u8;6]; data[2..].copy_from_slice(&ip);
     crate::discovery::name_reply(frame,mac,ip,out,0x20,&data)
 }
+/// Xây dựng khung Ethernet/IPv4/TCP vào `out` (KHÔNG gọi `crate::discovery::packet`).
+/// Trả về độ dài khung (dùng để gọi `crate::network::tcp_send`).
+/// Checksum TCP được tính theo RFC 793 với pseudo-header IPv4.
+pub fn tcp_build_frame(
+    out: &mut [u8; FRAME_SIZE],
+    src_mac: [u8; 6],
+    src_ip: [u8; 4],
+    dst_mac: [u8; 6],
+    dst_ip: [u8; 4],
+    src_port: u16,
+    dst_port: u16,
+    seq: u32,
+    ack: u32,
+    flags: u8,
+    payload: &[u8],
+) -> usize {
+    let tcp_len = 20 + payload.len();
+    let total = 14 + 20 + tcp_len;
+    let frame_len = total.max(60);
+    if frame_len > out.len() {
+        return 0;
+    }
+    // Ethernet (14B).
+    out[0..6].copy_from_slice(&dst_mac);
+    out[6..12].copy_from_slice(&src_mac);
+    out[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
+    // IPv4 (20B).
+    let ip_off = 14;
+    out[ip_off] = 0x45; // version_ihl
+    out[ip_off + 1] = 0; // dscp_ecn
+    out[ip_off + 2..ip_off + 4].copy_from_slice(&((20 + tcp_len) as u16).to_be_bytes()); // total_len
+    out[ip_off + 4..ip_off + 6].copy_from_slice(&0u16.to_be_bytes()); // ident
+    out[ip_off + 6..ip_off + 8].copy_from_slice(&0x4000u16.to_be_bytes()); // flags_frag (don't fragment)
+    out[ip_off + 8] = 64; // ttl
+    out[ip_off + 9] = 6; // protocol = TCP
+    out[ip_off + 10..ip_off + 12].fill(0); // checksum placeholder
+    out[ip_off + 12..ip_off + 16].copy_from_slice(&src_ip);
+    out[ip_off + 16..ip_off + 20].copy_from_slice(&dst_ip);
+    let c = crate::netwire::checksum(&out[ip_off..ip_off + 20]);
+    out[ip_off + 10..ip_off + 12].copy_from_slice(&c.to_be_bytes());
+    // TCP (20B).
+    let tcp_off = ip_off + 20;
+    out[tcp_off..tcp_off + 2].copy_from_slice(&src_port.to_be_bytes());
+    out[tcp_off + 2..tcp_off + 4].copy_from_slice(&dst_port.to_be_bytes());
+    out[tcp_off + 4..tcp_off + 8].copy_from_slice(&seq.to_be_bytes());
+    out[tcp_off + 8..tcp_off + 12].copy_from_slice(&ack.to_be_bytes());
+    out[tcp_off + 12] = 0x50; // data_offset = 5 (20 bytes), reserved = 0
+    out[tcp_off + 13] = flags; // flags
+    out[tcp_off + 14..tcp_off + 16].copy_from_slice(&512u16.to_be_bytes()); // window (512 bytes)
+    out[tcp_off + 16..tcp_off + 18].fill(0); // checksum placeholder
+    out[tcp_off + 18..tcp_off + 20].copy_from_slice(&0u16.to_be_bytes()); // urgent pointer
+    // Payload.
+    out[tcp_off + 20..tcp_off + 20 + payload.len()].copy_from_slice(payload);
+    // TCP checksum with pseudo-header.
+    let mut pseudo = [0u8; 12];
+    pseudo[0..4].copy_from_slice(&src_ip);
+    pseudo[4..8].copy_from_slice(&dst_ip);
+    pseudo[8] = 0; // zero
+    pseudo[9] = 6; // protocol = TCP
+    pseudo[10..12].copy_from_slice(&(tcp_len as u16).to_be_bytes());
+    let mut sum32: u32 = 0;
+    for c in pseudo.chunks(2) {
+        sum32 += ((c[0] as u32) << 8) | c.get(1).copied().unwrap_or(0) as u32;
+    }
+    let tcp_start = tcp_off;
+    let tcp_end = tcp_start + tcp_len;
+    let tcp_bytes = &out[tcp_start..tcp_end];
+    // If odd length, pad with zero byte for checksum.
+    let padded_len = if tcp_len % 2 == 1 { tcp_len + 1 } else { tcp_len };
+    let mut padded = [0u8; 1536]; // large enough for max segment
+    padded[..tcp_len].copy_from_slice(tcp_bytes);
+    for c in padded[..padded_len].chunks(2) {
+        sum32 += ((c[0] as u32) << 8) | c.get(1).copied().unwrap_or(0) as u32;
+    }
+    while sum32 >> 16 != 0 {
+        sum32 = (sum32 & 0xffff) + (sum32 >> 16);
+    }
+    let tcp_csum = !(sum32 as u16);
+    out[tcp_off + 16..tcp_off + 18].copy_from_slice(&tcp_csum.to_be_bytes());
+    // Pad lên khung Ethernet tối thiểu 60 byte.
+    if total < 60 {
+        out[total..60].fill(0);
+    }
+    frame_len
+}
+
 pub fn nbstat_reply(frame: &[u8], mac: [u8;6], ip: [u8;4], out: &mut [u8;FRAME_SIZE]) -> Option<usize> {
     let (name,_,_,_) = crate::discovery::name_query(frame,0x21)?;
     let mut wildcard = [0u8;16]; wildcard[0] = b'*';

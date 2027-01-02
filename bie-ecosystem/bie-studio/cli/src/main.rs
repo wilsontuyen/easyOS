@@ -14,6 +14,7 @@
     windows_subsystem = "windows"
 )]
 
+mod demo_e2e;
 mod elf;
 mod macho;
 mod generated_icon_data;
@@ -216,6 +217,10 @@ fn run(args: &[String]) -> Result<(), String> {
             }
             Ok(())
         }
+        "demo-e2e" => {
+            let opts = parse_demo_e2e_opts(&rest)?;
+            demo_e2e::run(opts.output, opts.key)
+        }
         "validate" => {
             ensure_args(&rest, 1, "validate")?;
             let file = fs::read(rest[0])
@@ -286,7 +291,7 @@ fn run(args: &[String]) -> Result<(), String> {
             }
         }
         _ => Err(format!(
-            "lệnh không xác định: '{command}' (dùng inspect / pack / validate / keygen / profile)"
+            "lệnh không xác định: '{command}' (dùng inspect / pack / validate / keygen / demo-e2e / profile)"
         )),
     }
 }
@@ -299,6 +304,7 @@ Usage:
   bie-studio pack <input> -o <output.bie> [--caps vfs,ui,net] [--profile <profile.json>] [--adaptive] [--sign <file.key>]
   bie-studio validate <file.bie> [--pubkey <file.pub>]
   bie-studio keygen -o <prefix>
+  bie-studio demo-e2e -o <output.bie> [--key <privkey.bin>]
   bie-studio profile init <input> -o <profile.json>
   bie-studio profile merge <profile.json> [--api <dll!fn>]... [--resource <item>]... [--trace <file.txt>]
   bie-studio profile status <profile.json>
@@ -400,6 +406,33 @@ fn ensure_args(rest: &[&str], n: usize, cmd: &str) -> Result<(), String> {
         return Err(format!("lệnh '{cmd}' cần {} đối số", n));
     }
     Ok(())
+}
+
+/// Tùy chọn của lệnh `demo-e2e`.
+struct DemoE2eOpts<'a> {
+    output: &'a str,
+    key: Option<&'a str>,
+}
+
+fn parse_demo_e2e_opts<'a>(rest: &'a [&'a str]) -> Result<DemoE2eOpts<'a>, String> {
+    let mut output: Option<&'a str> = None;
+    let mut key: Option<&'a str> = None;
+    let mut i = 0;
+    while i < rest.len() {
+        match rest[i] {
+            "-o" => {
+                output = Some(rest.get(i + 1).ok_or("-o cần <output.bie>")?);
+                i += 2;
+            }
+            "--key" => {
+                key = Some(rest.get(i + 1).ok_or("--key cần <file.key>")?);
+                i += 2;
+            }
+            s => return Err(format!("tùy chọn không xác định của 'demo-e2e': '{s}'")),
+        }
+    }
+    let output = output.ok_or("demo-e2e cần -o <output.bie>")?;
+    Ok(DemoE2eOpts { output, key })
 }
 
 /// Điền `buf` bằng byte ngẫu nhiên từ hệ thống để sinh khóa bí mật Ed25519.

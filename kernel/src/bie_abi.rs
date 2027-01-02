@@ -63,6 +63,7 @@ pub mod sys {
     pub const GET_LAST_ERROR: u64 = 7;
     pub const SET_LAST_ERROR: u64 = 8;
     pub const GET_CMD_LINE: u64 = 9;
+    pub const LOG_STR: u64 = 10;
 }
 pub mod mem {
     //! Mã hàm số của nhóm `easy.mem` (0x0002).
@@ -87,6 +88,7 @@ pub mod vfs {
 pub mod ui {
     //! Mã hàm số của nhóm `easy.ui` (0x0004).
     pub const MSG_BOX: u64 = 1;
+    pub const TOAST: u64 = 2;
 }
 pub mod net {
     //! Mã hàm số của nhóm `easy.net` (0x0005).
@@ -114,6 +116,8 @@ const HEAP_END: u64 = 0x0000_0001_0000_0000;
 pub const MAX_PROCESS_MEM_STATES: usize = 16;
 /// Số slot cấp phát tối đa cho mỗi tiến trình.
 pub const MAX_PROC_ALLOC_SLOTS: usize = 16;
+/// Số tiến trình tối đa được theo dõi trạng thái `easy.sys` (theo CR3).
+pub const MAX_PROCESS_SYS_STATES: usize = 16;
 
 /// Trạng thái heap của một tiến trình, khóa theo CR3 (địa chỉ vật lý PML4[0]).
 #[derive(Clone, Copy)]
@@ -126,9 +130,27 @@ struct ProcessMemState {
     allocs: [Option<(u64, u64)>; MAX_PROC_ALLOC_SLOTS],
 }
 
+/// Trạng thái `easy.sys` của một tiến trình, khóa theo CR3 (địa chỉ vật lý PML4[0]).
+#[derive(Clone, Copy)]
+struct ProcessSysState {
+    /// Địa chỉ vật lý của PML4[0] của tiến trình (CR3).
+    cr3: u64,
+    /// Mã lỗi cuối cùng do `sys::SET_LAST_ERROR` đặt (mặc định 0).
+    last_error: u32,
+    /// Chuỗi dòng lệnh của tiến trình (gán bởi loader qua `set_process_cmd_line`).
+    cmd_line: [u8; 128],
+    /// Số byte hợp lệ của `cmd_line`.
+    cmd_line_len: usize,
+}
+
 /// Bảng trạng thái heap của các tiến trình (không SMP nên khóa đơn giản).
 static PROCESS_MEM_STATES: Mutex<[Option<ProcessMemState>; MAX_PROCESS_MEM_STATES]> =
     Mutex::new([None; MAX_PROCESS_MEM_STATES]);
+
+/// Bảng trạng thái `easy.sys` của các tiến trình (cô lập theo CR3, kích thước cố định;
+/// KHÔNG được cấp phát Kernel Heap).
+static PROCESS_SYS_STATES: Mutex<[Option<ProcessSysState>; MAX_PROCESS_SYS_STATES]> =
+    Mutex::new([None; MAX_PROCESS_SYS_STATES]);
 
 /// Tìm hoặc tạo trạng thái heap của tiến trình đang gọi (theo CR3 hiện tại).
 /// Trả về `None` nếu bảng đã đầy.
@@ -171,6 +193,10 @@ pub fn cleanup_process_mem(cr3: u64) {
     drop(reg);
     // Dọn mục báo lỗi Adaptive Fallback của tiến trình này (theo CR3, không cấp phát Kernel Heap).
     cleanup_process_fallback(cr3);
+    // Dọn trạng thái `easy.sys` của tiến trình này (last_error, cmd_line, theo CR3).
+    cleanup_process_sys(cr3);
+    // Đóng mọi socket TCP và giải phóng slot của tiến trình này.
+    network::tcp_close_process(cr3);
 }
 
 /// Xóa mục báo lỗi Adaptive Fallback thuộc tiến trình có CR3 `cr3` (không cấp phát Kernel Heap).
@@ -183,6 +209,53 @@ fn cleanup_process_fallback(cr3: u64) {
             }
         }
     }
+}
+
+/// Xóa trạng thái `easy.sys` của tiến trình theo CR3 (gọi khi PML4 bị thu hồi;
+/// không cấp phát Kernel Heap).
+fn cleanup_process_sys(cr3: u64) {
+    let mut reg = PROCESS_SYS_STATES.lock();
+    for entry in reg.iter_mut() {
+        if let Some(s) = entry {
+            if s.cr3 == cr3 {
+                *entry = None;
+            }
+        }
+    }
+}
+
+/// Gán chuỗi dòng lệnh cho tiến trình có CR3 `cr3` (gọi từ loader khi khởi chạy
+/// `.BIE`): cập nhật slot đã tồn tại, hoặc tạo slot mới ở ô trống đầu tiên.
+/// Không cấp phát Kernel Heap: nếu bảng đầy, bỏ qua (không thay đổi gì).
+pub fn set_process_cmd_line(cr3: u64, cmd: &str) {
+    let mut reg = PROCESS_SYS_STATES.lock();
+    let bytes = cmd.as_bytes();
+    let len = bytes.len().min(128);
+    // Cập nhật slot đã tồn tại theo CR3.
+    if let Some(i) = reg
+        .iter()
+        .position(|e| e.as_ref().map_or(false, |s| s.cr3 == cr3))
+    {
+        let s = reg[i].as_mut().unwrap();
+        s.cmd_line[..len].copy_from_slice(&bytes[..len]);
+        s.cmd_line_len = len;
+        return;
+    }
+    // Tạo slot mới ở ô trống đầu tiên.
+    for entry in reg.iter_mut() {
+        if entry.is_none() {
+            let mut cmd_line = [0u8; 128];
+            cmd_line[..len].copy_from_slice(&bytes[..len]);
+            *entry = Some(ProcessSysState {
+                cr3,
+                last_error: 0,
+                cmd_line,
+                cmd_line_len: len,
+            });
+            return;
+        }
+    }
+    // Bảng đầy: KHÔNG cấp phát Kernel Heap, bỏ qua.
 }
 
 /// Số mục tối đa của bảng báo lỗi Adaptive Fallback.
@@ -606,7 +679,7 @@ pub fn abi_dispatch(service_id: u64, fn_id: u64, arg1: u64) -> (u64, u64) {
     let cr3 = scheduler::current_cr3();
 
     let ret = match service_id {
-        service::EASY_SYS => sys_dispatch(fn_id, arg1),
+        service::EASY_SYS => sys_dispatch(pml4_frame, phys_off, fn_id, arg1),
         service::EASY_MEM => mem_dispatch(pml4_frame, phys_off, fn_id, arg1),
         service::EASY_VFS => {
             if (caps & cap_mask::VFS) == 0 {
@@ -629,7 +702,7 @@ pub fn abi_dispatch(service_id: u64, fn_id: u64, arg1: u64) -> (u64, u64) {
                 log_warn!("{}", tr("Truy cập dịch vụ Native ABI bị từ chối (không đủ quyền cap_mask)!"));
                 (E_CAP_DENIED, 0)
             } else {
-                net_dispatch(fn_id, arg1)
+                net_dispatch(pml4_frame, phys_off, fn_id, arg1)
             }
         }
         _ => (E_UNSUPPORTED, 0),
@@ -639,17 +712,27 @@ pub fn abi_dispatch(service_id: u64, fn_id: u64, arg1: u64) -> (u64, u64) {
     if ret.0 == E_UNSUPPORTED {
         fallback_report(pid, cr3, service_id, fn_id as u16);
     }
-    log_info!(
-        ".BIE ABI: dịch vụ 0x{:04X} hàm 0x{:04X} -> status {}",
-        service_id,
-        fn_id,
-        ret.0
-    );
+    // Định dạng service_id / fn_id thành hex 4 ký tự (write_hex16 đã có sẵn)
+    // để log hiển thị chuẩn 0x0001 / 0x000A / 0x00FF thay vì 0x1 / 0x10 / 0x255.
+    let mut svc_buf = [0u8; 4];
+    let mut fn_buf = [0u8; 4];
+    let svc_len = write_hex16(service_id, &mut svc_buf);
+    let fn_len = write_hex16(fn_id as u16, &mut fn_buf);
+    let svc_str = core::str::from_utf8(&svc_buf[..svc_len]).unwrap();
+    let fn_str = core::str::from_utf8(&fn_buf[..fn_len]).unwrap();
+    log_info!(".BIE ABI: dịch vụ 0x{} hàm 0x{} -> status {}", svc_str, fn_str, ret.0);
     ret
 }
 
 /// Xử lý nhóm `easy.sys`.
-fn sys_dispatch(fn_id: u64, arg1: u64) -> (u64, u64) {
+/// `pml4_frame` / `phys_off` là không gian User của tiến trình gọi (dùng cho
+/// `sys::GET_CMD_LINE` đọc/ghi buffer tại địa chỉ User).
+fn sys_dispatch(
+    pml4_frame: PhysFrame<Size4KiB>,
+    phys_off: VirtAddr,
+    fn_id: u64,
+    arg1: u64,
+) -> (u64, u64) {
     match fn_id {
         sys::EXIT => {
             crate::process::terminate_current_process(ProcessExitReason::Normal(arg1));
@@ -661,10 +744,142 @@ fn sys_dispatch(fn_id: u64, arg1: u64) -> (u64, u64) {
         sys::TICKS => return (E_OK, timer::ticks()),
         sys::GETPID => return (E_OK, scheduler::current_id().unwrap_or(0) as u64),
         sys::ABI_VERSION => return (E_OK, 0x0001_0000),
-        sys::SLEEP => return (E_OK, 0),
-        sys::GET_LAST_ERROR => return (E_OK, 0),
-        sys::SET_LAST_ERROR => return (E_OK, 0),
-        sys::GET_CMD_LINE => return (E_OK, 0),
+        sys::SLEEP => {
+            // `arg1` là thời gian ngủ tính theo milliseconds. Giới hạn tối đa 60 giây
+            // để ứng dụng `.BIE` không treo cứng GUI do hết ngân sách PIT watchdog.
+            let ms = arg1.min(60_000);
+            if ms == 0 {
+                // Yield 1 lần và trả về ngay (không chờ ticks).
+                let _ = syscall::syscall_dispatcher(syscall::SYS_YIELD, 0, 0, 0);
+                return (E_OK, 0);
+            }
+            // Lưu trạng thái ngắt hiện tại để khôi phục sau khi thức (tránh để IF=1
+            // nếu caller đang chạy trong vùng nghiêm trọng với IF=0).
+            let was_enabled = x86_64::instructions::interrupts::are_enabled();
+            // PIT ~100 Hz (1 tick = 10 ms): round-up ms sang số tick.
+            let wait_ticks = (ms + 9) / 10;
+            let target = timer::ticks().saturating_add(wait_ticks);
+            while timer::ticks() < target {
+                // Bật ngắt tạm thời + HLT để PIT IRQ 0x20 đánh thức, làm tăng
+                // timer::ticks(); không giữ bất kỳ Mutex nào khi chờ.
+                x86_64::instructions::interrupts::enable_and_hlt();
+            }
+            // Khôi phục trạng thái ngắt trước đó để đường thoát syscall (sysretq)
+            // vẫn an toàn với IF=0 nếu caller đang chạy với ngắt tắt.
+            if !was_enabled {
+                x86_64::instructions::interrupts::disable();
+            }
+            return (E_OK, 0);
+        }
+        sys::GET_LAST_ERROR => {
+            let reg = PROCESS_SYS_STATES.lock();
+            let cr3 = scheduler::current_cr3();
+            let mut last_error: u64 = 0;
+            for entry in reg.iter() {
+                if let Some(s) = entry {
+                    if s.cr3 == cr3 {
+                        last_error = s.last_error as u64;
+                    }
+                }
+            }
+            drop(reg);
+            return (E_OK, last_error);
+        }
+        sys::SET_LAST_ERROR => {
+            let mut reg = PROCESS_SYS_STATES.lock();
+            let cr3 = scheduler::current_cr3();
+            // Cập nhật slot đã tồn tại theo CR3.
+            if let Some(i) = reg
+                .iter()
+                .position(|e| e.as_ref().map_or(false, |s| s.cr3 == cr3))
+            {
+                reg[i].as_mut().unwrap().last_error = arg1 as u32;
+                drop(reg);
+                return (E_OK, 0);
+            }
+            // Tạo slot mới ở ô trống đầu tiên.
+            for entry in reg.iter_mut() {
+                if entry.is_none() {
+                    *entry = Some(ProcessSysState {
+                        cr3,
+                        last_error: arg1 as u32,
+                        cmd_line: [0u8; 128],
+                        cmd_line_len: 0,
+                    });
+                    drop(reg);
+                    return (E_OK, 0);
+                }
+            }
+            drop(reg);
+            return (E_NOMEM, 0);
+        }
+        sys::GET_CMD_LINE => {
+            if arg1 == 0 {
+                // Trả về độ dài chuỗi dòng lệnh của tiến trình hiện tại.
+                let reg = PROCESS_SYS_STATES.lock();
+                let cr3 = scheduler::current_cr3();
+                let mut cmd_line_len: usize = 0;
+                for entry in reg.iter() {
+                    if let Some(s) = entry {
+                        if s.cr3 == cr3 {
+                            cmd_line_len = s.cmd_line_len;
+                        }
+                    }
+                }
+                drop(reg);
+                return (E_OK, cmd_line_len as u64);
+            }
+            // Đọc khối đối số (buf_ptr, buf_len) từ không gian User.
+            let (buf_ptr, buf_len) = match read_pod::<(u64, u64)>(pml4_frame, phys_off, arg1) {
+                Ok(b) => b,
+                Err(_) => return (E_BAD_ADDR, 0),
+            };
+            // Sao chép chuỗi vào buffer tạm trên stack rồi nhả khóa
+            // PROCESS_SYS_STATES TRƯỚC khi gọi write_user (không giữ Mutex khi
+            // truy cập không gian User).
+            let (cmd_snapshot, cmd_len) = {
+                let reg = PROCESS_SYS_STATES.lock();
+                let cr3 = scheduler::current_cr3();
+                let mut found: Option<&ProcessSysState> = None;
+                for entry in reg.iter() {
+                    if let Some(s) = entry {
+                        if s.cr3 == cr3 {
+                            found = Some(s);
+                        }
+                    }
+                }
+                match found {
+                    Some(s) => {
+                        let len = s.cmd_line_len.min(s.cmd_line.len());
+                        let mut tmp = [0u8; 128];
+                        tmp[..len].copy_from_slice(&s.cmd_line[..len]);
+                        (tmp, len)
+                    }
+                    None => ([0u8; 128], 0),
+                }
+            };
+            let written = cmd_len.min(buf_len as usize);
+            if written > 0 {
+                if write_user(pml4_frame, phys_off, buf_ptr, &cmd_snapshot[..written]).is_err() {
+                    return (E_BAD_ADDR, 0);
+                }
+            }
+            return (E_OK, written as u64);
+        }
+        sys::LOG_STR => {
+            let (msg_ptr, msg_len) = match read_pod::<(u64, u64)>(pml4_frame, phys_off, arg1) {
+                Ok(b) => b,
+                Err(_) => return (E_BAD_ADDR, 0),
+            };
+            let read_len = msg_len.min(256) as usize;
+            let mut buf = [0u8; 256];
+            if read_user(pml4_frame, phys_off, msg_ptr, &mut buf[..read_len]).is_err() {
+                return (E_BAD_ADDR, 0);
+            }
+            let text = core::str::from_utf8(&buf[..read_len]).unwrap_or("");
+            log_info!("[BIE-APP] {}", text);
+            return (E_OK, read_len as u64);
+        }
         _ => return (E_UNSUPPORTED, 0),
     }
 }
@@ -1180,12 +1395,42 @@ fn ui_dispatch(
                 (E_UNSUPPORTED, 0)
             }
         }
+        ui::TOAST => {
+            let (msg_ptr, msg_len, duration_secs) = match read_pod::<(u64, u64, u64)>(
+                pml4_frame,
+                phys_off,
+                arg1,
+            ) {
+                Ok(b) => b,
+                Err(_) => return (E_BAD_ADDR, 0),
+            };
+            let read_len = msg_len.min(256) as usize;
+            let mut buf = [0u8; 256];
+            if read_user(pml4_frame, phys_off, msg_ptr, &mut buf[..read_len]).is_err() {
+                return (E_BAD_ADDR, 0);
+            }
+            let text = core::str::from_utf8(&buf[..read_len]).unwrap_or("");
+            let ctx = GUI_CTX.load(Ordering::Acquire);
+            if !ctx.is_null() {
+                unsafe {
+                    let ctx = &mut *ctx;
+                    ctx.show_toast(text, duration_secs.clamp(1, 30));
+                }
+                return (E_OK, 0);
+            }
+            return (E_UNSUPPORTED, 0);
+        }
         _ => (E_UNSUPPORTED, 0),
     }
 }
 
 /// Xử lý nhóm `easy.net` (yêu cầu `cap_mask::NET`).
-fn net_dispatch(fn_id: u64, _arg1: u64) -> (u64, u64) {
+fn net_dispatch(
+    _pml4_frame: PhysFrame<Size4KiB>,
+    _phys_off: VirtAddr,
+    fn_id: u64,
+    arg1: u64,
+) -> (u64, u64) {
     match fn_id {
         net::STATUS => match network::active_ip() {
             Some(ip) => {
@@ -1203,7 +1448,117 @@ fn net_dispatch(fn_id: u64, _arg1: u64) -> (u64, u64) {
         },
         net::WSA_STARTUP => (E_OK, 0),
         net::WSA_CLEANUP => (E_OK, 0),
-        net::SOCKET | net::CONNECT | net::SEND | net::RECV | net::CLOSESOCKET => (E_UNSUPPORTED, 0),
+        net::SOCKET => {
+            let (af, _ty, _proto) = match read_pod::<(u64, u64, u64)>(_pml4_frame, _phys_off, arg1) {
+                Ok(b) => b,
+                Err(_) => return (E_BAD_ADDR, 0),
+            };
+            // Chỉ chấp nhận IPv4 (af = 2) hoặc 0 (mặc định).
+            if af != 0 && af != 2 {
+                return (E_IO, 0);
+            }
+            match network::tcp_socket() {
+                Some(idx) => (E_OK, (idx + 1) as u64), // handle = index + 1 (không bao giờ = 0 = E_OK)
+                None => (E_NOMEM, 0),                   // bảng socket đầy
+            }
+        }
+        net::CONNECT => {
+            let (handle, ip_le_u32, port) = match read_pod::<(u64, u64, u64)>(_pml4_frame, _phys_off, arg1) {
+                Ok(b) => b,
+                Err(_) => return (E_BAD_ADDR, 0),
+            };
+            let idx = match handle.checked_sub(1) {
+                Some(i) if (i as usize) < network::MAX_TCP_SOCKETS => i as usize,
+                _ => return (E_BAD_HANDLE, 0),
+            };
+            let ip = (ip_le_u32 as u32).to_le_bytes();
+            if network::tcp_connect(idx, ip, port as u16) {
+                (E_OK, 0)
+            } else {
+                (E_IO, 0)
+            }
+        }
+        net::SEND => {
+            let (handle, buf_ptr, buf_len) = match read_pod::<(u64, u64, u64)>(_pml4_frame, _phys_off, arg1) {
+                Ok(b) => b,
+                Err(_) => return (E_BAD_ADDR, 0),
+            };
+            let idx = match handle.checked_sub(1) {
+                Some(i) if (i as usize) < network::MAX_TCP_SOCKETS => i as usize,
+                _ => return (E_BAD_HANDLE, 0),
+            };
+            let want = buf_len.min(16384) as usize;
+            let mut total = 0u64;
+            let mut buf = [0u8; 1024];
+            while total < want as u64 {
+                let chunk = (want as u64 - total).min(buf.len() as u64) as usize;
+                let src_ptr = buf_ptr.checked_add(total).unwrap_or(u64::MAX);
+                if read_user(_pml4_frame, _phys_off, src_ptr, &mut buf[..chunk]).is_err() {
+                    break;
+                }
+                let n = network::tcp_send_data(idx, &buf[..chunk]);
+                if n == 0 {
+                    break;
+                }
+                total += n as u64;
+                if n < chunk {
+                    break;
+                }
+            }
+            if total > 0 {
+                (E_OK, total)
+            } else {
+                (E_IO, 0)
+            }
+        }
+        net::RECV => {
+            let (handle, buf_ptr, buf_len) = match read_pod::<(u64, u64, u64)>(_pml4_frame, _phys_off, arg1) {
+                Ok(b) => b,
+                Err(_) => return (E_BAD_ADDR, 0),
+            };
+            let idx = match handle.checked_sub(1) {
+                Some(i) if (i as usize) < network::MAX_TCP_SOCKETS => i as usize,
+                _ => return (E_BAD_HANDLE, 0),
+            };
+            let want = buf_len.min(16384) as usize;
+            let mut buf = [0u8; 1024];
+            let mut total = 0u64;
+            while total < want as u64 {
+                let chunk = (want as u64 - total).min(buf.len() as u64) as usize;
+                let n = network::tcp_recv(idx, &mut buf[..chunk]);
+                if n == 0 {
+                    break;
+                }
+                let dst_ptr = buf_ptr.checked_add(total).unwrap_or(u64::MAX);
+                if write_user(_pml4_frame, _phys_off, dst_ptr, &buf[..n]).is_err() {
+                    break;
+                }
+                total += n as u64;
+                if n < chunk {
+                    break;
+                }
+            }
+            if total > 0 {
+                (E_OK, total)
+            } else {
+                (E_IO, 0)
+            }
+        }
+        net::CLOSESOCKET => {
+            let handle = match read_pod::<u64>(_pml4_frame, _phys_off, arg1) {
+                Ok(h) => h,
+                Err(_) => return (E_BAD_ADDR, 0),
+            };
+            let idx = match handle.checked_sub(1) {
+                Some(i) if (i as usize) < network::MAX_TCP_SOCKETS => i as usize,
+                _ => return (E_BAD_HANDLE, 0),
+            };
+            if network::tcp_close(idx) {
+                (E_OK, 0)
+            } else {
+                (E_BAD_HANDLE, 0)
+            }
+        }
         _ => (E_UNSUPPORTED, 0),
     }
 }

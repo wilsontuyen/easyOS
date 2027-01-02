@@ -51,6 +51,44 @@ const MAX_IMPORT_THUNKS: usize = 64;
 
 /// Kích thước ngăn xếp User dành cho ứng dụng `.BIE` (16 KiB, R/W + NX).
 const BIE_USER_STACK_SIZE: usize = 16 * 1024;
+
+/// Ghi `val` dưới dạng hex viết hoa (không tiền tố `0x`) vào `buf` (16 byte,
+/// đủ cho u64), trả về `&str` trỏ vào `buf` (không cấp phát Kernel Heap).
+fn fmt_hex_u64(val: u64, buf: &mut [u8; 16]) -> &str {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut n = val;
+    let mut pos = buf.len();
+    if n == 0 {
+        pos -= 1;
+        buf[pos] = b'0';
+    } else {
+        while n > 0 {
+            pos -= 1;
+            buf[pos] = HEX[(n & 0xF) as usize];
+            n >>= 4;
+        }
+    }
+    core::str::from_utf8(&buf[pos..]).unwrap()
+}
+
+/// Ghi `val` dưới dạng số thập phân vào `buf`, trả về `&str` trỏ vào `buf`
+/// (không cấp phát Kernel Heap).
+fn fmt_dec_u32(val: u32, buf: &mut [u8; 16]) -> &str {
+    let mut n = val as u64;
+    let mut pos = buf.len();
+    if n == 0 {
+        pos -= 1;
+        buf[pos] = b'0';
+    } else {
+        while n > 0 {
+            pos -= 1;
+            buf[pos] = b'0' + (n % 10) as u8;
+            n /= 10;
+        }
+    }
+    core::str::from_utf8(&buf[pos..]).unwrap()
+}
+
 /// Địa chỉ ngăn xếp User cho `.BIE` x86_64.
 const BIE_STACK_VIRT_ADDR_64: u64 = 0x0000_0000_5000_0000;
 /// Địa chỉ ngăn xếp User cho `.BIE` x86_32 (trong không gian 2 GiB của PE32).
@@ -144,17 +182,43 @@ pub fn bie_load_from_vfs(target: NodeId, fs: &mut Vfs) -> Result<ProcessExitReas
             map_bie_error(e)
         })?;
     let header = parsed.header;
+    // Định dạng trước các giá trị số thành chuỗi (tránh log_template bỏ qua
+    // định dạng {:016X}/{:X} và giới hạn 8 tham số), không cấp phát Kernel Heap.
+    let mut entry_buf = [0u8; 16];
+    let entry_hex = fmt_hex_u64(header.entry_vaddr, &mut entry_buf);
+    let mut base_buf = [0u8; 16];
+    let base_hex = fmt_hex_u64(header.preferred_base, &mut base_buf);
+    let mut cap_buf = [0u8; 16];
+    let cap_hex = fmt_hex_u64(header.cap_mask as u64, &mut cap_buf);
+    let mut sec_buf = [0u8; 16];
+    let sec_s = fmt_dec_u32(parsed.section_count as u32, &mut sec_buf);
+    let mut imp_buf = [0u8; 16];
+    let imp_s = fmt_dec_u32(parsed.import_count as u32, &mut imp_buf);
+    let mut rel_buf = [0u8; 16];
+    let rel_s = fmt_dec_u32(parsed.reloc_count as u32, &mut rel_buf);
+    // Gộp sections/imports/relocs thành một chuỗi "sec/imp/rel" để giữ <= 8 tham số.
+    let mut combined_buf = [0u8; 48];
+    let mut pos = 0;
+    combined_buf[..sec_s.len()].copy_from_slice(sec_s.as_bytes());
+    pos += sec_s.len();
+    combined_buf[pos] = b'/';
+    pos += 1;
+    combined_buf[pos..pos + imp_s.len()].copy_from_slice(imp_s.as_bytes());
+    pos += imp_s.len();
+    combined_buf[pos] = b'/';
+    pos += 1;
+    combined_buf[pos..pos + rel_s.len()].copy_from_slice(rel_s.as_bytes());
+    pos += rel_s.len();
+    let sec_imp_rel = core::str::from_utf8(&combined_buf[..pos]).unwrap();
     log_info!(
-        ".BIE: nạp {} arch={:?} entry=0x{:016X} base=0x{:016X} image={} sections={} imports={} relocs={} cap_mask=0x{:X}",
+        ".BIE: nạp {} arch={} entry=0x{} base=0x{} image={} sec/imp/rel={} cap_mask=0x{}",
         meta.name.text(),
         header.arch,
-        header.entry_vaddr,
-        header.preferred_base,
+        entry_hex,
+        base_hex,
         header.image_size,
-        parsed.section_count,
-        parsed.import_count,
-        parsed.reloc_count,
-        header.cap_mask,
+        sec_imp_rel,
+        cap_hex,
     );
 
     let phys_off = phys_memory_offset();
@@ -389,10 +453,12 @@ pub fn bie_load_from_vfs(target: NodeId, fs: &mut Vfs) -> Result<ProcessExitReas
     .with_runs_left(BIE_WATCHDOG_TICKS);
     scheduler::add_thread(thread);
 
+    let mut entry_buf = [0u8; 16];
+    let entry_hex = fmt_hex_u64(header.entry_vaddr, &mut entry_buf);
     log_info!(
-        ".BIE: khởi chạy luồng Ring 3 tại 0x{:016X} (arch={:?})",
-        header.entry_vaddr,
-        header.arch
+        ".BIE: khởi chạy luồng Ring 3 tại 0x{} (arch={})",
+        entry_hex,
+        header.arch,
     );
 
     let exit_reason =

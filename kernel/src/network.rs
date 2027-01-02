@@ -25,6 +25,7 @@ use crate::{
     netwire::{self, FRAME_SIZE},
     pcnet::Card,
     realtek::RealtekCard,
+    scheduler,
     usb_net::{self, UsbNetDevice},
 };
 use core::{
@@ -82,6 +83,337 @@ pub fn register_tcp_hook(
     false
 }
 
+/// Giới hạn số socket TCP cùng lúc (không cấp phát Kernel Heap).
+pub const MAX_TCP_SOCKETS: usize = 16;
+
+/// Trạng thái socket TCP tối giản (không alloc, không retransmit, không window management).
+#[derive(Clone, Copy)]
+pub struct TcpSocket {
+    /// CR3 của tiến trình sở hữu socket (cô lập theo tiến trình).
+    pub cr3: u64,
+    /// Đã kết nối chưa.
+    pub connected: bool,
+    /// Địa chỉ IP đích.
+    pub remote_ip: [u8; 4],
+    /// Cổng đích.
+    pub remote_port: u16,
+    /// Cổng cục bộ.
+    pub local_port: u16,
+    /// Buffer nhận (tối đa 512 byte).
+    pub rx_buf: [u8; 512],
+    /// Số byte đang có trong rx_buf.
+    pub rx_len: usize,
+    /// Vị trí đọc tiếp theo trong rx_buf.
+    pub rx_head: usize,
+    /// Số thứ tự gửi tiếp theo.
+    pub tx_seq: u32,
+    /// Số thứ tự nhận mong đợi.
+    pub rx_seq: u32,
+}
+
+/// Bảng socket TCP cố định (tương tự VFS_HANDLES, không cấp phát tràn Kernel Heap).
+static TCP_SOCKETS: Mutex<[Option<TcpSocket>; MAX_TCP_SOCKETS]> =
+    Mutex::new([None; MAX_TCP_SOCKETS]);
+
+/// Bộ đếm cổng cục bộ đơn giản (không chia sẻ với các module khác).
+static NEXT_LOCAL_PORT: AtomicU64 = AtomicU64::new(49152);
+
+/// Đăng ký callback nhận TCP dữ liệu cho module socket (gọi từ `poll_network`).
+/// Chỉ được đăng ký một lần; hook này chép dữ liệu vào `rx_buf` của socket khớp.
+fn register_tcp_rx_hook() {
+    let f: fn([u8; 6], [u8; 4], [u8; 4], u16, u16, u32, u32, u8, &[u8]) =
+        |_src_mac, src_ip, _dst_ip, _src_port, dst_port, seq, _ack, _flags, payload| {
+            // Chỉ xử lý gói đến cổng của một socket đã kết nối.
+            if payload.is_empty() {
+                return;
+            }
+            let mut sockets = TCP_SOCKETS.lock();
+            for slot in sockets.iter_mut() {
+                if let Some(s) = slot {
+                    if s.connected
+                        && s.remote_ip == src_ip
+                        && s.remote_port == _src_port
+                        && s.local_port == dst_port
+                    {
+                        // Chép payload vào rx_buf (đơn giản: ghi đè, không khung tròn).
+                        let space = s.rx_buf.len() - s.rx_len;
+                        let n = payload.len().min(space);
+                        if n > 0 {
+                            let start = (s.rx_head + s.rx_len) % s.rx_buf.len();
+                            if start + n <= s.rx_buf.len() {
+                                s.rx_buf[start..start + n].copy_from_slice(&payload[..n]);
+                            } else {
+                                let part1 = s.rx_buf.len() - start;
+                                s.rx_buf[start..].copy_from_slice(&payload[..part1]);
+                                s.rx_buf[..n - part1].copy_from_slice(&payload[part1..n]);
+                            }
+                            s.rx_len += n;
+                            s.rx_seq = seq.wrapping_add(n as u32);
+                        }
+                    }
+                }
+            }
+            drop(sockets);
+        };
+    let _ = register_tcp_hook(f);
+}
+
+/// Tạo một socket TCP mới, trả về chỉ số trong bảng (0-based) hoặc `None` nếu bảng đầy.
+pub fn tcp_socket() -> Option<usize> {
+    let mut sockets = TCP_SOCKETS.lock();
+    for (i, slot) in sockets.iter_mut().enumerate() {
+        if slot.is_none() {
+            let local_port = NEXT_LOCAL_PORT.fetch_add(1, Ordering::Relaxed) as u16;
+            *slot = Some(TcpSocket {
+                cr3: scheduler::current_cr3(),
+                connected: false,
+                remote_ip: [0; 4],
+                remote_port: 0,
+                local_port,
+                rx_buf: [0; 512],
+                rx_len: 0,
+                rx_head: 0,
+                tx_seq: 1000,
+                rx_seq: 0,
+            });
+            return Some(i);
+        }
+    }
+    None
+}
+
+/// Kết nối TCP đến `ip:port` (gửi SYN, đánh dấu socket đã kết nối).
+pub fn tcp_connect(idx: usize, ip: [u8; 4], port: u16) -> bool {
+    let (local_port, tx_seq) = {
+        let mut sockets = TCP_SOCKETS.lock();
+        let Some(s) = sockets.get_mut(idx).and_then(|slot| slot.as_mut()) else {
+            return false;
+        };
+        if s.connected {
+            return true; // đã kết nối
+        }
+        if s.cr3 != scheduler::current_cr3() {
+            return false; // socket thuộc tiến trình khác
+        }
+        (s.local_port, s.tx_seq)
+    };
+
+    // Gửi SYN qua thiết bị mạng (không chờ SYN-ACK — đơn giản hóa cho OS giáo dục).
+    let mut tx = [0u8; crate::netwire::FRAME_SIZE];
+    let (src_ip, dst_mac) = {
+        let state = STATE.lock();
+        let src_ip = state.bound.unwrap_or(STATIC_FALLBACK_IP);
+        let dst_mac = lookup_next_hop_in_state(&state, ip, src_ip);
+        (src_ip, dst_mac)
+    };
+    {
+        let mut state = STATE.lock();
+        let Some(dev) = state.active_dev_mut() else {
+            return false;
+        };
+        let card_mac = dev.mac_address();
+        let frame_len = crate::netwire::tcp_build_frame(
+            &mut tx,
+            card_mac,
+            src_ip,
+            dst_mac,
+            ip,
+            local_port,
+            port,
+            tx_seq,
+            0,
+            0x02, // SYN
+            &[],
+        );
+        if frame_len == 0 {
+            return false;
+        }
+        let _ = dev.transmit(&tx[..frame_len]);
+    }
+
+    let mut sockets = TCP_SOCKETS.lock();
+    let Some(s) = sockets.get_mut(idx).and_then(|slot| slot.as_mut()) else {
+        return false;
+    };
+    s.remote_ip = ip;
+    s.remote_port = port;
+    s.connected = true;
+    s.tx_seq = tx_seq.wrapping_add(1);
+    true
+}
+
+/// Gửi `data` qua socket `idx`. Trả về số byte đã gửi.
+pub fn tcp_send_data(idx: usize, data: &[u8]) -> usize {
+    if data.is_empty() {
+        return 0;
+    }
+    let (remote_ip, remote_port, local_port, tx_seq, rx_seq) = {
+        let mut sockets = TCP_SOCKETS.lock();
+        let Some(s) = sockets.get_mut(idx).and_then(|slot| slot.as_mut()) else {
+            return 0;
+        };
+        if !s.connected {
+            return 0;
+        }
+        if s.cr3 != scheduler::current_cr3() {
+            return 0;
+        }
+        (s.remote_ip, s.remote_port, s.local_port, s.tx_seq, s.rx_seq)
+    };
+
+    // Gửi TCP segment qua thiết bị mạng.
+    let mut tx = [0u8; crate::netwire::FRAME_SIZE];
+    let (src_ip, dst_mac) = {
+        let state = STATE.lock();
+        let src_ip = state.bound.unwrap_or(STATIC_FALLBACK_IP);
+        let dst_mac = lookup_next_hop_in_state(&state, remote_ip, src_ip);
+        (src_ip, dst_mac)
+    };
+    {
+        let mut state = STATE.lock();
+        let Some(dev) = state.active_dev_mut() else {
+            return 0;
+        };
+        let card_mac = dev.mac_address();
+        let len = crate::netwire::tcp_build_frame(
+            &mut tx,
+            card_mac,
+            src_ip,
+            dst_mac,
+            remote_ip,
+            local_port,
+            remote_port,
+            tx_seq,
+            rx_seq,
+            0x18, // PSH | ACK
+            data,
+        );
+        if len == 0 {
+            return 0;
+        }
+        let _ = dev.transmit(&tx[..len]);
+    }
+
+    let mut sockets = TCP_SOCKETS.lock();
+    let Some(s) = sockets.get_mut(idx).and_then(|slot| slot.as_mut()) else {
+        return 0;
+    };
+    s.tx_seq = tx_seq.wrapping_add(data.len() as u32);
+    data.len()
+}
+
+/// Nhận dữ liệu từ socket `idx` vào `buf`. Trả về số byte đã đọc.
+pub fn tcp_recv(idx: usize, buf: &mut [u8]) -> usize {
+    if buf.is_empty() {
+        return 0;
+    }
+    let mut sockets = TCP_SOCKETS.lock();
+    let Some(s) = sockets.get_mut(idx).and_then(|slot| slot.as_mut()) else {
+        return 0;
+    };
+    if !s.connected {
+        return 0;
+    }
+    let cr3 = scheduler::current_cr3();
+    if s.cr3 != cr3 {
+        return 0;
+    }
+    let n = s.rx_len.min(buf.len());
+    if n == 0 {
+        return 0;
+    }
+    // Đọc từ rx_buf theo kiểu vòng tròn đơn giản.
+    for i in 0..n {
+        let src = (s.rx_head + i) % s.rx_buf.len();
+        buf[i] = s.rx_buf[src];
+    }
+    s.rx_head = (s.rx_head + n) % s.rx_buf.len();
+    s.rx_len -= n;
+    n
+}
+
+/// Đóng socket `idx` (gửi FIN, giải phóng slot).
+pub fn tcp_close(idx: usize) -> bool {
+    let (remote_ip, remote_port, local_port, tx_seq, rx_seq, cr3) = {
+        let mut sockets = TCP_SOCKETS.lock();
+        let Some(slot) = sockets.get_mut(idx) else {
+            return false;
+        };
+        let Some(s) = slot.as_mut() else {
+            return false;
+        };
+        if !s.connected {
+            *slot = None;
+            return true;
+        }
+        if s.cr3 != scheduler::current_cr3() {
+            return false;
+        }
+        (s.remote_ip, s.remote_port, s.local_port, s.tx_seq, s.rx_seq, s.cr3)
+    };
+    let _ = cr3;
+
+    // Gửi FIN qua thiết bị mạng.
+    let mut tx = [0u8; crate::netwire::FRAME_SIZE];
+    let (src_ip, dst_mac) = {
+        let state = STATE.lock();
+        let src_ip = state.bound.unwrap_or(STATIC_FALLBACK_IP);
+        let dst_mac = lookup_next_hop_in_state(&state, remote_ip, src_ip);
+        (src_ip, dst_mac)
+    };
+    {
+        let mut state = STATE.lock();
+        let Some(dev) = state.active_dev_mut() else {
+            return false;
+        };
+        let card_mac = dev.mac_address();
+        let len = crate::netwire::tcp_build_frame(
+            &mut tx,
+            card_mac,
+            src_ip,
+            dst_mac,
+            remote_ip,
+            local_port,
+            remote_port,
+            tx_seq,
+            rx_seq,
+            0x11, // FIN | ACK
+            &[],
+        );
+        if len == 0 {
+            return false;
+        }
+        let _ = dev.transmit(&tx[..len]);
+    }
+
+    let mut sockets = TCP_SOCKETS.lock();
+    let Some(slot) = sockets.get_mut(idx) else {
+        return false;
+    };
+    *slot = None;
+    true
+}
+
+/// Đóng mọi socket thuộc tiến trình có CR3 `cr3` (gọi khi tiến trình kết thúc).
+pub fn tcp_close_process(cr3: u64) {
+    let mut sockets = TCP_SOCKETS.lock();
+    for slot in sockets.iter_mut() {
+        if let Some(s) = slot {
+            if s.cr3 == cr3 {
+                *slot = None;
+            }
+        }
+    }
+}
+
+/// Gọi từ `poll_network` để đăng ký hook nhận TCP (chỉ gọi một lần).
+pub fn tcp_init_rx() {
+    static REGISTERED: AtomicBool = AtomicBool::new(false);
+    if REGISTERED.compare_exchange(false, true, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+        register_tcp_rx_hook();
+    }
+}
+
 /// Hook nhận frame UDP đến cổng của chúng ta (dùng bởi DNS client).
 /// Tham số: `src_mac`, `src_ip`, `dst_ip`, `src_port`, `dst_port`, `payload`.
 static UDP_HOOK: Mutex<
@@ -121,6 +453,30 @@ pub fn active_ip() -> Option<[u8; 4]> {
         return None;
     }
     state.bound.or_else(|| Some(STATIC_FALLBACK_IP))
+}
+
+/// Tra next-hop MAC cho `dst_ip` từ trạng thái `state` (truyền trực tiếp, KHÔNG gọi `STATE.lock()`).
+/// - Cùng subnet với `our_ip` (dùng `state.mask`) → tra ARP theo `dst_ip`.
+/// - Khác subnet → tra ARP theo `state.router` (default gateway).
+/// Trả `[255; 6]` nếu chưa có ARP (caller sẽ gửi broadcast).
+fn lookup_next_hop_in_state(state: &State, dst_ip: [u8; 4], our_ip: [u8; 4]) -> [u8; 6] {
+    let dst = u32::from_be_bytes(dst_ip);
+    let me = u32::from_be_bytes(our_ip);
+    let m = u32::from_be_bytes(state.mask);
+    let target = if dst & m == me & m {
+        dst_ip
+    } else {
+        state.router
+    };
+    if target == [0; 4] {
+        return [255; 6];
+    }
+    for i in 0..state.arp_count {
+        if state.arp_table[i].0 == target {
+            return state.arp_table[i].1;
+        }
+    }
+    [255; 6]
 }
 
 pub fn smb_request_shares(ip: [u8; 4]) {
@@ -2344,6 +2700,8 @@ fn poll_network(
 }
 
 pub fn poll(now: Option<crate::rtc::DateTime>) -> bool {
+    // Đảm bảo hook nhận TCP cho module socket đã được đăng ký (chỉ một lần).
+    crate::network::tcp_init_rx();
     let mut state = STATE.lock();
     let now_tick = crate::timer::ticks();
     let mut wifi_mlme_changed = false;
