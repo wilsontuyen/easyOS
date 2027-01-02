@@ -2,7 +2,7 @@
 //! Mở khi chạy `bie-studio` không tham số dòng lệnh.
 
 use crate::model::parse_exe;
-use crate::pack::build_bie;
+use crate::pack::{build_bie, build_bie_adaptive};
 use crate::profile::AppProfile;
 use bie_format::{self, cap_mask, perms};
 use egui::Widget;
@@ -26,6 +26,8 @@ pub struct BieStudioGui {
     profile: Option<AppProfile>,
     profile_path: Option<String>,
     profile_error: Option<String>,
+    /// Chế độ Adaptive: cho phép đóng gói thử khi còn import chưa có ánh xạ ABI.
+    adaptive_mode: bool,
 }
 
 impl Default for BieStudioGui {
@@ -52,6 +54,7 @@ impl BieStudioGui {
             profile: None,
             profile_path: None,
             profile_error: None,
+            adaptive_mode: false,
         }
     }
 
@@ -172,38 +175,62 @@ impl BieStudioGui {
             return;
         };
         let caps = self.caps_from_checkboxes();
-        match build_bie(exe, caps) {
-            Ok(bie) => {
-                // Tự đặt tên tệp xuất là <tên_nguồn>.bie nếu có source_path
-                let default_name = self
-                    .source_path
-                    .as_deref()
-                    .and_then(|p| std::path::Path::new(p).file_stem())
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("output");
-                if let Some(path) = rfd::FileDialog::new()
-                    .add_filter("Tệp .BIE", &["bie"])
-                    .set_file_name(format!("{default_name}.bie"))
-                    .save_file()
-                {
-                    match std::fs::write(&path, &bie) {
-                        Ok(()) => match bie_format::parse_bie(&bie) {
-                            Ok(parsed) => {
-                                let sha = bie_format::Sha256::hash(&bie);
-                                let icon_info = bie_format::extract_icon_rgba(&bie)
-                                    .map(|(w, h, _)| format!("Icon: {w}x{h} RGBA (đã nhúng vào tệp .BIE)\n"))
-                                    .unwrap_or_default();
-                                self.pack_success = Some(format!(
-                                    "Đã đóng gói '{}'\nKích thước: {} byte\nSHA-256: {}\nSections: {} | Imports: {} | Relocs: {} | CapMask: 0x{:08X}\n{icon_info}Tự xác thực qua bie_format::parse_bie(): OK",
-                                    path.display(),
-                                    bie.len(),
-                                    fmt_hex(&sha),
-                                    parsed.section_count,
-                                    parsed.import_count,
-                                    parsed.reloc_count,
-                                    parsed.header.cap_mask
-                                ));
-                                self.log(format!("Đóng gói thành công: {}", path.display()));
+        let pack_result = if self.adaptive_mode {
+            build_bie_adaptive(exe, caps)
+        } else {
+            build_bie(exe, caps).map(|bie| (bie, Vec::new()))
+        };
+        let (bie, fallbacks) = match pack_result {
+            Ok(result) => result,
+            Err(e) => {
+                self.pack_error = Some(format!("Đóng gói thất bại: {e}"));
+                self.log(format!("Lỗi đóng gói: {e}"));
+                return;
+            }
+        };
+        // Tự đặt tên tệp xuất là <tên_nguồn>.bie nếu có source_path
+        let default_name = self
+            .source_path
+            .as_deref()
+            .and_then(|p| std::path::Path::new(p).file_stem())
+            .and_then(|s| s.to_str())
+            .unwrap_or("output");
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter("Tệp .BIE", &["bie"])
+            .set_file_name(format!("{default_name}.bie"))
+            .save_file()
+        {
+            match std::fs::write(&path, &bie) {
+                Ok(()) => match bie_format::parse_bie(&bie) {
+                    Ok(parsed) => {
+                        let sha = bie_format::Sha256::hash(&bie);
+                        let icon_info = bie_format::extract_icon_rgba(&bie)
+                            .map(|(w, h, _)| format!("Icon: {w}x{h} RGBA (đã nhúng vào tệp .BIE)\n"))
+                            .unwrap_or_default();
+                        let mut pack_success = format!(
+                            "Đã đóng gói '{}'\nKích thước: {} byte\nSHA-256: {}\nSections: {} | Imports: {} | Relocs: {} | CapMask: 0x{:08X}\n{icon_info}Tự xác thực qua bie_format::parse_bie(): OK",
+                            path.display(),
+                            bie.len(),
+                            fmt_hex(&sha),
+                            parsed.section_count,
+                            parsed.import_count,
+                            parsed.reloc_count,
+                            parsed.header.cap_mask
+                        );
+                        if !fallbacks.is_empty() {
+                            pack_success.push_str(&format!(
+                                "\n\nCẢNH BÁO Adaptive: {} hàm nhập chưa có ánh xạ ABI đã được gán service_id=0x00FF (fn_id tăng dần) và sẽ nhận E_UNSUPPORTED sạch tại runtime (không crash):\n  - {}",
+                                fallbacks.len(),
+                                fallbacks.join("\n  - ")
+                            ));
+                            self.log(format!(
+                                "CẢNH BÁO Adaptive: {} hàm nhập gán fallback: {}",
+                                fallbacks.len(),
+                                fallbacks.join(", ")
+                            ));
+                        }
+                        self.pack_success = Some(pack_success);
+                        self.log(format!("Đóng gói thành công: {}", path.display()));
                             }
                             Err(e) => {
                                 self.pack_error = Some(format!("Tự xác thực thất bại: {e:?}"));
@@ -214,14 +241,8 @@ impl BieStudioGui {
                             self.pack_error = Some(format!("không ghi tệp: {e}"));
                             self.log(format!("Lỗi ghi tệp: {e}"));
                         }
-                    }
-                }
-            }
-            Err(e) => {
-                self.pack_error = Some(format!("Đóng gói thất bại: {e}"));
-                self.log(format!("Lỗi đóng gói: {e}"));
-            }
-        }
+			}
+		}
     }
 
     fn validate_bie(&mut self) {
@@ -341,6 +362,38 @@ impl BieStudioGui {
         self.profile = None;
         self.profile_path = None;
         self.profile_error = None;
+    }
+
+    /// Gộp một tệp trace / Nhật ký hệ thống (.txt/.log) vào hồ sơ hiện tại
+    /// qua `parse_trace_file()` + `AppProfile::merge_session()`.
+    fn merge_trace_log(&mut self) {
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("Nhật ký / Trace", &["txt", "log"])
+            .pick_file()
+        else {
+            return;
+        };
+        let Some(profile) = &mut self.profile else {
+            self.profile_error = Some("Chưa có hồ sơ để gộp trace.".into());
+            return;
+        };
+        match crate::profile::parse_trace_file(&path.to_string_lossy()) {
+            Ok((apis, resources)) => {
+                let sessions_count = profile.sessions_count;
+                let (new_apis, new_resources) = profile.merge_session(&apis, &resources);
+                self.log(format!(
+                    "Đã gộp trace '{}': API mới {}, Tài nguyên mới {}, tổng phiên {}",
+                    path.display(),
+                    new_apis,
+                    new_resources,
+                    sessions_count
+                ));
+            }
+            Err(e) => {
+                self.profile_error = Some(format!("không đọc tệp trace '{}': {e}", path.display()));
+                self.log(format!("Lỗi gộp trace: {e}"));
+            }
+        }
     }
 }
 
@@ -519,6 +572,9 @@ impl eframe::App for BieStudioGui {
                                 self.load_profile_file();
                             }
                             if self.profile.is_some() {
+                                if ui.button("Gộp trace / Nhật ký").clicked() {
+                                    self.merge_trace_log();
+                                }
                                 if ui.button("Lưu hồ sơ").clicked() {
                                     self.save_profile_to_file();
                                 }
@@ -591,6 +647,24 @@ impl eframe::App for BieStudioGui {
                     ui.checkbox(&mut self.caps_ui, "UI");
                     ui.checkbox(&mut self.caps_net, "Net");
                 });
+                if self.profile.is_some() {
+                    if ui.button("Áp quyền từ hồ sơ").clicked() {
+                        let caps = self.profile.as_ref().unwrap().recommended_cap_mask();
+                        self.caps_vfs = caps & cap_mask::VFS != 0;
+                        self.caps_ui = caps & cap_mask::UI != 0;
+                        self.caps_net = caps & cap_mask::NET != 0;
+                        self.log(format!(
+                            "Áp quyền từ hồ sơ: cap_mask = 0x{:08X}",
+                            caps
+                        ));
+                    }
+                } else {
+                    ui.add_enabled(false, egui::Button::new("Áp quyền từ hồ sơ"));
+                }
+                ui.checkbox(
+                    &mut self.adaptive_mode,
+                    "Chế độ Adaptive (cho phép đóng gói thử khi còn API thiếu)",
+                );
 
                 // --- Nút Đóng gói / Kiểm tra ---
                 ui.horizontal(|ui| {

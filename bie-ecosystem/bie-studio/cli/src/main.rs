@@ -24,7 +24,9 @@ mod pack;
 mod pe;
 mod profile;
 
-use std::{fs, process};
+use std::{fs, path::Path, process};
+
+use crate::profile::AppProfile;
 
 /// Gắn console của quy trình cha vào bản CLI trên Windows (để đầu ra in ra
 /// terminal gọi lệnh thay vì bị nuốt khi .exe không có cửa sổ console riêng).
@@ -126,14 +128,39 @@ fn run(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         "pack" => {
-            let (input, output, caps) = parse_pack_opts(&rest)?;
-            let bytes =
-                fs::read(input).map_err(|e| format!("không đọc được '{input}': {e}"))?;
+            let opts = parse_pack_opts(&rest)?;
+            let bytes = fs::read(opts.input)
+                .map_err(|e| format!("không đọc được '{}': {}", opts.input, e))?;
             let exe = model::parse_exe(&bytes)?;
-            let bie = pack::build_bie(&exe, caps)?;
+            let mut caps = opts.caps;
+            // Nếu có hồ sơ và không chỉ định --caps, tự lấy recommended_cap_mask()
+            // từ hồ sơ (dựa trên các API đã quan sát qua trace).
+            let profile = match opts.profile {
+                Some(path) => Some(
+                    AppProfile::load_from_file(Path::new(path)).map_err(|e| {
+                        format!("không tải hồ sơ '{path}': {e}")
+                    })?,
+                ),
+                None => None,
+            };
+            if profile.is_some() && !opts.caps_given {
+                caps = profile.as_ref().unwrap().recommended_cap_mask();
+                println!(
+                    "Lấy cap_mask từ hồ sơ: 0x{:08X} (VFS={}, UI={}, Net={})",
+                    caps,
+                    caps & bie_format::cap_mask::VFS != 0,
+                    caps & bie_format::cap_mask::UI != 0,
+                    caps & bie_format::cap_mask::NET != 0
+                );
+            }
+            let (bie, fallbacks) = if opts.adaptive {
+                pack::build_bie_adaptive(&exe, caps)?
+            } else {
+                (pack::build_bie(&exe, caps)?, Vec::new())
+            };
             // Nếu không chỉ định -o, tự động đặt tên tệp xuất là <tên_nguồn>.bie
-            let output_path = output.unwrap_or_else(|| {
-                std::path::Path::new(input)
+            let output_path = opts.output.unwrap_or_else(|| {
+                Path::new(opts.input)
                     .file_stem()
                     .and_then(|s| s.to_str())
                     .map(|stem| format!("{stem}.bie"))
@@ -144,7 +171,9 @@ fn run(args: &[String]) -> Result<(), String> {
             let p =
                 bie_format::parse_bie(&file).map_err(|e| format!("tự xác thực thất bại: {:?}", e))?;
             println!(
-                "Đã đóng gói '{input}' -> '{output_path}' ({} byte)",
+                "Đã đóng gói '{}' -> '{}' ({} byte)",
+                opts.input,
+                output_path,
                 bie.len()
             );
             println!(
@@ -163,6 +192,18 @@ fn run(args: &[String]) -> Result<(), String> {
                 println!("Icon: {w}x{h} RGBA (đã nhúng vào tệp .BIE)");
             }
             println!("Tự xác thực qua bie_format::parse_bie(): OK");
+            if opts.adaptive && !fallbacks.is_empty() {
+                println!(
+                    "CẢNH BÁO: {} hàm nhập chưa có ánh xạ ABI đã được gán Adaptive Fallback (service=0x00FF, fn_id tăng dần):",
+                    fallbacks.len()
+                );
+                for f in &fallbacks {
+                    println!("  - {f}");
+                }
+                println!(
+                    "Các hàm này nhận E_UNSUPPORTED sạch tại runtime (không crash) và được ghi vào Nhật ký hệ thống Easy OS (dạng [BIE-FALLBACK]) để học bổ sung trong bie-studio."
+                );
+            }
             Ok(())
         }
         "validate" => {
@@ -199,7 +240,7 @@ fn usage() {
         "bie-studio CLI (Easy OS .BIE toolchain) — Chặng 10B
 Usage:
   bie-studio inspect <input>
-  bie-studio pack <input> -o <output.bie> [--caps vfs,ui,net]
+  bie-studio pack <input> -o <output.bie> [--caps vfs,ui,net] [--profile <profile.json>] [--adaptive]
   bie-studio validate <file.bie>
   bie-studio profile init <input> -o <profile.json>
   bie-studio profile merge <profile.json> [--api <dll!fn>]... [--resource <item>]... [--trace <file.txt>]
@@ -208,10 +249,27 @@ Usage:
     );
 }
 
-fn parse_pack_opts<'a>(rest: &'a [&'a str]) -> Result<(&'a str, Option<String>, u32), String> {
+/// Tùy chọn của lệnh `pack`.
+struct PackOpts<'a> {
+    input: &'a str,
+    output: Option<String>,
+    caps: u32,
+    /// Đã chỉ định `--caps` một cách rõ ràng hay chưa (để biết có nên lấy
+    /// `recommended_cap_mask()` từ hồ sơ khi không).
+    caps_given: bool,
+    /// Đường dẫn hồ sơ `.bie-profile.json` nếu có.
+    profile: Option<&'a str>,
+    /// Dùng `build_bie_adaptive` (cho phép đóng gói thử khi còn API thiếu).
+    adaptive: bool,
+}
+
+fn parse_pack_opts<'a>(rest: &'a [&'a str]) -> Result<PackOpts<'a>, String> {
     let mut input = None;
     let mut output: Option<String> = None;
     let mut caps: u32 = 0;
+    let mut caps_given = false;
+    let mut profile: Option<&'a str> = None;
+    let mut adaptive = false;
     let mut i = 0;
     while i < rest.len() {
         match rest[i] {
@@ -221,10 +279,24 @@ fn parse_pack_opts<'a>(rest: &'a [&'a str]) -> Result<(&'a str, Option<String>, 
             }
             "--caps" => {
                 caps = parse_caps(rest.get(i + 1).ok_or("--caps cần <danh sách>")?)?;
+                caps_given = true;
                 i += 2;
             }
             s if s.starts_with("--caps=") => {
                 caps = parse_caps(&s[7..])?;
+                caps_given = true;
+                i += 1;
+            }
+            "--profile" => {
+                profile = Some(rest.get(i + 1).ok_or("--profile cần <profile.json>")?);
+                i += 2;
+            }
+            s if s.starts_with("--profile=") => {
+                profile = Some(&s[10..]);
+                i += 1;
+            }
+            "--adaptive" => {
+                adaptive = true;
                 i += 1;
             }
             s => {
@@ -234,7 +306,14 @@ fn parse_pack_opts<'a>(rest: &'a [&'a str]) -> Result<(&'a str, Option<String>, 
         }
     }
     let input = input.ok_or("pack cần <input>")?;
-    Ok((input, output, caps))
+    Ok(PackOpts {
+        input,
+        output,
+        caps,
+        caps_given,
+        profile,
+        adaptive,
+    })
 }
 
 fn parse_caps(list: &str) -> Result<u32, String> {
@@ -475,6 +554,33 @@ mod tests {
             err.contains("KERNEL32.DLL!NopeFunc"),
             "lỗi phải ghi tên hàm chưa ánh xạ, nhận: {err}"
         );
+    }
+
+    #[test]
+    fn pack_adaptive_gans_fallback_cho_import_chua_anh_xa() {
+        let mut pe = make_pe32_with_import();
+        // Đổi tên hàm nhập thành hàm không có ánh xạ trong resolve_abi().
+        pe[0x702..0x702 + 9].copy_from_slice(b"NopeFunc\0");
+        pe[0x70B..0x70E].fill(0);
+        let exe = model::parse_exe(&pe).expect("pe32+ parse");
+        assert_eq!(exe.imports.len(), 1);
+
+        // Chế độ mặc định (không adaptive) phải từ chối.
+        let err = pack::build_bie(&exe, 0).unwrap_err();
+        assert!(
+            err.contains("chưa có ánh xạ"),
+            "lỗi phải liệt kê hàm chưa ánh xạ, nhận: {err}"
+        );
+
+        // Chế độ Adaptive gán service_id = 0x00FF, fn_id = 1 và trả về danh sách fallback.
+        let (bie, fallbacks) = pack::build_bie_adaptive(&exe, 0).unwrap();
+        assert_eq!(fallbacks, vec!["KERNEL32.DLL!NopeFunc"]);
+        let parsed = bie_format::parse_bie(&bie).unwrap();
+        assert_eq!(parsed.import_count, 1);
+        let imp = parsed.import_at(&bie, 0).unwrap();
+        assert_eq!(imp.service_id, 0x00FF);
+        assert_eq!(imp.fn_id, 1);
+        assert_eq!(imp.patch_vaddr, 0x140001400);
     }
 
     #[test]

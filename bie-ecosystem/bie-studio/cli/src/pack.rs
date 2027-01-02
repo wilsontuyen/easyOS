@@ -10,7 +10,39 @@ const BIE_HEADER_SIZE: usize = 160;
 
 /// Xây dựng bytes tệp `.BIE` v1 từ mô hình đã trích xuất, rồi tự xác thực lại
 /// toàn bộ bằng `bie_format::parse_bie()` (cùng quy tắc loader nhân áp dụng).
+/// Đóng gói `.BIE` v1 khi tất cả import đều có ánh xạ Native ABI (chặt chẽ,
+/// mặc định): hàm chưa có ánh xạ -> từ chối và liệt kê toàn bộ, thay vì sinh
+/// `.BIE` mà nhân kernel không thể nạp.
 pub fn build_bie(exe: &ExeFile, caps: u32) -> Result<Vec<u8>, String> {
+    let (bie, fallbacks) = build_bie_inner(exe, caps, false)?;
+    if !fallbacks.is_empty() {
+        return Err(format!(
+            "Các hàm nhập chưa có ánh xạ Native ABI Easy OS (xem kernel/src/bie_abi.rs): {}\n\
+             Bổ sung bản ánh xạ trong resolve_abi() (bie-studio/cli/src/model.rs) trước khi pack.",
+            fallbacks.join(", ")
+        ));
+    }
+    Ok(bie)
+}
+
+/// Tương tự `build_bie`, nhưng cho phép đóng gói thử khi còn import chưa có
+/// ánh xạ (Adaptive Fallback): hàm chưa rõ được gán tạm `service_id = 0x00FF`,
+/// `fn_id = 1, 2, ...` tăng dần và tên hàm trả về kèm trong `Vec<String>` để
+/// người dùng theo dõi / học bổ sung. Tại runtime, nhân Easy OS trả
+/// `E_UNSUPPORTED` sạch về Ring 3 và ghi Nhật ký hệ thống (`[BIE-FALLBACK]`)
+/// thay vì từ chối gói `.BIE`.
+pub fn build_bie_adaptive(exe: &ExeFile, caps: u32) -> Result<(Vec<u8>, Vec<String>), String> {
+    build_bie_inner(exe, caps, true)
+}
+
+/// Xây dựng bytes `.BIE` v1 và tự xác thực bằng `bie_format::parse_bie()`.
+/// Nếu `adaptive` thì import chưa ánh xạ được gán `service_id = 0x00FF` và trả
+/// về danh sách các hàm như vậy, thay vì lỗi.
+fn build_bie_inner(
+    exe: &ExeFile,
+    caps: u32,
+    adaptive: bool,
+) -> Result<(Vec<u8>, Vec<String>), String> {
     if caps & !cap_mask::ALL != 0 {
         return Err(format!(
             "cap_mask 0x{:08X} chứa bit không xác định (v1: VFS=1, UI=2, Net=4)",
@@ -113,23 +145,31 @@ pub fn build_bie(exe: &ExeFile, caps: u32) -> Result<Vec<u8>, String> {
     }
 
     // Bảng import: ánh xạ từng hàm sang (service_id, fn_id) của Easy OS Native ABI
-    // (kernel/src/bie_abi.rs, xem crate::model::resolve_abi). Hàm chưa có ánh xạ
-    // -> từ chối đóng gói và liệt kê toàn bộ, thay vì sinh .BIE mà nhân kernel
-    // không thể nạp (service_id không khớp Native ABI).
+    // (kernel/src/bie_abi.rs, xem crate::model::resolve_abi).
     let import_base = BIE_HEADER_SIZE + exe.sections.len() * 40;
     let mut mappings: Vec<(u16, u16)> = Vec::with_capacity(exe.imports.len());
-    let mut unmapped: Vec<String> = Vec::new();
+    let mut fallbacks: Vec<String> = Vec::new();
+    let mut fallback_fn_id: u16 = 1;
     for imp in &exe.imports {
         match resolve_abi(&imp.dll, &imp.name) {
             Some(m) => mappings.push((m.service_id, m.fn_id)),
-            None => unmapped.push(format!("{}!{}", imp.dll, imp.name)),
+            None => {
+                let entry = format!("{}!{}", imp.dll, imp.name);
+                if adaptive {
+                    fallbacks.push(entry.clone());
+                    mappings.push((0x00FF, fallback_fn_id));
+                    fallback_fn_id += 1;
+                } else {
+                    fallbacks.push(entry);
+                }
+            }
         }
     }
-    if !unmapped.is_empty() {
+    if !adaptive && !fallbacks.is_empty() {
         return Err(format!(
             "Các hàm nhập chưa có ánh xạ Native ABI Easy OS (xem kernel/src/bie_abi.rs): {}\n\
              Bổ sung bản ánh xạ trong resolve_abi() (bie-studio/cli/src/model.rs) trước khi pack.",
-            unmapped.join(", ")
+            fallbacks.join(", ")
         ));
     }
     for (i, imp) in exe.imports.iter().enumerate() {
@@ -186,7 +226,7 @@ pub fn build_bie(exe: &ExeFile, caps: u32) -> Result<Vec<u8>, String> {
         out.extend_from_slice(&crc.to_le_bytes());
     }
 
-    Ok(out)
+    Ok((out, fallbacks))
 }
 
 pub fn perms_str(perms: u64) -> String {

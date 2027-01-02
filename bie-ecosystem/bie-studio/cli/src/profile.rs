@@ -6,6 +6,7 @@
 
 use std::{fs, io, path::Path};
 
+use bie_format::{cap_mask, service};
 use crate::model::{ExeFile, resolve_abi_spec};
 
 /// Đánh giá mức chín của hồ sơ.
@@ -136,6 +137,26 @@ impl AppProfile {
             .cloned()
             .collect();
         (new_apis, new_resources)
+    }
+
+    /// Đề xuất `cap_mask` Zero-Trust từ các API đã quan sát: chỉ bật bit VFS /
+    /// UI / NET nếu ứng dụng thực sự gọi ít nhất một hàm của dịch vụ đó
+    /// (theo `resolve_abi_spec`). `easy.sys` và `easy.mem` không cần bit trong
+    /// `cap_mask` (luôn được sandbox cho phép).
+    pub fn recommended_cap_mask(&self) -> u32 {
+        let mut caps: u32 = 0;
+        for api in &self.observed_apis {
+            let Some((service_id, _fn_id)) = resolve_abi_spec(api) else {
+                continue;
+            };
+            match service_id {
+                service::EASY_VFS => caps |= cap_mask::VFS,
+                service::EASY_UI => caps |= cap_mask::UI,
+                service::EASY_NET => caps |= cap_mask::NET,
+                _ => {}
+            }
+        }
+        caps
     }
 
     /// Tính báo cáo thước đo độ hoàn thiện hồ sơ.
@@ -353,9 +374,50 @@ fn next_value(args: &[&str], i: &mut usize, flag: &str) -> Result<String, String
         .map(|s| s.to_string())
 }
 
-/// Đọc tệp trace: mỗi dòng `API: dll!fn` hoặc `RES: <item>`.
-/// Các dòng trống / bình luận (`#`) bị bỏ qua.
-fn parse_trace_file(path: &str) -> Result<(Vec<String>, Vec<String>), io::Error> {
+/// Phân tích một dòng trace (thuần khử, không đọc tệp), dùng để unit test.
+/// Trả về `(apis, resources)` tìm được trong dòng đó:
+/// - `API: dll!fn` → một api
+/// - `RES: <item>` → một resource
+/// - Dòng Nhật ký hệ thống Easy OS chứa `[BIE-FALLBACK]` kèm mẫu
+///   `(service=0xXXXX, fn=0xYYYY)` → `"FALLBACK!0xXXXX:0xYYYY"` vào apis,
+///   để người dùng theo dõi qua `unmapped_apis` và học bổ sung sau.
+/// Các dòng trống / bình luận (`#`) trả về hai mảng rỗng.
+fn parse_trace_str(line: &str) -> (Vec<String>, Vec<String>) {
+    let mut apis = Vec::new();
+    let mut resources = Vec::new();
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return (apis, resources);
+    }
+    if let Some(rest) = trimmed.strip_prefix("API:") {
+        let api = rest.trim();
+        if !api.is_empty() {
+            apis.push(api.to_string());
+        }
+        return (apis, resources);
+    }
+    if let Some(rest) = trimmed.strip_prefix("RES:") {
+        let res = rest.trim();
+        if !res.is_empty() {
+            resources.push(res.to_string());
+        }
+        return (apis, resources);
+    }
+    if trimmed.contains("[BIE-FALLBACK]") {
+        if let (Some(svc), Some(fnc)) = (
+            hex_u16_after(trimmed, "service=0x"),
+            hex_u16_after(trimmed, "fn=0x"),
+        ) {
+            apis.push(format!("FALLBACK!0x{svc:04X}:0x{fnc:04X}"));
+        }
+    }
+    (apis, resources)
+}
+
+/// Đọc tệp trace: mỗi dòng `API: dll!fn` hoặc `RES: <item>`; cộng dồn kết quả
+/// phân tích từng dòng qua `parse_trace_str()`. Các dòng trống / bình luận bị
+/// bỏ qua.
+pub(crate) fn parse_trace_file(path: &str) -> Result<(Vec<String>, Vec<String>), io::Error> {
     use std::io::{BufRead, BufReader};
     let file = fs::File::open(path)?;
     let reader = BufReader::new(file);
@@ -363,23 +425,19 @@ fn parse_trace_file(path: &str) -> Result<(Vec<String>, Vec<String>), io::Error>
     let mut resources = Vec::new();
     for line in reader.lines() {
         let line = line?;
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        if let Some(rest) = trimmed.strip_prefix("API:") {
-            let api = rest.trim();
-            if !api.is_empty() {
-                apis.push(api.to_string());
-            }
-        } else if let Some(rest) = trimmed.strip_prefix("RES:") {
-            let res = rest.trim();
-            if !res.is_empty() {
-                resources.push(res.to_string());
-            }
-        }
+        let (line_apis, line_resources) = parse_trace_str(&line);
+        apis.extend(line_apis);
+        resources.extend(line_resources);
     }
     Ok((apis, resources))
+}
+
+/// Trích xuất số hex 16-bit ngay sau `prefix` (ví dụ `service=0x` trong
+/// `"... (service=0x0003, fn=0x0007) ..."`), dừng ở ký tự đầu không phải hex.
+fn hex_u16_after(line: &str, prefix: &str) -> Option<u16> {
+    let start = line.find(prefix)? + prefix.len();
+    let end = start + line[start..].find(|c: char| !c.is_ascii_hexdigit())?;
+    u16::from_str_radix(&line[start..end], 16).ok()
 }
 
 /// Hiển thị tóm tắt hồ sơ (dùng cho `init` / `status`).
@@ -882,5 +940,57 @@ mod tests {
         let json = to_json_string(&profile);
         let back = from_json_string(&json).expect("escape round trip");
         assert_eq!(back.app_name, r#"say "hi"\end.exe"#);
+    }
+
+    #[test]
+    fn recommended_cap_mask_bat_bit_dich_vu_duoc_su_dung() {
+        let mut profile = AppProfile::from_exe("demo.exe", &make_exe());
+        // CreateFileW (easy.vfs) + MessageBoxW (easy.ui); connect chưa ánh xạ → bỏ qua.
+        assert_eq!(profile.recommended_cap_mask(), cap_mask::VFS | cap_mask::UI);
+
+        // ExitProcess (easy.sys, không cần bit) + ReadFile (easy.vfs, đã có bit).
+        profile.merge_session(
+            &[
+                "KERNEL32.DLL!ExitProcess".to_string(),
+                "KERNEL32.DLL!ReadFile".to_string(),
+            ],
+            &[],
+        );
+        assert_eq!(profile.recommended_cap_mask(), cap_mask::VFS | cap_mask::UI);
+
+        // Dòng FALLBACK (từ [BIE-FALLBACK]) không qua resolve_abi_spec → không bật bit NET.
+        profile.merge_session(&["FALLBACK!0x0005:0x0001".to_string()], &[]);
+        assert_eq!(profile.recommended_cap_mask(), cap_mask::VFS | cap_mask::UI);
+    }
+
+    #[test]
+    fn parse_trace_str_api_res_va_comment() {
+        let (apis, res) = parse_trace_str("API: KERNEL32.DLL!CreateFileW");
+        assert_eq!(apis, vec!["KERNEL32.DLL!CreateFileW"]);
+        assert!(res.is_empty());
+
+        let (apis, res) = parse_trace_str("RES: HKEY_CURRENT_USER\\Run");
+        assert!(apis.is_empty());
+        assert_eq!(res, vec![r"HKEY_CURRENT_USER\Run"]);
+
+        let (apis, res) = parse_trace_str("# bình luận");
+        assert!(apis.is_empty() && res.is_empty());
+        let (apis, res) = parse_trace_str("   ");
+        assert!(apis.is_empty() && res.is_empty());
+    }
+
+    #[test]
+    fn parse_trace_str_bie_fallback() {
+        let line = "[BIE-FALLBACK] PID=42 gọi ABI chưa hỗ trợ (service=0x0003, fn=0x0007) — đề xuất đưa vào bie-studio Sandbox để học bổ sung";
+        let (apis, _res) = parse_trace_str(line);
+        assert_eq!(apis, vec!["FALLBACK!0x0003:0x0007"]);
+
+        // Hex đủ 1 chữ số cũng nhận được (vẫn cần dấu [BIE-FALLBACK]).
+        let (apis, _res) = parse_trace_str("[BIE-FALLBACK] x (service=0x3, fn=0xA) y");
+        assert_eq!(apis, vec!["FALLBACK!0x0003:0x000A"]);
+
+        // Không có mẫu service/fn -> không thêm api nào.
+        let (apis, _res) = parse_trace_str("[BIE-FALLBACK] PID=42 gọi ABI chưa hỗ trợ");
+        assert!(apis.is_empty());
     }
 }
