@@ -5,7 +5,7 @@ edition = "2021"
 
 [workspace]
 members = ["kernel", "bie-ecosystem/bie-format"]
-exclude = ["bie-ecosystem/bie-studio"]
+exclude = ["bie-ecosystem/bie-studio", "tools/bie-studio"]
 
 [features]
 context-self-test = ["kernel/context-self-test"]

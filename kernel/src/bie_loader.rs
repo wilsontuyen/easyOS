@@ -286,9 +286,11 @@ pub fn bie_load_from_vfs(target: NodeId, fs: &mut Vfs) -> Result<ProcessExitReas
                         return Err(tr("Tệp `.BIE` gọi easy.net nhưng không khai báo quyền NET trong cap_mask!"));
                     }
                 }
-                _ => {
-                    return Err(tr("Dịch vụ `.BIE` không được nhận dạng!"));
-                }
+                // Dịch vụ chưa biết (chưa có trong Easy OS Native ABI): loader vẫn sinh
+                // thunk gọi cổng Native ABI; tại runtime, `bie_abi::abi_dispatch` trả
+                // `E_UNSUPPORTED` sạch về Ring 3 và kích hoạt Adaptive Fallback
+                // (ghi Nhật ký hệ thống 1 lần + toast GUI) thay vì từ chối gói `.BIE`.
+                _ => {}
             }
 
             // 3b. Cấp trang thunk R+X (W^X: không có WRITE) tại ABI_THUNK_VA + slot*THUNK_STUB_SIZE.

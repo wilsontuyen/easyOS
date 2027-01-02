@@ -3,7 +3,9 @@
 
 use crate::model::parse_exe;
 use crate::pack::build_bie;
+use crate::profile::AppProfile;
 use bie_format::{self, cap_mask, perms};
+use egui::Widget;
 
 pub struct BieStudioGui {
     source_path: Option<String>,
@@ -20,6 +22,10 @@ pub struct BieStudioGui {
     /// Icon RGBA 32x32 trích xuất từ tệp nguồn (nếu có).
     icon_rgba: Option<(u16, u16, Vec<u8>)>,
     log: Vec<String>,
+    /// Hồ sơ ứng dụng (.bie-profile) đã tạo hoặc nạp.
+    profile: Option<AppProfile>,
+    profile_path: Option<String>,
+    profile_error: Option<String>,
 }
 
 impl Default for BieStudioGui {
@@ -43,6 +49,9 @@ impl BieStudioGui {
             bie_info: None,
             icon_rgba: None,
             log: Vec::new(),
+            profile: None,
+            profile_path: None,
+            profile_error: None,
         }
     }
 
@@ -255,6 +264,84 @@ impl BieStudioGui {
             }
         }
     }
+
+    fn create_profile_from_source(&mut self) {
+        self.profile_error = None;
+        let Some(exe) = &self.parsed_exe else {
+            self.profile_error = Some("Chưa có tệp nguồn để tạo hồ sơ.".into());
+            return;
+        };
+        let name = self
+            .source_path
+            .as_deref()
+            .and_then(|p| std::path::Path::new(p).file_name())
+            .and_then(|s| s.to_str())
+            .unwrap_or("ứng dụng");
+        self.profile = Some(AppProfile::from_exe(name, exe));
+        self.profile_path = None;
+        self.log(format!(
+            "Tạo hồ sơ từ '{}' ({} import tĩnh)",
+            name,
+            self.profile.as_ref().unwrap().static_imports.len()
+        ));
+    }
+
+    fn load_profile_file(&mut self) {
+        self.profile_error = None;
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("Hồ sơ .bie-profile.json", &["json"])
+            .pick_file()
+        else {
+            return;
+        };
+        match AppProfile::load_from_file(&path) {
+            Ok(profile) => {
+                self.profile = Some(profile);
+                self.profile_path = Some(path.to_string_lossy().to_string());
+                self.log(format!("Nạp hồ sơ: {}", path.display()));
+            }
+            Err(e) => {
+                self.profile_error = Some(format!("không nạp hồ sơ: {e}"));
+                self.log(format!("Lỗi nạp hồ sơ: {e}"));
+            }
+        }
+    }
+
+    fn save_profile_to_file(&mut self) {
+        let Some(profile) = &self.profile else {
+            self.profile_error = Some("Chưa có hồ sơ để lưu.".into());
+            return;
+        };
+        let default_name = self
+            .profile_path
+            .as_deref()
+            .and_then(|p| std::path::Path::new(p).file_stem())
+            .and_then(|s| s.to_str())
+            .map(|s| s.strip_suffix(".bie-profile").unwrap_or(s))
+            .unwrap_or("profile");
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter("Hồ sơ .bie-profile.json", &["json"])
+            .set_file_name(format!("{default_name}.bie-profile.json"))
+            .save_file()
+        {
+            match profile.save_to_file(&path) {
+                Ok(()) => {
+                    self.profile_path = Some(path.to_string_lossy().to_string());
+                    self.log(format!("Lưu hồ sơ: {}", path.display()));
+                }
+                Err(e) => {
+                    self.profile_error = Some(format!("không lưu hồ sơ: {e}"));
+                    self.log(format!("Lỗi lưu hồ sơ: {e}"));
+                }
+            }
+        }
+    }
+
+    fn clear_profile(&mut self) {
+        self.profile = None;
+        self.profile_path = None;
+        self.profile_error = None;
+    }
 }
 
 impl eframe::App for BieStudioGui {
@@ -262,7 +349,7 @@ impl eframe::App for BieStudioGui {
         ctx.set_visuals(eframe::egui::Visuals::dark());
 
         // Kéo-thả tệp vào cửa sổ
-        let hovered = ctx.input(|i| i.raw.hovered_files.clone());
+        let hovered = ctx.input(|i| i.raw.dropped_files.clone());
         for file in &hovered {
             if let Some(path) = &file.path {
                 self.load_source(path);
@@ -328,6 +415,7 @@ impl eframe::App for BieStudioGui {
                 ui.separator();
                 ui.label(info);
             }
+
         });
 
         // ===== Phần chính cuộn được: bảng section / import / reloc =====
@@ -418,6 +506,76 @@ impl eframe::App for BieStudioGui {
                         });
                 }
             }
+
+                // ===== Thước đo độ hoàn thiện hồ sơ (Profile Maturity Meter) =====
+                egui::CollapsingHeader::new("Thước đo độ hoàn thiện hồ sơ (Profile Maturity Meter)")
+                    .default_open(true)
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            if ui.button("Tạo hồ sơ từ nguồn").clicked() {
+                                self.create_profile_from_source();
+                            }
+                            if ui.button("Nạp hồ sơ .json").clicked() {
+                                self.load_profile_file();
+                            }
+                            if self.profile.is_some() {
+                                if ui.button("Lưu hồ sơ").clicked() {
+                                    self.save_profile_to_file();
+                                }
+                                if ui.button("Xóa hồ sơ").clicked() {
+                                    self.clear_profile();
+                                }
+                            } else {
+                                ui.add_enabled(false, egui::Button::new("Lưu hồ sơ"));
+                                ui.add_enabled(false, egui::Button::new("Xóa hồ sơ"));
+                            }
+                        });
+                        if let Some(e) = &self.profile_error {
+                            ui.colored_label(eframe::egui::Color32::RED, format!("Lỗi hồ sơ: {e}"));
+                        }
+                        if let Some(profile) = &self.profile {
+                            let report = profile.maturity();
+                            ui.separator();
+                            egui::ProgressBar::new(report.score as f32 / 100.0)
+                                .desired_width(300.0)
+                                .show_percentage()
+                                .ui(ui);
+                            ui.horizontal(|ui| {
+                                ui.label(format!("Điểm: {}%  ", report.score));
+                                ui.label(format!("Mức: {}", report.rating.label_vi()));
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label(format!(
+                                    "Phiên đã học: {} | Ổn định (liên tiếp): {}",
+                                    profile.sessions_count, profile.stable_sessions
+                                ));
+                                ui.label(format!(
+                                    "Tỉ lệ ánh xạ ABI: {}/{} ({}%)",
+                                    report.mapped_apis, report.total_apis, report.mapping_ratio
+                                ));
+                            });
+                            if !profile.unmapped_apis.is_empty() {
+                                ui.label("API còn thiếu ánh xạ ABI (cần học bổ sung):");
+                                egui::ScrollArea::vertical()
+                                    .max_height(100.0)
+                                    .show(ui, |ui| {
+                                        for api in &profile.unmapped_apis {
+                                            ui.label(format!("  • {api}"));
+                                        }
+                                    });
+                            }
+                            ui.label("Khuyến nghị:");
+                            egui::ScrollArea::vertical()
+                                .max_height(80.0)
+                                .show(ui, |ui| {
+                                    for rec in &report.recommendations {
+                                        ui.label(format!("  • {rec}"));
+                                    }
+                                });
+                        } else {
+                            ui.label("Chưa có hồ sơ. Tạo từ tệp nguồn hoặc nạp tệp .bie-profile.json.");
+                        }
+                    });
         });
 
         // ===== Điều khiển & Nhật ký bên dưới (luôn hiển thị, không bị che) =====

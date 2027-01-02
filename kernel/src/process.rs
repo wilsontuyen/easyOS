@@ -631,7 +631,7 @@ fn build_10c_bie(
         section_data[8..16].copy_from_slice(&4096u64.to_le_bytes());
         section_data[16..24].copy_from_slice(&data_off.to_le_bytes());
         section_data[24..32].copy_from_slice(&(d.len() as u64).to_le_bytes());
-        section_data[32..40].copy_from_slice(&6u64.to_le_bytes()); // perms R|W
+        section_data[32..40].copy_from_slice(&3u64.to_le_bytes()); // perms R|W (READ | WRITE)
         full.extend_from_slice(&section_data);
     }
 
@@ -1017,10 +1017,10 @@ pub fn run_isolation_self_test() {
     {
         let fs = crate::vfs();
         use bie_format::service;
-        for (svc, svc_name, err_msg) in [
-            (service::EASY_VFS, "easy.vfs", "Tệp `.BIE` gọi easy.vfs nhưng không khai báo quyền VFS trong cap_mask!"),
-            (service::EASY_UI, "easy.ui", "Tệp `.BIE` gọi easy.ui nhưng không khai báo quyền UI trong cap_mask!"),
-            (service::EASY_NET, "easy.net", "Tệp `.BIE` gọi easy.net nhưng không khai báo quyền NET trong cap_mask!"),
+        for (svc, svc_name, err_msg, file_name) in [
+            (service::EASY_VFS, "easy.vfs", "Tệp `.BIE` gọi easy.vfs nhưng không khai báo quyền VFS trong cap_mask!", "bie_cap0_vfs.bie"),
+            (service::EASY_UI, "easy.ui", "Tệp `.BIE` gọi easy.ui nhưng không khai báo quyền UI trong cap_mask!", "bie_cap0_ui.bie"),
+            (service::EASY_NET, "easy.net", "Tệp `.BIE` gọi easy.net nhưng không khai báo quyền NET trong cap_mask!", "bie_cap0_net.bie"),
         ] {
             let bie = build_10c_bie(
                 &[0xB8, 0x03, 0x00, 0x00, 0x00, 0x0F, 0x05, 0xEB, 0xFE], // mov eax,3; syscall; jmp $
@@ -1029,7 +1029,7 @@ pub fn run_isolation_self_test() {
                 &[(svc, 1, 0x0000_0000_4000_0000, 2)],
             );
             let id = fs
-                .create_file(NodeId::ROOT, "bie_cap0.bie", &bie)
+                .create_file(NodeId::ROOT, file_name, &bie)
                 .expect("không tạo được tệp .BIE cap_mask=0");
             let result = crate::bie_loader::bie_load_from_vfs(id, fs);
             assert!(
@@ -1189,6 +1189,74 @@ pub fn run_isolation_self_test() {
         );
         serial_println!(
             "[ISOLATION TEST] PASS 21: .BIE easy.sys EXIT(42) qua thunk + 0 frame leak"
+        );
+    }
+
+    // 22. Chặng 10D-2: .BIE gọi (service_id, fn_id) không nằm trong Easy OS Native ABI
+    //     (service=0x0009, fn=0x0001) hai lần liên tiếp.
+    //     -> thoát Normal(E_UNSUPPORTED) sạch, ghi "[BIE-FALLBACK]" đúng 1 lần (không spam),
+    //     0 frame leak, gui_stack_intact() được kiểm tra ở cuối run_isolation_self_test.
+    {
+        use crate::bie_abi::E_UNSUPPORTED;
+        use bie_format::{call_conv, cap_mask};
+        let fs = crate::vfs();
+        // Gọi thunk slot 0 hai lần liên tiếp với service_id không xác định (0x0009).
+        let code: [u8; 46] = [
+            0x48, 0xBA, 0x10, 0x00, 0x01, 0x40, 0x00, 0x00, 0x00, 0x00, // mov rdx, 0x4001_0010 (đối arguments)
+            0x48, 0xB8, 0x00, 0x00, 0x00, 0x70, 0x00, 0x00, 0x00, 0x00, // mov rax, 0x7000_0000 (thunk slot 0)
+            0xFF, 0xD0,                                                 // call rax (lần 1 -> E_UNSUPPORTED)
+            0x48, 0xB8, 0x00, 0x00, 0x00, 0x70, 0x00, 0x00, 0x00, 0x00, // mov rax, 0x7000_0000
+            0xFF, 0xD0,                                                 // call rax (lần 2 -> E_UNSUPPORTED, không ghi log thêm)
+            0x48, 0x89, 0xC7,                                           // mov rdi, rax (mã thoát = status)
+            0xB8, 0x03, 0x00, 0x00, 0x00,                               // mov eax, 3 (SYS_EXIT)
+            0x0F, 0x05,                                                 // syscall
+            0xEB, 0xFE,                                                 // jmp $
+        ];
+        let bie = build_10c_bie(
+            &code,
+            cap_mask::VFS,
+            Some((&[0u8; 16], 0x0000_0000_4001_0000)),
+            &[(0x0009u16, 0x0001u16, 0x0000_0000_4001_0000, call_conv::SYSV64)],
+        );
+        let id = fs
+            .create_file(NodeId::ROOT, "bie_abi_unsupported.bie", &bie)
+            .expect("không tạo được tệp .BIE gọi ABI chưa hỗ trợ");
+        let before_seq = crate::log::revision();
+        let exit = crate::bie_loader::bie_load_from_vfs(id, fs)
+            .expect(".BIE gọi ABI chưa hỗ trợ phải nạp thành công (từ chối tại dispatch)");
+        assert_eq!(
+            exit,
+            ProcessExitReason::Normal(E_UNSUPPORTED),
+            ".BIE gọi ABI chưa hỗ trợ phải thoát Normal(E_UNSUPPORTED), không crash"
+        );
+        assert_eq!(
+            FRAME_ALLOCATOR.lock().stats().2,
+            baseline_free,
+            "Frame leak sau .BIE gọi ABI chưa hỗ trợ"
+        );
+        // Đếm số entry "[BIE-FALLBACK]" mới ghi sau lần nạp trên (dịch sang văn bản khi đếm).
+        // Lấy tối đa LOG_CAPACITY entry mới nhất (tail) rồi lọc theo seq.
+        let mut page = crate::log::LogPage::empty();
+        crate::log::read_page(None, 0, crate::log::LOG_CAPACITY, true, &mut page);
+        let mut fallback_count = 0usize;
+        for entry in &page.entries[..page.count] {
+            if entry.seq >= before_seq {
+                let mut buf = crate::log::LogBuf::new();
+                let _ = entry.render_into(&mut buf);
+                if buf.text().contains("[BIE-FALLBACK]")
+                    && buf.text().contains("service=0x0009, fn=0x0001")
+                {
+                    fallback_count += 1;
+                }
+            }
+        }
+        assert_eq!(
+            fallback_count,
+            1,
+            "Phải ghi [BIE-FALLBACK] đúng 1 lần cho hàm thiếu, không spam"
+        );
+        serial_println!(
+            "[ISOLATION TEST] PASS 22: .BIE gọi ABI chưa hỗ trợ sạch + [BIE-FALLBACK] 1 lần + 0 frame leak"
         );
     }
 

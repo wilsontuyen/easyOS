@@ -22,6 +22,7 @@ mod icon;
 mod model;
 mod pack;
 mod pe;
+mod profile;
 
 use std::{fs, process};
 
@@ -173,8 +174,22 @@ fn run(args: &[String]) -> Result<(), String> {
             print!("{}", pack::validate_summary(&p, &file)?);
             Ok(())
         }
+        "profile" => {
+            if rest.is_empty() {
+                return Err("lệnh 'profile' cần sub-command: init / merge / status".into());
+            }
+            let sub = rest.remove(0);
+            match sub {
+                "init" => profile::init_command(&rest),
+                "merge" => profile::merge_command(&rest),
+                "status" => profile::status_command(&rest),
+                other => Err(format!(
+                    "sub-command không xác định của 'profile': '{other}' (init / merge / status)"
+                )),
+            }
+        }
         _ => Err(format!(
-            "lệnh không xác định: '{command}' (dùng inspect / pack / validate)"
+            "lệnh không xác định: '{command}' (dùng inspect / pack / validate / profile)"
         )),
     }
 }
@@ -186,6 +201,9 @@ Usage:
   bie-studio inspect <input>
   bie-studio pack <input> -o <output.bie> [--caps vfs,ui,net]
   bie-studio validate <file.bie>
+  bie-studio profile init <input> -o <profile.json>
+  bie-studio profile merge <profile.json> [--api <dll!fn>]... [--resource <item>]... [--trace <file.txt>]
+  bie-studio profile status <profile.json>
 "
     );
 }

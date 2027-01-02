@@ -255,6 +255,9 @@ impl WindowManager {
         self.screen_h = height;
         self.clock = crate::rtc::now();
         self.last_tray = crate::network::tray_status();
+        // Đăng ký ngữ cảnh GUI để bie_abi có thể hiện thông báo Adaptive Fallback
+        // (toast không chặn) khi ứng dụng .BIE gọi ABI chưa được học.
+        crate::bie_abi::register_gui_ctx(&mut self.app_ctx as *mut AppContext);
     }
 
     fn open(&mut self, kind: Kind, source: Option<usize>, fs: &mut Vfs) {

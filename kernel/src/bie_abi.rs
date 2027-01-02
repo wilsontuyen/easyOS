@@ -152,6 +152,196 @@ pub fn cleanup_process_mem(cr3: u64) {
             }
         }
     }
+    drop(reg);
+    // Dọn mục báo lỗi Adaptive Fallback của tiến trình này (theo CR3, không cấp phát Kernel Heap).
+    cleanup_process_fallback(cr3);
+}
+
+/// Xóa mục báo lỗi Adaptive Fallback thuộc tiến trình có CR3 `cr3` (không cấp phát Kernel Heap).
+fn cleanup_process_fallback(cr3: u64) {
+    let mut table = FALLBACK_TABLE.lock();
+    for entry in table.iter_mut() {
+        if let Some(e) = entry {
+            if e.cr3 == cr3 {
+                *entry = None;
+            }
+        }
+    }
+}
+
+/// Số mục tối đa của bảng báo lỗi Adaptive Fallback.
+/// Bảng cố định kích thước nhỏ: KHÔNG được cấp phát Kernel Heap.
+const MAX_FALLBACK_ENTRIES: usize = 16;
+
+/// Một mục ghi nhận hàm ABI chưa hỗ trợ đã được báo cho một tiến trình.
+#[derive(Clone, Copy)]
+struct FallbackEntry {
+    /// ID luồng/tiến trình gọi (ThreadId, đóng vai trò pid từ góc nhìn Scheduler).
+    pid: usize,
+    /// CR3 (địa chỉ PML4[0]) của tiến trình — dùng để dọn mục khi tiến trình kết thúc.
+    cr3: u64,
+    service_id: u16,
+    fn_id: u16,
+}
+
+/// Bảng cố định theo dõi các bộ `(pid, service_id, fn_id)` đã báo lỗi Adaptive Fallback,
+/// nhằm chỉ ghi log / hiện thông báo tối đa 1 lần cho mỗi hàm thiếu trong suốt vòng đời tiến trình.
+static FALLBACK_TABLE: Mutex<[Option<FallbackEntry>; MAX_FALLBACK_ENTRIES]> =
+    Mutex::new([None; MAX_FALLBACK_ENTRIES]);
+
+/// Biểu mẫu ghi sự kiện fallback vào Nhật ký hệ thống (dịch qua i18n::tr ở render time;
+/// chỉ ghi log, không ghi Serial).
+const FALLBACK_LOG_TEMPLATE: &str =
+    "[BIE-FALLBACK] PID={} gọi ABI chưa hỗ trợ (service=0x{}, fn=0x{}) — đề xuất đưa vào bie-studio Sandbox để học bổ sung";
+
+/// Biểu mẫu toast thông báo người dùng (hiện ngay, không chặn, không chờ đầu vào).
+const FALLBACK_TOAST_TEMPLATE: &str =
+    "Adaptive Fallback: PID={} gọi ABI chưa hỗ trợ (0x{}.0x{}), học thêm qua bie-studio";
+
+/// Ghi số nguyên không âm thập phân vào `buf`, trả về số byte đã ghi.
+fn write_decimal(mut n: u64, buf: &mut [u8]) -> usize {
+    if n == 0 {
+        buf[0] = b'0';
+        return 1;
+    }
+    let mut len = 0;
+    while n > 0 {
+        buf[len] = b'0' + (n % 10) as u8;
+        n /= 10;
+        len += 1;
+    }
+    buf[..len].reverse();
+    len
+}
+
+/// Ghi `n` dưới dạng hex 4 chữ số (không tiền tố) vào `buf`.
+fn write_hex16(n: u16, buf: &mut [u8]) -> usize {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut len = 0;
+    for i in (0..4usize).rev() {
+        buf[len] = HEX[((n >> (i * 4)) & 0xF) as usize];
+        len += 1;
+    }
+    len
+}
+
+/// Thêm một tham số đã định dạng vào `args_buf` theo quy cách cạch `\0` của `Logger`.
+fn push_arg(args_buf: &mut [u8; crate::log::LOG_MSG_MAX], args_len: &mut usize, text: &str) {
+    let bytes = text.as_bytes();
+    if *args_len > 0 {
+        args_buf[*args_len] = b'\0';
+        *args_len += 1;
+    }
+    let copy_len = bytes.len().min(args_buf.len() - *args_len);
+    args_buf[*args_len..*args_len + copy_len].copy_from_slice(&bytes[..copy_len]);
+    *args_len += copy_len;
+}
+
+/// Báo lỗi Adaptive Fallback: ghi log và thông báo tối đa 1 lần cho mỗi bộ
+/// `(pid, service_id, fn_id)` trong suốt vòng đời tiến trình.
+/// - Ghi vào Nhật ký hệ thống qua `log_template` (không ghi Serial).
+/// - Hiện toast nhẹ ở chế độ Desktop GUI (không chặn, không chờ đầu vào).
+fn fallback_report(pid: usize, cr3: u64, service_id: u16, fn_id: u16) {
+    let mut table = FALLBACK_TABLE.lock();
+    let mut already = false;
+    let mut free_slot: Option<usize> = None;
+    for (i, entry) in table.iter().enumerate() {
+        match entry {
+            Some(e)
+                if e.pid == pid && e.service_id == service_id && e.fn_id == fn_id =>
+            {
+                already = true;
+                break;
+            }
+            None if free_slot.is_none() => free_slot = Some(i),
+            _ => {}
+        }
+    }
+    if already {
+        return;
+    }
+    let slot = match free_slot {
+        Some(i) => i,
+        // Bảng đầy: KHÔNG cấp phát Kernel Heap, bỏ qua mục mới.
+        None => return,
+    };
+    table[slot] = Some(FallbackEntry {
+        pid,
+        cr3,
+        service_id,
+        fn_id,
+    });
+    drop(table);
+
+    // Ghi sự kiện vào Nhật ký hệ thống (chỉ log, khôngSerial).
+    let mut args_buf = [0u8; crate::log::LOG_MSG_MAX];
+    let mut args_len = 0usize;
+    let mut pid_buf = [0u8; 20];
+    let pid_len = write_decimal(pid as u64, &mut pid_buf);
+    push_arg(
+        &mut args_buf,
+        &mut args_len,
+        core::str::from_utf8(&pid_buf[..pid_len]).unwrap(),
+    );
+    let mut svc_buf = [0u8; 4];
+    let svc_len = write_hex16(service_id, &mut svc_buf);
+    push_arg(
+        &mut args_buf,
+        &mut args_len,
+        core::str::from_utf8(&svc_buf[..svc_len]).unwrap(),
+    );
+    let mut fn_buf = [0u8; 4];
+    let fn_len = write_hex16(fn_id, &mut fn_buf);
+    push_arg(
+        &mut args_buf,
+        &mut args_len,
+        core::str::from_utf8(&fn_buf[..fn_len]).unwrap(),
+    );
+    crate::log::log_template(
+        crate::log::LogLevel::Warn,
+        tr(FALLBACK_LOG_TEMPLATE),
+        &args_buf,
+        args_len,
+    );
+
+    // Thông báo toast không chặn nếu đang chạy Desktop GUI.
+    let ctx = GUI_CTX.load(Ordering::Acquire);
+    if !ctx.is_null() {
+        let mut pid_buf = [0u8; 20];
+        let pid_len = write_decimal(pid as u64, &mut pid_buf);
+        let pid_str = core::str::from_utf8(&pid_buf[..pid_len]).unwrap();
+        let mut svc_buf = [0u8; 4];
+        let svc_len = write_hex16(service_id, &mut svc_buf);
+        let svc_str = core::str::from_utf8(&svc_buf[..svc_len]).unwrap();
+        let mut fn_buf = [0u8; 4];
+        let fn_len = write_hex16(fn_id, &mut fn_buf);
+        let fn_str = core::str::from_utf8(&fn_buf[..fn_len]).unwrap();
+        let mut toast_buf = crate::log::LogBuf::new();
+        write_fmt_args(
+            &mut toast_buf,
+            tr(FALLBACK_TOAST_TEMPLATE),
+            &[pid_str, svc_str, fn_str],
+        );
+        unsafe {
+            let ctx = &mut *ctx;
+            ctx.show_toast(toast_buf.text(), 10);
+        }
+    }
+}
+
+/// Ghi `fmt` vào `buf`, thay thế lần lượt mỗi chuỗi `"{}"` bằng nội dung của
+/// `args[arg_idx]` (không dùng macro `format!`, vì nó yêu cầu chuỗi literal).
+fn write_fmt_args(buf: &mut impl core::fmt::Write, mut fmt: &str, args: &[&str]) {
+    let mut arg_idx = 0usize;
+    while let Some(pos) = fmt.find("{}") {
+        let _ = write!(buf, "{}", &fmt[..pos]);
+        if arg_idx < args.len() {
+            let _ = write!(buf, "{}", args[arg_idx]);
+            arg_idx += 1;
+        }
+        fmt = &fmt[pos + 2..];
+    }
+    let _ = write!(buf, "{}", fmt);
 }
 
 /// Một handle VFS đang mở (index 0 trong bảng = không dùng).
@@ -396,6 +586,8 @@ pub fn abi_dispatch(service_id: u64, fn_id: u64, arg1: u64) -> (u64, u64) {
     // service_id/fn_id trong tệp `.BIE` là u16; so sánh dưới dạng u16 để khớp hằng số
     // `bie_format::service::EASY_*` / `bie_format::cap_mask::*`.
     let service_id = service_id as u16;
+    let pid = scheduler::current_id().unwrap_or(0);
+    let cr3 = scheduler::current_cr3();
 
     let ret = match service_id {
         service::EASY_SYS => sys_dispatch(fn_id, arg1),
@@ -426,6 +618,11 @@ pub fn abi_dispatch(service_id: u64, fn_id: u64, arg1: u64) -> (u64, u64) {
         }
         _ => (E_UNSUPPORTED, 0),
     };
+    // Adaptive Fallback: gọi ABI chưa hỗ trợ -> trả E_UNSUPPORTED sạch về Ring 3,
+    // ghi Nhật ký hệ thống tối đa 1 lần cho mỗi hàm thiếu (không crash, không spam).
+    if ret.0 == E_UNSUPPORTED {
+        fallback_report(pid, cr3, service_id, fn_id as u16);
+    }
     log_info!(
         ".BIE ABI: dịch vụ 0x{:04X} hàm 0x{:04X} -> status {}",
         service_id,

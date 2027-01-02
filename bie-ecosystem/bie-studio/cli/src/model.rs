@@ -133,13 +133,15 @@ pub struct AbiMapping {
     pub service_name: &'static str,
 }
 
-/// Ánh xá `(dll, tên_hàm)` sang `(service_id, fn_id)` của Easy OS Native ABI.
+/// Ánh xạ `(dll, tên_hàm)` sang `(service_id, fn_id)` của Easy OS Native ABI.
 /// Trả về `None` nếu hàm chưa có bản ánh xạ chính thức (giai đoạn sau có thể
 /// bổ sung; `.BIE` sẽ không được pack cho hàm này).
 pub fn resolve_abi(dll: &str, name: &str) -> Option<AbiMapping> {
     let dll = dll.to_ascii_lowercase();
-    match dll.as_str() {
-        "kernel32.dll" => match name {
+    // Chấp nhận cả "kernel32" và "kernel32.dll" (tương tự user32).
+    let dll = dll.strip_suffix(".dll").unwrap_or(&dll);
+    match dll {
+        "kernel32" => match name {
             "ExitProcess" | "_exit" => Some(AbiMapping {
                 service_id: service::EASY_SYS,
                 fn_id: 1,
@@ -180,6 +182,11 @@ pub fn resolve_abi(dll: &str, name: &str) -> Option<AbiMapping> {
                 fn_id: 1,
                 service_name: "easy.vfs",
             }),
+            "CreateFileW" => Some(AbiMapping {
+                service_id: service::EASY_VFS,
+                fn_id: 1,
+                service_name: "easy.vfs",
+            }),
             "ReadFile" => Some(AbiMapping {
                 service_id: service::EASY_VFS,
                 fn_id: 2,
@@ -195,15 +202,30 @@ pub fn resolve_abi(dll: &str, name: &str) -> Option<AbiMapping> {
                 fn_id: 4,
                 service_name: "easy.vfs",
             }),
+            "SetFilePointerEx" => Some(AbiMapping {
+                service_id: service::EASY_VFS,
+                fn_id: 4,
+                service_name: "easy.vfs",
+            }),
             "CloseHandle" => Some(AbiMapping {
                 service_id: service::EASY_VFS,
                 fn_id: 5,
                 service_name: "easy.vfs",
             }),
+            "GetTickCount64" => Some(AbiMapping {
+                service_id: service::EASY_SYS,
+                fn_id: 3,
+                service_name: "easy.sys",
+            }),
             _ => None,
         },
-        "user32.dll" => match name {
+        "user32" => match name {
             "MessageBoxA" => Some(AbiMapping {
+                service_id: service::EASY_UI,
+                fn_id: 1,
+                service_name: "easy.ui",
+            }),
+            "MessageBoxW" => Some(AbiMapping {
                 service_id: service::EASY_UI,
                 fn_id: 1,
                 service_name: "easy.ui",
@@ -211,6 +233,34 @@ pub fn resolve_abi(dll: &str, name: &str) -> Option<AbiMapping> {
             _ => None,
         },
         _ => None,
+    }
+}
+
+/// Phân tích một chuỗi đặc tả ABI `"DLL!Fn"` (hoặc `"Fn"` đơn lẻ, DLL được để
+/// trống) sang `(service_id, fn_id)` của Easy OS Native ABI.
+/// Dùng chung cho `profile.rs` khi hợp nhất phiên học từ trace.
+pub fn resolve_abi_spec(spec: &str) -> Option<(u16, u16)> {
+    let spec = spec.trim();
+    if spec.is_empty() {
+        return None;
+    }
+    match spec.split_once('!') {
+        Some((dll, name)) => {
+            let dll = dll.trim();
+            let name = name.trim();
+            if dll.is_empty() || name.is_empty() {
+                return None;
+            }
+            resolve_abi(dll, name).map(|m| (m.service_id, m.fn_id))
+        }
+        None => {
+            // Chỉ tên hàm đơn lẻ: thử các DLL known để khớp tên (tên hàm trong
+            // bảng ánh xạ là duy nhất qua các DLL, nên khớp đầu tiên là đủ).
+            let name = spec;
+            ["kernel32.dll", "user32.dll"]
+                .iter()
+                .find_map(|dll| resolve_abi(dll, name).map(|m| (m.service_id, m.fn_id)))
+        }
     }
 }
 
@@ -336,6 +386,10 @@ mod tests {
         check("kernel32.dll", "SetFilePointer", service::EASY_VFS, 4, "easy.vfs");
         check("kernel32.dll", "CloseHandle", service::EASY_VFS, 5, "easy.vfs");
         check("user32.dll", "MessageBoxA", service::EASY_UI, 1, "easy.ui");
+        check("user32.dll", "MessageBoxW", service::EASY_UI, 1, "easy.ui");
+        check("kernel32.dll", "CreateFileW", service::EASY_VFS, 1, "easy.vfs");
+        check("kernel32.dll", "SetFilePointerEx", service::EASY_VFS, 4, "easy.vfs");
+        check("kernel32.dll", "GetTickCount64", service::EASY_SYS, 3, "easy.sys");
 
         // DLL không phân biệt hoa thường.
         assert_eq!(
@@ -350,6 +404,39 @@ mod tests {
         assert_eq!(resolve_abi("kernel32.dll", "NopeFunc"), None);
         assert_eq!(resolve_abi("ntdll.dll", "NtCreateFile"), None);
         assert_eq!(resolve_abi("", ""), None);
+    }
+
+    #[test]
+    fn resolve_abi_spec_chap_dau_thanh_gach_kep() {
+        assert_eq!(
+            resolve_abi_spec("KERNEL32.DLL!CreateFileW"),
+            Some((service::EASY_VFS, 1))
+        );
+        assert_eq!(
+            resolve_abi_spec("user32.dll!MessageBoxW"),
+            Some((service::EASY_UI, 1))
+        );
+        assert_eq!(
+            resolve_abi_spec("KERNEL32.dll!GetTickCount64"),
+            Some((service::EASY_SYS, 3))
+        );
+        // DLL có thể viết với hoặc không có đuôi ".dll".
+        assert_eq!(
+            resolve_abi_spec("KERNEL32!CreateFileW"),
+            Some((service::EASY_VFS, 1))
+        );
+        assert_eq!(
+            resolve_abi_spec("USER32!MessageBoxW"),
+            Some((service::EASY_UI, 1))
+        );
+        // Hàm đơn lẻ: DLL để trống, vẫn khớp theo tên (không phân biệt DLL).
+        assert_eq!(
+            resolve_abi_spec("CreateFileW"),
+            Some((service::EASY_VFS, 1))
+        );
+        assert_eq!(resolve_abi_spec(""), None);
+        assert_eq!(resolve_abi_spec("   "), None);
+        assert_eq!(resolve_abi_spec("UnknownDll!NopeFunc"), None);
     }
 }
 

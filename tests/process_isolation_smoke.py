@@ -22,6 +22,7 @@ REQUIRED_MARKERS = [
     "[ISOLATION TEST] PASS 12: Chặng 4A PE32 VirtualAlloc/Heap/TLS/LoadLibrary/GetProcAddress + 0 frame leak + GUI stack intact",
     "[ISOLATION TEST] PASS 13: .BIE x86_64 SYS_EXIT(0) + 0 frame leak",
     "[ISOLATION TEST] PASS 14: .BIE x86_32 int 0x80 exit(0) + 0 frame leak",
+    "[ISOLATION TEST] PASS 22: .BIE gọi ABI chưa hỗ trợ sạch + [BIE-FALLBACK] 1 lần + 0 frame leak",
     "[ISOLATION TEST] PASS ALL: PML4[0] isolation, 0 frame leak",
     "[OK] Khởi động Easy Explorer GUI",
     "[KBD] ready:",
